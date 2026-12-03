@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime},
 };
+use vstd::prelude::*;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -243,7 +244,7 @@ impl Host {
             return 0;
         };
         let number = |name: &str| capacity[name].as_i64().unwrap_or(0);
-        number("macosMaxRunning") - number("macosRunning")
+        room(number("macosMaxRunning"), number("macosRunning"), 0)
     }
 
     pub fn images(&self) -> Vec<String> {
@@ -266,14 +267,18 @@ impl Host {
         let status = self.status();
         let capacity = status.capacity.as_ref()?;
         let budget = capacity["memoryMibBudget"].as_i64()?;
-        Some(budget - capacity["memoryMibInUse"].as_i64().unwrap_or(0))
+        Some(room(
+            budget,
+            capacity["memoryMibInUse"].as_i64().unwrap_or(0),
+            0,
+        ))
     }
 
     pub fn free_disk_bytes(&self) -> Option<i64> {
         let status = self.status();
         let disk = &status.capacity.as_ref()?["disk"];
         let free = disk["freeBytes"].as_i64()?;
-        Some(free - disk["minFreeBytes"].as_i64().unwrap_or(0))
+        Some(room(free, disk["minFreeBytes"].as_i64().unwrap_or(0), 0))
     }
 
     pub fn platform(&self) -> Option<(String, u64)> {
@@ -291,7 +296,7 @@ impl Host {
             return 0;
         };
         let number = |name: &str| capacity[name].as_i64().unwrap_or(0);
-        number("maxRunning") - number("running") - i64::try_from(status.placed).unwrap_or(0)
+        room(number("maxRunning"), number("running"), status.placed)
     }
 
     pub async fn poll(&self) {
@@ -384,6 +389,38 @@ impl Host {
                 .or_else(|| self.upstream.as_ref().err().cloned()),
         })
     }
+}
+
+verus! {
+
+spec fn clamped(exact: int) -> int {
+    if exact < i64::MIN {
+        i64::MIN as int
+    } else if exact > i64::MAX {
+        i64::MAX as int
+    } else {
+        exact
+    }
+}
+
+fn room(total: i64, taken: i64, placed: u64) -> (r: i64)
+    ensures
+        r == clamped(total - taken - placed),
+        r > 0 <==> total - taken - placed > 0,
+        r <= total - taken - placed || r == i64::MIN,
+{
+    let exact = i128::from(total) - i128::from(taken) - i128::from(placed);
+    i64::try_from(exact).unwrap_or(if exact < 0 { i64::MIN } else { i64::MAX })
+}
+
+proof fn room_keeps_the_ranking(fewer: int, more: int)
+    requires
+        fewer <= more,
+    ensures
+        clamped(fewer) <= clamped(more),
+{
+}
+
 }
 
 pub struct Registry {

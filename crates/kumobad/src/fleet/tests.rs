@@ -1630,6 +1630,113 @@ async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
     );
 }
 
+async fn reporting_fleet(hosts: Vec<(&str, Value, Value)>) -> (TestFleet, Vec<tempfile::TempDir>) {
+    let mut added = Vec::new();
+    let mut dirs = Vec::new();
+    for (id, image, capacity) in hosts {
+        let info = json!({
+            "hostId": id, "version": super::health::VERSION, "labels": {}, "draining": false,
+            "images": [image]
+        });
+        let (socket, dir) = macos_host(info, capacity).await;
+        dirs.push(dir);
+        added.push(NewHost {
+            host_id: id.to_string(),
+            url: format!("unix://{}", socket.display()),
+            preview_url: None,
+            labels: BTreeMap::new(),
+            credentials: Credentials {
+                token: "t".into(),
+                ..Credentials::default()
+            },
+        });
+    }
+    (TestFleet::new(&added).await, dirs)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_reporting_numbers_past_the_integer_range_never_ranks_ahead() {
+    let linux = json!({"name": "default"});
+    let macos = json!({"name": "macos", "kind": "macos"});
+    let (fleet, _dirs) = reporting_fleet(vec![
+        (
+            "honest",
+            linux.clone(),
+            json!({"running": 0, "maxRunning": 2}),
+        ),
+        (
+            "slots",
+            linux.clone(),
+            json!({"running": 1, "maxRunning": i64::MIN}),
+        ),
+        (
+            "disk",
+            linux.clone(),
+            json!({
+                "running": 0, "maxRunning": 2,
+                "disk": {"freeBytes": i64::MIN, "minFreeBytes": 1}
+            }),
+        ),
+        (
+            "memory",
+            linux,
+            json!({
+                "running": 0, "maxRunning": 1,
+                "memoryMibBudget": i64::MAX, "memoryMibInUse": -1
+            }),
+        ),
+        (
+            "mac-honest",
+            macos.clone(),
+            json!({"running": 0, "maxRunning": 4, "macosRunning": 0, "macosMaxRunning": 2}),
+        ),
+        (
+            "mac-slots",
+            macos,
+            json!({
+                "running": 0, "maxRunning": 4,
+                "macosRunning": 1, "macosMaxRunning": i64::MIN
+            }),
+        ),
+    ])
+    .await;
+    let order = |image: &str| {
+        super::place::candidates(
+            &fleet.fleet.registry.hosts(),
+            2,
+            image,
+            &BTreeMap::new(),
+            4096,
+        )
+        .unwrap()
+        .iter()
+        .map(|host| host.record.host_id.clone())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(order("default"), ["honest", "memory", "slots", "disk"]);
+    assert_eq!(order("macos"), ["mac-honest"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fleet_capacity_total_stops_at_the_largest_number() {
+    let image = json!({"name": "default"});
+    let (mut fleet, _dirs) = reporting_fleet(vec![
+        (
+            "a",
+            image.clone(),
+            json!({"running": u64::MAX, "maxRunning": u64::MAX}),
+        ),
+        ("b", image, json!({"running": 1, "maxRunning": 2})),
+    ])
+    .await;
+    let (status, _, capacity) = fleet.call("GET", "/v1/capacity", Value::Null).await;
+    assert_eq!(status, 200, "{capacity}");
+    assert_eq!(
+        (capacity["running"].clone(), capacity["maxRunning"].clone()),
+        (u64::MAX.into(), u64::MAX.into())
+    );
+}
+
 async fn macos_host(info: Value, capacity: Value) -> (PathBuf, tempfile::TempDir) {
     scripted_host(info, capacity, 200, json!({"ok": true})).await
 }
