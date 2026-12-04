@@ -598,6 +598,8 @@ impl RequestSecrets {
     }
 }
 
+const STREAM_CHUNK_LIMIT: usize = 16 * 1024;
+
 pub(crate) struct StreamScrubber {
     secrets: Arc<RequestSecrets>,
     stream: scrub::Stream,
@@ -605,14 +607,16 @@ pub(crate) struct StreamScrubber {
 
 impl StreamScrubber {
     pub(crate) fn new(secrets: Arc<RequestSecrets>) -> Self {
+        let longest = secrets.values().iter().map(|value| value.len()).max();
+        let capacity = 3 * longest.unwrap_or(0) + STREAM_CHUNK_LIMIT;
         Self {
             secrets,
-            stream: scrub::Stream::new(),
+            stream: scrub::Stream::new(capacity),
         }
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8], limit: usize) -> Result<Vec<u8>> {
-        if chunk.len() > 16 * 1024 {
+        if chunk.len() > STREAM_CHUNK_LIMIT {
             return Err(invalid("secret stream chunk exceeds limit"));
         }
         self.stream

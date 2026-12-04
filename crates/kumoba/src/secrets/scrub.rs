@@ -2361,13 +2361,13 @@ impl Stream {
         }
     }
 
-    pub(crate) fn new() -> (r: Self)
+    pub(crate) fn new(capacity: usize) -> (r: Self)
         ensures
             forall|patterns: Seq<Seq<u8>>| #[trigger] r.sound(patterns),
             r.bytes() == Seq::<u8>::empty(),
             r.hidden() == 0,
     {
-        let r = Stream { pending: Vec::new(), codes: Vec::new(), held: Vec::new(), head: 0, covered: 0, exact: false };
+        let r = Stream { pending: Vec::with_capacity(capacity), codes: Vec::new(), held: Vec::new(), head: 0, covered: 0, exact: false };
         proof {
             assert(r.bytes() =~= Seq::<u8>::empty());
         }
@@ -2492,6 +2492,7 @@ impl Stream {
         let kept = self.pending.len() - head;
         if chunk.len() < kept {
             let warm = self.exact && self.codes.len() == self.pending.len() && self.held.len() == values.len();
+            self.exact = false;
             let from = if warm { kept } else { 0 };
             if !warm {
                 self.held = vec![0usize; values.len()];
@@ -2598,6 +2599,7 @@ impl Stream {
             self.compact();
             Some(out)
         } else {
+            self.exact = false;
             self.pending.extend_from_slice(chunk);
             let input = &self.pending.as_slice()[head..];
             proof {
@@ -2619,7 +2621,6 @@ impl Stream {
             let (out, consumed, open) = result?;
             self.head = head + consumed;
             self.covered = open;
-            self.exact = false;
             self.compact();
             Some(out)
         }
@@ -2802,7 +2803,7 @@ mod tests {
         limit: usize,
         sizes: &mut dyn FnMut(usize) -> usize,
     ) -> Option<Vec<u8>> {
-        let mut stream = Stream::new();
+        let mut stream = Stream::new(0);
         let mut out = Vec::new();
         let mut rest = haystack;
         while !rest.is_empty() {
@@ -2973,7 +2974,7 @@ mod tests {
             b"a #1 and a #2"
         );
         let warmed = || {
-            let mut stream = Stream::new();
+            let mut stream = Stream::new(0);
             let mut out = Vec::new();
             for part in [&b"a secret-o"[..], b"n"] {
                 out.extend(
@@ -3003,6 +3004,29 @@ mod tests {
                 .push(None, &values, &borders, &reps, b"e", 4096)
                 .is_none()
         );
+        for (tables, replacements) in [
+            (&swapped[..], &reps[..]),
+            (&short[..], &reps[..]),
+            (&borders[..], &reps[..1]),
+        ] {
+            let (mut stream, mut out) = warmed();
+            assert!(
+                stream
+                    .push(Some(&matcher), &values, tables, replacements, b"e", 4096)
+                    .is_none()
+            );
+            out.extend(
+                stream
+                    .push(Some(&matcher), &values, &borders, &reps, b" and", 4096)
+                    .unwrap(),
+            );
+            out.extend(
+                stream
+                    .finish(Some(&matcher), &values, &borders, &reps, 4096)
+                    .unwrap(),
+            );
+            assert_eq!(out, b"a #1 and");
+        }
         let (mut stream, mut out) = warmed();
         out.extend(
             stream
