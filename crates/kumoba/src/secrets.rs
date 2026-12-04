@@ -499,10 +499,15 @@ impl SecretSession {
         let grants = grant::Grants::new(&bound, endpoint)
             .ok_or_else(|| invalid("secret matcher capacity exceeded"))?;
         let scrubber = matcher(bound.iter().map(|record| record.value.0.as_bytes()))?;
+        let scrub_borders = bound
+            .iter()
+            .map(|record| scrub::Borders::new(record.value.0.as_bytes()))
+            .collect();
         Ok(RequestSecrets {
             bound,
             grants,
             scrubber,
+            scrub_borders,
         })
     }
 }
@@ -521,6 +526,7 @@ pub(crate) struct RequestSecrets {
     bound: Vec<Arc<StoredSecret>>,
     grants: grant::Grants,
     scrubber: Option<AhoCorasick>,
+    scrub_borders: Vec<scrub::Borders>,
 }
 
 impl RequestSecrets {
@@ -535,15 +541,12 @@ impl RequestSecrets {
     }
 
     pub(crate) fn scrub(&self, bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
-        self.scrub_after(bytes, 0, limit)
-    }
-
-    fn scrub_after(&self, bytes: &[u8], covered: usize, limit: usize) -> Result<Vec<u8>> {
         transform(
             bytes,
-            covered,
             limit,
             self.scrubber.as_ref(),
+            &self.values(),
+            &self.scrub_borders,
             &self.placeholders(),
         )
     }
@@ -563,61 +566,61 @@ impl RequestSecrets {
     }
 }
 
+const STREAM_CHUNK_LIMIT: usize = 16 * 1024;
+
 pub(crate) struct StreamScrubber {
     secrets: Arc<RequestSecrets>,
-    pending: Zeroizing<Vec<u8>>,
-    covered: usize,
-    prefixes: Vec<scrub::Borders>,
+    stream: scrub::Stream,
 }
 
 impl StreamScrubber {
     pub(crate) fn new(secrets: Arc<RequestSecrets>) -> Self {
-        let prefixes = secrets
-            .bound
-            .iter()
-            .map(|record| scrub::Borders::new(record.value.0.as_bytes()))
-            .collect();
+        let longest = secrets.values().iter().map(|value| value.len()).max();
+        let capacity = 3 * longest.unwrap_or(0) + STREAM_CHUNK_LIMIT;
         Self {
             secrets,
-            pending: Zeroizing::new(Vec::new()),
-            covered: 0,
-            prefixes,
+            stream: scrub::Stream::new(capacity),
         }
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8], limit: usize) -> Result<Vec<u8>> {
-        if chunk.len() > 16 * 1024 {
+        if chunk.len() > STREAM_CHUNK_LIMIT {
             return Err(invalid("secret stream chunk exceeds limit"));
         }
-        self.pending.extend_from_slice(chunk);
-        let (output, consumed, covered) = scrub::scan(
-            self.secrets.scrubber.as_ref(),
-            &self.secrets.values(),
-            &self.prefixes,
-            &self.secrets.placeholders(),
-            &self.pending,
-            self.covered,
-            limit,
-        )
-        .ok_or_else(|| invalid("secret stream output exceeds limit"))?;
-        self.pending = Zeroizing::new(self.pending[consumed..].to_vec());
-        self.covered = covered;
-        Ok(output)
+        self.stream
+            .push(
+                self.secrets.scrubber.as_ref(),
+                &self.secrets.values(),
+                &self.secrets.scrub_borders,
+                &self.secrets.placeholders(),
+                chunk,
+                limit,
+            )
+            .ok_or_else(|| invalid("secret stream output exceeds limit"))
     }
 
     pub(crate) fn finish(self, limit: usize) -> Result<Vec<u8>> {
-        self.secrets.scrub_after(&self.pending, self.covered, limit)
+        self.stream
+            .finish(
+                self.secrets.scrubber.as_ref(),
+                &self.secrets.values(),
+                &self.secrets.scrub_borders,
+                &self.secrets.placeholders(),
+                limit,
+            )
+            .ok_or_else(|| invalid("secret transformation exceeds output limit"))
     }
 }
 
 fn transform(
     bytes: &[u8],
-    covered: usize,
     limit: usize,
     matcher: Option<&AhoCorasick>,
+    patterns: &[&[u8]],
+    borders: &[scrub::Borders],
     replacements: &[&[u8]],
 ) -> Result<Vec<u8>> {
-    scrub::replace(matcher, replacements, bytes, covered, limit)
+    scrub::replace(matcher, patterns, borders, replacements, bytes, 0, limit)
         .ok_or_else(|| invalid("secret transformation exceeds output limit"))
 }
 
@@ -1044,12 +1047,20 @@ mod tests {
                     ] {
                         actual.extend(stream.push(part, 8192).unwrap());
                         assert!(
-                            stream.pending.len() < patterns.iter().map(|p| p.len()).max().unwrap()
+                            stream.stream.held_back()
+                                < patterns.iter().map(|p| p.len()).max().unwrap()
                         );
                     }
                     actual.extend(stream.finish(8192).unwrap());
                     assert_eq!(actual, expected, "split {first}/{second}");
                 }
+            }
+            for chunk in [1, 2, 3, 5] {
+                assert_eq!(
+                    streamed(&secrets, input.as_bytes(), chunk, 8192).unwrap(),
+                    expected,
+                    "chunk {chunk}"
+                );
             }
         }
         let mut stream = StreamScrubber::new(secrets);
@@ -1062,33 +1073,53 @@ mod tests {
         assert!(stream.finish(1).is_err());
     }
 
-    #[test]
-    fn overlapping_secrets_are_each_replaced_in_full() {
+    fn session(texts: &[&str]) -> (Arc<RequestSecrets>, Vec<String>) {
         let store = SecretStore::new();
         let mut refs = BTreeMap::new();
         let mut placeholders = Vec::new();
-        for (index, text) in ["0123456789abcdef", "cdef-XXXXXXXX", "3456789a"]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, text) in texts.iter().enumerate() {
             let secret = store
                 .create(format!("key_{index}"), value(text), policy("api.example"))
                 .unwrap();
             refs.insert(format!("KEY_{index}"), secret.id);
             placeholders.push(secret.placeholder);
         }
-        let secrets = Arc::new(
-            SecretSession::new(store, LiveBindings::new(refs))
-                .request(&endpoint("api.example"))
-                .unwrap(),
-        );
+        let secrets = SecretSession::new(store, LiveBindings::new(refs))
+            .request(&endpoint("api.example"))
+            .unwrap();
+        (Arc::new(secrets), placeholders)
+    }
+
+    fn streamed(
+        secrets: &Arc<RequestSecrets>,
+        input: &[u8],
+        chunk: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let mut stream = StreamScrubber::new(secrets.clone());
+        let mut output = Vec::new();
+        for part in input.chunks(chunk) {
+            output.extend(stream.push(part, limit - output.len())?);
+        }
+        output.extend(stream.finish(limit - output.len())?);
+        Ok(output)
+    }
+
+    #[test]
+    fn overlapping_secrets_share_one_placeholder() {
+        let (secrets, placeholders) = session(&["0123456789abcdef", "cdef-XXXXXXXX", "3456789a"]);
         let input = b"0123456789abcdef-XXXXXXXX";
-        let expected = format!("{}{}", placeholders[0], placeholders[1]);
+        let expected = placeholders[0].clone();
         assert_eq!(secrets.scrub(input, 4096).unwrap(), expected.as_bytes());
         let framed = format!("<{}>", String::from_utf8_lossy(input));
         assert_eq!(
             secrets.scrub(framed.as_bytes(), 4096).unwrap(),
             format!("<{expected}>").as_bytes()
+        );
+        let touching = b"0123456789abcdefcdef-XXXXXXXX";
+        assert_eq!(
+            secrets.scrub(touching, 4096).unwrap(),
+            format!("{}{}", placeholders[0], placeholders[1]).as_bytes()
         );
         for split in 0..=input.len() {
             let mut stream = StreamScrubber::new(secrets.clone());
@@ -1097,5 +1128,102 @@ mod tests {
             actual.extend(stream.finish(4096).unwrap());
             assert_eq!(actual, expected.as_bytes(), "split {split}");
         }
+    }
+
+    #[test]
+    fn a_long_run_of_a_repeating_secret_becomes_one_placeholder() {
+        let (secrets, placeholders) = session(&["aaaaaaaa"]);
+        let input = format!("<{}>", "a".repeat(900_000));
+        let expected = format!("<{}>", placeholders[0]);
+        assert_eq!(
+            secrets.scrub(input.as_bytes(), expected.len()).unwrap(),
+            expected.as_bytes()
+        );
+        for chunk in [1, 7, 16 * 1024] {
+            assert_eq!(
+                streamed(&secrets, input.as_bytes(), chunk, expected.len()).unwrap(),
+                expected.as_bytes(),
+                "chunk {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_repetitive_secrets_scrub_in_linear_time() {
+        let outer = format!("b{}", "a".repeat(4095));
+        let inner = "a".repeat(2048);
+        let (secrets, placeholders) = session(&[&outer, &inner]);
+        let copies = 256;
+        let input = outer.repeat(copies);
+        let expected = placeholders[0].repeat(copies);
+        let limit = 64 * 1024 * 1024;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            secrets.scrub(input.as_bytes(), limit).unwrap(),
+            expected.as_bytes()
+        );
+        assert_eq!(
+            streamed(&secrets, input.as_bytes(), 16 * 1024, limit).unwrap(),
+            expected.as_bytes()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn small_frames_scrub_in_linear_time() {
+        let texts: Vec<String> = (b'B'..b'B' + 8)
+            .map(|last| format!("{}{}", "a".repeat(1023), char::from(last)))
+            .collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let (secrets, _) = session(&refs);
+        let (repeating, placeholders) = session(&[&"a".repeat(4096)]);
+        let body = "a".repeat(256 * 1024);
+        let run = format!("<{}>", "a".repeat(256 * 1024));
+        let limit = 64 * 1024 * 1024;
+        let started = std::time::Instant::now();
+        let head = &body.as_bytes()[..64 * 1024];
+        assert_eq!(streamed(&secrets, head, 1, limit).unwrap(), head);
+        assert_eq!(
+            streamed(&secrets, body.as_bytes(), 64, limit).unwrap(),
+            body.as_bytes()
+        );
+        assert_eq!(
+            streamed(&repeating, run.as_bytes(), 1, limit).unwrap(),
+            format!("<{}>", placeholders[0]).as_bytes()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_secret_that_nearly_repeats_another_scrubs_in_linear_time() {
+        let short = "abcdefgh";
+        let long = format!("{}Z", short.repeat(511));
+        let (secrets, placeholders) = session(&[short, &long]);
+        let copies = 128 * 1024;
+        let input = short.repeat(copies);
+        let expected = placeholders[0].repeat(copies);
+        let limit = 64 * 1024 * 1024;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            secrets.scrub(input.as_bytes(), limit).unwrap(),
+            expected.as_bytes()
+        );
+        assert_eq!(
+            streamed(&secrets, input.as_bytes(), 16 * 1024, limit).unwrap(),
+            expected.as_bytes()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

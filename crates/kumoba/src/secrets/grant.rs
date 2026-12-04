@@ -1,9 +1,10 @@
 use super::StoredSecret;
+use super::scrub::{Borders, automaton, replace};
 #[cfg(verus_keep_ghost)]
 use super::scrub::{
-    Piece, misses, nonempty, occurs, patterns, pieces, render, scrub, shown, texts,
+    Piece, failure, misses, nonempty, occurs, patterns, pieces, render, scrub, shown, tables_fit,
+    texts,
 };
-use super::scrub::{automaton, replace};
 use crate::EgressEndpoint;
 use aho_corasick::AhoCorasick;
 use std::sync::Arc;
@@ -93,6 +94,7 @@ fn authorize(bound: &[Arc<StoredSecret>], endpoint: &EgressEndpoint) -> (r: Vec<
 pub(crate) struct Grants {
     pub(crate) matcher: Option<AhoCorasick>,
     pub(crate) records: Vec<Arc<StoredSecret>>,
+    pub(crate) borders: Vec<Borders>,
 }
 
 impl Grants {
@@ -102,7 +104,7 @@ impl Grants {
             Some(matcher) => patterns(matcher),
             None => Seq::empty(),
         } == placeholders(self.records@)
-        &&& nonempty(placeholders(self.records@))
+        &&& tables_fit(placeholders(self.records@), self.borders@)
     }
 
     pub(crate) fn new(bound: &[Arc<StoredSecret>], endpoint: &EgressEndpoint) -> (r: Option<Self>)
@@ -111,30 +113,34 @@ impl Grants {
     {
         let records = authorize(bound, endpoint);
         let mut patterns: Vec<&[u8]> = Vec::new();
+        let mut borders: Vec<Borders> = Vec::new();
         let mut i = 0;
         while i < records.len()
             invariant
                 i <= records.len(),
                 patterns.len() == i,
+                borders.len() == i,
                 forall|k: int| 0 <= k < i ==> (#[trigger] patterns@[k])@ == placeholder_of(*records@[k]) && patterns@[k]@.len() > 0,
+                forall|k: int| 0 <= k < i ==> failure(placeholder_of(*records@[k]), (#[trigger] borders@[k])@),
             decreases records.len() - i,
         {
             let pattern = placeholder(&records[i]);
             if pattern.is_empty() {
                 return None;
             }
+            borders.push(Borders::new(pattern));
             patterns.push(pattern);
             i += 1;
         }
         assert(texts(patterns@) =~= placeholders(records@));
+        assert(tables_fit(placeholders(records@), borders@));
         let matcher = if records.is_empty() {
             assert(placeholders(records@) =~= Seq::empty());
             None
         } else {
             Some(automaton(&patterns)?)
         };
-        assert(nonempty(placeholders(records@)));
-        Some(Grants { matcher, records })
+        Some(Grants { matcher, records, borders })
     }
 
     pub(crate) fn authorizes_any(&self) -> bool {
@@ -149,20 +155,25 @@ impl Grants {
         proof {
             use_type_invariant(self);
         }
+        let mut patterns: Vec<&[u8]> = Vec::new();
         let mut replacements: Vec<&[u8]> = Vec::new();
         let mut i = 0;
         while i < self.records.len()
             invariant
                 i <= self.records.len(),
+                patterns.len() == i,
                 replacements.len() == i,
+                forall|k: int| 0 <= k < i ==> (#[trigger] patterns@[k])@ == placeholder_of(*self.records@[k]),
                 forall|k: int| 0 <= k < i ==> (#[trigger] replacements@[k])@ == value_of(*self.records@[k]),
             decreases self.records.len() - i,
         {
+            patterns.push(placeholder(&self.records[i]));
             replacements.push(value(&self.records[i]));
             i += 1;
         }
+        assert(texts(patterns@) =~= placeholders(self.records@));
         assert(texts(replacements@) =~= values(self.records@));
-        replace(self.matcher.as_ref(), &replacements, bytes, 0, limit)
+        replace(self.matcher.as_ref(), &patterns, &self.borders, &replacements, bytes, 0, limit)
     }
 }
 

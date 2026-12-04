@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "kumoba"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "kumoba-guest"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "base64",
  "kumoba-protocol",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "kumoba-protocol"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "kumoba-view"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "base64",
  "kumoba-protocol",
@@ -722,21 +722,21 @@ dependencies = [
 
 [[package]]
 name = "kumoba-view-codec"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "kumoba-view-wasm"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "kumoba-view-codec",
 ]
 
 [[package]]
 name = "kumobad"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "base64",
  "block2",
@@ -1326,9 +1326,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
