@@ -13,6 +13,9 @@ Everything after -- goes to the command's trailing list, such as the program to 
 compact JSON, -o FILE writes binary output to a file, --open opens a returned url in the
 browser (desktop live views and exposed ports). These four also work before the command.
 
+Commands that work inside one sandbox, such as exec, read-file and click, take its id from
+KUMOBA_SANDBOX when you leave it out, so `kumoba click 300 200` clicks in that sandbox; `kumoba <command> --help` says which.
+
 Connection: KUMOBA_URL (default unix://$KUMOBA_HOME/kumobad.sock, or https://host:port for a
 daemon on another machine), KUMOBA_TOKEN or KUMOBA_TOKEN_FILE (default $KUMOBA_HOME/token),
 KUMOBA_HOME (default ~/.kumoba). Over https, KUMOBA_CA_FILE trusts a private CA instead of

@@ -111,6 +111,13 @@ pub const TABLE: &[Entry] = &[
     ),
     about_a_sandbox(
         "conflict",
+        Some("desktop_not_started"),
+        "The sandbox is started, but its desktop is not running, so there is nothing to see or drive.",
+        "start it with `kumoba desktop <id>`",
+        "start the desktop first; `kumoba list` shows the sandboxes",
+    ),
+    about_a_sandbox(
+        "conflict",
         Some("busy"),
         "Another call holds the sandbox's disk, such as an export, a start or a stop.",
         "retry shortly; `kumoba get <id>` shows activeOperations",
@@ -166,6 +173,12 @@ pub const TABLE: &[Entry] = &[
         "The command or file operation failed inside the sandbox, or the image lacks what the call needs.",
         "`kumoba get <id>` shows the sandbox; the message is the guest's",
         "the message is the guest's",
+    ),
+    entry(
+        "guest_error",
+        Some("no_desktop"),
+        "The sandbox has no desktop to drive: its image has no desktop, or it runs macOS, where only the live view works.",
+        "use a sandbox from an image with a desktop, such as `kumoba create --image default`",
     ),
     about_a_sandbox(
         "command_failed",
@@ -294,6 +307,7 @@ pub const TABLE: &[Entry] = &[
 pub struct Context {
     pub command: Option<String>,
     pub id: Option<String>,
+    pub id_from_env: bool,
     pub token_source: Option<String>,
 }
 
@@ -335,6 +349,9 @@ pub fn hint(failure: &Failure, context: &Context) -> Option<String> {
                 .unwrap_or("KUMOBA_TOKEN, KUMOBA_TOKEN_FILE or $KUMOBA_HOME/token"),
         );
     let next = match id {
+        Some(id) if context.id_from_env && failure.code == "not_found" => format!(
+            "KUMOBA_SANDBOX={id} is not a sandbox on this daemon; unset it, or set it to one `kumoba list` shows"
+        ),
         Some(id) => next.replace("<id>", id),
         None => next,
     };
@@ -344,8 +361,26 @@ pub fn hint(failure: &Failure, context: &Context) -> Option<String> {
     })
 }
 
+const LINE_LIMIT: usize = 1000;
+
+fn printable(line: &str) -> String {
+    let clean: String = line
+        .chars()
+        .map(|each| if each.is_control() { ' ' } else { each })
+        .collect();
+    match clean.char_indices().nth(LINE_LIMIT) {
+        Some((end, _)) => format!("{}...", &clean[..end]),
+        None => clean,
+    }
+}
+
 pub fn plain(failure: &Failure, hint: Option<&str>) -> String {
-    let mut lines = failure.message.split('\n');
+    let message = failure
+        .message
+        .split('\n')
+        .map(printable)
+        .collect::<Vec<_>>();
+    let mut lines = message.iter().map(String::as_str);
     let mut text = format!(
         "kumoba: {} [{}]\n",
         lines.next().unwrap_or_default(),
@@ -359,7 +394,7 @@ pub fn plain(failure: &Failure, hint: Option<&str>) -> String {
         text.push('\n');
     }
     if let Some(hint) = hint {
-        text.push_str(&format!("hint: {hint}\n"));
+        text.push_str(&format!("hint: {}\n", printable(hint)));
     }
     text
 }

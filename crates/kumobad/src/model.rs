@@ -399,6 +399,128 @@ fn default_link_ttl() -> u32 {
     3600
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Middle,
+    Right,
+}
+
+impl MouseButton {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Middle => "middle",
+            Self::Right => "right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClickRequest {
+    #[schemars(description = "Pixels from the left edge of the screen")]
+    pub x: u16,
+    #[schemars(description = "Pixels from the top edge of the screen")]
+    pub y: u16,
+    #[serde(default)]
+    #[schemars(description = "Mouse button to click")]
+    pub button: MouseButton,
+    #[serde(default)]
+    #[schemars(description = "Click twice, as a double-click")]
+    pub double: bool,
+    #[serde(default)]
+    #[schemars(description = DESKTOP_USER)]
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HoverRequest {
+    #[schemars(description = "Pixels from the left edge of the screen")]
+    pub x: u16,
+    #[schemars(description = "Pixels from the top edge of the screen")]
+    pub y: u16,
+    #[serde(default)]
+    #[schemars(description = DESKTOP_USER)]
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DragRequest {
+    #[schemars(description = "Where the drag starts, pixels from the left edge")]
+    pub from_x: u16,
+    #[schemars(description = "Where the drag starts, pixels from the top edge")]
+    pub from_y: u16,
+    #[schemars(description = "Where the drag ends, pixels from the left edge")]
+    pub to_x: u16,
+    #[schemars(description = "Where the drag ends, pixels from the top edge")]
+    pub to_y: u16,
+    #[serde(default)]
+    #[schemars(description = "Mouse button to hold")]
+    pub button: MouseButton,
+    #[serde(default)]
+    #[schemars(description = DESKTOP_USER)]
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScrollRequest {
+    #[schemars(description = "Pixels from the left edge of the screen")]
+    pub x: u16,
+    #[schemars(description = "Pixels from the top edge of the screen")]
+    pub y: u16,
+    #[schemars(description = "Which way to scroll")]
+    pub direction: ScrollDirection,
+    #[serde(default = "default_scroll_amount")]
+    #[schemars(description = "Wheel steps, 1 to 50", range(min = 1, max = 50))]
+    pub amount: u8,
+    #[serde(default)]
+    #[schemars(description = DESKTOP_USER)]
+    pub user: Option<String>,
+}
+
+fn default_scroll_amount() -> u8 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TypeRequest {
+    #[schemars(
+        description = "Text to type at the focused field, up to 10000 characters; a newline presses Return"
+    )]
+    pub text: String,
+    #[serde(default)]
+    #[schemars(description = DESKTOP_USER)]
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeyRequest {
+    #[schemars(
+        description = "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t"
+    )]
+    pub key: String,
+    #[serde(default)]
+    #[schemars(description = DESKTOP_USER)]
+    pub user: Option<String>,
+}
+
+pub const DESKTOP_USER: &str = "Guest user to act as (default: the user who started the desktop)";
+
 pub fn labels_match(labels: &BTreeMap<String, String>, filter: &[(String, String)]) -> bool {
     filter
         .iter()

@@ -62,7 +62,7 @@ macOSのサンドボックスでは、どの環境から使っても、コピー
 
 ## 見るだけのリンクを共有する
 
-`kumoba desktop`は`watchUrl`も表示します。同じデスクトップを、キーボード、マウス、クリップボードなしで開くリンクです。操作には加わらず様子だけ見てほしい人に渡します。ビューアページには「Watching only」と表示されます。有効期限は`url`と同じです。
+`kumoba desktop`は`watchUrl`も表示します。同じデスクトップを、キーボード、マウス、クリップボードなしで開くリンクです。操作には加わらず様子だけ見てほしい人に渡します。ビューアページには「Watching only」と表示され、**Copy from desktop** ボタンは表示されません。有効期限は`url`と同じです。
 
 ```sh
 kumoba desktop "$id" --user kumoba --json | jq -r .watchUrl
@@ -89,3 +89,60 @@ ssh -N -L 7789:127.0.0.1:7789 my-server &
 ```
 
 サーバーで`kumoba desktop <id> --user kumoba`を実行し、表示された`url`を手元のブラウザで開きます。
+
+## エージェントにデスクトップを操作させる
+
+Claude CodeやCodexのようにシェルを使えるコーディングエージェントは、`kumoba` CLIだけでデスクトップを見て操作できます。`screenshot`と`ui-tree`で画面を見て、`click`、`type`、`key`などの入力コマンドで操作します。どれも1回のシェルコマンドです。
+
+1. `default`イメージからサンドボックスを作って起動し、IDを省いたコマンドがこのサンドボックスを使うように設定します:
+
+   ```sh
+   export KUMOBA_SANDBOX=$(kumoba create --image default --start -q)
+   ```
+
+2. デスクトップを起動し、エージェントの作業を見るためにブラウザで開きます:
+
+   ```sh
+   kumoba desktop --user kumoba --open
+   ```
+
+   このコマンドはデスクトップが最初の画面を描画してから戻るので、エージェントの最初のスクリーンショットにはデスクトップが写ります。20秒たっても描画されないときは、`"painted": false`と`warning`を付けて戻ります。
+
+3. 次の指示をエージェントに渡します。たとえば`CLAUDE.md`や`AGENTS.md`に書きます:
+
+   ```md
+   ## Sandbox desktop
+
+   You can see and use a Linux desktop (1024x768) with the `kumoba` CLI.
+   KUMOBA_SANDBOX is set, so leave the sandbox id out of these commands.
+
+   - Look: `kumoba screenshot --settle` saves a PNG and prints its path and size.
+     Open the file to see the screen. Look before you act, and again after.
+   - Find targets: `kumoba ui-tree` lists visible buttons, fields and windows as
+     `role "name" at X,Y`. Click those points rather than guessing from the image.
+   - Click: `kumoba click X Y`, with `--button right` or `--double` when needed.
+     `kumoba hover X Y` moves the pointer without clicking.
+   - Type: click the field first, then `kumoba type "text"`. Write text that
+     starts with `-`, or looks like `name=value`, as `--text=...`, and a
+     leading `@` as `@@`.
+   - Keys: `kumoba key Return`, or a combination such as `kumoba key ctrl+l`.
+   - Scroll and drag: `kumoba scroll X Y down --amount 5`, `kumoba drag X1 Y1 X2 Y2`.
+   - Shell work: `kumoba exec -- <command>` runs a command in the sandbox, which
+     is faster than typing it into a terminal.
+   - When a command fails, run the command its `hint:` line names.
+   ```
+
+`KUMOBA_SANDBOX`を設定しない場合は、`kumoba click "$id" 300 200`のように、各コマンドの最初にサンドボックスIDを渡します。
+
+| コマンド | 例 | 動作 |
+| --- | --- | --- |
+| `screenshot` | `kumoba screenshot --settle` | 画面のPNGを`~/.kumoba/screenshots`に保存し、パスとサイズを表示します。`--settle`は画面の変化が止まるまで最大3秒待ち、全体が1色の画面では止まりません。`-o FILE`で保存先を指定でき、`--json`は`{"path", "width", "height", "bytes"}`を表示します |
+| `ui-tree` | `kumoba ui-tree` | 画面に見えている名前付きの要素を1行に1つ表示します: `push button "Send" at 812,440`。`--limit`と`--max-depth`で範囲を絞れ、`--json`は各要素の矩形も表示します |
+| `click` | `kumoba click 812 440` | 指定した位置をクリックします。`--button right`または`middle`、ダブルクリックは`--double`です |
+| `hover` | `kumoba hover 812 440` | クリックせずにポインタを移動します |
+| `drag` | `kumoba drag 100 200 400 200` | 1つ目の位置でボタンを押し、2つ目の位置まで動かして離します |
+| `scroll` | `kumoba scroll 500 400 down --amount 5` | 指定した位置でホイールを`up`または`down`に回します。`--amount`を省くと3段です |
+| `type` | `kumoba type "hello world"` | フォーカスのある欄に文字を入力します。改行はReturnキーになります |
+| `key` | `kumoba key ctrl+shift+t` | `Return`、`Tab`、`Escape`、`F5`などのキー、または`+`でつないだ組み合わせを押します |
+
+これらのコマンドはデスクトップを起動したユーザーとして動くので、画面、入力、アクセシビリティツリーはすべて同じセッションのものです。`kumoba desktop`の前に実行すると、それを実行するようにというヒント付きで終了ステータス1で終わります。Linuxのサンドボックスで動き、macOSのサンドボックスにはライブビューだけがあります。同じコマンドは[HTTP API(英語)](/http-api#screenshots-and-input)のルートとしても使えます。

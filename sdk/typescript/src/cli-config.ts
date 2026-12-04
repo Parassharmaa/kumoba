@@ -13,7 +13,10 @@ const TLS_FILES = ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"] as c
 
 const invalid = (message: string) => new KumobaError(message, { code: "config_invalid" });
 
-function home(env: NodeJS.ProcessEnv, userHome: () => string): string {
+export function home(
+  env: NodeJS.ProcessEnv,
+  userHome: () => string = () => userInfo().homedir
+): string {
   if (env.KUMOBA_HOME !== undefined) return env.KUMOBA_HOME;
   if (env.HOME) return join(env.HOME, ".kumoba");
   let found = "";

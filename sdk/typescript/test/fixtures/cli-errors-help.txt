@@ -40,6 +40,9 @@ first line and indents the rest by two spaces.
   conflict (not_started)
       The sandbox is stopped, and the call needs it started.
       Next: start it with `kumoba start <id>`.
+  conflict (desktop_not_started)
+      The sandbox is started, but its desktop is not running, so there is nothing to see or drive.
+      Next: start it with `kumoba desktop <id>`.
   conflict (busy)
       Another call holds the sandbox's disk, such as an export, a start or a stop.
       Next: retry shortly; `kumoba get <id>` shows activeOperations.
@@ -67,6 +70,9 @@ first line and indents the rest by two spaces.
   guest_error
       The command or file operation failed inside the sandbox, or the image lacks what the call needs.
       Next: `kumoba get <id>` shows the sandbox; the message is the guest's.
+  guest_error (no_desktop)
+      The sandbox has no desktop to drive: its image has no desktop, or it runs macOS, where only the live view works.
+      Next: use a sandbox from an image with a desktop, such as `kumoba create --image default`.
   command_failed
       The command could not run in the sandbox.
       Next: `kumoba get <id>` shows whether the sandbox is still started.

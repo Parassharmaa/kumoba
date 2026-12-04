@@ -1,6 +1,7 @@
 use crate::model::{
-    CreateRequest, DeleteSecretsRequest, DesktopRequest, ExecRequest, PreviewRequest, RunRequest,
-    SecretsRequest, ShellRequest, UpdateRequest,
+    ClickRequest, CreateRequest, DeleteSecretsRequest, DesktopRequest, DragRequest, ExecRequest,
+    HoverRequest, KeyRequest, PreviewRequest, RunRequest, ScrollRequest, SecretsRequest,
+    ShellRequest, TypeRequest, UpdateRequest,
 };
 use hyper::Method;
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -36,6 +37,14 @@ pub enum Operation {
     ReadFile,
     WriteFile,
     ListFiles,
+    Screenshot,
+    Click,
+    Hover,
+    Drag,
+    Scroll,
+    Type,
+    Key,
+    UiTree,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,6 +87,34 @@ pub struct Spec {
     pub input: Input,
     pub output: Output,
     pub rest: Option<&'static str>,
+    pub cli: Cli,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Render {
+    Json,
+    Image,
+    Elements,
+}
+
+pub struct Cli {
+    pub positional: &'static [&'static str],
+    pub render: Render,
+    pub default_sandbox: bool,
+}
+
+const PLAIN: Cli = Cli {
+    positional: &[],
+    render: Render::Json,
+    default_sandbox: false,
+};
+
+const fn defaulted(positional: &'static [&'static str]) -> Cli {
+    Cli {
+        positional,
+        render: Render::Json,
+        default_sandbox: true,
+    }
 }
 
 pub const BYTES_FIELD: &str = "content";
@@ -123,6 +160,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Images,
@@ -134,6 +172,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Capacity,
@@ -145,6 +184,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Info,
@@ -156,6 +196,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Drain,
@@ -171,6 +212,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Undrain,
@@ -182,6 +224,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Run,
@@ -193,6 +236,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<RunRequest>),
         output: Output::Events,
         rest: Some("argv"),
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Create,
@@ -204,6 +248,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<CreateRequest>),
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::List,
@@ -232,6 +277,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::PruneStopped,
@@ -259,6 +305,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Get,
@@ -270,6 +317,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::Update,
@@ -281,6 +329,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<UpdateRequest>),
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Delete,
@@ -296,6 +345,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Start,
@@ -307,6 +357,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Stop,
@@ -322,6 +373,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Exec,
@@ -333,6 +385,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<ExecRequest>),
         output: Output::Events,
         rest: Some("argv"),
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::Shell,
@@ -344,6 +397,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<ShellRequest>),
         output: Output::Terminal,
         rest: Some("argv"),
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::Export,
@@ -355,6 +409,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Bytes,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Import,
@@ -377,6 +432,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Bytes,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::ReadFile,
@@ -388,6 +444,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Bytes,
         rest: None,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::WriteFile,
@@ -399,6 +456,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Bytes,
         output: Output::Json,
         rest: None,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::ListFiles,
@@ -410,6 +468,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::Expose,
@@ -421,6 +480,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<PreviewRequest>),
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Desktop,
@@ -432,6 +492,128 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<DesktopRequest>),
         output: Output::Json,
         rest: None,
+        cli: defaulted(&[]),
+    },
+    Spec {
+        operation: Operation::Screenshot,
+        name: "screenshot",
+        summary: "Save a PNG of the desktop and print its path and size; --settle waits for the screen to stop changing",
+        method: Method::GET,
+        path: "/v1/sandboxes/{id}/desktop/screenshot",
+        query: &[
+            param(
+                "settle",
+                Kind::Boolean,
+                "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",
+            ),
+            param("user", Kind::String, crate::model::DESKTOP_USER),
+        ],
+        input: Input::None,
+        output: Output::Bytes,
+        rest: None,
+        cli: Cli {
+            render: Render::Image,
+            ..defaulted(&[])
+        },
+    },
+    Spec {
+        operation: Operation::Click,
+        name: "click",
+        summary: "Click at a point on the desktop; --button right or --double for other clicks",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/desktop/click",
+        query: &[],
+        input: Input::Json(body::<ClickRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["x", "y"]),
+    },
+    Spec {
+        operation: Operation::Hover,
+        name: "hover",
+        summary: "Move the pointer to a point on the desktop without clicking",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/desktop/hover",
+        query: &[],
+        input: Input::Json(body::<HoverRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["x", "y"]),
+    },
+    Spec {
+        operation: Operation::Drag,
+        name: "drag",
+        summary: "Press a mouse button at one point, move to another and release it",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/desktop/drag",
+        query: &[],
+        input: Input::Json(body::<DragRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["fromX", "fromY", "toX", "toY"]),
+    },
+    Spec {
+        operation: Operation::Scroll,
+        name: "scroll",
+        summary: "Scroll the mouse wheel up or down at a point on the desktop",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/desktop/scroll",
+        query: &[],
+        input: Input::Json(body::<ScrollRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["x", "y", "direction"]),
+    },
+    Spec {
+        operation: Operation::Type,
+        name: "type",
+        summary: "Type text at the focused field of the desktop",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/desktop/type",
+        query: &[],
+        input: Input::Json(body::<TypeRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["text"]),
+    },
+    Spec {
+        operation: Operation::Key,
+        name: "key",
+        summary: "Press a key or combination on the desktop, such as Return or ctrl+l",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/desktop/key",
+        query: &[],
+        input: Input::Json(body::<KeyRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["key"]),
+    },
+    Spec {
+        operation: Operation::UiTree,
+        name: "ui-tree",
+        summary: "List the desktop's visible named UI elements with the point to click each one",
+        method: Method::GET,
+        path: "/v1/sandboxes/{id}/desktop/ui-tree",
+        query: &[
+            param(
+                "limit",
+                Kind::Integer,
+                "Maximum elements to return, 1 to 2000 (default 200)",
+            ),
+            param(
+                "maxDepth",
+                Kind::Integer,
+                "How deep to walk the accessibility tree, 1 to 64 (default 30)",
+            ),
+            param("user", Kind::String, crate::model::DESKTOP_USER),
+        ],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: Cli {
+            render: Render::Elements,
+            ..defaulted(&[])
+        },
     },
     Spec {
         operation: Operation::SetSecrets,
@@ -443,6 +625,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<SecretsRequest>),
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::DeleteSecrets,
@@ -454,6 +637,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<DeleteSecretsRequest>),
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::AccessLog,
@@ -478,6 +662,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
     Spec {
         operation: Operation::Events,
@@ -500,6 +685,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
+        cli: PLAIN,
     },
 ];
 
@@ -569,6 +755,7 @@ fn describe(spec: &Spec) -> Value {
         required.push(Value::from(name));
         positional.push(Value::from(name));
     }
+    positional.extend(spec.cli.positional.iter().map(|name| Value::from(*name)));
     for query in spec.query {
         properties.insert(
             query.name.into(),
@@ -610,7 +797,7 @@ fn describe(spec: &Spec) -> Value {
         Output::Bytes => "bytes",
         Output::Terminal => "terminal",
     };
-    json!({
+    let mut described = json!({
         "name": spec.name,
         "summary": spec.summary,
         "method": spec.method.as_str(),
@@ -621,7 +808,16 @@ fn describe(spec: &Spec) -> Value {
         "output": output,
         "in": locations,
         "inputSchema": {"type": "object", "properties": properties, "required": required},
-    })
+    });
+    match spec.cli.render {
+        Render::Json => {}
+        Render::Image => described["render"] = "image".into(),
+        Render::Elements => described["render"] = "elements".into(),
+    }
+    if spec.cli.default_sandbox {
+        described["defaultSandbox"] = true.into();
+    }
+    described
 }
 
 pub fn catalog() -> Value {
