@@ -20,6 +20,8 @@ kumoba create --image default --network.mode allowlist --network.hosts pypi.org,
 
 `kumoba run` takes the same options.
 
+In `allowlist` mode the proxy only tunnels connections, so a plain `http://` request through it gets `405 Method Not Allowed`. Use `https://` URLs, and install packages from sources that are `http://`, such as Debian's apt sources, while the mode is `open`.
+
 An entry can be an IP address or a CIDR range, and any entry can name one port instead of 80 and 443:
 
 ```sh

@@ -2,6 +2,7 @@ Local commands:
   help [command]       this page, or one command's arguments
   help errors          every error code, what it means and what to do next
   commands [--json]    every command the daemon serves; --json prints the full schemas
+  skill [reference]    the agent skill for this CLI version, or one of its references
   version              this CLI's version and the daemon's
 
 Arguments are positional values, key=value pairs or --kebab-case flags, coerced through

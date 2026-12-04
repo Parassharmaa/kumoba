@@ -98,6 +98,27 @@ await sandbox.delete();
 
 <!-- #endregion sdk -->
 
+## Use kumoba from your coding agent
+
+<!-- #region agent-skill -->
+
+kumoba ships an [agent skill](https://agentskills.io) that teaches coding agents such as Claude Code, Codex and Cursor to use sandboxes well: one-off runs, sandboxes that stay, network allowlists, secrets, driving the desktop, cleanup, and kumoba's errors and hints. Install it into your project:
+
+```sh
+npx skills add Parassharmaa/kumoba
+```
+
+Add `-g` to install it for every project, and `-a claude-code` to pick one agent. The CLI also prints the skill for its own version, with no install, so an agent can read it directly:
+
+```sh
+kumoba skill             # SKILL.md
+kumoba skill desktop     # one of its references: arguments, desktop, errors or network
+```
+
+For an agent without skill support, add a line such as "Before you use kumoba, run `kumoba skill` and follow it" to its `AGENTS.md`.
+
+<!-- #endregion agent-skill -->
+
 ## What you can build
 
 - **Coding agents** that install packages and run code they wrote, with network access limited to the hosts you allow and API keys the code never sees. See [network access](https://kumoba.dev/guide/network) and [secrets](https://kumoba.dev/guide/secrets).
@@ -122,7 +143,7 @@ await sandbox.delete();
 | | |
 | --- | --- |
 | Start here | [Getting started](https://kumoba.dev/getting-started) · [How it works](https://kumoba.dev/architecture) · [FAQ](https://kumoba.dev/faq) · [Install options](https://kumoba.dev/install) |
-| Guides | [Run code once](https://kumoba.dev/guide/run-code) · [Work in a sandbox](https://kumoba.dev/guide/sandboxes) · [Live desktop](https://kumoba.dev/guide/desktop) · [macOS sandboxes](https://kumoba.dev/guide/macos) · [Network access](https://kumoba.dev/guide/network) · [Secrets](https://kumoba.dev/guide/secrets) |
+| Guides | [Run code once](https://kumoba.dev/guide/run-code) · [Use from a coding agent](https://kumoba.dev/guide/coding-agents) · [Work in a sandbox](https://kumoba.dev/guide/sandboxes) · [Live desktop](https://kumoba.dev/guide/desktop) · [macOS sandboxes](https://kumoba.dev/guide/macos) · [Network access](https://kumoba.dev/guide/network) · [Secrets](https://kumoba.dev/guide/secrets) |
 | Reference | [CLI](https://kumoba.dev/cli) · [TypeScript SDK](https://kumoba.dev/typescript) · [Rust](https://kumoba.dev/rust) · [HTTP API](https://kumoba.dev/http-api) · [Configuration](https://kumoba.dev/configuration) |
 | Operate | [Run as a service](https://kumoba.dev/service) · [Another machine](https://kumoba.dev/guide/remote-daemon) · [Security](https://kumoba.dev/security) · [Troubleshooting](https://kumoba.dev/troubleshooting) |
 

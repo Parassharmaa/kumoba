@@ -38,11 +38,23 @@ fn emit(line: &str) {
     }
 }
 
+const SKILL: &str = include_str!("../../skill/SKILL.md");
+const SKILL_REFERENCES: [(&str, &str); 4] = [
+    (
+        "arguments",
+        include_str!("../../skill/references/arguments.md"),
+    ),
+    ("desktop", include_str!("../../skill/references/desktop.md")),
+    ("errors", include_str!("../../skill/references/errors.md")),
+    ("network", include_str!("../../skill/references/network.md")),
+];
+
 const LOCAL_HELP: &str = "\
 Local commands:
   help [command]       this page, or one command's arguments
   help errors          every error code, what it means and what to do next
   commands [--json]    every command the daemon serves; --json prints the full schemas
+  skill [reference]    the agent skill for this CLI version, or one of its references
   version              this CLI's version and the daemon's
 
 Arguments are positional values, key=value pairs or --kebab-case flags, coerced through
@@ -185,7 +197,7 @@ fn unknown_command(catalog: &Value, name: &str, next: Option<&str>) -> Failure {
         .into_iter()
         .flatten()
         .filter_map(|command| command["name"].as_str())
-        .chain(["help", "version"])
+        .chain(["help", "skill", "version"])
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -199,6 +211,26 @@ fn unknown_command(catalog: &Value, name: &str, next: Option<&str>) -> Failure {
         "unknown command".to_string()
     };
     Failure::usage(message).suggest(guess.map(|guess| format!("did you mean `kumoba {guess}`?")))
+}
+
+fn skill(name: Option<&str>) -> Result<&'static str, Failure> {
+    let Some(name) = name else {
+        return Ok(SKILL);
+    };
+    if let Some((_, text)) = SKILL_REFERENCES.iter().find(|(known, _)| *known == name) {
+        return Ok(text);
+    }
+    let names = SKILL_REFERENCES.map(|(known, _)| known);
+    let message = if args::plain(name) {
+        format!("unknown skill reference {name}")
+    } else {
+        "unknown skill reference".to_string()
+    };
+    let suggestion = match args::closest(name, names) {
+        Some(guess) => format!("did you mean `kumoba skill {guess}`?"),
+        None => format!("the references are {}.", names.join(", ")),
+    };
+    Err(Failure::usage(message).suggest(Some(suggestion)))
 }
 
 fn words(tokens: &[String]) -> Vec<&str> {
@@ -241,6 +273,10 @@ async fn run(
     }
     if first == Some("help") && topic == Some("errors") {
         say!("{}", errors::help().trim_end());
+        return Ok(0);
+    }
+    if first == Some("skill") {
+        say!("{}", skill(topic)?.trim_end());
         return Ok(0);
     }
     let wants_help = matches!(first, None | Some("help" | "--help" | "-h"));
@@ -928,8 +964,8 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::{
-        Context, LOCAL_HELP, args, errors, find, hoist, owed_note, report, run, truncated_note,
-        words,
+        Context, LOCAL_HELP, SKILL_REFERENCES, args, errors, find, hoist, owed_note, report, run,
+        skill, truncated_note, words,
     };
     use serde_json::Value;
     use std::{collections::HashMap, ffi::OsString, path::PathBuf};
@@ -1294,6 +1330,48 @@ mod tests {
             }
             assert_eq!(printed, serde_json::json!({"error": expected}), "{name}");
         }
+    }
+
+    #[test]
+    fn skill_prints_every_file_of_the_skill_directory() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skill");
+        let read = |path: PathBuf| {
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+        };
+        assert_eq!(skill(None).unwrap(), read(directory.join("SKILL.md")));
+        let mut names: Vec<String> = std::fs::read_dir(directory.join("references"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        let embedded: Vec<String> = SKILL_REFERENCES
+            .iter()
+            .map(|(name, _)| format!("{name}.md"))
+            .collect();
+        assert_eq!(names, embedded);
+        for (name, _) in SKILL_REFERENCES {
+            assert_eq!(
+                skill(Some(name)).unwrap(),
+                read(directory.join("references").join(format!("{name}.md")))
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_skill_reference_names_the_closest_one() {
+        let context = Context::default();
+        let failure = skill(Some("netwrk")).unwrap_err();
+        assert_eq!(failure.exit_code(), 2);
+        assert_eq!(
+            report(&failure, &context, false),
+            "kumoba: unknown skill reference netwrk [usage]\nhint: did you mean `kumoba skill network`? `kumoba help` lists commands\n"
+        );
+        let failure = skill(Some("token=s3cret!")).unwrap_err();
+        assert_eq!(
+            report(&failure, &context, false),
+            "kumoba: unknown skill reference [usage]\nhint: the references are arguments, desktop, errors, network. `kumoba help` lists commands\n"
+        );
     }
 
     #[test]
