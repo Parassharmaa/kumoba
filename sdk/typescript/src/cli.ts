@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { createWriteStream, readFileSync, realpathSync } from "node:fs";
+import { createWriteStream, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import {
@@ -13,8 +15,10 @@ import {
   kebab,
   missing,
   type Parsed,
-  parseArgs,
+  parseDefaulted,
+  SANDBOX_VARIABLE,
   saidPath,
+  takesDefaultSandbox,
   types,
   UsageError,
 } from "./cli-args.js";
@@ -47,6 +51,9 @@ Everything after -- goes to the command's trailing list, such as the program to 
 --args '{...}' passes the arguments as one JSON object, -q prints only ids, --json prints
 compact JSON, -o FILE writes binary output to a file, --open opens a returned url in the
 browser (desktop live views and exposed ports). These four also work before the command.
+
+Commands that act on a desktop take their sandbox id from KUMOBA_SANDBOX when you leave it
+out, so \`kumoba click 300 200\` clicks in that sandbox; \`kumoba <command> --help\` says which.
 
 Connection: KUMOBA_URL (default unix://$KUMOBA_HOME/kumobad.sock, or https://host:port for a
 daemon on another machine), KUMOBA_TOKEN or KUMOBA_TOKEN_FILE (default $KUMOBA_HOME/token),
@@ -319,14 +326,21 @@ function commandHelp(io: Io, spec: CommandSpec): void {
     }
   }
   const output =
-    spec.output === "terminal"
-      ? "an interactive terminal; it exits with the shell's status"
-      : spec.output === "events"
-        ? "the command's stdout and stderr, and its exit status"
-        : spec.output === "bytes"
-          ? "the raw bytes, on stdout or into -o FILE"
-          : "JSON";
+    spec.output === "bytes" && spec.render === "image"
+      ? "the path and size of the PNG it saves, into -o FILE or a new temporary file; --json prints them as JSON, -o - writes the PNG to stdout"
+      : spec.render === "elements"
+        ? "one line per element: its role, its name and the point to click; --json prints JSON"
+        : spec.output === "terminal"
+          ? "an interactive terminal; it exits with the shell's status"
+          : spec.output === "events"
+            ? "the command's stdout and stderr, and its exit status"
+            : spec.output === "bytes"
+              ? "the raw bytes, on stdout or into -o FILE"
+              : "JSON";
   lines.push("", `Prints ${output}. ${spec.method} ${spec.path}`);
+  if (spec.defaultSandbox === true) {
+    lines.push(`Leave out <id> to act on the sandbox ${SANDBOX_VARIABLE} names.`);
+  }
   io.stdout(`${lines.join("\n")}\n`);
 }
 
@@ -500,6 +514,79 @@ async function saveBytes(
   return 0;
 }
 
+const IMAGE_LIMIT = 64 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+export function pngSize(png: Buffer): { width: number; height: number } | undefined {
+  if (
+    png.length < 24 ||
+    !png.subarray(0, 8).equals(PNG_SIGNATURE) ||
+    png.toString("latin1", 12, 16) !== "IHDR"
+  ) {
+    return undefined;
+  }
+  return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+}
+
+export function screenshotPath(id: string | undefined, nowMs: number): string {
+  const safe = (id ?? "sandbox").replace(/[^A-Za-z0-9._-]/g, "_");
+  return join(tmpdir(), "kumoba-screenshots", `${safe}-${String(nowMs)}.png`);
+}
+
+async function saveImage(
+  io: Io,
+  response: IncomingMessage,
+  parsed: Parsed,
+  id: string | undefined
+): Promise<number> {
+  const png = await readAll(response, IMAGE_LIMIT);
+  const size = pngSize(png);
+  if (!size) throw new Exit(1, "protocol", "kumobad answered with a screenshot that is not a PNG");
+  const path = parsed.output ?? screenshotPath(id, Date.now());
+  try {
+    if (parsed.output === undefined) mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, png);
+  } catch (error) {
+    const why = (error as Error).message.split(", ")[0] ?? "";
+    throw new Exit(2, "cli_error", `cannot write ${saidPath(path)}: ${why}`);
+  }
+  if (parsed.json) {
+    io.stdout(
+      `${JSON.stringify({ path, width: size.width, height: size.height, bytes: png.length })}\n`
+    );
+  } else if (parsed.quiet) io.stdout(`${path}\n`);
+  else io.stdout(`${path} ${String(size.width)}x${String(size.height)}\n`);
+  return 0;
+}
+
+type Element = {
+  role?: string;
+  name?: string;
+  center?: { x?: number; y?: number };
+  depth?: number;
+};
+
+export function elementLine(element: Element): string {
+  const depth = Math.min(element.depth ?? 0, 6);
+  return `${"  ".repeat(depth)}${element.role ?? "unknown"} ${JSON.stringify(element.name ?? "")} at ${String(element.center?.x ?? 0)},${String(element.center?.y ?? 0)}`;
+}
+
+function printElements(io: Io, value: unknown): void {
+  const record = (value ?? {}) as { elements?: unknown; truncated?: unknown };
+  const elements = Array.isArray(record.elements) ? (record.elements as Element[]) : [];
+  for (const element of elements) io.stdout(`${elementLine(element)}\n`);
+  if (elements.length === 0) io.stderr("kumoba: no visible named elements on the screen\n");
+  if (record.truncated === true) {
+    io.stderr("kumoba: more elements than were listed; raise --limit or --max-depth\n");
+  }
+}
+
+function withoutSandbox(spec: CommandSpec, sandbox: string | undefined): string | undefined {
+  if (!takesDefaultSandbox(spec) || sandbox) return undefined;
+  const line = ["kumoba", spec.name, ...spec.positional.map((name) => `<${kebab(name)}>`)];
+  return `pass the sandbox id first, as in \`${line.join(" ")}\`, or set ${SANDBOX_VARIABLE} to it;`;
+}
+
 async function invoke(
   io: Io,
   http: Http,
@@ -507,7 +594,8 @@ async function invoke(
   tokens: string[],
   context: Context
 ): Promise<number> {
-  const parsed: Parsed = parseArgs(spec, tokens, io.stdin);
+  const sandbox = io.env[SANDBOX_VARIABLE];
+  const parsed: Parsed = parseDefaulted(spec, tokens, io.stdin, sandbox);
   if (typeof parsed.values.id === "string") context.id = parsed.values.id;
   if (parsed.help) {
     commandHelp(io, spec);
@@ -516,7 +604,11 @@ async function invoke(
   if (bytesField(spec) && parsed.bytes === undefined && !io.stdinIsTty) parsed.bytes = io.stdin();
   const absent = missing(spec, parsed);
   if (absent.length > 0) {
-    throw new UsageError(`missing ${absent.map(kebab).join(", ")}`);
+    const positional = absent.some((name) => spec.positional.includes(name));
+    throw new UsageError(
+      `missing ${absent.map(kebab).join(", ")}`,
+      positional ? withoutSandbox(spec, sandbox) : undefined
+    );
   }
   let path = spec.path;
   const query = new URLSearchParams();
@@ -541,7 +633,12 @@ async function invoke(
     ...(spec.input === "bytes" ? { body: [parsed.bytes ?? Buffer.alloc(0)] } : {}),
   });
   if (spec.output === "events") return streamEvents(io, response);
-  if (spec.output === "bytes") return saveBytes(io, response, parsed.output);
+  if (spec.output === "bytes" && spec.render === "image" && parsed.output !== "-") {
+    return saveImage(io, response, parsed, context.id);
+  }
+  if (spec.output === "bytes") {
+    return saveBytes(io, response, parsed.output === "-" ? undefined : parsed.output);
+  }
   const bytes = await readAll(
     response,
     Number.MAX_SAFE_INTEGER,
@@ -562,7 +659,8 @@ async function invoke(
   }
   const owed = owedNote(value);
   if (owed) io.stderr(`kumoba: ${owed}\n`);
-  if (parsed.quiet) {
+  if (spec.render === "elements" && !parsed.json && !parsed.quiet) printElements(io, value);
+  else if (parsed.quiet) {
     for (const id of ids(value)) io.stdout(`${id}\n`);
     const note = truncatedNote(value);
     if (note) io.stderr(`kumoba: ${note}\n`);

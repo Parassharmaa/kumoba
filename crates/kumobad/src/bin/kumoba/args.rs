@@ -490,16 +490,49 @@ impl<'a> Command<'a> {
         }
     }
 
+    pub fn positional(&self) -> Vec<&'a str> {
+        self.spec["positional"]
+            .as_array()
+            .map(|names| names.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn takes_default_sandbox(&self) -> bool {
+        self.spec["defaultSandbox"] == true && self.positional().first() == Some(&"id")
+    }
+
+    #[cfg(test)]
     pub fn parse(&self, tokens: &[String]) -> Result<Parsed, Mistake> {
+        self.parse_with(tokens, &self.positional())
+    }
+
+    pub fn parse_defaulted(
+        &self,
+        tokens: &[String],
+        sandbox: Option<&str>,
+    ) -> Result<Parsed, Mistake> {
+        let positional = self.positional();
+        let Some(id) = sandbox.filter(|id| !id.is_empty() && self.takes_default_sandbox()) else {
+            return self.parse_with(tokens, &positional);
+        };
+        match self.parse_with(tokens, &positional[1..]) {
+            Ok(mut parsed) => {
+                parsed
+                    .values
+                    .entry("id")
+                    .or_insert_with(|| Value::String(id.to_string()));
+                Ok(parsed)
+            }
+            Err(left_out) => self.parse_with(tokens, &positional).map_err(|_| left_out),
+        }
+    }
+
+    fn parse_with(&self, tokens: &[String], positional: &[&str]) -> Result<Parsed, Mistake> {
         let mut parsed = Parsed::default();
         let (before, rest) = match tokens.iter().position(|token| token == "--") {
             Some(index) => (&tokens[..index], Some(&tokens[index + 1..])),
             None => (tokens, None),
         };
-        let positional: Vec<&str> = self.spec["positional"]
-            .as_array()
-            .map(|names| names.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
         let mut next_positional = 0;
         let mut index = 0;
         let mut echo: Vec<String> = Vec::new();
@@ -616,7 +649,7 @@ impl<'a> Command<'a> {
                         }),
                     });
                 }
-                return Err(self.extra_positional(tokens, index - 1, &echo, &positional, &parsed));
+                return Err(self.extra_positional(tokens, index - 1, &echo, positional, &parsed));
             };
             next_positional += 1;
             self.set(&mut parsed, &[(*name).to_string()], token)?;
@@ -849,6 +882,116 @@ mod tests {
         );
         let parsed = parse(&["sbx-1", "--output=x.bin", "--", "ls"]).unwrap();
         assert_eq!(parsed.output.as_deref(), Some("x.bin"));
+    }
+
+    fn catalog_spec(name: &str) -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sdk/typescript/test/fixtures/commands.json");
+        let catalog: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        catalog["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == name)
+            .unwrap()
+            .clone()
+    }
+
+    fn defaulted(name: &str, tokens: &[&str], sandbox: Option<&str>) -> Result<Value, String> {
+        let spec = catalog_spec(name);
+        let command = Command::new(&spec);
+        let tokens: Vec<String> = tokens.iter().map(ToString::to_string).collect();
+        let parsed = command
+            .parse_defaulted(&tokens, sandbox)
+            .map_err(|mistake| mistake.message)?;
+        let missing = command.missing(&parsed);
+        if missing.is_empty() {
+            Ok(Value::Object(parsed.values))
+        } else {
+            Err(format!("missing {}", missing.join(", ")))
+        }
+    }
+
+    #[test]
+    fn a_default_sandbox_fills_the_id_only_when_it_is_left_out() {
+        let env = Some("sbx-env");
+        assert_eq!(
+            defaulted("click", &["300", "200"], env).unwrap(),
+            json!({"id": "sbx-env", "x": 300, "y": 200})
+        );
+        assert_eq!(
+            defaulted("click", &["sbx-1", "300", "200", "--double"], env).unwrap(),
+            json!({"id": "sbx-1", "x": 300, "y": 200, "double": true})
+        );
+        assert_eq!(
+            defaulted("click", &["--id", "sbx-2", "300", "200"], env).unwrap(),
+            json!({"id": "sbx-2", "x": 300, "y": 200})
+        );
+        assert_eq!(
+            defaulted("screenshot", &[], env).unwrap(),
+            json!({"id": "sbx-env"})
+        );
+        assert_eq!(
+            defaulted("screenshot", &["sbx-1", "--settle"], env).unwrap(),
+            json!({"id": "sbx-1", "settle": true})
+        );
+        assert_eq!(
+            defaulted("key", &["ctrl+l"], env).unwrap(),
+            json!({"id": "sbx-env", "key": "ctrl+l"})
+        );
+        assert_eq!(
+            defaulted("key", &["sbx-1", "Return"], env).unwrap(),
+            json!({"id": "sbx-1", "key": "Return"})
+        );
+        assert_eq!(
+            defaulted("scroll", &["10", "20", "down", "--amount", "5"], env).unwrap(),
+            json!({"id": "sbx-env", "x": 10, "y": 20, "direction": "down", "amount": 5})
+        );
+        assert_eq!(
+            defaulted("scroll", &["1", "1", "sideways"], env).unwrap_err(),
+            "direction must be one of up, down"
+        );
+        assert_eq!(
+            defaulted("click", &["sbx-1", "300"], env).unwrap_err(),
+            "missing y"
+        );
+        assert_eq!(
+            defaulted("click", &["300", "200"], None).unwrap_err(),
+            "missing y"
+        );
+        assert_eq!(
+            defaulted("click", &["300", "200"], Some("")).unwrap_err(),
+            "missing y"
+        );
+        assert_eq!(
+            defaulted("get", &[], env).unwrap_err(),
+            "missing id",
+            "only commands that say so take the default"
+        );
+        assert_eq!(defaulted("delete", &[], env).unwrap_err(), "missing id");
+    }
+
+    #[test]
+    fn typed_text_reaches_the_daemon_as_written() {
+        let env = Some("sbx-env");
+        for text in ["hello world", "a=b", "line\nnext", "ünïcode"] {
+            assert_eq!(
+                defaulted("type", &[text], env).unwrap(),
+                json!({"id": "sbx-env", "text": text})
+            );
+        }
+        assert_eq!(
+            defaulted("type", &["--text=-v"], env).unwrap(),
+            json!({"id": "sbx-env", "text": "-v"})
+        );
+        assert_eq!(
+            defaulted("type", &["@@me"], env).unwrap(),
+            json!({"id": "sbx-env", "text": "@me"})
+        );
+        assert_eq!(
+            defaulted("type", &["sbx-1", "hi"], env).unwrap(),
+            json!({"id": "sbx-1", "text": "hi"})
+        );
     }
 
     #[test]

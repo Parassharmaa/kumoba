@@ -692,6 +692,14 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             let body: crate::model::DesktopRequest = read_json(request.into_body()).await?;
             desktop(&service, id, body).await
         }
+        operation @ (Operation::Screenshot
+        | Operation::Click
+        | Operation::Hover
+        | Operation::Drag
+        | Operation::Scroll
+        | Operation::Type
+        | Operation::Key
+        | Operation::UiTree) => crate::desktop::handle(&service, operation, &id, request).await,
         Operation::Exec => {
             let body: ExecRequest = read_json(request.into_body()).await?;
             exec(service, &id, body, false).await
@@ -856,7 +864,7 @@ async fn shell(
         .body(full(Bytes::new()))
         .map_err(|error| ApiError::Status(500, error.to_string()))
 }
-const DESKTOP_HELPER: &str = "/usr/local/bin/kumoba-desktop";
+pub(crate) const DESKTOP_HELPER: &str = "/usr/local/bin/kumoba-desktop";
 const DESKTOP_VNC_PORT: u16 = 6080;
 const DESKTOP_STREAM_PORT: u16 = 6090;
 

@@ -90,6 +90,60 @@ ssh -N -L 7789:127.0.0.1:7789 my-server &
 
 On the server, run `kumoba desktop <id> --user kumoba` and open the `url` it prints in your local browser.
 
+## Let an agent drive the desktop
+
+A coding agent with a shell, such as Claude Code or Codex, can see the desktop and use it through the `kumoba` CLI alone. It looks with `screenshot` and `ui-tree`, and acts with `click`, `type`, `key` and the other input commands, each a single shell command.
+
+1. Create and start a sandbox from the `default` image, and tell the CLI to use it when a command leaves the id out:
+
+   ```sh
+   export KUMOBA_SANDBOX=$(kumoba create --image default --start -q)
+   ```
+
+2. Start the desktop, and open it in your browser to watch the agent work:
+
+   ```sh
+   kumoba desktop --user kumoba --open
+   ```
+
+3. Give the agent these instructions, for example in its `CLAUDE.md` or `AGENTS.md`:
+
+   ```md
+   ## Sandbox desktop
+
+   You can see and use a Linux desktop (1024x768) with the `kumoba` CLI.
+   KUMOBA_SANDBOX is set, so leave the sandbox id out of these commands.
+
+   - Look: `kumoba screenshot --settle` saves a PNG and prints its path and size.
+     Open the file to see the screen. Look before you act, and again after.
+   - Find targets: `kumoba ui-tree` lists visible buttons, fields and windows as
+     `role "name" at X,Y`. Click those points rather than guessing from the image.
+   - Click: `kumoba click X Y`, with `--button right` or `--double` when needed.
+     `kumoba hover X Y` moves the pointer without clicking.
+   - Type: click the field first, then `kumoba type "text"`. Write text that
+     starts with `-` as `--text=-...`, and a leading `@` as `@@`.
+   - Keys: `kumoba key Return`, or a combination such as `kumoba key ctrl+l`.
+   - Scroll and drag: `kumoba scroll X Y down --amount 5`, `kumoba drag X1 Y1 X2 Y2`.
+   - A black screen right after the desktop starts means it is still drawing:
+     wait a second and look again.
+   - When a command fails, run the command its `hint:` line names.
+   ```
+
+Without `KUMOBA_SANDBOX`, give each command the sandbox id first, as in `kumoba click "$id" 300 200`.
+
+| Command | Example | What it does |
+| --- | --- | --- |
+| `screenshot` | `kumoba screenshot --settle` | Saves a PNG of the screen and prints its path and size. `--settle` waits up to 3 s for the screen to stop changing, `-o FILE` picks the file, `--json` prints `{"path", "width", "height", "bytes"}` |
+| `ui-tree` | `kumoba ui-tree` | Lists the visible named elements, one per line: `push button "Send" at 812,440`. `--limit` and `--max-depth` bound it, `--json` adds each element's box |
+| `click` | `kumoba click 812 440` | Clicks at a point. `--button right` or `middle`, `--double` for a double-click |
+| `hover` | `kumoba hover 812 440` | Moves the pointer there without clicking |
+| `drag` | `kumoba drag 100 200 400 200` | Presses the button at the first point, moves to the second and releases |
+| `scroll` | `kumoba scroll 500 400 down --amount 5` | Turns the wheel `up` or `down` at a point, 3 steps unless `--amount` says otherwise |
+| `type` | `kumoba type "hello world"` | Types text at the focused field. A newline in the text presses Return |
+| `key` | `kumoba key ctrl+shift+t` | Presses a key, such as `Return`, `Tab`, `Escape` or `F5`, or keys joined with `+` |
+
+The commands act as the user who started the desktop, so the screen, input and accessibility tree belong to the same session. Before `kumoba desktop`, they exit 1 with a hint to run it. They work in Linux sandboxes; a macOS sandbox has only the live view. The [HTTP API](/http-api#screenshots-and-input) serves the same commands as routes.
+
 ## Drive the desktop from code
 
 ```ts

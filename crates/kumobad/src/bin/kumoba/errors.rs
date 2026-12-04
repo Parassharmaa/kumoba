@@ -111,6 +111,13 @@ pub const TABLE: &[Entry] = &[
     ),
     about_a_sandbox(
         "conflict",
+        Some("desktop_not_started"),
+        "The sandbox is started, but its desktop is not running, so there is nothing to see or drive.",
+        "start it with `kumoba desktop <id>`",
+        "start the desktop first; `kumoba list` shows the sandboxes",
+    ),
+    about_a_sandbox(
+        "conflict",
         Some("busy"),
         "Another call holds the sandbox's disk, such as an export, a start or a stop.",
         "retry shortly; `kumoba get <id>` shows activeOperations",
@@ -166,6 +173,12 @@ pub const TABLE: &[Entry] = &[
         "The command or file operation failed inside the sandbox, or the image lacks what the call needs.",
         "`kumoba get <id>` shows the sandbox; the message is the guest's",
         "the message is the guest's",
+    ),
+    entry(
+        "guest_error",
+        Some("no_desktop"),
+        "The sandbox has no desktop to drive: its image has no desktop, or it runs macOS, where only the live view works.",
+        "use a sandbox from an image with a desktop, such as `kumoba create --image default`",
     ),
     about_a_sandbox(
         "command_failed",

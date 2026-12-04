@@ -104,6 +104,7 @@ export type FakeKumobad = {
   watchLinks: boolean;
   desktop: "linux" | "linux-vnc-only" | "macos";
   desktopRequests: unknown[];
+  desktopActions: { id: string; action: string; query: string; body: unknown }[];
   stall: (method: string, path: string) => boolean;
   stalled: string[];
   stalledClosed: number;
@@ -131,6 +132,16 @@ async function body(request: IncomingMessage): Promise<Buffer> {
     if (chunk instanceof Uint8Array) chunks.push(Buffer.from(chunk));
   }
   return Buffer.concat(chunks);
+}
+
+export function fakePng(width: number, height: number): Buffer {
+  const header = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header);
+  header.writeUInt32BE(13, 8);
+  header.write("IHDR", 12, "latin1");
+  header.writeUInt32BE(width, 16);
+  header.writeUInt32BE(height, 20);
+  return Buffer.concat([header, Buffer.from("rest of the image")]);
 }
 
 function send(response: ServerResponse, status: number, value: unknown): void {
@@ -207,6 +218,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     listLimits: [],
     listIdle: [],
     stopIdle: [],
+    desktopActions: [],
     listCap: Number.POSITIVE_INFINITY,
     downloadCut: undefined,
     downloadsClosed: 0,
@@ -633,6 +645,39 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           ...link(fake, `/v1/preview/token-${String(port)}/`),
           expiresAtMs: Date.now() + 60_000,
         });
+      } else if (action === "desktop" && parts[4] !== undefined) {
+        const raw = method === "POST" ? (await body(request)).toString() : "";
+        const asked = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        fake.desktopActions.push({
+          id: sandbox.id,
+          action: parts[4],
+          query: url.search,
+          body: asked,
+        });
+        if (parts[4] === "screenshot") {
+          response.writeHead(200, { "content-type": "image/png" });
+          response.end(fakePng(1024, 768));
+        } else if (parts[4] === "ui-tree") {
+          send(response, 200, {
+            elements: [
+              {
+                role: "frame",
+                name: "Terminal",
+                center: { x: 300, y: 200 },
+                bounds: { x: 0, y: 0, width: 600, height: 400 },
+                depth: 0,
+              },
+              {
+                role: "push button",
+                name: 'Say "hi"',
+                center: { x: 40, y: 35 },
+                bounds: { x: 20, y: 30, width: 40, height: 10 },
+                depth: 1,
+              },
+            ],
+            truncated: true,
+          });
+        } else send(response, 200, asked);
       } else if (method === "POST" && action === "desktop") {
         const asked = JSON.parse((await body(request)).toString()) as {
           ttlSeconds: number;

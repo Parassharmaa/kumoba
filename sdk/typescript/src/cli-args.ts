@@ -26,7 +26,14 @@ export type CommandSpec = {
   output: "json" | "events" | "bytes" | "terminal";
   in: Record<string, "path" | "query" | "body" | "bytes">;
   inputSchema: JsonSchema;
+  render?: "image" | "elements";
+  defaultSandbox?: boolean;
 };
+
+export const SANDBOX_VARIABLE = "KUMOBA_SANDBOX";
+
+export const takesDefaultSandbox = (spec: CommandSpec): boolean =>
+  spec.defaultSandbox === true && spec.positional[0] === "id";
 
 export type Catalog = { version: string; commands: CommandSpec[] };
 
@@ -406,6 +413,27 @@ export function parseArgs(
   }
   const short = parsed.help ? undefined : shortList(spec.inputSchema, parsed.values, "");
   if (short !== undefined) throw new UsageError(short);
+  return parsed;
+}
+
+export function parseDefaulted(
+  spec: CommandSpec,
+  tokens: readonly string[],
+  stdin: () => Buffer,
+  sandbox: string | undefined
+): Parsed {
+  if (!sandbox || !takesDefaultSandbox(spec)) return parseArgs(spec, tokens, stdin);
+  let parsed: Parsed;
+  try {
+    parsed = parseArgs({ ...spec, positional: spec.positional.slice(1) }, tokens, stdin);
+  } catch (leftOut) {
+    try {
+      return parseArgs(spec, tokens, stdin);
+    } catch {
+      throw leftOut;
+    }
+  }
+  if (!("id" in parsed.values)) parsed.values.id = sandbox;
   return parsed;
 }
 

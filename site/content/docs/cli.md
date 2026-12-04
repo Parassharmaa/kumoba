@@ -22,6 +22,7 @@ With no settings it uses the zero-config daemon in `~/.kumoba`: the socket `kumo
 | `KUMOBA_CA_FILE` | the public CAs; a PEM file to trust a private CA instead |
 | `KUMOBA_CERT_FILE` and `KUMOBA_KEY_FILE` | none; a PEM client certificate and key for a daemon that requires mutual TLS. Like `KUMOBA_CA_FILE`, only with an `https://` URL |
 | `KUMOBA_HOME` | `~/.kumoba` |
+| `KUMOBA_SANDBOX` | none; the sandbox id the desktop commands use when you leave it out |
 
 See [Run sandboxes on another machine](/guide/remote-daemon) for a daemon on another host.
 
@@ -47,6 +48,8 @@ The commands the daemon serves:
 | `read-file`, `write-file`, `list-files` | Guest files |
 | `expose` | A signed, expiring link to a port inside the sandbox |
 | `desktop` | Start the desktop and link to a live view in the browser |
+| `screenshot`, `ui-tree` | See the desktop: a PNG of the screen, or its named buttons, fields and windows with the point to click each one |
+| `click`, `hover`, `drag`, `scroll`, `type`, `key` | Drive the desktop's mouse and keyboard ([Let an agent drive the desktop](/guide/desktop#let-an-agent-drive-the-desktop)) |
 | `set-secrets`, `delete-secrets` | Secrets that never enter the guest |
 | `images`, `access-log` | Bootable images, and every proxied network connection |
 | `capacity` | Running slots in use and the `KUMOBAD_MAX_RUNNING` limit, the memory those sandboxes take, and free disk |
@@ -67,7 +70,8 @@ kumoba create --image default --memory-mib 2048 --network.mode allowlist --netwo
 kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 ```
 
-- **Positional values** fill the command's path arguments in order, such as the sandbox id.
+- **Positional values** fill the command's positional arguments in order: the sandbox id, then any others the command takes, such as the `x` and `y` of `click`. `kumoba <command> --help` shows them in its usage line.
+- **The sandbox id of a desktop command** can come from `KUMOBA_SANDBOX`: with it set, leave the id out, as in `kumoba click 300 200`. The id comes from the variable only when exactly one positional value is missing, so `kumoba click <id> 300 200` still works.
 - **`--kebab-case value`**, `--kebab-case=value` and `camelCase=value` set any argument. A boolean flag needs no value.
 - **Everything after `--`** is the command's trailing list: the program and arguments for `run` and `exec`. A program without a `/` is looked up on the guest's `PATH`.
 - **Types** come from the schema: integers and booleans are checked, enums list their choices, `null` clears a nullable value, and a list with `minItems` cannot be left empty, whether it is given as a flag, a JSON array or in `--args`. The Node.js build also checks a value typed as a flag against the schema's `pattern`; the native build, and values given as JSON, leave that check to the daemon.
@@ -85,6 +89,8 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 | Stream | `run`, `exec` | The guest's stdout and stderr on yours, as they arrive |
 | Terminal | `shell` | An interactive terminal in yours, until the shell exits |
 | Bytes | `read-file` | The file on stdout, or into `-o FILE` as it arrives. Exits 1 if the transfer ends before the whole file arrived, and removes a partial `-o FILE` |
+| Image | `screenshot` | Saves the PNG into `-o FILE`, or a new file under the temporary directory, and prints its path and size, as in `/tmp/kumoba-screenshots/sbx-1-1764834000000.png 1024x768`. `--json` prints `{"path", "width", "height", "bytes"}`, `-q` only the path, and `-o -` writes the PNG to stdout |
+| Elements | `ui-tree` | One line per element, indented under the element that holds it: `push button "Send" at 812,440`. The point is the element's centre, ready for `click`. Says on stderr when there were more than `--limit`. `--json` prints the elements with their bounds |
 
 `write-file` reads the file content from `content=@path`, or from stdin when it is piped.
 
@@ -152,6 +158,7 @@ kumobad itself reports a request body it cannot read without quoting a value fro
 | `invalid_request` (`invalid_cursor`) | The daemon cannot read the cursor, such as one from another daemon | Run the command without `--cursor` to start from the beginning |
 | `invalid_request` | The daemon refused a value; the message names it | `kumoba <command> --help` shows the arguments |
 | `conflict` (`not_started`) | The sandbox is stopped, and the call needs it started | `kumoba start <id>` |
+| `conflict` (`desktop_not_started`) | The sandbox is started, but its desktop is not running, so there is nothing to see or drive | `kumoba desktop <id>` |
 | `conflict` (`busy`) | Another call holds the sandbox's disk, such as an export, a start or a stop | Retry shortly; `kumoba get <id>` shows `activeOperations` |
 | `conflict` (`no_matching_host`) | From a fleet: no available host that serves the image has every placement label the call asked for | Change or drop `--placement`; `kumobad fleet list` on the fleet shows each host's labels |
 | `conflict` | The sandbox is in the wrong state for the call | `kumoba get <id>` shows its state |
@@ -160,6 +167,7 @@ kumobad itself reports a request body it cannot read without quoting a value fro
 | `capacity` | Every running slot is in use | Retry after the `Retry-After` seconds, or `kumoba capacity` shows the slots in use |
 | `exceeds_host_memory` | The sandbox asks for more memory than the host's whole memory budget | Ask for less with `--memory-mib`; `kumoba capacity` shows the budget |
 | `disk_full` | The host is short of free disk for this sandbox | `kumoba prune-stopped --older-than-ms 0 --dry-run` lists stopped sandboxes to delete |
+| `guest_error` (`no_desktop`) | The sandbox has no desktop to drive: its image has no desktop, or it runs macOS, where only the live view works | Use a sandbox from an image with a desktop, such as `kumoba create --image default` |
 | `guest_error` | The command or file operation failed inside the sandbox, or the image lacks what the call needs | `kumoba get <id>` shows the sandbox; the message is the guest's |
 | `command_failed` | The command could not run in the sandbox | `kumoba get <id>` shows whether the sandbox is still started |
 | `request_timeout` | The request body did not arrive in time | Retry |
@@ -198,6 +206,8 @@ kumoba list --label task:fix-tests --json
 Each command's `inputSchema` in `kumoba commands --json` is a JSON Schema, so it can be handed to a model as a tool definition as is.
 
 With `--json`, a failure is one JSON object on stderr with `code`, `reason`, `message`, `hint` and `status` (see [Errors](#errors)), so an agent can branch on the code and run the command the hint names, such as `kumoba start <id>` for a stopped sandbox.
+
+To let an agent see and use the sandbox's desktop, see [Let an agent drive the desktop](/guide/desktop#let-an-agent-drive-the-desktop).
 
 `create --start` boots the sandbox in the same call. When every running slot is in use it exits 1 at once, before any disk is copied, with `running sandbox capacity exhausted`; `--wait-ms 60000` waits up to a minute for a slot first, and `kumoba capacity` shows how many slots are in use.
 

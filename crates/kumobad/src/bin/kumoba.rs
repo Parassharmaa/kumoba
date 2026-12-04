@@ -23,6 +23,7 @@ use std::io::{IsTerminal, Write};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CUT_OFF: i32 = 141;
 const CATALOG_LIMIT: usize = 16 << 20;
+const SANDBOX_VARIABLE: &str = "KUMOBA_SANDBOX";
 
 macro_rules! say {
     ($($arg:tt)*) => {
@@ -51,6 +52,9 @@ Everything after -- goes to the command's trailing list, such as the program to 
 --args '{...}' passes the arguments as one JSON object, -q prints only ids, --json prints
 compact JSON, -o FILE writes binary output to a file, --open opens a returned url in the
 browser (desktop live views and exposed ports). These four also work before the command.
+
+Commands that act on a desktop take their sandbox id from KUMOBA_SANDBOX when you leave it
+out, so `kumoba click 300 200` clicks in that sandbox; `kumoba <command> --help` says which.
 
 Connection: KUMOBA_URL (default unix://$KUMOBA_HOME/kumobad.sock, or https://host:port for a
 daemon on another machine), KUMOBA_TOKEN or KUMOBA_TOKEN_FILE (default $KUMOBA_HOME/token),
@@ -292,7 +296,8 @@ async fn run(
             let spec =
                 find(&catalog, name).ok_or_else(|| unknown_command(&catalog, name, topic))?;
             context.command = Some(name.to_string());
-            invoke(&connection, spec, &tokens[1..], context).await
+            let sandbox = lookup(SANDBOX_VARIABLE).and_then(|value| value.into_string().ok());
+            invoke(&connection, spec, &tokens[1..], context, sandbox.as_deref()).await
         }
     }
 }
@@ -426,10 +431,16 @@ fn print_command(spec: &Value) {
             say!("  {flag:<width$}  {status:<8}  {note}");
         }
     }
-    let output = match spec["output"].as_str() {
-        Some("terminal") => "an interactive terminal; it exits with the shell's status",
-        Some("events") => "the command's stdout and stderr, and its exit status",
-        Some("bytes") => "the raw bytes, on stdout or into -o FILE",
+    let output = match (spec["output"].as_str(), spec["render"].as_str()) {
+        (Some("bytes"), Some("image")) => {
+            "the path and size of the PNG it saves, into -o FILE or a new temporary file; --json prints them as JSON, -o - writes the PNG to stdout"
+        }
+        (_, Some("elements")) => {
+            "one line per element: its role, its name and the point to click; --json prints JSON"
+        }
+        (Some("terminal"), _) => "an interactive terminal; it exits with the shell's status",
+        (Some("events"), _) => "the command's stdout and stderr, and its exit status",
+        (Some("bytes"), _) => "the raw bytes, on stdout or into -o FILE",
         _ => "JSON",
     };
     say!(
@@ -437,6 +448,9 @@ fn print_command(spec: &Value) {
         spec["method"].as_str().unwrap_or(""),
         spec["path"].as_str().unwrap_or("")
     );
+    if spec["defaultSandbox"] == true {
+        say!("Leave out <id> to act on the sandbox KUMOBA_SANDBOX names.");
+    }
 }
 
 fn query_value(value: &Value) -> Vec<String> {
@@ -448,15 +462,36 @@ fn query_value(value: &Value) -> Vec<String> {
     }
 }
 
+fn without_sandbox(command: &args::Command<'_>, sandbox: Option<&str>) -> Option<String> {
+    if !command.takes_default_sandbox() || sandbox.is_some_and(|id| !id.is_empty()) {
+        return None;
+    }
+    let mut line = vec![
+        "kumoba".to_string(),
+        command.spec["name"].as_str().unwrap_or("").to_string(),
+    ];
+    line.extend(
+        command
+            .positional()
+            .iter()
+            .map(|name| format!("<{}>", args::kebab(name))),
+    );
+    Some(format!(
+        "pass the sandbox id first, as in `{}`, or set {SANDBOX_VARIABLE} to it;",
+        line.join(" ")
+    ))
+}
+
 async fn invoke(
     connection: &Connection,
     spec: &Value,
     tokens: &[String],
     context: &mut Context,
+    sandbox: Option<&str>,
 ) -> Result<i32, Failure> {
     let command = args::Command::new(spec);
     let mut parsed = command
-        .parse(tokens)
+        .parse_defaulted(tokens, sandbox)
         .map_err(|mistake| Failure::usage(mistake.message).suggest(mistake.suggestion))?;
     context.id = parsed
         .values
@@ -473,7 +508,13 @@ async fn invoke(
     let missing = command.missing(&parsed);
     if !missing.is_empty() {
         let names: Vec<String> = missing.iter().map(|name| args::kebab(name)).collect();
-        return Err(Failure::usage(format!("missing {}", names.join(", "))));
+        let positional = command.positional();
+        let suggestion = missing
+            .iter()
+            .any(|name| positional.contains(&name.as_str()))
+            .then(|| without_sandbox(&command, sandbox))
+            .flatten();
+        return Err(Failure::usage(format!("missing {}", names.join(", "))).suggest(suggestion));
     }
     let mut path = spec["path"].as_str().unwrap_or("").to_string();
     let mut query = url::form_urlencoded::Serializer::new(String::new());
@@ -529,7 +570,13 @@ async fn invoke(
     let response = connection.send(method, &path, payload).await?;
     match spec["output"].as_str() {
         Some("events") => stream_events(response).await,
-        Some("bytes") => save_bytes(response, parsed.output.as_deref()).await,
+        Some("bytes") if spec["render"] == "image" && parsed.output.as_deref() != Some("-") => {
+            save_image(response, &parsed, context.id.as_deref()).await
+        }
+        Some("bytes") => {
+            let output = parsed.output.as_deref().filter(|file| *file != "-");
+            save_bytes(response, output).await
+        }
         _ => {
             let unknown = |failure: Failure| client::maybe_ran(method, failure);
             let bytes = client::read_all(response, usize::MAX)
@@ -545,7 +592,11 @@ async fn invoke(
                     ))
                 })?
             };
-            print_json(&value, &parsed);
+            if spec["render"] == "elements" && !parsed.json && !parsed.quiet {
+                print_elements(&value);
+            } else {
+                print_json(&value, &parsed);
+            }
             if parsed.open {
                 open_url(&value)?;
             }
@@ -585,6 +636,108 @@ async fn save_bytes(
                 CopyError::Write(error) => cannot_write(error),
             })
         }
+    }
+}
+
+const IMAGE_LIMIT: usize = 64 << 20;
+
+fn png_size(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || !png.starts_with(b"\x89PNG\r\n\x1a\n") || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    Some((width, height))
+}
+
+fn screenshot_path(id: Option<&str>, now_ms: u128) -> std::path::PathBuf {
+    let id: String = id
+        .unwrap_or("sandbox")
+        .chars()
+        .map(|each| {
+            if each.is_ascii_alphanumeric() || "-_.".contains(each) {
+                each
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::env::temp_dir()
+        .join("kumoba-screenshots")
+        .join(format!("{id}-{now_ms}.png"))
+}
+
+async fn save_image(
+    response: hyper::Response<hyper::body::Incoming>,
+    parsed: &args::Parsed,
+    id: Option<&str>,
+) -> Result<i32, Failure> {
+    let png = client::read_all(response, IMAGE_LIMIT).await?;
+    let Some((width, height)) = png_size(&png) else {
+        return Err(Failure::failed(
+            "protocol",
+            "kumobad answered with a screenshot that is not a PNG",
+        ));
+    };
+    let path = match &parsed.output {
+        Some(file) => std::path::PathBuf::from(file),
+        None => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis());
+            screenshot_path(id, now_ms)
+        }
+    };
+    let shown = path.display().to_string();
+    let cannot_write = |error: std::io::Error| {
+        Failure::new(
+            2,
+            "cli_error",
+            format!("cannot write {}: {error}", args::said_path(&shown)),
+        )
+    };
+    if parsed.output.is_none()
+        && let Some(parent) = path.parent()
+    {
+        std::fs::create_dir_all(parent).map_err(cannot_write)?;
+    }
+    std::fs::write(&path, &png).map_err(cannot_write)?;
+    if parsed.json {
+        say!(
+            "{}",
+            serde_json::json!({"path": shown, "width": width, "height": height, "bytes": png.len()})
+        );
+    } else if parsed.quiet {
+        say!("{shown}");
+    } else {
+        say!("{shown} {width}x{height}");
+    }
+    Ok(0)
+}
+
+fn element_line(element: &Value) -> String {
+    let depth = element["depth"].as_u64().unwrap_or(0).min(6);
+    let depth = usize::try_from(depth).unwrap_or(6);
+    let name = serde_json::to_string(element["name"].as_str().unwrap_or("")).expect("json");
+    format!(
+        "{}{} {name} at {},{}",
+        "  ".repeat(depth),
+        element["role"].as_str().unwrap_or("unknown"),
+        element["center"]["x"].as_i64().unwrap_or(0),
+        element["center"]["y"].as_i64().unwrap_or(0),
+    )
+}
+
+fn print_elements(value: &Value) {
+    let elements = value["elements"].as_array().map_or(&[][..], Vec::as_slice);
+    for element in elements {
+        say!("{}", element_line(element));
+    }
+    if elements.is_empty() {
+        eprintln!("kumoba: no visible named elements on the screen");
+    }
+    if value["truncated"] == true {
+        eprintln!("kumoba: more elements than were listed; raise --limit or --max-depth");
     }
 }
 
@@ -1271,6 +1424,39 @@ mod tests {
         assert_eq!(owed_note(&json!({"entries": [], "nextCursor": "c"})), None);
     }
     use serde_json::json;
+
+    #[test]
+    fn a_ui_element_prints_as_one_indented_line() {
+        let element = serde_json::json!({
+            "role": "push button", "name": "Say \"hi\"", "center": {"x": 40, "y": 35},
+            "bounds": {"x": 20, "y": 30, "width": 40, "height": 10}, "depth": 2
+        });
+        assert_eq!(
+            super::element_line(&element),
+            "    push button \"Say \\\"hi\\\"\" at 40,35"
+        );
+        let deep = serde_json::json!({"role": "label", "name": "x", "center": {"x": 1, "y": 2}, "depth": 40});
+        assert_eq!(
+            super::element_line(&deep),
+            format!("{}label \"x\" at 1,2", "  ".repeat(6))
+        );
+    }
+
+    #[test]
+    fn a_screenshot_lands_in_the_temporary_directory_under_a_safe_name() {
+        let path = super::screenshot_path(Some("host-a.sbx/1"), 42);
+        assert_eq!(
+            path,
+            std::env::temp_dir()
+                .join("kumoba-screenshots")
+                .join("host-a.sbx_1-42.png")
+        );
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&1024u32.to_be_bytes());
+        png.extend_from_slice(&768u32.to_be_bytes());
+        assert_eq!(super::png_size(&png), Some((1024, 768)));
+        assert_eq!(super::png_size(b"GIF89a"), None);
+    }
 
     #[test]
     fn truncated_note_only_for_cut_replies() {

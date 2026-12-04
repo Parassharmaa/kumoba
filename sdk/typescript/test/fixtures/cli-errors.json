@@ -1392,6 +1392,77 @@
         "code": "unreachable",
         "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
       }
+    },
+    {
+      "name": "a desktop action on a stopped desktop says how to start it",
+      "args": ["click", "sbx-1", "300", "200"],
+      "response": {
+        "status": 409,
+        "body": {
+          "error": "conflict",
+          "reason": "desktop_not_started",
+          "message": "the desktop of sandbox sbx-1 is not running"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "conflict",
+        "reason": "desktop_not_started",
+        "message": "the desktop of sandbox sbx-1 is not running",
+        "hint": "start it with `kumoba desktop sbx-1`",
+        "status": 409
+      }
+    },
+    {
+      "name": "KUMOBA_SANDBOX names the sandbox a desktop command leaves out",
+      "args": ["click", "300", "200"],
+      "env": { "KUMOBA_SANDBOX": "sbx-env" },
+      "response": {
+        "status": 409,
+        "body": {
+          "error": "conflict",
+          "reason": "desktop_not_started",
+          "message": "the desktop of sandbox sbx-env is not running"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "conflict",
+        "reason": "desktop_not_started",
+        "message": "the desktop of sandbox sbx-env is not running",
+        "hint": "start it with `kumoba desktop sbx-env`",
+        "status": 409
+      }
+    },
+    {
+      "name": "a desktop command without its id says to pass it or set KUMOBA_SANDBOX",
+      "args": ["click", "300", "200"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "missing y",
+        "hint": "pass the sandbox id first, as in `kumoba click <id> <x> <y>`, or set KUMOBA_SANDBOX to it; `kumoba click --help` shows the arguments"
+      }
+    },
+    {
+      "name": "a sandbox without a desktop says which image has one",
+      "args": ["screenshot", "sbx-1"],
+      "response": {
+        "status": 422,
+        "body": {
+          "error": "guest_error",
+          "reason": "no_desktop",
+          "message": "sandbox sbx-1 has no desktop: its image lacks /usr/local/bin/kumoba-desktop; use an image with a desktop, such as default"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "guest_error",
+        "reason": "no_desktop",
+        "message": "sandbox sbx-1 has no desktop: its image lacks /usr/local/bin/kumoba-desktop; use an image with a desktop, such as default",
+        "hint": "use a sandbox from an image with a desktop, such as `kumoba create --image default`",
+        "status": 422
+      }
     }
   ]
 }
