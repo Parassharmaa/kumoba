@@ -53,8 +53,8 @@ Everything after -- goes to the command's trailing list, such as the program to 
 compact JSON, -o FILE writes binary output to a file, --open opens a returned url in the
 browser (desktop live views and exposed ports). These four also work before the command.
 
-Commands that act on a desktop take their sandbox id from KUMOBA_SANDBOX when you leave it
-out, so `kumoba click 300 200` clicks in that sandbox; `kumoba <command> --help` says which.
+Commands that work inside one sandbox, such as exec, read-file and click, take its id from
+KUMOBA_SANDBOX when you leave it out, so `kumoba click 300 200` clicks in that sandbox; `kumoba <command> --help` says which.
 
 Connection: KUMOBA_URL (default unix://$KUMOBA_HOME/kumobad.sock, or https://host:port for a
 daemon on another machine), KUMOBA_TOKEN or KUMOBA_TOKEN_FILE (default $KUMOBA_HOME/token),
@@ -433,7 +433,7 @@ fn print_command(spec: &Value) {
     }
     let output = match (spec["output"].as_str(), spec["render"].as_str()) {
         (Some("bytes"), Some("image")) => {
-            "the path and size of the PNG it saves, into -o FILE or a new temporary file; --json prints them as JSON, -o - writes the PNG to stdout"
+            "the path and size of the PNG it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the PNG to stdout"
         }
         (_, Some("elements")) => {
             "one line per element: its role, its name and the point to click; --json prints JSON"
@@ -476,6 +476,9 @@ fn without_sandbox(command: &args::Command<'_>, sandbox: Option<&str>) -> Option
             .iter()
             .map(|name| format!("<{}>", args::kebab(name))),
     );
+    if let Some(rest) = command.spec["rest"].as_str() {
+        line.push(format!("-- <{}...>", args::kebab(rest)));
+    }
     Some(format!(
         "pass the sandbox id first, as in `{}`, or set {SANDBOX_VARIABLE} to it;",
         line.join(" ")
@@ -571,7 +574,7 @@ async fn invoke(
     match spec["output"].as_str() {
         Some("events") => stream_events(response).await,
         Some("bytes") if spec["render"] == "image" && parsed.output.as_deref() != Some("-") => {
-            save_image(response, &parsed, context.id.as_deref()).await
+            save_image(response, &parsed, context.id.as_deref(), &connection.home).await
         }
         Some("bytes") => {
             let output = parsed.output.as_deref().filter(|file| *file != "-");
@@ -650,7 +653,7 @@ fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-fn screenshot_path(id: Option<&str>, now_ms: u128) -> std::path::PathBuf {
+fn screenshot_path(home: &std::path::Path, id: Option<&str>, now_ms: u128) -> std::path::PathBuf {
     let id: String = id
         .unwrap_or("sandbox")
         .chars()
@@ -662,15 +665,32 @@ fn screenshot_path(id: Option<&str>, now_ms: u128) -> std::path::PathBuf {
             }
         })
         .collect();
-    std::env::temp_dir()
-        .join("kumoba-screenshots")
-        .join(format!("{id}-{now_ms}.png"))
+    home.join("screenshots").join(format!("{id}-{now_ms}.png"))
+}
+
+fn write_image(path: &std::path::Path, png: &[u8], fresh: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if fresh {
+        if let Some(parent) = path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        options.create_new(true).mode(0o600);
+    } else {
+        options.create(true).truncate(true);
+    }
+    options.open(path)?.write_all(png)
 }
 
 async fn save_image(
     response: hyper::Response<hyper::body::Incoming>,
     parsed: &args::Parsed,
     id: Option<&str>,
+    home: &std::path::Path,
 ) -> Result<i32, Failure> {
     let png = client::read_all(response, IMAGE_LIMIT).await?;
     let Some((width, height)) = png_size(&png) else {
@@ -685,23 +705,17 @@ async fn save_image(
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_millis());
-            screenshot_path(id, now_ms)
+            screenshot_path(home, id, now_ms)
         }
     };
     let shown = path.display().to_string();
-    let cannot_write = |error: std::io::Error| {
+    write_image(&path, &png, parsed.output.is_none()).map_err(|error| {
         Failure::new(
             2,
             "cli_error",
             format!("cannot write {}: {error}", args::said_path(&shown)),
         )
-    };
-    if parsed.output.is_none()
-        && let Some(parent) = path.parent()
-    {
-        std::fs::create_dir_all(parent).map_err(cannot_write)?;
-    }
-    std::fs::write(&path, &png).map_err(cannot_write)?;
+    })?;
     if parsed.json {
         say!(
             "{}",
@@ -715,6 +729,12 @@ async fn save_image(
     Ok(0)
 }
 
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|each| if each.is_control() { ' ' } else { each })
+        .collect()
+}
+
 fn element_line(element: &Value) -> String {
     let depth = element["depth"].as_u64().unwrap_or(0).min(6);
     let depth = usize::try_from(depth).unwrap_or(6);
@@ -722,7 +742,7 @@ fn element_line(element: &Value) -> String {
     format!(
         "{}{} {name} at {},{}",
         "  ".repeat(depth),
-        element["role"].as_str().unwrap_or("unknown"),
+        printable(element["role"].as_str().unwrap_or("unknown")),
         element["center"]["x"].as_i64().unwrap_or(0),
         element["center"]["y"].as_i64().unwrap_or(0),
     )
@@ -1443,19 +1463,49 @@ mod tests {
     }
 
     #[test]
-    fn a_screenshot_lands_in_the_temporary_directory_under_a_safe_name() {
-        let path = super::screenshot_path(Some("host-a.sbx/1"), 42);
+    fn a_screenshot_lands_in_the_kumoba_home_under_a_safe_name() {
+        let home = std::path::Path::new("/k");
         assert_eq!(
-            path,
-            std::env::temp_dir()
-                .join("kumoba-screenshots")
-                .join("host-a.sbx_1-42.png")
+            super::screenshot_path(home, Some("host-a.sbx/1"), 42),
+            home.join("screenshots").join("host-a.sbx_1-42.png")
         );
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         png.extend_from_slice(&1024u32.to_be_bytes());
         png.extend_from_slice(&768u32.to_be_bytes());
         assert_eq!(super::png_size(&png), Some((1024, 768)));
         assert_eq!(super::png_size(b"GIF89a"), None);
+    }
+
+    #[test]
+    fn a_default_screenshot_never_writes_through_a_planted_file_or_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = super::screenshot_path(home.path(), Some("s1"), 7);
+        super::write_image(&path, b"png", true).unwrap();
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert!(super::write_image(&path, b"again", true).is_err());
+        let target = home.path().join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = path.with_file_name("link.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(super::write_image(&link, b"evil", true).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        super::write_image(&path, b"chosen", false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"chosen");
+    }
+
+    #[test]
+    fn control_characters_from_the_guest_never_reach_the_terminal() {
+        let element = serde_json::json!({
+            "role": "push\u{1b}]0;owned\u{7}button", "name": "a\u{1b}[2Jb",
+            "center": {"x": 1, "y": 2}, "depth": 0
+        });
+        let line = super::element_line(&element);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert_eq!(line, "push ]0;owned button \"a\\u001b[2Jb\" at 1,2");
     }
 
     #[test]

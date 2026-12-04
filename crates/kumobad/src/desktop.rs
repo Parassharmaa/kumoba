@@ -21,6 +21,9 @@ const MAX_KEY: usize = 64;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const SETTLE_INTERVAL: Duration = Duration::from_millis(300);
 const SETTLE_LIMIT: Duration = Duration::from_secs(3);
+const PAINT_INTERVAL: Duration = Duration::from_millis(250);
+pub const PAINT_LIMIT: Duration = Duration::from_secs(20);
+const MAX_PIXELS: usize = 64 << 20;
 const SCREENSHOT_LIMIT: usize = 32 << 20;
 const TREE_LIMIT: usize = 64 << 20;
 const NAME_LIMIT: usize = 120;
@@ -380,7 +383,7 @@ pub async fn screenshot(
         while tokio::time::Instant::now() + SETTLE_INTERVAL <= deadline {
             tokio::time::sleep(SETTLE_INTERVAL).await;
             let next = capture(guest, &user).await?;
-            let settled = next == last;
+            let settled = next == last && !blank(&next);
             last = next;
             if settled {
                 break;
@@ -390,8 +393,137 @@ pub async fn screenshot(
     Ok(last)
 }
 
+pub async fn wait_painted(guest: &impl Guest, id: &str, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    let Ok(user) = as_user(guest, id, None).await else {
+        return false;
+    };
+    loop {
+        if let Ok(png) = capture(guest, &user).await
+            && !blank(&png)
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() + PAINT_INTERVAL > deadline {
+            return false;
+        }
+        tokio::time::sleep(PAINT_INTERVAL).await;
+    }
+}
+
+pub async fn painted(service: &Service, id: &str) -> bool {
+    wait_painted(&Sandbox { service, id }, id, PAINT_LIMIT).await
+}
+
+pub fn blank(png: &[u8]) -> bool {
+    uniform(png).unwrap_or(false)
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (left, up, corner) = (i16::from(a), i16::from(b), i16::from(c));
+    let estimate = left + up - corner;
+    let (to_left, to_up, to_corner) = (
+        (estimate - left).abs(),
+        (estimate - up).abs(),
+        (estimate - corner).abs(),
+    );
+    if to_left <= to_up && to_left <= to_corner {
+        a
+    } else if to_up <= to_corner {
+        b
+    } else {
+        c
+    }
+}
+
+fn uniform(png: &[u8]) -> Option<bool> {
+    let (width, height) = png_size(png)?;
+    if png.len() < 29 || png[24] != 8 || png[28] != 0 {
+        return None;
+    }
+    let channels: usize = match png[25] {
+        0 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    if width == 0 || height == 0 || width.checked_mul(height)? > MAX_PIXELS {
+        return None;
+    }
+    let mut compressed = Vec::new();
+    let mut at = PNG_SIGNATURE.len();
+    while at + 12 <= png.len() {
+        let length = usize::try_from(u32::from_be_bytes(png[at..at + 4].try_into().ok()?)).ok()?;
+        let end = (at + 8).checked_add(length)?;
+        if end + 4 > png.len() {
+            return None;
+        }
+        match &png[at + 4..at + 8] {
+            b"IDAT" => compressed.extend_from_slice(&png[at + 8..end]),
+            b"IEND" => break,
+            _ => {}
+        }
+        at = end + 4;
+    }
+    let row = width * channels;
+    let expected = (row + 1) * height;
+    let raw =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed, expected).ok()?;
+    if raw.len() != expected {
+        return None;
+    }
+    let mut previous = vec![0u8; row];
+    let mut current = vec![0u8; row];
+    let mut first: Option<Vec<u8>> = None;
+    for line in raw.chunks_exact(row + 1) {
+        for index in 0..row {
+            let left = if index >= channels {
+                current[index - channels]
+            } else {
+                0
+            };
+            let up = previous[index];
+            let corner = if index >= channels {
+                previous[index - channels]
+            } else {
+                0
+            };
+            let byte = line[index + 1];
+            current[index] = match line[0] {
+                0 => byte,
+                1 => byte.wrapping_add(left),
+                2 => byte.wrapping_add(up),
+                3 => byte.wrapping_add(u8::try_from((u16::from(left) + u16::from(up)) / 2).ok()?),
+                4 => byte.wrapping_add(paeth(left, up, corner)),
+                _ => return None,
+            };
+        }
+        let pixel = first.get_or_insert_with(|| current[..channels].to_vec());
+        if current
+            .chunks_exact(channels)
+            .any(|each| each != pixel.as_slice())
+        {
+            return Some(false);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    Some(true)
+}
+
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|each| if each.is_control() { ' ' } else { each })
+        .collect()
+}
+
 fn clean_name(name: &str) -> String {
-    let joined = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = printable(name)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     match joined.char_indices().nth(NAME_LIMIT) {
         Some((cut, _)) => format!("{}...", &joined[..cut]),
         None => joined,
@@ -424,7 +556,7 @@ pub fn flatten(root: &Value, limit: usize) -> (Vec<Value>, bool) {
                 return false;
             }
             out.push(json!({
-                "role": node.get("role").and_then(Value::as_str).unwrap_or("unknown"),
+                "role": clean_name(node.get("role").and_then(Value::as_str).unwrap_or("unknown")),
                 "name": name,
                 "center": {"x": x + width / 2, "y": y + height / 2},
                 "bounds": {"x": x, "y": y, "width": width, "height": height},
@@ -589,14 +721,50 @@ mod tests {
         tree: &'static str,
     }
 
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0; 4]);
+    }
+
+    fn encoded(width: u32, height: u32, colour: u8, rows: &[Vec<u8>]) -> Vec<u8> {
+        let mut header = width.to_be_bytes().to_vec();
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[8, colour, 0, 0, 0]);
+        let raw: Vec<u8> = rows.concat();
+        let mut out = PNG_SIGNATURE.to_vec();
+        chunk(&mut out, b"IHDR", &header);
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+        let (head, tail) = compressed.split_at(compressed.len() / 2);
+        chunk(&mut out, b"IDAT", head);
+        chunk(&mut out, b"IDAT", tail);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
     fn png(width: u32, height: u32, tag: u8) -> Vec<u8> {
-        let mut bytes = PNG_SIGNATURE.to_vec();
-        bytes.extend_from_slice(&13u32.to_be_bytes());
-        bytes.extend_from_slice(b"IHDR");
-        bytes.extend_from_slice(&width.to_be_bytes());
-        bytes.extend_from_slice(&height.to_be_bytes());
-        bytes.push(tag);
-        bytes
+        let row: Vec<u8> = std::iter::once(0)
+            .chain((0..width).flat_map(|column| [tag, u8::try_from(column % 256).unwrap(), 0]))
+            .collect();
+        encoded(
+            width,
+            height,
+            2,
+            &vec![row; usize::try_from(height).unwrap()],
+        )
+    }
+
+    fn solid(width: u32, height: u32) -> Vec<u8> {
+        let row: Vec<u8> = std::iter::once(0)
+            .chain((0..width).flat_map(|_| [7, 7, 7]))
+            .collect();
+        encoded(
+            width,
+            height,
+            2,
+            &vec![row; usize::try_from(height).unwrap()],
+        )
     }
 
     impl Guest for Fake {
@@ -854,6 +1022,83 @@ mod tests {
         };
         let error = screenshot(&fake, "s1", false, None).await.unwrap_err();
         assert_eq!(error.status(), 502);
+    }
+
+    #[test]
+    fn a_frame_of_one_colour_is_blank_whatever_the_filters() {
+        assert!(blank(&solid(5, 4)));
+        assert!(!blank(&png(5, 4, 1)));
+        let sub_up_average_paeth: Vec<Vec<u8>> = vec![
+            vec![1, 9, 9, 9, 9, 0, 0, 0, 0],
+            vec![2, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![3, 5, 5, 5, 5, 0, 0, 0, 0],
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        assert!(blank(&encoded(2, 4, 6, &sub_up_average_paeth)));
+        let mut changed = sub_up_average_paeth.clone();
+        changed[3][8] = 1;
+        assert!(!blank(&encoded(2, 4, 6, &changed)));
+        let grey: Vec<Vec<u8>> = vec![vec![0, 0, 0, 0], vec![2, 0, 0, 0]];
+        assert!(blank(&encoded(3, 2, 0, &grey)));
+        assert!(!blank(b"not a png"));
+        let mut cut = solid(5, 4);
+        cut.truncate(cut.len() - 20);
+        assert!(!blank(&cut));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settling_never_stops_on_a_blank_screen() {
+        let fake = Fake {
+            frames: Mutex::new(vec![solid(4, 3), solid(4, 3), png(4, 3, 5), png(4, 3, 5)]),
+            ..Fake::default()
+        };
+        assert_eq!(
+            screenshot(&fake, "s1", true, None).await.unwrap(),
+            png(4, 3, 5)
+        );
+        let dark = Fake {
+            frames: Mutex::new(vec![solid(4, 3)]),
+            ..Fake::default()
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            screenshot(&dark, "s1", true, None).await.unwrap(),
+            solid(4, 3)
+        );
+        assert_eq!(started.elapsed(), SETTLE_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_paint_returns_once_the_screen_has_drawn_or_at_its_limit() {
+        let drawing = Fake {
+            frames: Mutex::new(vec![solid(4, 3), solid(4, 3), png(4, 3, 1)]),
+            ..Fake::default()
+        };
+        assert!(wait_painted(&drawing, "s1", PAINT_LIMIT).await);
+        assert_eq!(drawing.calls.lock().unwrap().len(), 4);
+        let dark = Fake {
+            frames: Mutex::new(vec![solid(4, 3)]),
+            ..Fake::default()
+        };
+        let started = tokio::time::Instant::now();
+        assert!(!wait_painted(&dark, "s1", PAINT_LIMIT).await);
+        assert!(started.elapsed() <= PAINT_LIMIT);
+        let stopped = Fake {
+            probe: Some((NO_DISPLAY, "")),
+            ..Fake::default()
+        };
+        assert!(!wait_painted(&stopped, "s1", PAINT_LIMIT).await);
+    }
+
+    #[test]
+    fn control_characters_from_the_guest_are_dropped_from_roles_and_names() {
+        let tree = json!({
+            "role": "push\u{1b}]0;owned\u{7}button", "name": "a\u{1b}[2Jb",
+            "bounds": {"x": 0, "y": 0, "width": 4, "height": 4}
+        });
+        let (elements, _) = flatten(&tree, 10);
+        assert_eq!(elements[0]["role"], "push ]0;owned button");
+        assert_eq!(elements[0]["name"], "a [2Jb");
     }
 
     #[test]

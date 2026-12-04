@@ -427,6 +427,7 @@
       "summary": "Delete stopped sandboxes and their disks, oldest first, to free disk space"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "id": "path"
       },
@@ -609,6 +610,7 @@
       "summary": "Shut a sandbox down, keeping its disk"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "argv": "body",
         "cwd": "body",
@@ -669,6 +671,7 @@
       "summary": "Run a command in a started sandbox and stream its output"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "argv": "body",
         "cols": "body",
@@ -796,6 +799,7 @@
       "summary": "Create a stopped sandbox from an archive that export wrote, with its disk, labels and settings"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "id": "path",
         "path": "query",
@@ -829,6 +833,7 @@
       "summary": "Print a file from the guest"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "content": "bytes",
         "id": "path",
@@ -867,6 +872,7 @@
       "summary": "Write a file into the guest"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "id": "path",
         "path": "query",

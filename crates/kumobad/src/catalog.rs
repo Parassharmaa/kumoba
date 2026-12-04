@@ -109,7 +109,7 @@ const PLAIN: Cli = Cli {
     default_sandbox: false,
 };
 
-const fn desktop(positional: &'static [&'static str]) -> Cli {
+const fn defaulted(positional: &'static [&'static str]) -> Cli {
     Cli {
         positional,
         render: Render::Json,
@@ -317,7 +317,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
-        cli: PLAIN,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::Update,
@@ -385,7 +385,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<ExecRequest>),
         output: Output::Events,
         rest: Some("argv"),
-        cli: PLAIN,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::Shell,
@@ -397,7 +397,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<ShellRequest>),
         output: Output::Terminal,
         rest: Some("argv"),
-        cli: PLAIN,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::Export,
@@ -444,7 +444,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Bytes,
         rest: None,
-        cli: PLAIN,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::WriteFile,
@@ -456,7 +456,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Bytes,
         output: Output::Json,
         rest: None,
-        cli: PLAIN,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::ListFiles,
@@ -468,7 +468,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
-        cli: PLAIN,
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::Expose,
@@ -492,7 +492,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<DesktopRequest>),
         output: Output::Json,
         rest: None,
-        cli: desktop(&[]),
+        cli: defaulted(&[]),
     },
     Spec {
         operation: Operation::Screenshot,
@@ -513,7 +513,7 @@ pub static SPECS: &[Spec] = &[
         rest: None,
         cli: Cli {
             render: Render::Image,
-            ..desktop(&[])
+            ..defaulted(&[])
         },
     },
     Spec {
@@ -526,7 +526,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<ClickRequest>),
         output: Output::Json,
         rest: None,
-        cli: desktop(&["x", "y"]),
+        cli: defaulted(&["x", "y"]),
     },
     Spec {
         operation: Operation::Hover,
@@ -538,7 +538,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<HoverRequest>),
         output: Output::Json,
         rest: None,
-        cli: desktop(&["x", "y"]),
+        cli: defaulted(&["x", "y"]),
     },
     Spec {
         operation: Operation::Drag,
@@ -550,7 +550,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<DragRequest>),
         output: Output::Json,
         rest: None,
-        cli: desktop(&["fromX", "fromY", "toX", "toY"]),
+        cli: defaulted(&["fromX", "fromY", "toX", "toY"]),
     },
     Spec {
         operation: Operation::Scroll,
@@ -562,7 +562,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<ScrollRequest>),
         output: Output::Json,
         rest: None,
-        cli: desktop(&["x", "y", "direction"]),
+        cli: defaulted(&["x", "y", "direction"]),
     },
     Spec {
         operation: Operation::Type,
@@ -574,7 +574,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<TypeRequest>),
         output: Output::Json,
         rest: None,
-        cli: desktop(&["text"]),
+        cli: defaulted(&["text"]),
     },
     Spec {
         operation: Operation::Key,
@@ -586,7 +586,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::Json(body::<KeyRequest>),
         output: Output::Json,
         rest: None,
-        cli: desktop(&["key"]),
+        cli: defaulted(&["key"]),
     },
     Spec {
         operation: Operation::UiTree,
@@ -612,7 +612,7 @@ pub static SPECS: &[Spec] = &[
         rest: None,
         cli: Cli {
             render: Render::Elements,
-            ..desktop(&[])
+            ..defaulted(&[])
         },
     },
     Spec {

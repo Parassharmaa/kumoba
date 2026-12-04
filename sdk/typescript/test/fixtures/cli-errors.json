@@ -263,7 +263,7 @@
       "error": {
         "code": "usage",
         "message": "missing id, argv",
-        "hint": "`kumoba exec --help` shows the arguments"
+        "hint": "pass the sandbox id first, as in `kumoba exec <id> -- <argv...>`, or set KUMOBA_SANDBOX to it; `kumoba exec --help` shows the arguments"
       }
     },
     {

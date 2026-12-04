@@ -981,6 +981,7 @@ struct DesktopLink<'a> {
     watch: bool,
     ttl_seconds: u32,
     processes: &'a Value,
+    painted: Option<bool>,
 }
 
 fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -> Response<Body> {
@@ -990,6 +991,7 @@ fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -> Response<
         watch,
         ttl_seconds,
         processes,
+        painted,
     } = link;
     let (port, name) = view;
     let exp_ms = crate::service::now_ms() + u64::from(ttl_seconds.clamp(1, 3600)) * 1000;
@@ -1021,6 +1023,15 @@ fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -> Response<
         "processes": processes,
         "viewer": name,
     });
+    if let Some(painted) = painted {
+        body["painted"] = json!(painted);
+        if !painted {
+            body["warning"] = json!(format!(
+                "the desktop did not draw within {} s; take a screenshot to see whether it is still starting",
+                crate::desktop::PAINT_LIMIT.as_secs()
+            ));
+        }
+    }
     if watch && view == STREAM_VIEW {
         let watch = path(crate::preview::Access::Watch);
         body["watchUrl"] = json!(service.public_link(&watch));
@@ -1049,6 +1060,7 @@ async fn desktop(
                 watch,
                 ttl_seconds: body.ttl_seconds,
                 processes: &json!({"view": true}),
+                painted: None,
             },
         ));
     }
@@ -1096,6 +1108,7 @@ async fn desktop(
             "the {name} live view did not start listening"
         )));
     }
+    let painted = crate::desktop::painted(service, &id).await;
     Ok(desktop_link(
         service,
         &id,
@@ -1105,6 +1118,7 @@ async fn desktop(
             watch: offers_watch(view, &processes),
             ttl_seconds: body.ttl_seconds,
             processes: &processes,
+            painted: Some(painted),
         },
     ))
 }
@@ -5368,6 +5382,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_desktop_link_says_whether_the_screen_has_drawn() {
+        use super::{DesktopLink, STREAM_VIEW};
+        use serde_json::json;
+        let processes = json!({"view": true});
+        let link = |painted| DesktopLink {
+            view: STREAM_VIEW,
+            host_view: false,
+            watch: false,
+            ttl_seconds: 60,
+            processes: &processes,
+            painted,
+        };
+        let (drawn, _) = link_body(link(Some(true))).await;
+        assert_eq!(drawn["painted"], true);
+        assert!(drawn.get("warning").is_none());
+        let (dark, _) = link_body(link(Some(false))).await;
+        assert_eq!(dark["painted"], false);
+        assert!(
+            dark["warning"]
+                .as_str()
+                .unwrap()
+                .contains("did not draw within 20 s")
+        );
+        let (host, _) = link_body(link(None)).await;
+        assert!(host.get("painted").is_none() && host.get("warning").is_none());
+    }
+
+    #[tokio::test]
     async fn the_desktop_link_carries_a_watch_link_only_when_one_was_offered() {
         use super::{DesktopLink, STREAM_VIEW, VNC_VIEW};
         use crate::preview::Access;
@@ -5379,6 +5421,7 @@ mod tests {
             watch,
             ttl_seconds: 60,
             processes: &processes,
+            painted: None,
         };
         for host_view in [false, true] {
             let (body, service) = link_body(link(STREAM_VIEW, host_view, true)).await;

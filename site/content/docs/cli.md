@@ -22,7 +22,6 @@ With no settings it uses the zero-config daemon in `~/.kumoba`: the socket `kumo
 | `KUMOBA_CA_FILE` | the public CAs; a PEM file to trust a private CA instead |
 | `KUMOBA_CERT_FILE` and `KUMOBA_KEY_FILE` | none; a PEM client certificate and key for a daemon that requires mutual TLS. Like `KUMOBA_CA_FILE`, only with an `https://` URL |
 | `KUMOBA_HOME` | `~/.kumoba` |
-| `KUMOBA_SANDBOX` | none; the sandbox id the desktop commands use when you leave it out |
 
 See [Run sandboxes on another machine](/guide/remote-daemon) for a daemon on another host.
 
@@ -71,7 +70,7 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 ```
 
 - **Positional values** fill the command's positional arguments in order: the sandbox id, then any others the command takes, such as the `x` and `y` of `click`. `kumoba <command> --help` shows them in its usage line.
-- **The sandbox id of a desktop command** can come from `KUMOBA_SANDBOX`: with it set, leave the id out, as in `kumoba click 300 200`. The id comes from the variable only when exactly one positional value is missing, so `kumoba click <id> 300 200` still works.
+- **A default sandbox.** With `KUMOBA_SANDBOX` set to a sandbox id, the commands that work inside one sandbox take it when you leave the id out: `exec`, `shell`, `read-file`, `write-file`, `list-files`, `get`, `desktop`, `screenshot`, `ui-tree`, `click`, `hover`, `drag`, `scroll`, `type` and `key`. So `kumoba click 300 200` and `kumoba exec -- ls` act on that sandbox. The id comes from the variable only when exactly one positional value is missing, so `kumoba click <id> 300 200` still works. Commands that create, start, stop, change, export or delete a sandbox always need the id. A command that misses its id says to pass it or set `KUMOBA_SANDBOX`, and `kumoba <command> --help` says whether the command takes it.
 - **`--kebab-case value`**, `--kebab-case=value` and `camelCase=value` set any argument. A boolean flag needs no value.
 - **Everything after `--`** is the command's trailing list: the program and arguments for `run` and `exec`. A program without a `/` is looked up on the guest's `PATH`.
 - **Types** come from the schema: integers and booleans are checked, enums list their choices, `null` clears a nullable value, and a list with `minItems` cannot be left empty, whether it is given as a flag, a JSON array or in `--args`. The Node.js build also checks a value typed as a flag against the schema's `pattern`; the native build, and values given as JSON, leave that check to the daemon.
@@ -89,7 +88,7 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 | Stream | `run`, `exec` | The guest's stdout and stderr on yours, as they arrive |
 | Terminal | `shell` | An interactive terminal in yours, until the shell exits |
 | Bytes | `read-file` | The file on stdout, or into `-o FILE` as it arrives. Exits 1 if the transfer ends before the whole file arrived, and removes a partial `-o FILE` |
-| Image | `screenshot` | Saves the PNG into `-o FILE`, or a new file under the temporary directory, and prints its path and size, as in `/tmp/kumoba-screenshots/sbx-1-1764834000000.png 1024x768`. `--json` prints `{"path", "width", "height", "bytes"}`, `-q` only the path, and `-o -` writes the PNG to stdout |
+| Image | `screenshot` | Saves the PNG into `-o FILE`, or a new file in `$KUMOBA_HOME/screenshots` (`~/.kumoba/screenshots`, readable only by you), and prints its path and size, as in `/home/me/.kumoba/screenshots/sbx-1-1764834000000.png 1024x768`. `--json` prints `{"path", "width", "height", "bytes"}`, `-q` only the path, and `-o -` writes the PNG to stdout |
 | Elements | `ui-tree` | One line per element, indented under the element that holds it: `push button "Send" at 812,440`. The point is the element's centre, ready for `click`. Says on stderr when there were more than `--limit`. `--json` prints the elements with their bounds |
 
 `write-file` reads the file content from `content=@path`, or from stdin when it is piped.

@@ -964,11 +964,24 @@ mod tests {
             "missing y"
         );
         assert_eq!(
-            defaulted("get", &[], env).unwrap_err(),
-            "missing id",
-            "only commands that say so take the default"
+            defaulted("get", &[], env).unwrap(),
+            json!({"id": "sbx-env"})
         );
-        assert_eq!(defaulted("delete", &[], env).unwrap_err(), "missing id");
+        assert_eq!(
+            defaulted("exec", &["--", "ls"], env).unwrap(),
+            json!({"id": "sbx-env", "argv": ["ls"]})
+        );
+        assert_eq!(
+            defaulted("read-file", &["--path", "/etc/hostname"], env).unwrap(),
+            json!({"id": "sbx-env", "path": "/etc/hostname"})
+        );
+        for lifecycle in ["delete", "stop", "start", "update", "export"] {
+            assert_eq!(
+                defaulted(lifecycle, &[], env).unwrap_err(),
+                "missing id",
+                "{lifecycle} needs its id"
+            );
+        }
     }
 
     #[test]

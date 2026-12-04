@@ -106,6 +106,8 @@ Claude CodeやCodexのようにシェルを使えるコーディングエージ�
    kumoba desktop --user kumoba --open
    ```
 
+   このコマンドはデスクトップが最初の画面を描画してから戻るので、エージェントの最初のスクリーンショットにはデスクトップが写ります。20秒たっても描画されないときは、`"painted": false`と`warning`を付けて戻ります。
+
 3. 次の指示をエージェントに渡します。たとえば`CLAUDE.md`や`AGENTS.md`に書きます:
 
    ```md
@@ -124,8 +126,8 @@ Claude CodeやCodexのようにシェルを使えるコーディングエージ�
      starts with `-` as `--text=-...`, and a leading `@` as `@@`.
    - Keys: `kumoba key Return`, or a combination such as `kumoba key ctrl+l`.
    - Scroll and drag: `kumoba scroll X Y down --amount 5`, `kumoba drag X1 Y1 X2 Y2`.
-   - A black screen right after the desktop starts means it is still drawing:
-     wait a second and look again.
+   - Shell work: `kumoba exec -- <command>` runs a command in the sandbox, which
+     is faster than typing it into a terminal.
    - When a command fails, run the command its `hint:` line names.
    ```
 
@@ -133,7 +135,7 @@ Claude CodeやCodexのようにシェルを使えるコーディングエージ�
 
 | コマンド | 例 | 動作 |
 | --- | --- | --- |
-| `screenshot` | `kumoba screenshot --settle` | 画面のPNGを保存し、パスとサイズを表示します。`--settle`は画面の変化が止まるまで最大3秒待ちます。`-o FILE`で保存先を指定でき、`--json`は`{"path", "width", "height", "bytes"}`を表示します |
+| `screenshot` | `kumoba screenshot --settle` | 画面のPNGを`~/.kumoba/screenshots`に保存し、パスとサイズを表示します。`--settle`は画面の変化が止まるまで最大3秒待ち、全体が1色の画面では止まりません。`-o FILE`で保存先を指定でき、`--json`は`{"path", "width", "height", "bytes"}`を表示します |
 | `ui-tree` | `kumoba ui-tree` | 画面に見えている名前付きの要素を1行に1つ表示します: `push button "Send" at 812,440`。`--limit`と`--max-depth`で範囲を絞れ、`--json`は各要素の矩形も表示します |
 | `click` | `kumoba click 812 440` | 指定した位置をクリックします。`--button right`または`middle`、ダブルクリックは`--double`です |
 | `hover` | `kumoba hover 812 440` | クリックせずにポインタを移動します |

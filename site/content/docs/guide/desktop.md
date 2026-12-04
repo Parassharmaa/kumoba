@@ -106,6 +106,8 @@ A coding agent with a shell, such as Claude Code or Codex, can see the desktop a
    kumoba desktop --user kumoba --open
    ```
 
+   The command returns once the desktop has drawn its first screen, so the agent's first screenshot shows it. After 20 s it returns anyway, with `"painted": false` and a `warning`.
+
 3. Give the agent these instructions, for example in its `CLAUDE.md` or `AGENTS.md`:
 
    ```md
@@ -124,8 +126,8 @@ A coding agent with a shell, such as Claude Code or Codex, can see the desktop a
      starts with `-` as `--text=-...`, and a leading `@` as `@@`.
    - Keys: `kumoba key Return`, or a combination such as `kumoba key ctrl+l`.
    - Scroll and drag: `kumoba scroll X Y down --amount 5`, `kumoba drag X1 Y1 X2 Y2`.
-   - A black screen right after the desktop starts means it is still drawing:
-     wait a second and look again.
+   - Shell work: `kumoba exec -- <command>` runs a command in the sandbox, which
+     is faster than typing it into a terminal.
    - When a command fails, run the command its `hint:` line names.
    ```
 
@@ -133,7 +135,7 @@ Without `KUMOBA_SANDBOX`, give each command the sandbox id first, as in `kumoba 
 
 | Command | Example | What it does |
 | --- | --- | --- |
-| `screenshot` | `kumoba screenshot --settle` | Saves a PNG of the screen and prints its path and size. `--settle` waits up to 3 s for the screen to stop changing, `-o FILE` picks the file, `--json` prints `{"path", "width", "height", "bytes"}` |
+| `screenshot` | `kumoba screenshot --settle` | Saves a PNG of the screen into `~/.kumoba/screenshots` and prints its path and size. `--settle` waits up to 3 s for the screen to stop changing, and never stops on a screen of one colour, `-o FILE` picks the file, `--json` prints `{"path", "width", "height", "bytes"}` |
 | `ui-tree` | `kumoba ui-tree` | Lists the visible named elements, one per line: `push button "Send" at 812,440`. `--limit` and `--max-depth` bound it, `--json` adds each element's box |
 | `click` | `kumoba click 812 440` | Clicks at a point. `--button right` or `middle`, `--double` for a double-click |
 | `hover` | `kumoba hover 812 440` | Moves the pointer there without clicking |

@@ -3,7 +3,6 @@ import { spawnSync } from "node:child_process";
 import { createWriteStream, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
@@ -22,7 +21,7 @@ import {
   types,
   UsageError,
 } from "./cli-args.js";
-import { connection } from "./cli-config.js";
+import { connection, home } from "./cli-config.js";
 import {
   type Context,
   closest,
@@ -52,8 +51,8 @@ Everything after -- goes to the command's trailing list, such as the program to 
 compact JSON, -o FILE writes binary output to a file, --open opens a returned url in the
 browser (desktop live views and exposed ports). These four also work before the command.
 
-Commands that act on a desktop take their sandbox id from KUMOBA_SANDBOX when you leave it
-out, so \`kumoba click 300 200\` clicks in that sandbox; \`kumoba <command> --help\` says which.
+Commands that work inside one sandbox, such as exec, read-file and click, take its id from
+KUMOBA_SANDBOX when you leave it out, so \`kumoba click 300 200\` clicks in that sandbox; \`kumoba <command> --help\` says which.
 
 Connection: KUMOBA_URL (default unix://$KUMOBA_HOME/kumobad.sock, or https://host:port for a
 daemon on another machine), KUMOBA_TOKEN or KUMOBA_TOKEN_FILE (default $KUMOBA_HOME/token),
@@ -327,7 +326,7 @@ function commandHelp(io: Io, spec: CommandSpec): void {
   }
   const output =
     spec.output === "bytes" && spec.render === "image"
-      ? "the path and size of the PNG it saves, into -o FILE or a new temporary file; --json prints them as JSON, -o - writes the PNG to stdout"
+      ? "the path and size of the PNG it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the PNG to stdout"
       : spec.render === "elements"
         ? "one line per element: its role, its name and the point to click; --json prints JSON"
         : spec.output === "terminal"
@@ -528,10 +527,21 @@ export function pngSize(png: Buffer): { width: number; height: number } | undefi
   return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
 }
 
-export function screenshotPath(id: string | undefined, nowMs: number): string {
+export function screenshotPath(root: string, id: string | undefined, nowMs: number): string {
   const safe = (id ?? "sandbox").replace(/[^A-Za-z0-9._-]/g, "_");
-  return join(tmpdir(), "kumoba-screenshots", `${safe}-${String(nowMs)}.png`);
+  return join(root, "screenshots", `${safe}-${String(nowMs)}.png`);
 }
+
+export function writeImage(path: string, png: Buffer, fresh: boolean): void {
+  if (!fresh) {
+    writeFileSync(path, png);
+    return;
+  }
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, png, { flag: "wx", mode: 0o600 });
+}
+
+const printable = (text: string): string => text.replace(/\p{Cc}/gu, " ");
 
 async function saveImage(
   io: Io,
@@ -542,10 +552,9 @@ async function saveImage(
   const png = await readAll(response, IMAGE_LIMIT);
   const size = pngSize(png);
   if (!size) throw new Exit(1, "protocol", "kumobad answered with a screenshot that is not a PNG");
-  const path = parsed.output ?? screenshotPath(id, Date.now());
+  const path = parsed.output ?? screenshotPath(home(io.env, io.home), id, Date.now());
   try {
-    if (parsed.output === undefined) mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, png);
+    writeImage(path, png, parsed.output === undefined);
   } catch (error) {
     const why = (error as Error).message.split(", ")[0] ?? "";
     throw new Exit(2, "cli_error", `cannot write ${saidPath(path)}: ${why}`);
@@ -568,7 +577,7 @@ type Element = {
 
 export function elementLine(element: Element): string {
   const depth = Math.min(element.depth ?? 0, 6);
-  return `${"  ".repeat(depth)}${element.role ?? "unknown"} ${JSON.stringify(element.name ?? "")} at ${String(element.center?.x ?? 0)},${String(element.center?.y ?? 0)}`;
+  return `${"  ".repeat(depth)}${printable(element.role ?? "unknown")} ${JSON.stringify(element.name ?? "")} at ${String(element.center?.x ?? 0)},${String(element.center?.y ?? 0)}`;
 }
 
 function printElements(io: Io, value: unknown): void {
@@ -584,6 +593,7 @@ function printElements(io: Io, value: unknown): void {
 function withoutSandbox(spec: CommandSpec, sandbox: string | undefined): string | undefined {
   if (!takesDefaultSandbox(spec) || sandbox) return undefined;
   const line = ["kumoba", spec.name, ...spec.positional.map((name) => `<${kebab(name)}>`)];
+  if (spec.rest) line.push(`-- <${kebab(spec.rest)}...>`);
   return `pass the sandbox id first, as in \`${line.join(" ")}\`, or set ${SANDBOX_VARIABLE} to it;`;
 }
 

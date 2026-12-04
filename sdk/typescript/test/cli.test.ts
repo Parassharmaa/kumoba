@@ -1,9 +1,25 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { elementLine, type Io, main, owedNote, pngSize, screenshotPath } from "../src/cli.js";
+import {
+  elementLine,
+  type Io,
+  main,
+  owedNote,
+  pngSize,
+  screenshotPath,
+  writeImage,
+} from "../src/cli.js";
 import { type CommandSpec, parseArgs } from "../src/cli-args.js";
 import { Kumoba } from "../src/index.js";
 import { encodeFrame, FrameParser } from "../src/terminal.js";
@@ -320,12 +336,13 @@ describe("kumoba CLI", () => {
       expect(await main(["screenshot", id, "-o", "-"], io())).toBe(0);
       expect(Buffer.concat(out)).toEqual(fakePng(1024, 768));
       out = [];
-      expect(await main(["screenshot", id], io())).toBe(0);
+      const env = { KUMOBA_URL: fake.url, KUMOBA_TOKEN: fake.token, KUMOBA_HOME: dir };
+      expect(await main(["screenshot", id], io(env))).toBe(0);
       const [saved, size] = text().trim().split(" ");
       expect(size).toBe("1024x768");
-      expect(saved?.startsWith(join(tmpdir(), "kumoba-screenshots", `${id}-`))).toBe(true);
-      expect(existsSync(saved as string)).toBe(true);
-      rmSync(saved as string);
+      expect(saved?.startsWith(join(dir, "screenshots", `${id}-`))).toBe(true);
+      expect(statSync(join(dir, "screenshots")).mode & 0o777).toBe(0o700);
+      expect(statSync(saved as string).mode & 0o777).toBe(0o600);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -361,8 +378,10 @@ describe("kumoba CLI", () => {
       { id, action: "drag", query: "", body: { fromX: 1, fromY: 2, toX: 3, toY: 4 } },
       { id, action: "hover", query: "", body: { x: 5, y: 6 } },
     ]);
-    expect(await main(["get"], io(env))).toBe(2);
+    expect(await main(["delete"], io(env))).toBe(2);
     expect(err.join("")).toContain("missing id");
+    expect(await main(["get"], io(env))).toBe(0);
+    expect(JSON.parse(text().trim().split("\n").at(-1) as string).id).toBe(id);
     err = [];
     expect(await main(["scroll", "1", "1", "sideways"], io(env))).toBe(2);
     expect(err.join("")).toContain("direction must be one of up, down");
@@ -465,9 +484,37 @@ describe("desktop output", () => {
   it("reads the PNG size and names screenshots safely", () => {
     expect(pngSize(fakePng(800, 600))).toEqual({ width: 800, height: 600 });
     expect(pngSize(Buffer.from("GIF89a"))).toBeUndefined();
-    expect(screenshotPath("host-a.sbx/1", 42)).toBe(
-      join(tmpdir(), "kumoba-screenshots", "host-a.sbx_1-42.png")
+    expect(screenshotPath("/k", "host-a.sbx/1", 42)).toBe(
+      join("/k", "screenshots", "host-a.sbx_1-42.png")
     );
+  });
+
+  it("never writes a default screenshot through a planted file or link", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kumoba-plant-"));
+    try {
+      const path = screenshotPath(dir, "s1", 7);
+      writeImage(path, Buffer.from("png"), true);
+      expect(() => writeImage(path, Buffer.from("again"), true)).toThrow();
+      const target = join(dir, "target");
+      writeFileSync(target, "keep");
+      const link = join(dir, "screenshots", "link.png");
+      symlinkSync(target, link);
+      expect(() => writeImage(link, Buffer.from("evil"), true)).toThrow();
+      expect(readFileSync(target, "utf8")).toBe("keep");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps control characters from the guest out of the terminal", () => {
+    const line = elementLine({
+      role: "push\u001b]0;owned\u0007button",
+      name: "a\u001b[2Jb",
+      center: { x: 1, y: 2 },
+      depth: 0,
+    });
+    expect(line).toBe('push ]0;owned button "a\\u001b[2Jb" at 1,2');
+    expect(/\p{Cc}/u.test(line)).toBe(false);
   });
 
   it("indents elements by depth, at most six levels", () => {
