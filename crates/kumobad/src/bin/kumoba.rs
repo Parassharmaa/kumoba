@@ -39,11 +39,12 @@ fn emit(line: &str) {
 }
 
 const SKILL: &str = include_str!("../../skill/SKILL.md");
-const SKILL_REFERENCES: [(&str, &str); 3] = [
+const SKILL_REFERENCES: [(&str, &str); 4] = [
     (
         "arguments",
         include_str!("../../skill/references/arguments.md"),
     ),
+    ("desktop", include_str!("../../skill/references/desktop.md")),
     ("errors", include_str!("../../skill/references/errors.md")),
     ("network", include_str!("../../skill/references/network.md")),
 ];
@@ -1369,7 +1370,7 @@ mod tests {
         let failure = skill(Some("token=s3cret!")).unwrap_err();
         assert_eq!(
             report(&failure, &context, false),
-            "kumoba: unknown skill reference [usage]\nhint: the references are arguments, errors, network. `kumoba help` lists commands\n"
+            "kumoba: unknown skill reference [usage]\nhint: the references are arguments, desktop, errors, network. `kumoba help` lists commands\n"
         );
     }
 

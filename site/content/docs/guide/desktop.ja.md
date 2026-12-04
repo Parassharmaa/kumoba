@@ -134,6 +134,8 @@ Claude CodeやCodexのようにシェルを使えるコーディングエージ�
 
 `KUMOBA_SANDBOX`を設定しない場合は、`kumoba click "$id" 300 200`のように、各コマンドの最初にサンドボックスIDを渡します。
 
+[kumobaのエージェントスキル](/ja/guide/coding-agents)は、スキルを読めるエージェントに、これらのコマンドとCLIのほかの使い方を教えます。
+
 | コマンド | 例 | 動作 |
 | --- | --- | --- |
 | `screenshot` | `kumoba screenshot --settle` | 画面のPNGを`~/.kumoba/screenshots`に保存し、パスとサイズを表示します。`--settle`は画面の変化が止まるまで最大3秒待ち、全体が1色の画面では止まりません。`-o FILE`で保存先を指定でき、`--json`は`{"path", "width", "height", "bytes"}`を表示します |

@@ -1,6 +1,6 @@
 ---
 name: kumoba
-description: Runs code, tests and servers in kumoba sandboxes, real VMs with their own kernel that boot in under a second through the `kumoba` CLI. Use it to run untrusted or generated code safely, test a change on a clean machine, install packages without touching the host, give an agent its own isolated sandbox, limit network access to an allowlist, let code call an API with a secret it never sees, or open a Linux desktop with Chromium to browse and use apps while a person watches live.
+description: Runs code, tests and servers in kumoba sandboxes, real VMs with their own kernel that boot in under a second through the `kumoba` CLI. Use it to run untrusted or generated code safely, test a change on a clean machine, install packages without touching the host, give an agent its own isolated sandbox, limit network access to an allowlist, let code call an API with a secret it never sees, or see and drive a Linux desktop with Chromium (screenshots, clicks, typing, an accessibility tree) to browse and use apps while a person watches live.
 ---
 
 # kumoba
@@ -136,15 +136,42 @@ kumoba exec "$id" -- sh -c 'curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" ht
 
 `secrets.json` holds `[{"name":"gh","value":"...","hosts":["api.github.com"],"envVars":["GITHUB_TOKEN"]}]`. Read the value from a file or stdin (`secrets=@-`), never inline, so it stays out of shell history and logs. `set-secrets` replaces the whole set, and `secrets='[]'` removes them. The sandbox's network mode must be `open` or `allowlist`, and the policy must reach a host of each secret. See `references/network.md`.
 
-## Show the desktop to a person
+## Drive the desktop
 
-The `default` image has an xfce desktop with Chromium. To let the user watch or use it live in their browser:
+The `default` image has an xfce desktop (1024x768) with Chromium. You can see it and use it with one CLI command per step, while the user watches live in their browser.
 
-```sh
-kumoba desktop "$id" --user kumoba --open
-```
+1. Tell the CLI which sandbox to use, and start the desktop:
 
-Without `--open` it prints JSON with `url` (full control) and `watchUrl` (watch only). Both expire after an hour, or `--ttl-seconds`; run it again for new links. The links point at the daemon's preview port, `127.0.0.1:7789` by default, so a person on another machine needs that port forwarded.
+   ```sh
+   export KUMOBA_SANDBOX="$id"
+   kumoba desktop --user kumoba
+   ```
+
+   With `KUMOBA_SANDBOX` set, the desktop commands, `exec`, `shell`, `read-file`, `write-file`, `list-files` and `get` take that sandbox when you leave the id out. If your shell does not keep variables between commands, put the id first instead: `kumoba click "$id" 300 200`.
+
+   `desktop` returns once the screen has drawn, with `"painted": true`; after 20 s it returns anyway, with `"painted": false` and a `warning`. Its `url` is the live view for the user (`--open` opens it) and `watchUrl` a link that can only watch. Both expire after an hour.
+
+2. Look, act, then look again:
+
+   ```sh
+   kumoba screenshot --settle
+   kumoba ui-tree
+   kumoba click 536 744
+   kumoba type "hello world"
+   kumoba key Return
+   ```
+
+   - `screenshot` saves a PNG into `$KUMOBA_HOME/screenshots` (`~/.kumoba/screenshots`) and prints its path and size. Open that file to see the screen. `--settle` waits up to 3 s for the screen to stop changing.
+   - `ui-tree` lists visible buttons, fields and windows as `role "name" at X,Y`. Click those points rather than guessing from the image. The content of a web page may be missing from it; read the screenshot for that.
+   - Click a field before you type. Write text that starts with `-` or looks like `name=value` as `--text=...`, and a leading `@` as `@@`.
+
+3. To open a web page, start Chromium from a command instead of clicking through menus:
+
+   ```sh
+   kumoba exec --user kumoba -- sh -c 'DISPLAY=:0 setsid chromium https://example.com > /dev/null 2>&1 < /dev/null &'
+   ```
+
+`hover`, `drag` and `scroll` cover the rest of the mouse, and `references/desktop.md` (`kumoba skill desktop`) lists every command. Shell work is faster with `exec` than by typing into a terminal on the desktop. A macOS sandbox has the live view, but not these commands.
 
 ## Read errors and follow the hint
 
@@ -185,5 +212,6 @@ The daemon may be shared with the user and other agents.
 
 - `references/arguments.md` (`kumoba skill arguments`): argument syntax, `@file` values, output formats, and reaching a daemon on another machine.
 - `references/network.md` (`kumoba skill network`): allowlist entries, changing the policy of a started sandbox, secrets and the access log.
+- `references/desktop.md` (`kumoba skill desktop`): every desktop command, and how to look and act reliably.
 - `references/errors.md` (`kumoba skill errors`): recovering from the error codes that need care.
 - [kumoba.dev](https://kumoba.dev) has every guide; each page is also served as Markdown at its URL plus `.md`.

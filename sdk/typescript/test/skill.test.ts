@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { type Io, main, skill } from "../src/cli.js";
-import { type CommandSpec, parseArgs } from "../src/cli-args.js";
+import { bytesField, type CommandSpec, missing, parseDefaulted } from "../src/cli-args.js";
 
 const directory = new URL("../../../skills/kumoba/", import.meta.url);
 const catalog = JSON.parse(
@@ -32,12 +32,18 @@ function frontmatter(text: string): Record<string, string> {
   return fields;
 }
 
-function codeOf(markdown: string): string[] {
-  const blocks = [...markdown.matchAll(/^```[a-z]*\n([\s\S]*?)^```$/gm)].map(
-    (match) => match[1] as string
-  );
-  const prose = markdown.replace(/^```[a-z]*\n[\s\S]*?^```$/gm, "");
-  const spans = [...prose.matchAll(/(`+)([\s\S]+?)\1/g)].map((match) => match[2] as string);
+const FENCE = /^[ \t]*```[a-z]*\n([\s\S]*?)^[ \t]*```$/gm;
+
+function codeOf(markdown: string): { code: string; complete: boolean }[] {
+  const blocks = [...markdown.matchAll(FENCE)].map((match) => ({
+    code: match[1] as string,
+    complete: true,
+  }));
+  const prose = markdown.replace(FENCE, "");
+  const spans = [...prose.matchAll(/(`+)([\s\S]+?)\1/g)].map((match) => ({
+    code: match[2] as string,
+    complete: false,
+  }));
   return [...blocks, ...spans];
 }
 
@@ -84,7 +90,9 @@ function commandLines(code: string): string[][] {
 }
 
 const lines = files.flatMap(([file, text]) =>
-  codeOf(text).flatMap((code) => commandLines(code).map((line) => ({ file, line })))
+  codeOf(text).flatMap(({ code, complete }) =>
+    commandLines(code).map((line) => ({ file, line, complete }))
+  )
 );
 
 describe("agent skill", () => {
@@ -103,7 +111,7 @@ describe("agent skill", () => {
 
   it("names only commands and options the CLI has", () => {
     expect(lines.length).toBeGreaterThan(40);
-    for (const { file, line } of lines) {
+    for (const { file, line, complete } of lines) {
       const [name, ...tokens] = line as [string, ...string[]];
       const where = `${file}: kumoba ${line.join(" ")}`;
       if (name === "skill") {
@@ -118,10 +126,14 @@ describe("agent skill", () => {
           ? token.replace(/@.*$/, "@-")
           : token
       );
-      expect(
-        () => parseArgs(spec as CommandSpec, values, () => Buffer.from("[]")),
-        where
-      ).not.toThrow();
+      const parsed = parseDefaulted(
+        spec as CommandSpec,
+        values,
+        () => Buffer.from("[]"),
+        "sbx-default"
+      );
+      if (bytesField(spec as CommandSpec)) parsed.bytes ??= Buffer.from("piped");
+      if (complete && !parsed.help) expect(missing(spec as CommandSpec, parsed), where).toEqual([]);
     }
   });
 

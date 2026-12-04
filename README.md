@@ -102,7 +102,7 @@ await sandbox.delete();
 
 <!-- #region agent-skill -->
 
-kumoba ships an [agent skill](https://agentskills.io) that teaches coding agents such as Claude Code, Codex and Cursor to use sandboxes well: one-off runs, sandboxes that stay, network allowlists, secrets, the desktop live view, cleanup, and kumoba's errors and hints. Install it into your project:
+kumoba ships an [agent skill](https://agentskills.io) that teaches coding agents such as Claude Code, Codex and Cursor to use sandboxes well: one-off runs, sandboxes that stay, network allowlists, secrets, driving the desktop, cleanup, and kumoba's errors and hints. Install it into your project:
 
 ```sh
 npx skills add Parassharmaa/kumoba
@@ -112,7 +112,7 @@ Add `-g` to install it for every project, and `-a claude-code` to pick one agent
 
 ```sh
 kumoba skill             # SKILL.md
-kumoba skill network     # one of its references: arguments, errors or network
+kumoba skill desktop     # one of its references: arguments, desktop, errors or network
 ```
 
 For an agent without skill support, add a line such as "Before you use kumoba, run `kumoba skill` and follow it" to its `AGENTS.md`.

@@ -134,6 +134,8 @@ A coding agent with a shell, such as Claude Code or Codex, can see the desktop a
 
 Without `KUMOBA_SANDBOX`, give each command the sandbox id first, as in `kumoba click "$id" 300 200`.
 
+The [kumoba agent skill](/guide/coding-agents) teaches the same commands, along with the rest of the CLI, to agents that read skills.
+
 | Command | Example | What it does |
 | --- | --- | --- |
 | `screenshot` | `kumoba screenshot --settle` | Saves a PNG of the screen into `~/.kumoba/screenshots` and prints its path and size. `--settle` waits up to 3 s for the screen to stop changing, and never stops on a screen of one colour, `-o FILE` picks the file, `--json` prints `{"path", "width", "height", "bytes"}` |

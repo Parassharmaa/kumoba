@@ -2,7 +2,7 @@
 title: コーディングエージェントからkumobaを使う
 ---
 
-シェルを使えるコーディングエージェントは、`kumoba` CLIですべての操作ができます。kumobaのエージェントスキルは、その使い方をエージェントに教えます。1回だけの`kumoba run`とサンドボックスを残す使い方の使い分け、ネットワークの制限とシークレットの渡し方、デスクトップを人に見せる方法、後片付け、CLIのエラーとヒントの読み方です。スキルは参照ファイル付きの`SKILL.md`で、Claude Code、Codex、Cursorなどのエージェントが読める形式です。
+シェルを使えるコーディングエージェントは、`kumoba` CLIですべての操作ができます。kumobaのエージェントスキルは、その使い方をエージェントに教えます。1回だけの`kumoba run`とサンドボックスを残す使い方の使い分け、ネットワークの制限とシークレットの渡し方、人が見ている前でデスクトップを見て操作する方法、後片付け、CLIのエラーとヒントの読み方です。スキルは参照ファイル付きの`SKILL.md`で、Claude Code、Codex、Cursorなどのエージェントが読める形式です。
 
 始める前に、[kumobaをインストールして`kumobad`を起動](/ja/getting-started)しておきます。
 
@@ -18,7 +18,7 @@ npx skills add Parassharmaa/kumoba
 
 ```sh
 kumoba skill             # SKILL.md
-kumoba skill network     # 参照ファイルの1つ: arguments、errors、network
+kumoba skill desktop     # 参照ファイルの1つ: arguments、desktop、errors、network
 ```
 
 スキルに対応していないエージェントには、`AGENTS.md`に「kumobaを使う前に`kumoba skill`を実行して、その内容に従う」のような1行を加えます。
