@@ -564,7 +564,6 @@ impl RequestSecrets {
             .collect();
         transform(
             bytes,
-            0,
             limit,
             self.substitutions.as_ref(),
             &placeholders,
@@ -574,13 +573,8 @@ impl RequestSecrets {
     }
 
     pub(crate) fn scrub(&self, bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
-        self.scrub_after(bytes, 0, limit)
-    }
-
-    fn scrub_after(&self, bytes: &[u8], covered: usize, limit: usize) -> Result<Vec<u8>> {
         transform(
             bytes,
-            covered,
             limit,
             self.scrubber.as_ref(),
             &self.values(),
@@ -604,65 +598,62 @@ impl RequestSecrets {
     }
 }
 
+const STREAM_CHUNK_LIMIT: usize = 16 * 1024;
+
 pub(crate) struct StreamScrubber {
     secrets: Arc<RequestSecrets>,
-    pending: Zeroizing<Vec<u8>>,
-    covered: usize,
+    stream: scrub::Stream,
 }
 
 impl StreamScrubber {
     pub(crate) fn new(secrets: Arc<RequestSecrets>) -> Self {
+        let longest = secrets.values().iter().map(|value| value.len()).max();
+        let capacity = 3 * longest.unwrap_or(0) + STREAM_CHUNK_LIMIT;
         Self {
             secrets,
-            pending: Zeroizing::new(Vec::new()),
-            covered: 0,
+            stream: scrub::Stream::new(capacity),
         }
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8], limit: usize) -> Result<Vec<u8>> {
-        if chunk.len() > 16 * 1024 {
+        if chunk.len() > STREAM_CHUNK_LIMIT {
             return Err(invalid("secret stream chunk exceeds limit"));
         }
-        self.pending.extend_from_slice(chunk);
-        let (output, consumed, covered) = scrub::scan(
-            self.secrets.scrubber.as_ref(),
-            &self.secrets.values(),
-            &self.secrets.scrub_borders,
-            &self.secrets.placeholders(),
-            &self.pending,
-            self.covered,
-            limit,
-        )
-        .ok_or_else(|| invalid("secret stream output exceeds limit"))?;
-        self.pending = Zeroizing::new(self.pending[consumed..].to_vec());
-        self.covered = covered;
-        Ok(output)
+        self.stream
+            .push(
+                self.secrets.scrubber.as_ref(),
+                &self.secrets.values(),
+                &self.secrets.scrub_borders,
+                &self.secrets.placeholders(),
+                chunk,
+                limit,
+            )
+            .ok_or_else(|| invalid("secret stream output exceeds limit"))
     }
 
     pub(crate) fn finish(self, limit: usize) -> Result<Vec<u8>> {
-        self.secrets.scrub_after(&self.pending, self.covered, limit)
+        self.stream
+            .finish(
+                self.secrets.scrubber.as_ref(),
+                &self.secrets.values(),
+                &self.secrets.scrub_borders,
+                &self.secrets.placeholders(),
+                limit,
+            )
+            .ok_or_else(|| invalid("secret transformation exceeds output limit"))
     }
 }
 
 fn transform(
     bytes: &[u8],
-    covered: usize,
     limit: usize,
     matcher: Option<&AhoCorasick>,
     patterns: &[&[u8]],
     borders: &[scrub::Borders],
     replacements: &[&[u8]],
 ) -> Result<Vec<u8>> {
-    scrub::replace(
-        matcher,
-        patterns,
-        borders,
-        replacements,
-        bytes,
-        covered,
-        limit,
-    )
-    .ok_or_else(|| invalid("secret transformation exceeds output limit"))
+    scrub::replace(matcher, patterns, borders, replacements, bytes, 0, limit)
+        .ok_or_else(|| invalid("secret transformation exceeds output limit"))
 }
 
 #[cfg(test)]
@@ -1088,12 +1079,20 @@ mod tests {
                     ] {
                         actual.extend(stream.push(part, 8192).unwrap());
                         assert!(
-                            stream.pending.len() < patterns.iter().map(|p| p.len()).max().unwrap()
+                            stream.stream.held_back()
+                                < patterns.iter().map(|p| p.len()).max().unwrap()
                         );
                     }
                     actual.extend(stream.finish(8192).unwrap());
                     assert_eq!(actual, expected, "split {first}/{second}");
                 }
+            }
+            for chunk in [1, 2, 3, 5] {
+                assert_eq!(
+                    streamed(&secrets, input.as_bytes(), chunk, 8192).unwrap(),
+                    expected,
+                    "chunk {chunk}"
+                );
             }
         }
         let mut stream = StreamScrubber::new(secrets);
@@ -1198,6 +1197,35 @@ mod tests {
         assert_eq!(
             streamed(&secrets, input.as_bytes(), 16 * 1024, limit).unwrap(),
             expected.as_bytes()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn small_frames_scrub_in_linear_time() {
+        let texts: Vec<String> = (b'B'..b'B' + 8)
+            .map(|last| format!("{}{}", "a".repeat(1023), char::from(last)))
+            .collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let (secrets, _) = session(&refs);
+        let (repeating, placeholders) = session(&[&"a".repeat(4096)]);
+        let body = "a".repeat(256 * 1024);
+        let run = format!("<{}>", "a".repeat(256 * 1024));
+        let limit = 64 * 1024 * 1024;
+        let started = std::time::Instant::now();
+        let head = &body.as_bytes()[..64 * 1024];
+        assert_eq!(streamed(&secrets, head, 1, limit).unwrap(), head);
+        assert_eq!(
+            streamed(&secrets, body.as_bytes(), 64, limit).unwrap(),
+            body.as_bytes()
+        );
+        assert_eq!(
+            streamed(&repeating, run.as_bytes(), 1, limit).unwrap(),
+            format!("<{}>", placeholders[0]).as_bytes()
         );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
