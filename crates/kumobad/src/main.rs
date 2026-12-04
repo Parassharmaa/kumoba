@@ -1,5 +1,6 @@
 mod access_log;
 mod catalog;
+mod desktop;
 mod dial;
 mod events;
 mod fleet;

@@ -160,6 +160,7 @@ pub struct Connection {
     token: String,
     pub display: String,
     pub token_source: String,
+    pub home: PathBuf,
 }
 
 fn home(
@@ -244,6 +245,7 @@ impl Connection {
             endpoint,
             token,
             token_source,
+            home,
         })
     }
 
@@ -717,6 +719,7 @@ mod tests {
             token: "token".into(),
             display: super::shown_url(url),
             token_source: "KUMOBA_TOKEN".into(),
+            home: std::path::PathBuf::from("/nonexistent-home"),
         })
     }
 

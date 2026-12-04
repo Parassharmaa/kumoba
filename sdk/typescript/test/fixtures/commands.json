@@ -427,6 +427,7 @@
       "summary": "Delete stopped sandboxes and their disks, oldest first, to free disk space"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "id": "path"
       },
@@ -609,6 +610,7 @@
       "summary": "Shut a sandbox down, keeping its disk"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "argv": "body",
         "cwd": "body",
@@ -669,6 +671,7 @@
       "summary": "Run a command in a started sandbox and stream its output"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "argv": "body",
         "cols": "body",
@@ -796,6 +799,7 @@
       "summary": "Create a stopped sandbox from an archive that export wrote, with its disk, labels and settings"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "id": "path",
         "path": "query",
@@ -829,6 +833,7 @@
       "summary": "Print a file from the guest"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "content": "bytes",
         "id": "path",
@@ -867,6 +872,7 @@
       "summary": "Write a file into the guest"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "id": "path",
         "path": "query",
@@ -938,6 +944,7 @@
       "summary": "Create a signed, expiring link to a port inside the sandbox"
     },
     {
+      "defaultSandbox": true,
       "in": {
         "id": "path",
         "ttlSeconds": "body",
@@ -980,6 +987,386 @@
       "positional": ["id"],
       "rest": null,
       "summary": "Start the desktop and link to a live view; --open opens it in the browser"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "settle": "query",
+        "user": "query"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "settle": {
+            "description": "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",
+            "type": "boolean"
+          },
+          "user": {
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "screenshot",
+      "output": "bytes",
+      "path": "/v1/sandboxes/{id}/desktop/screenshot",
+      "positional": ["id"],
+      "render": "image",
+      "rest": null,
+      "summary": "Save a PNG of the desktop and print its path and size; --settle waits for the screen to stop changing"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "button": "body",
+        "double": "body",
+        "id": "path",
+        "user": "body",
+        "x": "body",
+        "y": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "button": {
+            "default": "left",
+            "description": "Mouse button to click",
+            "enum": ["left", "middle", "right"],
+            "type": "string"
+          },
+          "double": {
+            "default": false,
+            "description": "Click twice, as a double-click",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          },
+          "x": {
+            "description": "Pixels from the left edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "description": "Pixels from the top edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["id", "x", "y"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "click",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/desktop/click",
+      "positional": ["id", "x", "y"],
+      "rest": null,
+      "summary": "Click at a point on the desktop; --button right or --double for other clicks"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "user": "body",
+        "x": "body",
+        "y": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          },
+          "x": {
+            "description": "Pixels from the left edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "description": "Pixels from the top edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["id", "x", "y"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "hover",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/desktop/hover",
+      "positional": ["id", "x", "y"],
+      "rest": null,
+      "summary": "Move the pointer to a point on the desktop without clicking"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "button": "body",
+        "fromX": "body",
+        "fromY": "body",
+        "id": "path",
+        "toX": "body",
+        "toY": "body",
+        "user": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "button": {
+            "default": "left",
+            "description": "Mouse button to hold",
+            "enum": ["left", "middle", "right"],
+            "type": "string"
+          },
+          "fromX": {
+            "description": "Where the drag starts, pixels from the left edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fromY": {
+            "description": "Where the drag starts, pixels from the top edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "toX": {
+            "description": "Where the drag ends, pixels from the left edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "toY": {
+            "description": "Where the drag ends, pixels from the top edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "fromX", "fromY", "toX", "toY"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "drag",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/desktop/drag",
+      "positional": ["id", "fromX", "fromY", "toX", "toY"],
+      "rest": null,
+      "summary": "Press a mouse button at one point, move to another and release it"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "amount": "body",
+        "direction": "body",
+        "id": "path",
+        "user": "body",
+        "x": "body",
+        "y": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "amount": {
+            "default": 3,
+            "description": "Wheel steps, 1 to 50",
+            "format": "uint8",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "direction": {
+            "description": "Which way to scroll",
+            "enum": ["up", "down"],
+            "type": "string"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          },
+          "x": {
+            "description": "Pixels from the left edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "description": "Pixels from the top edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["id", "x", "y", "direction"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "scroll",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/desktop/scroll",
+      "positional": ["id", "x", "y", "direction"],
+      "rest": null,
+      "summary": "Scroll the mouse wheel up or down at a point on the desktop"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "text": "body",
+        "user": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "text": {
+            "description": "Text to type at the focused field, up to 10000 characters; a newline presses Return",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "text"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "type",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/desktop/type",
+      "positional": ["id", "text"],
+      "rest": null,
+      "summary": "Type text at the focused field of the desktop"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "key": "body",
+        "user": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "key": {
+            "description": "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "key"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "key",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/desktop/key",
+      "positional": ["id", "key"],
+      "rest": null,
+      "summary": "Press a key or combination on the desktop, such as Return or ctrl+l"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "limit": "query",
+        "maxDepth": "query",
+        "user": "query"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum elements to return, 1 to 2000 (default 200)",
+            "type": "integer"
+          },
+          "maxDepth": {
+            "description": "How deep to walk the accessibility tree, 1 to 64 (default 30)",
+            "type": "integer"
+          },
+          "user": {
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "ui-tree",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/desktop/ui-tree",
+      "positional": ["id"],
+      "render": "elements",
+      "rest": null,
+      "summary": "List the desktop's visible named UI elements with the point to click each one"
     },
     {
       "in": {

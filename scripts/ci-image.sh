@@ -22,6 +22,9 @@ for _ in $(seq 100); do [[ -S "$work/kumobad.sock" ]] && break; sleep 0.1; done
 [[ -S "$work/kumobad.sock" ]] || { cat "$work/kumobad.log" >&2; exit 1; }
 set -a; source "$work/env"; set +a
 export KUMOBA_SCREENSHOT="$work/desktop.png"
+bash scripts/desktop-smoke.sh .local/bin/kumoba
 cd sdk/typescript
 npm ci --no-fund --no-audit
 KUMOBA_DESKTOP_LIVE=1 npx vitest run test/desktop.live.test.ts
+npm run build
+bash ../../scripts/desktop-smoke.sh node dist/cli.js

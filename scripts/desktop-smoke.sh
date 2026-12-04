@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cli=("$@")
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/kumoba-desktop.XXXXXX")
+id=""
+trap '[[ -n "$id" ]] && "${cli[@]}" delete "$id" >/dev/null 2>&1; rm -rf "$scratch"' EXIT
+check() { if [[ "$2" != *"$3"* ]]; then printf 'FAIL %s: expected [%s] in [%s]\n' "$1" "$3" "$2" >&2; exit 1; fi; printf 'ok   desktop %s\n' "$1"; }
+exact() { if [[ "$2" != "$3" ]]; then printf 'FAIL %s: expected [%s], got [%s]\n' "$1" "$3" "$2" >&2; exit 1; fi; printf 'ok   desktop %s\n' "$1"; }
+status() { set +e; "$@" > "$scratch/out" 2> "$scratch/err"; local code=$?; set -e; echo "$code"; }
+png() { python3 -c 'import struct,sys; d=open(sys.argv[1],"rb").read(24); print("%dx%d" % struct.unpack(">II", d[16:24]) if d[:8]==b"\x89PNG\r\n\x1a\n" else "not-png")' "$1"; }
+until_ok() {
+  local what=$1; shift
+  for _ in $(seq 60); do "$@" > /dev/null 2>&1 && return 0; sleep 0.5; done
+  printf 'FAIL %s: timed out\n' "$what" >&2; exit 1
+}
+typed() { [[ "$("${cli[@]}" exec "$id" -- cat /tmp/desktop-smoke.txt 2>/dev/null)" == "$marker" ]]; }
+terminal_centre() {
+  "${cli[@]}" ui-tree --json | python3 -c '
+import json, sys
+for element in json.load(sys.stdin)["elements"]:
+    if element["role"] == "frame" and element["name"].startswith("Terminal"):
+        print(element["center"]["x"], element["center"]["y"])
+        break
+else:
+    sys.exit(1)'
+}
+
+id=$("${cli[@]}" create --image default --cpu 2 --memory-mib 2048 -q)
+"${cli[@]}" start "$id" -q > /dev/null
+export KUMOBA_SANDBOX=$id
+exact not-started-exit "$(status "${cli[@]}" screenshot)" 1
+check not-started-hint "$(cat "$scratch/err")" "kumoba desktop $id"
+check painted "$("${cli[@]}" desktop --user kumoba --json)" '"painted":true'
+check painted-screen "$("${cli[@]}" screenshot -o "$scratch/first.png")" "1024x768"
+"${cli[@]}" exec "$id" --user kumoba env=DISPLAY=:0 -- sh -c 'setsid xfce4-terminal > /dev/null 2>&1 &'
+until_ok ui-tree terminal_centre
+read -r x y < <(terminal_centre)
+check click "$("${cli[@]}" click "$x" "$y" --json)" "\"x\":$x"
+marker="typed-by-desktop-smoke-$$"
+check type "$("${cli[@]}" type "echo $marker > /tmp/desktop-smoke.txt" --json)" '"typed":'
+check key "$("${cli[@]}" key Return --json)" '"key":"Return"'
+until_ok typed-command typed
+check typed-effect "$("${cli[@]}" exec "$id" -- cat /tmp/desktop-smoke.txt)" "$marker"
+check hotkey "$("${cli[@]}" key ctrl+shift+t --json)" '"key":"ctrl+shift+t"'
+check scroll "$("${cli[@]}" scroll "$x" "$y" up --amount 2 --json)" '"amount":2'
+check hover "$("${cli[@]}" hover 10 10 --json)" '"x":10'
+check drag "$("${cli[@]}" drag "$x" "$y" "$((x + 40))" "$((y + 20))" --json)" "\"toX\":$((x + 40))"
+home="$scratch/home"
+saved=$(KUMOBA_HOME="$home" "${cli[@]}" screenshot)
+check default-path "$saved" "$home/screenshots/$id-"
+exact default-dir-mode "$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode)))' "$home/screenshots")" 0o700
+exact default-file-mode "$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode)))' "${saved% *}")" 0o600
+shown=$("${cli[@]}" screenshot --settle -o "$scratch/shot.png")
+check screenshot-line "$shown" "$scratch/shot.png 1024x768"
+check screenshot-png "$(png "$scratch/shot.png")" 1024x768
+shown=$("${cli[@]}" screenshot "$id" -o "$scratch/again.png" --json)
+check screenshot-json-width "$shown" '"width":1024'
+check screenshot-json-height "$shown" '"height":768'
+check ui-tree-text "$("${cli[@]}" ui-tree)" 'frame "Terminal'
+"${cli[@]}" delete "$id" > /dev/null
+id=""
+echo DESKTOP_SMOKE_PASS

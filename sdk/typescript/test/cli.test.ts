@@ -1,13 +1,31 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Io, main, owedNote } from "../src/cli.js";
+import {
+  elementLine,
+  type Io,
+  main,
+  owedNote,
+  pngSize,
+  screenshotPath,
+  writeImage,
+} from "../src/cli.js";
 import { type CommandSpec, parseArgs } from "../src/cli-args.js";
 import { Kumoba } from "../src/index.js";
 import { encodeFrame, FrameParser } from "../src/terminal.js";
-import { type FakeKumobad, startFakeKumobad } from "./fake-kumobad.js";
+import { type FakeKumobad, fakePng, startFakeKumobad } from "./fake-kumobad.js";
 
 const catalog = JSON.parse(
   readFileSync(new URL("./fixtures/commands.json", import.meta.url), "utf8")
@@ -110,6 +128,11 @@ describe("argument parsing", () => {
     expect(() => parseArgs(spec("create"), ["--network.mode", "sometimes"])).toThrow(/one of/);
     expect(() => parseArgs(spec("create"), ["--cpu", "two"])).toThrow(/integer/);
     expect(() => parseArgs(spec("create"), ["--nope", "1"])).toThrow(/unknown option/);
+  });
+
+  it("refuses a single value given twice", () => {
+    expect(() => parseArgs(spec("type"), ["a", "b", "--text", "c"])).toThrow("text given twice");
+    expect(() => parseArgs(spec("click"), ["a", "1", "2", "y=3"])).toThrow("y given twice");
   });
 
   it("takes a boolean flag without a value", () => {
@@ -297,6 +320,86 @@ describe("kumoba CLI", () => {
     expect(opened).toEqual([]);
   });
 
+  it("saves a screenshot and prints its path and size, or JSON with --json", async () => {
+    const { id } = await new Kumoba({ url: fake.url, token: fake.token }).create({ image: "test" });
+    const dir = mkdtempSync(join(tmpdir(), "kumoba-shot-"));
+    try {
+      const file = join(dir, "shot.png");
+      expect(await main(["screenshot", id, "-o", file, "--settle"], io())).toBe(0);
+      expect(text()).toBe(`${file} 1024x768\n`);
+      expect(readFileSync(file)).toEqual(fakePng(1024, 768));
+      expect(fake.desktopActions).toEqual([
+        { id, action: "screenshot", query: "?settle=true", body: {} },
+      ]);
+      out = [];
+      expect(await main(["screenshot", id, "-o", file, "--json"], io())).toBe(0);
+      expect(JSON.parse(text())).toEqual({
+        path: file,
+        width: 1024,
+        height: 768,
+        bytes: fakePng(1024, 768).length,
+      });
+      out = [];
+      expect(await main(["screenshot", id, "-o", "-"], io())).toBe(0);
+      expect(Buffer.concat(out)).toEqual(fakePng(1024, 768));
+      out = [];
+      const env = { KUMOBA_URL: fake.url, KUMOBA_TOKEN: fake.token, KUMOBA_HOME: dir };
+      expect(await main(["screenshot", id], io(env))).toBe(0);
+      const [saved, size] = text().trim().split(" ");
+      expect(size).toBe("1024x768");
+      expect(saved?.startsWith(join(dir, "screenshots", `${id}-`))).toBe(true);
+      expect(statSync(join(dir, "screenshots")).mode & 0o777).toBe(0o700);
+      expect(statSync(saved as string).mode & 0o777).toBe(0o600);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prints the ui tree as lines and says when it was cut", async () => {
+    const { id } = await new Kumoba({ url: fake.url, token: fake.token }).create({ image: "test" });
+    expect(await main(["ui-tree", id, "--limit", "2"], io())).toBe(0);
+    expect(text()).toBe('frame "Terminal" at 300,200\n  push button "Say \\"hi\\"" at 40,35\n');
+    expect(err.join("")).toContain("raise --limit or --max-depth");
+    expect(fake.desktopActions[0]?.query).toBe("?limit=2");
+    out = [];
+    expect(await main(["ui-tree", id, "--json"], io())).toBe(0);
+    expect(JSON.parse(text()).elements).toHaveLength(2);
+  });
+
+  it("drives the desktop of the sandbox KUMOBA_SANDBOX names", async () => {
+    const kumoba = new Kumoba({ url: fake.url, token: fake.token });
+    const { id } = await kumoba.create({ image: "test" });
+    const other = await kumoba.create({ image: "test" });
+    const env = { KUMOBA_URL: fake.url, KUMOBA_TOKEN: fake.token, KUMOBA_SANDBOX: id };
+    expect(await main(["click", "300", "200", "--button", "right"], io(env))).toBe(0);
+    expect(await main(["type", "--text=-v"], io(env))).toBe(0);
+    expect(await main(["key", other.id, "ctrl+l"], io(env))).toBe(0);
+    expect(await main(["scroll", "10", "20", "down", "--amount", "5"], io(env))).toBe(0);
+    expect(await main(["drag", "1", "2", "3", "4"], io(env))).toBe(0);
+    expect(await main(["type", other.id, "--text=-v"], io(env))).toBe(0);
+    expect(await main(["type", other.id, "text=hello"], io(env))).toBe(0);
+    expect(await main(["key", other.id, "--key", "Return"], io(env))).toBe(0);
+    expect(await main(["hover", "5", "6"], io(env))).toBe(0);
+    expect(fake.desktopActions).toEqual([
+      { id, action: "click", query: "", body: { x: 300, y: 200, button: "right" } },
+      { id, action: "type", query: "", body: { text: "-v" } },
+      { id: other.id, action: "key", query: "", body: { key: "ctrl+l" } },
+      { id, action: "scroll", query: "", body: { x: 10, y: 20, direction: "down", amount: 5 } },
+      { id, action: "drag", query: "", body: { fromX: 1, fromY: 2, toX: 3, toY: 4 } },
+      { id: other.id, action: "type", query: "", body: { text: "-v" } },
+      { id: other.id, action: "type", query: "", body: { text: "hello" } },
+      { id: other.id, action: "key", query: "", body: { key: "Return" } },
+      { id, action: "hover", query: "", body: { x: 5, y: 6 } },
+    ]);
+    expect(await main(["delete"], io(env))).toBe(2);
+    expect(err.join("")).toContain("missing id");
+    expect(await main(["get"], io(env))).toBe(0);
+    expect(JSON.parse(text().trim().split("\n").at(-1) as string).id).toBe(id);
+    err = [];
+    expect(await main(["scroll", "1", "1", "sideways"], io(env))).toBe(2);
+    expect(err.join("")).toContain("direction must be one of up, down");
+  });
+
   it("relays a shell through the upgraded connection and returns its exit status", async () => {
     const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create({
       image: "test",
@@ -387,6 +490,58 @@ describe("kumoba CLI", () => {
     const unreachable = io({ KUMOBA_URL: "unix:///nonexistent/kumobad.sock", KUMOBA_TOKEN: "t" });
     expect(await main(["images"], unreachable)).toBe(3);
     expect(err.join("")).toContain("start it with `kumobad`");
+  });
+});
+
+describe("desktop output", () => {
+  it("reads the PNG size and names screenshots safely", () => {
+    expect(pngSize(fakePng(800, 600))).toEqual({ width: 800, height: 600 });
+    expect(pngSize(Buffer.from("GIF89a"))).toBeUndefined();
+    expect(screenshotPath("/k", "host-a.sbx/1", 42)).toBe(
+      join("/k", "screenshots", "host-a.sbx_1-42.png")
+    );
+  });
+
+  it("never writes a default screenshot through a planted file or link", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kumoba-plant-"));
+    try {
+      const path = screenshotPath(dir, "s1", 7);
+      writeImage(path, Buffer.from("png"), true);
+      expect(() => writeImage(path, Buffer.from("again"), true)).toThrow();
+      const target = join(dir, "target");
+      writeFileSync(target, "keep");
+      const link = join(dir, "screenshots", "link.png");
+      symlinkSync(target, link);
+      expect(() => writeImage(link, Buffer.from("evil"), true)).toThrow();
+      expect(readFileSync(target, "utf8")).toBe("keep");
+      const open = join(dir, "open");
+      mkdirSync(open);
+      chmodSync(open, 0o755);
+      expect(() => writeImage(join(open, "x.png"), Buffer.from("png"), true)).toThrow();
+      const elsewhere = join(dir, "elsewhere");
+      mkdirSync(elsewhere, { mode: 0o700 });
+      symlinkSync(elsewhere, join(dir, "linked"));
+      expect(() => writeImage(join(dir, "linked", "x.png"), Buffer.from("png"), true)).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps control characters from the guest out of the terminal", () => {
+    const line = elementLine({
+      role: "push\u001b]52;c;ZXZpbA==\u0007button\u009b",
+      name: "a\u001b[2Jb\u007f\u009bc",
+      center: { x: 1, y: 2 },
+      depth: 0,
+    });
+    expect(line).toBe('push ]52;c;ZXZpbA== button "a [2Jb  c" at 1,2');
+    expect(/\p{Cc}/u.test(line)).toBe(false);
+  });
+
+  it("indents elements by depth, at most six levels", () => {
+    expect(elementLine({ role: "label", name: "x", center: { x: 1, y: 2 }, depth: 40 })).toBe(
+      `${"  ".repeat(6)}label "x" at 1,2`
+    );
   });
 });
 

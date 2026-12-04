@@ -102,7 +102,15 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         | Operation::Export
         | Operation::ReadFile
         | Operation::WriteFile
-        | Operation::ListFiles) => forward(fleet, request, operation, &id).await,
+        | Operation::ListFiles
+        | Operation::Screenshot
+        | Operation::Click
+        | Operation::Hover
+        | Operation::Drag
+        | Operation::Scroll
+        | Operation::Type
+        | Operation::Key
+        | Operation::UiTree) => forward(fleet, request, operation, &id).await,
     }
 }
 
