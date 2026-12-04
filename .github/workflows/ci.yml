@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 26
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny
@@ -37,6 +37,17 @@ jobs:
           key: verus-${{ runner.os }}-${{ hashFiles('scripts/install-verus.sh') }}
       - run: bash scripts/verify.sh
 
+  sdk-oldest-node:
+    name: sdk on the oldest supported node (22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: bash scripts/ci-sdk-oldest-node.sh
+
   runtime:
     name: runtime and sdk (linux x86_64, KVM)
     runs-on: ubuntu-24.04
@@ -52,7 +63,7 @@ jobs:
           key: libkrun-${{ runner.os }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh', 'scripts/prepare-libkrun.sh') }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 26
       - run: bash scripts/ci-linux.sh
       - run: bash scripts/ci-sdk.sh
 
@@ -86,7 +97,7 @@ jobs:
           key: libkrun-${{ runner.os }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh', 'scripts/prepare-libkrun.sh') }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 26
       - run: bash scripts/ci-free-disk.sh --android
       - run: bash scripts/ci-image.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
