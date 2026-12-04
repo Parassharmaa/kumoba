@@ -29,7 +29,8 @@ id=$("${cli[@]}" create --image default --cpu 2 --memory-mib 2048 -q)
 export KUMOBA_SANDBOX=$id
 check not-started-exit "$(status "${cli[@]}" screenshot)" 1
 check not-started-hint "$(cat "$scratch/err")" "kumoba desktop $id"
-"${cli[@]}" desktop --user kumoba > /dev/null
+check painted "$("${cli[@]}" desktop --user kumoba --json)" '"painted":true'
+check painted-screen "$("${cli[@]}" screenshot -o "$scratch/first.png")" "1024x768"
 "${cli[@]}" exec "$id" --user kumoba env=DISPLAY=:0 -- sh -c 'setsid xfce4-terminal > /dev/null 2>&1 &'
 until_ok ui-tree terminal_centre
 read -r x y < <(terminal_centre)
