@@ -33,17 +33,17 @@ Coordinates are pixels from the top left of the screen, the same as in the scree
 ## Work reliably
 
 - **Look before and after each action.** Take a screenshot with `--settle`, act, then take another to check what changed. Read the PNG with your image tool.
-- **Click points from `ui-tree`.** Its `X,Y` is the center of the element, which beats estimating from pixels. It lists the panel, windows, dialogs and app controls; the content of a web page in Chromium may be missing, so read that from the screenshot.
+- **Click points from `ui-tree`.** Its `X,Y` is the center of the element, which beats estimating from pixels. It also lists elements outside the screen, such as a link below the fold: a point past 1024x768 needs a `scroll` first. An app shows up in it only when it talks to the session's accessibility bus, so start apps as below.
 - **Focus, then type.** Click the field first. A browser's address bar takes `kumoba key ctrl+l`.
 - **Quote the text.** Text that starts with `-`, or looks like `name=value`, goes as `--text=...`, as in `kumoba type --text=user=alice`. A leading `@` is written `@@`, since `@file` reads a file.
 - **Give each value once.** Passing `--text` or any other single value twice is a usage error, and an extra positional value is read as the sandbox id.
 - **Use commands for setup.** Start programs, write files and install packages with `exec`, not by typing into a terminal on the desktop. To open a page:
 
   ```sh
-  kumoba exec --user kumoba -- sh -c 'DISPLAY=:0 setsid chromium https://example.com > /dev/null 2>&1 < /dev/null &'
+  kumoba exec --user kumoba -- sh -c 'export DISPLAY=:0 $(tr "\0" "\n" < /proc/$(pgrep -o xfce4-session)/environ | grep ^DBUS_SESSION_BUS_ADDRESS=); setsid chromium --force-renderer-accessibility https://example.com > /dev/null 2>&1 < /dev/null &'
   ```
 
-  The desktop is display `:0`, owned by the `kumoba` user, and `setsid` keeps Chromium running after `exec` returns.
+  The desktop is display `:0`, owned by the `kumoba` user. `exec` does not run inside the desktop session, so the command copies the session's `DBUS_SESSION_BUS_ADDRESS`; with it and `--force-renderer-accessibility`, `ui-tree` lists Chromium's address bar, buttons and the page's links. Without them it lists only the window. `setsid` keeps Chromium running after `exec` returns.
 - **Limit the network** as for any sandbox: a browsing task with `--network.mode allowlist` reaches only the listed hosts. See `references/network.md`.
 
 ## Let the user watch

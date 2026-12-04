@@ -18,7 +18,7 @@ npm ci --no-fund --no-audit
 npm run typecheck
 npm run build
 packed=$(npm pack --dry-run --json --ignore-scripts)
-grep -q '"path": "dist/skill/SKILL.md"' <<< "$packed" || { echo 'the npm package lacks dist/skill/SKILL.md' >&2; exit 1; }
+grep -q '"path": *"dist/skill/SKILL.md"' <<< "$packed" || { echo 'the npm package lacks dist/skill/SKILL.md' >&2; exit 1; }
 npm test
 bash ../../scripts/cli-smoke.sh node dist/cli.js
 KUMOBA_LIVE=1 npx vitest run test/live.test.ts
