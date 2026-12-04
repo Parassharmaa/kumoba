@@ -45,7 +45,9 @@ check hover "$("${cli[@]}" hover 10 10 --json)" '"x":10'
 shown=$("${cli[@]}" screenshot --settle -o "$scratch/shot.png")
 check screenshot-line "$shown" "$scratch/shot.png 1024x768"
 check screenshot-png "$(png "$scratch/shot.png")" 1024x768
-check screenshot-json "$("${cli[@]}" screenshot "$id" -o "$scratch/again.png" --json)" '"width":1024,"height":768'
+shown=$("${cli[@]}" screenshot "$id" -o "$scratch/again.png" --json)
+check screenshot-json-width "$shown" '"width":1024'
+check screenshot-json-height "$shown" '"height":768'
 check ui-tree-text "$("${cli[@]}" ui-tree)" 'frame "Terminal'
 "${cli[@]}" delete "$id" > /dev/null
 id=""
