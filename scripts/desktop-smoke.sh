@@ -14,6 +14,7 @@ until_ok() {
   printf 'FAIL %s: timed out\n' "$what" >&2; exit 1
 }
 typed() { [[ "$("${cli[@]}" exec "$id" -- cat /tmp/desktop-smoke.txt 2>/dev/null)" == "$marker" ]]; }
+browser_link() { "${cli[@]}" ui-tree --limit 500 2> /dev/null | grep -q 'link "kumoba smoke link"'; }
 terminal_centre() {
   "${cli[@]}" ui-tree --json | python3 -c '
 import json, sys
@@ -57,6 +58,13 @@ shown=$("${cli[@]}" screenshot "$id" -o "$scratch/again.png" --json)
 check screenshot-json-width "$shown" '"width":1024'
 check screenshot-json-height "$shown" '"height":768'
 check ui-tree-text "$("${cli[@]}" ui-tree)" 'frame "Terminal'
+exact browse-as-root-exit "$(status "${cli[@]}" exec "$id" -- kumoba-browse about:blank)" 1
+check browse-as-root-hint "$(cat "$scratch/err")" "--user kumoba -- kumoba-browse"
+printf '<title>kumoba smoke</title><a href="#">kumoba smoke link</a>\n' | "${cli[@]}" write-file "$id" --path /tmp/desktop-smoke.html > /dev/null
+exact browse "$(status "${cli[@]}" exec "$id" --user kumoba -- kumoba-browse file:///tmp/desktop-smoke.html)" 0
+for _ in $(seq 90); do browser_link && break; sleep 1; done
+check browser-page-link "$("${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
+check browser-control "$("${cli[@]}" ui-tree --limit 500)" 'entry "Address and search bar"'
 "${cli[@]}" delete "$id" > /dev/null
 id=""
 echo DESKTOP_SMOKE_PASS

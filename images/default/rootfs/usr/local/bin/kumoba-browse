@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+user=$(id -un)
+bus="$(getent passwd "$user" | cut -d: -f6)/.kumoba-desktop/dbus.env"
+if ! pgrep -u "$(id -u)" -f xfce4-session > /dev/null || [ ! -f "$bus" ]; then
+  if session=$(pgrep -o -f xfce4-session); then
+    owner=$(ps -o user= -p "$session" | tr -d ' ')
+    echo "kumoba-browse: the desktop runs as $owner, not $user; run \`kumoba exec <id> --user $owner -- kumoba-browse <url>\`" >&2
+  else
+    echo "kumoba-browse: no desktop is running; start it with \`kumoba desktop <id> --user kumoba\`" >&2
+  fi
+  exit 1
+fi
+while IFS= read -r line; do
+  case $line in
+    [A-Z_]*=*) export "${line%%=*}=${line#*=}" ;;
+  esac
+done < "$bus"
+export DISPLAY=:0
+setsid chromium "$@" > /dev/null 2>&1 < /dev/null &
