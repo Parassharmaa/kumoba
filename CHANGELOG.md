@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-04
+
 ### Fixed
 
 - When secret values overlap in a response, no byte of any of them reaches the guest. Values that overlap become one placeholder, the one for the value that starts first (the longest, if several start at the same byte): with the secrets `abcd-1234` and `1234-wxyz`, `abcd-1234-wxyz` reaches the guest as the placeholder of `abcd-1234` alone, where 0.16 sent that placeholder followed by `-wxyz`. Values that only touch, as in `abcd-12341234-wxyz`, still get a placeholder each, and a run of a repeating value, such as 900 KB of `a` with the secret `aaaaaaaa`, becomes one placeholder instead of one for every 8 bytes. The [secrets page](https://kumoba.dev/secrets) says the same.
@@ -436,7 +438,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.16.1...HEAD
+[0.16.1]: https://github.com/Parassharmaa/kumoba/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/Parassharmaa/kumoba/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/Parassharmaa/kumoba/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Parassharmaa/kumoba/compare/v0.13.0...v0.14.0
