@@ -4,6 +4,11 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- When secret values overlap in a response, no byte of any of them reaches the guest. Values that overlap become one placeholder, the one for the value that starts first (the longest, if several start at the same byte): with the secrets `abcd-1234` and `1234-wxyz`, `abcd-1234-wxyz` reaches the guest as the placeholder of `abcd-1234` alone, where 0.16 sent that placeholder followed by `-wxyz`. Values that only touch, as in `abcd-12341234-wxyz`, still get a placeholder each, and a run of a repeating value, such as 900 KB of `a` with the secret `aaaaaaaa`, becomes one placeholder instead of one for every 8 bytes. The [secrets page](https://kumoba.dev/secrets) says the same.
+- Secrets that repeat themselves or each other no longer make scrubbing a response slow down with the square of its size. A short secret together with a long one that repeats it made the scrubber look ahead over the same bytes again and again: with the secrets `abcdefgh` and 511 copies of it followed by `Z`, a 4 MiB response of `abcdefgh` took about 3.5 s of a worker thread and now takes about 40 ms, in one piece or streamed in 16 KiB chunks.
+
 ## [0.16.0] - 2026-12-03
 
 ### Changed
