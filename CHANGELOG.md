@@ -7,8 +7,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 ### Changed
 
 - The TypeScript SDK and the npm `kumoba` CLI need Node 22 or later. Node 20 reached end of life in April 2026. CI and releases now run on Node 26, and CI also tests the SDK on Node 22.
+
 ### Fixed
 
+- A watch-only live view link (`watchUrl`, or `liveView({ watchOnly: true })`) no longer shows the **Copy from desktop** button, which could do nothing there and covered the desktop panel's clock at the top right. The button now appears once a link that takes input connects.
 - In the `default` image, the web browser icon in the desktop's dock opens Chromium on the first click instead of xfce's "Choose Preferred Application" dialog. The image's xfce defaults (`/etc/xdg/xfce4/helpers.rc`) name Chromium as the web browser, in place of Debian's `sensible-browser`, which the image does not install. CI's desktop check now launches the preferred web browser the way the dock does and waits for Chromium.
 
 ## [0.16.1] - 2026-12-04

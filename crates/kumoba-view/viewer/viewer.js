@@ -165,7 +165,9 @@ function connect() {
   viewer = connectViewer(canvas, url, {
     onConnect: () => {
       retry = 0;
-      setStatus(viewer?.watchOnly() ? "Watching only" : "");
+      const watchOnly = Boolean(viewer?.watchOnly());
+      pull.hidden = watchOnly;
+      setStatus(watchOnly ? "Watching only" : "");
     },
     onClose: ({ connected, error }) => {
       if (error && connected) {

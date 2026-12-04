@@ -62,7 +62,7 @@ The live view's engine also runs on its own, in any Linux container or VM with a
 
 ## Share a link that only watches
 
-`kumoba desktop` also prints `watchUrl`, a link to the same desktop without keyboard, mouse or clipboard, for someone who should see what happens but not take part. The viewer page shows "Watching only". It expires with `url`.
+`kumoba desktop` also prints `watchUrl`, a link to the same desktop without keyboard, mouse or clipboard, for someone who should see what happens but not take part. The viewer page shows "Watching only" and no **Copy from desktop** button. It expires with `url`.
 
 ```sh
 kumoba desktop "$id" --user kumoba --json | jq -r .watchUrl
