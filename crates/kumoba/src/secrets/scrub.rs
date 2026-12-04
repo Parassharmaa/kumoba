@@ -157,6 +157,28 @@ pub(crate) open spec fn reports(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, from:
     }
 }
 
+pub(crate) open spec fn none_between(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, from: int, stop: int) -> bool {
+    forall|at: int, other: int|
+        from <= at < stop && 0 <= other < patterns.len() ==> !#[trigger] occurs(haystack, at, patterns[other])
+}
+
+pub(crate) open spec fn reports_before(
+    haystack: Seq<u8>,
+    patterns: Seq<Seq<u8>>,
+    from: int,
+    stop: int,
+    hit: Option<(usize, usize, usize)>,
+) -> bool {
+    match hit {
+        Some((start, end, index)) => if start < stop {
+            leftmost_longest(haystack, patterns, from, start as int, index as int) && end == start + patterns[index as int].len()
+        } else {
+            none_between(haystack, patterns, from, stop)
+        },
+        None => none_between(haystack, patterns, from, stop),
+    }
+}
+
 pub(crate) open spec fn texts(slices: Seq<&[u8]>) -> Seq<Seq<u8>> {
     slices.map_values(|slice: &[u8]| slice@)
 }
@@ -592,19 +614,52 @@ pub(crate) fn hold(values: &[&[u8]], borders: &[Borders], input: &[u8]) -> (r: u
     proof {
         if fit {
             let ps = texts(values@);
-            assert forall|rest: Seq<u8>| #[trigger] settled(input@, rest, ps, input.len() - retained) by {
-                assert forall|start: int, index: int|
-                    start < input.len() - retained && 0 <= index < ps.len() && #[trigger] occurs(input@ + rest, start, ps[index])
-                    implies start + ps[index].len() <= input.len() by {
-                    if start + ps[index].len() > input.len() {
-                        assert(ps[index] == values@[index]@);
-                        a_secret_cut_by_the_end_is_held_back(input@, rest, ps[index], start, retained as int);
-                    }
-                }
+            assert forall|k: int, other: int| 0 <= k < ps.len() && #[trigger] held(input@, ps[k], other) implies other <= retained by {
+                assert(ps[k] == values@[k]@);
             }
+            a_held_back_tail_settles(input@, ps, retained as int);
         }
     }
     retained
+}
+
+proof fn a_held_back_tail_settles(input: Seq<u8>, patterns: Seq<Seq<u8>>, retained: int)
+    requires
+        0 <= retained <= input.len(),
+        forall|k: int, other: int| 0 <= k < patterns.len() && #[trigger] held(input, patterns[k], other) ==> other <= retained,
+    ensures
+        forall|rest: Seq<u8>| #[trigger] settled(input, rest, patterns, input.len() - retained),
+{
+    assert forall|rest: Seq<u8>| #[trigger] settled(input, rest, patterns, input.len() - retained) by {
+        assert forall|start: int, index: int|
+            start < input.len() - retained && 0 <= index < patterns.len() && #[trigger] occurs(input + rest, start, patterns[index])
+            implies start + patterns[index].len() <= input.len() by {
+            if start + patterns[index].len() > input.len() {
+                assert forall|other: int| #[trigger] held(input, patterns[index], other) implies other <= retained by {}
+                a_secret_cut_by_the_end_is_held_back(input, rest, patterns[index], start, retained);
+            }
+        }
+    }
+}
+
+proof fn a_suffix_holds_what_fits(input: Seq<u8>, pattern: Seq<u8>, from: int)
+    requires
+        0 <= from <= input.len(),
+    ensures
+        forall|k: int| #[trigger] held(input.subrange(from, input.len() as int), pattern, k) ==> held(input, pattern, k),
+        forall|k: int| k <= input.len() - from && #[trigger] held(input, pattern, k) ==> held(input.subrange(from, input.len() as int), pattern, k),
+{
+    let tail = input.subrange(from, input.len() as int);
+    assert forall|k: int| #[trigger] held(tail, pattern, k) implies held(input, pattern, k) by {
+        assert forall|j: int| 0 <= j < k implies #[trigger] pattern[j] == input[input.len() - k + j] by {
+            assert(pattern[j] == tail[tail.len() - k + j]);
+        }
+    }
+    assert forall|k: int| k <= input.len() - from && #[trigger] held(input, pattern, k) implies held(tail, pattern, k) by {
+        assert forall|j: int| 0 <= j < k implies #[trigger] pattern[j] == tail[tail.len() - k + j] by {
+            assert(pattern[j] == input[input.len() - k + j]);
+        }
+    }
 }
 
 proof fn only_one_leftmost_longest(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, from: int, s1: int, i1: int, s2: int, i2: int)
@@ -1150,6 +1205,28 @@ proof fn a_miss_from_nothing_holds_nothing(text: Seq<u8>, pattern: Seq<u8>, byte
     }
 }
 
+fn widest(held: &[usize]) -> (r: usize)
+    ensures
+        forall|k: int| 0 <= k < held.len() ==> #[trigger] held@[k] <= r,
+        r == 0 || exists|k: int| 0 <= k < held.len() && held@[k] == r,
+{
+    let mut widest: usize = 0;
+    let mut k: usize = 0;
+    while k < held.len()
+        invariant
+            k <= held.len(),
+            forall|i: int| 0 <= i < k ==> #[trigger] held@[i] <= widest,
+            widest == 0 || exists|i: int| 0 <= i < k && held@[i] == widest,
+        decreases held.len() - k,
+    {
+        if held[k] > widest {
+            widest = held[k];
+        }
+        k += 1;
+    }
+    widest
+}
+
 fn longest(values: &[&[u8]]) -> (r: usize)
     ensures
         forall|i: int| 0 <= i < values.len() ==> #[trigger] values@[i].len() <= r,
@@ -1393,6 +1470,243 @@ fn fill(values: &[&[u8]], borders: &[Borders], input: &[u8], base: usize, stop: 
     table
 }
 
+pub(crate) open spec fn noted(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, at: int, prior: int, done: int, seen: int, index: int) -> bool {
+    &&& 0 <= index < patterns.len()
+    &&& occurs(haystack, at, patterns[index])
+    &&& at + patterns[index].len() <= prior || index < done || (index == done && at + patterns[index].len() <= seen)
+}
+
+pub(crate) open spec fn noted_best(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, at: int, prior: int, done: int, seen: int, code: usize) -> bool {
+    if code == 0 {
+        forall|other: int| !#[trigger] noted(haystack, patterns, at, prior, done, seen, other)
+    } else {
+        &&& noted(haystack, patterns, at, prior, done, seen, code - 1)
+        &&& forall|other: int| #[trigger] noted(haystack, patterns, at, prior, done, seen, other) ==> patterns[other].len()
+            < patterns[code - 1].len() || (patterns[other].len() == patterns[code - 1].len() && code - 1 <= other)
+    }
+}
+
+pub(crate) open spec fn carried(text: Seq<u8>, patterns: Seq<Seq<u8>>, held: Seq<usize>, table: Seq<usize>) -> bool {
+    &&& held.len() == patterns.len()
+    &&& forall|k: int| 0 <= k < patterns.len() ==> longest_held(text, patterns[k], #[trigger] held[k] as int)
+    &&& table.len() == text.len()
+    &&& window(text, patterns, table, 0)
+}
+
+fn extend(values: &[&[u8]], borders: &[Borders], input: &[u8], from: usize, held: &mut Vec<usize>, codes: &mut Vec<usize>, base: usize)
+    requires
+        from <= input.len(),
+        old(held).len() == values.len(),
+        old(codes).len() == base + input.len(),
+    ensures
+        final(held).len() == values.len(),
+        final(codes).len() == old(codes).len(),
+        tables_fit(texts(values@), borders@)
+            && carried(input@.subrange(0, from as int), texts(values@), old(held)@, old(codes)@.subrange(base as int, base + from))
+            && (forall|i: int| from <= i < input.len() ==> #[trigger] old(codes)@[base + i] == 0)
+            ==> carried(input@, texts(values@), final(held)@, final(codes)@.subrange(base as int, base + input.len())),
+{
+    let ghost ps = texts(values@);
+    let ghost prefix = input@.subrange(0, from as int);
+    let ghost fit = tables_fit(ps, borders@)
+        && carried(prefix, ps, old(held)@, old(codes)@.subrange(base as int, base + from))
+        && (forall|i: int| from <= i < input.len() ==> #[trigger] old(codes)@[base + i] == 0);
+    let ghost start = old(held)@;
+    let len = input.len();
+    proof {
+        if fit {
+            fitted_patterns_are_nonempty(ps, borders@);
+            assert forall|i: int| 0 <= i < len implies #[trigger] noted_best(input@, ps, i, from as int, 0, from as int, codes@[base + i]) by {
+                if i < from {
+                    let table = codes@.subrange(base as int, base + from);
+                    assert(marks(prefix, ps, 0 + i, table[i]));
+                    assert(table[i] == codes@[base + i]);
+                    assert forall|other: int| 0 <= other < ps.len() implies #[trigger] occurs(prefix, i, ps[other])
+                        == (occurs(input@, i, ps[other]) && i + ps[other].len() <= from) by {
+                        if occurs(prefix, i, ps[other]) {
+                            assert forall|j: int| 0 <= j < ps[other].len() implies #[trigger] ps[other][j] == input@[i + j] by {
+                                assert(ps[other][j] == prefix[i + j]);
+                            }
+                        }
+                        if occurs(input@, i, ps[other]) && i + ps[other].len() <= from {
+                            assert forall|j: int| 0 <= j < ps[other].len() implies #[trigger] ps[other][j] == prefix[i + j] by {
+                                assert(ps[other][j] == input@[i + j]);
+                            }
+                        }
+                    }
+                    if codes@[base + i] == 0 {
+                        assert forall|other: int| !#[trigger] noted(input@, ps, i, from as int, 0, from as int, other) by {
+                            if 0 <= other < ps.len() && occurs(input@, i, ps[other]) && i + ps[other].len() <= from {
+                                assert(occurs(prefix, i, ps[other]));
+                            }
+                        }
+                    } else {
+                        let c = codes@[base + i] - 1;
+                        assert(occurs(prefix, i, ps[c]));
+                        assert forall|other: int| #[trigger] noted(input@, ps, i, from as int, 0, from as int, other) implies ps[other].len()
+                            < ps[c].len() || (ps[other].len() == ps[c].len() && c <= other) by {
+                            assert(occurs(prefix, i, ps[other]));
+                        }
+                    }
+                } else {
+                    assert(old(codes)@[base + i] == 0);
+                    assert forall|other: int| !#[trigger] noted(input@, ps, i, from as int, 0, from as int, other) by {
+                        if 0 <= other < ps.len() {
+                            assert(ps[other].len() > 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut k: usize = 0;
+    while k < values.len()
+        invariant
+            k <= values.len() == held.len(),
+            from <= len == input.len(),
+            codes.len() == base + len,
+            ps == texts(values@),
+            prefix == input@.subrange(0, from as int),
+            fit ==> tables_fit(ps, borders@) && nonempty(ps),
+            fit ==> forall|i: int| 0 <= i < k ==> longest_held(input@, ps[i], #[trigger] held@[i] as int),
+            fit ==> forall|i: int| k <= i < values.len() ==> #[trigger] held@[i] == start[i],
+            fit ==> forall|i: int| 0 <= i < values.len() ==> longest_held(prefix, ps[i], #[trigger] start[i] as int),
+            fit ==> forall|i: int| 0 <= i < len ==> #[trigger] noted_best(input@, ps, i, from as int, k as int, from as int, codes@[base + i]),
+        decreases values.len() - k,
+    {
+        let pattern = values[k];
+        let ghost here = k as int;
+        proof {
+            if fit {
+                assert(ps[here] == pattern@);
+                assert(failure(ps[here], borders@[here]@));
+                assert(longest_held(prefix, ps[here], start[here] as int));
+            }
+        }
+        if !pattern.is_empty() && k < borders.len() {
+            let mut matched: usize = held[k];
+            let mut j: usize = from;
+            while j < len
+                invariant
+                    from <= j <= len == input.len(),
+                    k < values.len() == held.len() && k < borders.len(),
+                    here == k,
+                    pattern == values@[here],
+                    pattern.len() > 0,
+                    ps == texts(values@),
+                    codes.len() == base + len,
+                    fit ==> tables_fit(ps, borders@) && nonempty(ps),
+                    fit ==> ps[here] == pattern@ && failure(pattern@, borders@[here]@),
+                    fit ==> longest_held(input@.subrange(0, j as int), pattern@, matched as int),
+                    fit ==> forall|i: int| 0 <= i < len ==> #[trigger] noted_best(input@, ps, i, from as int, here, j as int, codes@[base + i]),
+                decreases len - j,
+            {
+                let ghost text = input@.subrange(0, j as int);
+                let (next, hit) = if matched == 0 && input[j] != pattern[0] {
+                    proof {
+                        if fit {
+                            a_miss_from_nothing_holds_nothing(text, pattern@, input@[j as int]);
+                        }
+                    }
+                    (0, false)
+                } else {
+                    borders[k].step(pattern, matched, input[j], Ghost(text))
+                };
+                let ghost before = codes@;
+                proof {
+                    assert(text.push(input@[j as int]) =~= input@.subrange(0, j + 1));
+                    if fit {
+                        assert(longest_held(text.push(input@[j as int]), pattern@, next as int));
+                        assert(hit == ends_with(text.push(input@[j as int]), pattern@, pattern.len() as int));
+                        if pattern.len() <= j + 1 {
+                            a_full_match_is_an_occurrence(input@, 0, j + 1, pattern@);
+                        }
+                    }
+                }
+                matched = next;
+                j += 1;
+                if hit && pattern.len() <= j {
+                    let at = j - pattern.len();
+                    let slot = base + at;
+                    let current = codes[slot];
+                    if current == 0 || (current - 1 < values.len() && values[current - 1].len() < pattern.len()) {
+                        codes.set(slot, k + 1);
+                    }
+                }
+                proof {
+                    if fit {
+                        let fresh = j - pattern.len();
+                        assert forall|i: int| 0 <= i < len implies #[trigger] noted_best(input@, ps, i, from as int, here, j as int, codes@[base + i]) by {
+                            assert(noted_best(input@, ps, i, from as int, here, j - 1, before[base + i]));
+                            if i + pattern.len() == j && occurs(input@, i, ps[here]) {
+                                assert(hit);
+                                assert(noted(input@, ps, i, from as int, here, j as int, here));
+                                if before[base + i] != 0 {
+                                    let c = before[base + i] - 1;
+                                    assert(noted(input@, ps, i, from as int, here, j - 1, c));
+                                }
+                                assert forall|other: int| #[trigger] noted(input@, ps, i, from as int, here, j as int, other) implies other == here
+                                    || noted(input@, ps, i, from as int, here, j - 1, other) by {}
+                            } else {
+                                assert forall|other: int| #[trigger] noted(input@, ps, i, from as int, here, j as int, other) implies noted(
+                                    input@, ps, i, from as int, here, j - 1, other) by {}
+                                assert forall|other: int| #[trigger] noted(input@, ps, i, from as int, here, j - 1, other) implies noted(
+                                    input@, ps, i, from as int, here, j as int, other) by {}
+                                if hit && pattern.len() <= j {
+                                    assert(fresh != i);
+                                }
+                            }
+                        }
+                    }
+                };
+            }
+            proof {
+                if fit {
+                    assert(input@.subrange(0, len as int) =~= input@);
+                    assert forall|i: int| 0 <= i < len implies #[trigger] noted_best(input@, ps, i, from as int, here + 1, from as int, codes@[base + i]) by {
+                        assert(noted_best(input@, ps, i, from as int, here, len as int, codes@[base + i]));
+                        assert forall|other: int| #[trigger] noted(input@, ps, i, from as int, here + 1, from as int, other) implies noted(
+                            input@, ps, i, from as int, here, len as int, other) by {}
+                        assert forall|other: int| #[trigger] noted(input@, ps, i, from as int, here, len as int, other) implies noted(
+                            input@, ps, i, from as int, here + 1, from as int, other) by {}
+                    }
+                }
+            };
+            held.set(k, matched);
+        } else {
+            proof {
+                if fit {
+                    assert(ps[here].len() > 0);
+                    assert(failure(ps[here], borders@[here]@));
+                }
+            };
+        }
+        k += 1;
+    }
+    proof {
+        if fit {
+            let table = codes@.subrange(base as int, base + len);
+            assert forall|i: int| 0 <= i < len implies #[trigger] marks(input@, ps, 0 + i, table[i]) by {
+                assert(table[i] == codes@[base + i]);
+                assert(noted_best(input@, ps, i, from as int, values.len() as int, from as int, codes@[base + i]));
+                if table[i] == 0 {
+                    assert forall|other: int| 0 <= other < ps.len() implies !#[trigger] occurs(input@, i, ps[other]) by {
+                        assert(!noted(input@, ps, i, from as int, values.len() as int, from as int, other));
+                    }
+                } else {
+                    let c = table[i] - 1;
+                    assert(noted(input@, ps, i, from as int, values.len() as int, from as int, c));
+                    assert forall|other: int| 0 <= other < ps.len() && #[trigger] occurs(input@, i, ps[other]) implies ps[other].len()
+                        < ps[c].len() || (ps[other].len() == ps[c].len() && c <= other) by {
+                        assert(noted(input@, ps, i, from as int, values.len() as int, from as int, other));
+                    }
+                }
+            }
+            assert(window(input@, ps, table, 0));
+        }
+    };
+}
+
 spec fn seated(w: Window, input: Seq<u8>, values: Seq<&[u8]>) -> bool {
     &&& w.base + w.table.len() <= input.len()
     &&& forall|i: int| 0 <= i < values.len() ==> #[trigger] values[i].len() <= w.longest
@@ -1493,6 +1807,66 @@ fn locate(
     }
 }
 
+proof fn a_report_bounds_the_search(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, from: int, stop: int, hit: Option<(usize, usize, usize)>)
+    requires
+        reports(haystack, patterns, from, hit),
+    ensures
+        reports_before(haystack, patterns, from, stop, hit),
+{
+    if let Some((start, end, index)) = hit {
+        if start >= stop {
+            assert forall|at: int, other: int| from <= at < stop && 0 <= other < patterns.len()
+                implies !#[trigger] occurs(haystack, at, patterns[other]) by {}
+        }
+    }
+}
+
+fn recall(values: &[&[u8]], input: &[u8], known: &[usize], from: usize, stop: usize) -> (hit: Option<(usize, usize, usize)>)
+    requires
+        stop <= input.len(),
+    ensures
+        hit matches Some((start, end, index)) ==> from <= start <= end <= input.len(),
+        known.len() == input.len() && window(input@, texts(values@), known@, 0)
+            ==> reports_before(input@, texts(values@), from as int, stop as int, hit),
+{
+    let ghost ps = texts(values@);
+    let ghost ok = known.len() == input.len() && window(input@, ps, known@, 0);
+    if known.len() != input.len() {
+        return None;
+    }
+    let mut i = from;
+    while i < stop
+        invariant
+            from <= i,
+            stop <= input.len() == known.len(),
+            ps == texts(values@),
+            ok == (known.len() == input.len() && window(input@, ps, known@, 0)),
+            ok ==> none_between(input@, ps, from as int, i as int),
+        decreases stop - i,
+    {
+        let code = known[i];
+        proof {
+            if ok {
+                assert(marks(input@, ps, 0 + i, known@[i as int]));
+            }
+        }
+        if code != 0 {
+            if code > values.len() || values[code - 1].len() > input.len() - i {
+                return None;
+            }
+            proof {
+                if ok {
+                    assert(ps[code - 1] == values@[code - 1]@);
+                    assert(leftmost_longest(input@, ps, i as int, i as int, code - 1));
+                }
+            }
+            return Some((i, i + values[code - 1].len(), code - 1));
+        }
+        i += 1;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit(
     matcher: Option<&AhoCorasick>,
@@ -1504,13 +1878,14 @@ fn emit(
     boundary: usize,
     limit: usize,
     capacity: usize,
+    known: &[usize],
 ) -> (r: Option<(Vec<u8>, usize)>)
     requires
         covered <= input.len(),
         boundary <= input.len(),
     ensures
         r matches Some((out, open)) ==> out.len() <= limit && open <= input.len() - boundary,
-        streams(matcher, values@, borders@, replacements@) ==> match r {
+        streams(matcher, values@, borders@, replacements@) && window(input@, texts(values@), known@, 0) ==> match r {
             Some((out, open)) => forall|rest: Seq<u8>|
                 settled(input@, rest, pats(matcher), boundary as int)
                     ==> #[trigger] run(input@ + rest, pats(matcher), texts(replacements@), 0, covered as int) == out@ + run(
@@ -1527,8 +1902,9 @@ fn emit(
 {
     let ghost ps = pats(matcher);
     let ghost reps = texts(replacements@);
-    let ghost ready = streams(matcher, values@, borders@, replacements@);
+    let ghost ready = streams(matcher, values@, borders@, replacements@) && window(input@, texts(values@), known@, 0);
     let ghost mut scanned: int = 0;
+    let recalled = known.len() == input.len();
     if !shaped(matcher, values, borders, replacements) {
         return None;
     }
@@ -1542,7 +1918,17 @@ fn emit(
     if let Some(searcher) = matcher {
         let mut start: usize = 0;
         let mut w = Window { table: Vec::new(), base: 0, guard: 0, longest: longest(values) };
-        let mut found = locate(searcher, values, borders, input, &mut w, start, boundary);
+        let mut found = if recalled {
+            recall(values, input, known, start, boundary)
+        } else {
+            let hit = locate(searcher, values, borders, input, &mut w, start, boundary);
+            proof {
+                if ready {
+                    a_report_bounds_the_search(input@, ps, start as int, boundary as int, hit);
+                }
+            }
+            hit
+        };
         while match found {
             Some((at, _, _)) => at < boundary,
             None => false,
@@ -1554,13 +1940,14 @@ fn emit(
                 ps == patterns(*searcher),
                 ps == pats(matcher),
                 scanned == start,
-                ready == streams(matcher, values@, borders@, replacements@),
+                ready == (streams(matcher, values@, borders@, replacements@) && window(input@, texts(values@), known@, 0)),
+                recalled == (known.len() == input.len()),
                 ready ==> nonempty(ps) && replacements.len() == ps.len() && valid(*searcher, values@, borders@),
                 reps == texts(replacements@),
                 seated(w, input@, values@),
                 valid(*searcher, values@, borders@) ==> window(input@, texts(values@), w.table@, w.base as int),
                 found matches Some((at, stop, index)) ==> start <= at <= stop <= input.len(),
-                ready ==> reports(input@, ps, start as int, found),
+                ready ==> reports_before(input@, ps, start as int, boundary as int, found),
                 ready ==> forall|rest: Seq<u8>|
                     settled(input@, rest, ps, boundary as int) ==> #[trigger] run(input@ + rest, ps, reps, 0, covered as int)
                         == out@ + run(input@ + rest, ps, reps, start as int, end as int),
@@ -1656,16 +2043,21 @@ fn emit(
             proof {
                 scanned = start as int;
             }
-            found = locate(searcher, values, borders, input, &mut w, start, boundary);
+            found = if recalled {
+                recall(values, input, known, start, boundary)
+            } else {
+                let hit = locate(searcher, values, borders, input, &mut w, start, boundary);
+                proof {
+                    if ready {
+                        a_report_bounds_the_search(input@, ps, start as int, boundary as int, hit);
+                    }
+                }
+                hit
+            };
         }
         proof {
             if ready {
-                assert forall|at: int, other: int| start <= at < boundary && 0 <= other < ps.len()
-                    implies !#[trigger] occurs(input@, at, ps[other]) by {
-                    if let Some((first, stop, index)) = found {
-                        assert(at < first);
-                    }
-                }
+                assert(none_between(input@, ps, start as int, boundary as int));
             }
         };
     }
@@ -1749,7 +2141,7 @@ fn emit(
     Some((out, end - boundary))
 }
 
-pub(crate) fn scan(
+fn scan(
     matcher: Option<&AhoCorasick>,
     values: &[&[u8]],
     borders: &[Borders],
@@ -1778,9 +2170,11 @@ pub(crate) fn scan(
     }
     let retained = hold(values, borders, input);
     let boundary = input.len() - retained;
-    let result = emit(matcher, values, borders, replacements, input, covered, boundary, limit, 0);
+    let unknown: Vec<usize> = Vec::new();
+    let result = emit(matcher, values, borders, replacements, input, covered, boundary, limit, 0, unknown.as_slice());
     proof {
         if streams(matcher, values@, borders@, replacements@) {
+            assert(window(input@, texts(values@), unknown@, 0));
             let ps = texts(values@);
             let reps = texts(replacements@);
             assert(nonempty(ps)) by {
@@ -1794,19 +2188,7 @@ pub(crate) fn scan(
             if result is Some {
                 let out = (result->0).0;
                 let open = (result->0).1;
-                assert forall|rest: Seq<u8>| #[trigger] run(input@ + rest, ps, reps, 0, covered as int) == out@ + run(
-                    input@.subrange(boundary as int, input.len() as int) + rest,
-                    ps,
-                    reps,
-                    0,
-                    open as int,
-                ) by {
-                    let whole = input@ + rest;
-                    assert(settled(input@, rest, ps, boundary as int));
-                    run_shifted(whole, ps, reps, boundary as int, boundary as int, boundary + open);
-                    assert(whole.subrange(boundary as int, whole.len() as int)
-                        =~= input@.subrange(boundary as int, input.len() as int) + rest);
-                }
+                a_tail_restarts_the_run(input@, ps, reps, covered as int, boundary as int, out@, open as int);
             } else {
                 assert forall|rest: Seq<u8>| #[trigger] run(input@ + rest, ps, reps, 0, covered as int).len() > limit by {
                     assert(settled(input@, rest, ps, boundary as int));
@@ -1838,11 +2220,13 @@ pub(crate) fn replace(
         return None;
     }
     let capacity = if bytes.len() < limit { bytes.len() } else { limit };
-    let result = emit(matcher, values, borders, replacements, bytes, covered, bytes.len(), limit, capacity);
+    let unknown: Vec<usize> = Vec::new();
+    let result = emit(matcher, values, borders, replacements, bytes, covered, bytes.len(), limit, capacity, unknown.as_slice());
     proof {
         let ps = pats(matcher);
         let reps = texts(replacements@);
         if streams(matcher, values@, borders@, replacements@) {
+            assert(window(bytes@, texts(values@), unknown@, 0));
             fitted_patterns_are_nonempty(texts(values@), borders@);
             let nothing = Seq::<u8>::empty();
             assert(bytes@ + nothing =~= bytes@);
@@ -1870,6 +2254,397 @@ pub(crate) fn replace(
     }
     let (out, _) = result?;
     Some(out)
+}
+
+proof fn a_tail_restarts_the_run(
+    input: Seq<u8>,
+    patterns: Seq<Seq<u8>>,
+    replacements: Seq<Seq<u8>>,
+    covered: int,
+    boundary: int,
+    out: Seq<u8>,
+    open: int,
+)
+    requires
+        nonempty(patterns),
+        0 <= boundary,
+        0 <= open,
+        boundary + open <= input.len(),
+        forall|rest: Seq<u8>| #[trigger] settled(input, rest, patterns, boundary),
+        forall|rest: Seq<u8>|
+            settled(input, rest, patterns, boundary) ==> #[trigger] run(input + rest, patterns, replacements, 0, covered) == out + run(
+                input + rest,
+                patterns,
+                replacements,
+                boundary,
+                boundary + open,
+            ),
+    ensures
+        forall|rest: Seq<u8>|
+            #[trigger] run(input + rest, patterns, replacements, 0, covered) == out + run(
+                input.subrange(boundary, input.len() as int) + rest,
+                patterns,
+                replacements,
+                0,
+                open,
+            ),
+{
+    assert forall|rest: Seq<u8>| #[trigger] run(input + rest, patterns, replacements, 0, covered) == out + run(
+        input.subrange(boundary, input.len() as int) + rest,
+        patterns,
+        replacements,
+        0,
+        open,
+    ) by {
+        let whole = input + rest;
+        assert(settled(input, rest, patterns, boundary));
+        run_shifted(whole, patterns, replacements, boundary, boundary, boundary + open);
+        assert(whole.subrange(boundary, whole.len() as int) =~= input.subrange(boundary, input.len() as int) + rest);
+    }
+}
+
+proof fn a_kept_tail_stays_carried(input: Seq<u8>, patterns: Seq<Seq<u8>>, depths: Seq<usize>, table: Seq<usize>, cut: int)
+    requires
+        carried(input, patterns, depths, table),
+        0 <= cut <= input.len(),
+        forall|k: int| 0 <= k < depths.len() ==> #[trigger] depths[k] <= input.len() - cut,
+    ensures
+        carried(input.subrange(cut, input.len() as int), patterns, depths, table.subrange(cut, table.len() as int)),
+{
+    let tail = input.subrange(cut, input.len() as int);
+    let rest = table.subrange(cut, table.len() as int);
+    assert forall|k: int| 0 <= k < patterns.len() implies longest_held(tail, patterns[k], #[trigger] depths[k] as int) by {
+        assert(longest_held(input, patterns[k], depths[k] as int));
+        a_suffix_holds_what_fits(input, patterns[k], cut);
+        assert(held(tail, patterns[k], depths[k] as int));
+        assert forall|other: int| #[trigger] held(tail, patterns[k], other) implies other <= depths[k] by {
+            assert(held(input, patterns[k], other));
+        }
+    }
+    assert forall|i: int| 0 <= i < rest.len() implies #[trigger] marks(tail, patterns, 0 + i, rest[i]) by {
+        assert(marks(input, patterns, 0 + (cut + i), table[cut + i]));
+        assert(rest[i] == table[cut + i]);
+        if rest[i] == 0 {
+            assert forall|other: int| 0 <= other < patterns.len() implies !#[trigger] occurs(tail, i, patterns[other]) by {
+                occurs_shifted(input, cut, i, patterns[other]);
+            }
+        } else {
+            leftmost_longest_shifted(input, patterns, cut, cut + i, cut + i, rest[i] - 1);
+        }
+    }
+}
+
+pub(crate) struct Stream {
+    pending: Vec<u8>,
+    codes: Vec<usize>,
+    held: Vec<usize>,
+    head: usize,
+    covered: usize,
+    exact: bool,
+}
+
+impl Stream {
+    pub(crate) closed spec fn bytes(self) -> Seq<u8> {
+        self.pending@.subrange(self.head as int, self.pending.len() as int)
+    }
+
+    pub(crate) closed spec fn hidden(self) -> int {
+        self.covered as int
+    }
+
+    pub(crate) closed spec fn sound(self, patterns: Seq<Seq<u8>>) -> bool {
+        &&& self.head <= self.pending.len()
+        &&& self.covered <= self.pending.len() - self.head
+        &&& self.exact ==> {
+            &&& self.codes.len() == self.pending.len()
+            &&& carried(self.bytes(), patterns, self.held@, self.codes@.subrange(self.head as int, self.codes.len() as int))
+        }
+    }
+
+    pub(crate) fn new() -> (r: Self)
+        ensures
+            forall|patterns: Seq<Seq<u8>>| #[trigger] r.sound(patterns),
+            r.bytes() == Seq::<u8>::empty(),
+            r.hidden() == 0,
+    {
+        let r = Stream { pending: Vec::new(), codes: Vec::new(), held: Vec::new(), head: 0, covered: 0, exact: false };
+        proof {
+            assert(r.bytes() =~= Seq::<u8>::empty());
+        }
+        r
+    }
+
+    fn compact(&mut self)
+        requires
+            old(self).head <= old(self).pending.len(),
+            old(self).exact ==> old(self).codes.len() == old(self).pending.len(),
+        ensures
+            final(self).bytes() == old(self).bytes(),
+            final(self).covered == old(self).covered,
+            final(self).exact == old(self).exact,
+            final(self).held == old(self).held,
+            final(self).head <= final(self).pending.len(),
+            final(self).exact ==> final(self).codes.len() == final(self).pending.len() && final(self).codes@.subrange(
+                final(self).head as int,
+                final(self).codes.len() as int,
+            ) == old(self).codes@.subrange(old(self).head as int, old(self).codes.len() as int),
+    {
+        let head = self.head;
+        let len = self.pending.len();
+        let keep = len - head;
+        if head == 0 || head < keep {
+            return;
+        }
+        let ghost bytes = self.pending@;
+        let ghost codes = self.codes@;
+        let mut i: usize = 0;
+        while i < keep
+            invariant
+                head == old(self).head,
+                keep <= head,
+                len == head + keep,
+                i <= keep,
+                bytes == old(self).pending@,
+                codes == old(self).codes@,
+                self.pending.len() == len,
+                self.exact == old(self).exact,
+                self.exact ==> self.codes.len() == len,
+                self.held == old(self).held,
+                self.covered == old(self).covered,
+                self.head == head,
+                forall|t: int| 0 <= t < i ==> #[trigger] self.pending@[t] == bytes[head + t],
+                forall|t: int| head <= t < len ==> #[trigger] self.pending@[t] == bytes[t],
+                self.exact ==> forall|t: int| 0 <= t < i ==> #[trigger] self.codes@[t] == codes[head + t],
+                self.exact ==> forall|t: int| head <= t < len ==> #[trigger] self.codes@[t] == codes[t],
+            decreases keep - i,
+        {
+            let byte = self.pending[head + i];
+            self.pending.set(i, byte);
+            if self.exact {
+                let code = self.codes[head + i];
+                self.codes.set(i, code);
+            }
+            i += 1;
+        }
+        let mut j: usize = keep;
+        while j < len
+            invariant
+                keep <= j <= len,
+                self.pending.len() == len,
+                forall|t: int| 0 <= t < keep ==> #[trigger] self.pending@[t] == bytes[head + t],
+            decreases len - j,
+        {
+            self.pending.set(j, 0);
+            j += 1;
+        }
+        self.pending.truncate(keep);
+        if self.exact {
+            self.codes.truncate(keep);
+        } else {
+            self.codes.clear();
+        }
+        self.head = 0;
+        proof {
+            assert(self.bytes() =~= old(self).bytes());
+            if self.exact {
+                assert(self.codes@.subrange(0, self.codes.len() as int) =~= old(self).codes@.subrange(
+                    old(self).head as int,
+                    old(self).codes.len() as int,
+                ));
+            }
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push(
+        &mut self,
+        matcher: Option<&AhoCorasick>,
+        values: &[&[u8]],
+        borders: &[Borders],
+        replacements: &[&[u8]],
+        chunk: &[u8],
+        limit: usize,
+    ) -> (r: Option<Vec<u8>>)
+        ensures
+            r matches Some(out) ==> out.len() <= limit,
+            streams(matcher, values@, borders@, replacements@) && old(self).sound(texts(values@)) ==> match r {
+                Some(out) => final(self).sound(texts(values@)) && forall|rest: Seq<u8>|
+                    #[trigger] run(old(self).bytes() + chunk@ + rest, texts(values@), texts(replacements@), 0, old(self).hidden())
+                        == out@ + run(final(self).bytes() + rest, texts(values@), texts(replacements@), 0, final(self).hidden()),
+                None => forall|rest: Seq<u8>|
+                    #[trigger] run(old(self).bytes() + chunk@ + rest, texts(values@), texts(replacements@), 0, old(self).hidden()).len()
+                        > limit,
+            },
+    {
+        let ghost ps = texts(values@);
+        let ghost reps = texts(replacements@);
+        let ghost ready = streams(matcher, values@, borders@, replacements@) && old(self).sound(ps);
+        let ghost before = old(self).bytes();
+        if self.head > self.pending.len() || self.covered > self.pending.len() - self.head {
+            return None;
+        }
+        proof {
+            if ready {
+                fitted_patterns_are_nonempty(ps, borders@);
+            }
+        }
+        let head = self.head;
+        let kept = self.pending.len() - head;
+        if chunk.len() < kept {
+            let warm = self.exact && self.codes.len() == self.pending.len() && self.held.len() == values.len();
+            let from = if warm { kept } else { 0 };
+            if !warm {
+                self.held = vec![0usize; values.len()];
+                self.codes = vec![0usize; self.pending.len()];
+            }
+            let ghost seeded = self.codes@;
+            proof {
+                if ready && !warm {
+                    assert forall|k: int| 0 <= k < ps.len() implies longest_held(
+                        before.subrange(0, 0),
+                        ps[k],
+                        #[trigger] self.held@[k] as int,
+                    ) by {
+                        assert(ps[k].len() > 0);
+                        assert(held(before.subrange(0, 0), ps[k], 0));
+                    }
+                    assert(window(before.subrange(0, 0), ps, self.codes@.subrange(head as int, head as int), 0));
+                    assert(carried(before.subrange(0, 0), ps, self.held@, self.codes@.subrange(head as int, head as int)));
+                }
+                if ready && warm {
+                    assert(before.subrange(0, kept as int) =~= before);
+                }
+            }
+            self.pending.extend_from_slice(chunk);
+            let len = self.pending.len();
+            self.codes.resize(len, 0);
+            let input = &self.pending.as_slice()[head..];
+            proof {
+                assert(input@ =~= before + chunk@);
+                assert(input@.subrange(0, from as int) =~= before.subrange(0, from as int));
+                assert(self.codes@.subrange(head as int, head + from) =~= seeded.subrange(head as int, head + from));
+                if ready && warm {
+                    assert(seeded.subrange(head as int, head + from) =~= old(self).codes@.subrange(
+                        old(self).head as int,
+                        old(self).codes.len() as int,
+                    ));
+                }
+                if ready {
+                    assert(carried(input@.subrange(0, from as int), ps, self.held@, self.codes@.subrange(head as int, head + from)));
+                    assert forall|i: int| from <= i < input.len() implies #[trigger] self.codes@[head + i] == 0 by {
+                        if head + i >= seeded.len() {
+                            assert(cloned(0usize, self.codes@[head + i]));
+                        } else {
+                            assert(!warm);
+                            assert(cloned(0usize, seeded[head + i]));
+                        }
+                    }
+                }
+            }
+            extend(values, borders, input, from, &mut self.held, &mut self.codes, head);
+            let retained = widest(self.held.as_slice());
+            let size = input.len();
+            if retained > size {
+                proof {
+                    if ready {
+                        let k = choose|k: int| 0 <= k < self.held.len() && self.held@[k] == retained;
+                        assert(longest_held(input@, ps[k], self.held@[k] as int));
+                    }
+                }
+                return None;
+            }
+            let boundary = size - retained;
+            let known = &self.codes.as_slice()[head..];
+            proof {
+                if ready {
+                    assert(known@ =~= self.codes@.subrange(head as int, head + size));
+                    assert forall|k: int, other: int| 0 <= k < ps.len() && #[trigger] held(input@, ps[k], other) implies other
+                        <= retained by {
+                        assert(longest_held(input@, ps[k], self.held@[k] as int));
+                    }
+                    a_held_back_tail_settles(input@, ps, retained as int);
+                }
+            }
+            let result = emit(matcher, values, borders, replacements, input, self.covered, boundary, limit, 0, known);
+            proof {
+                if ready {
+                    assert(pats(matcher) == ps);
+                    if result is None {
+                        assert forall|rest: Seq<u8>| #[trigger] run(before + chunk@ + rest, ps, reps, 0, old(self).hidden()).len()
+                            > limit by {
+                            assert(before + chunk@ =~= input@);
+                            assert(settled(input@, rest, ps, boundary as int));
+                        }
+                    } else {
+                        let out = (result->0).0;
+                        let open = (result->0).1;
+                        a_tail_restarts_the_run(input@, ps, reps, old(self).hidden(), boundary as int, out@, open as int);
+                        assert forall|k: int| 0 <= k < self.held@.len() implies #[trigger] self.held@[k] <= size - boundary by {}
+                        a_kept_tail_stays_carried(input@, ps, self.held@, self.codes@.subrange(head as int, head + size), boundary as int);
+                        assert(self.codes@.subrange(head as int, head + size).subrange(boundary as int, size as int)
+                            =~= self.codes@.subrange(head + boundary, self.codes.len() as int));
+                        assert(input@.subrange(boundary as int, size as int) =~= self.pending@.subrange(
+                            head + boundary,
+                            self.pending.len() as int,
+                        ));
+                        assert(before + chunk@ =~= input@);
+                    }
+                }
+            }
+            let (out, open) = result?;
+            self.head = head + boundary;
+            self.covered = open;
+            self.exact = true;
+            self.compact();
+            Some(out)
+        } else {
+            self.pending.extend_from_slice(chunk);
+            let input = &self.pending.as_slice()[head..];
+            proof {
+                assert(input@ =~= before + chunk@);
+                assert(input.len() == self.pending.len() - head);
+            }
+            let result = scan(matcher, values, borders, replacements, input, self.covered, limit);
+            proof {
+                if ready {
+                    if result is Some {
+                        let consumed = (result->0).1;
+                        assert(input@.subrange(consumed as int, input.len() as int) =~= self.pending@.subrange(
+                            head + consumed,
+                            self.pending.len() as int,
+                        ));
+                    }
+                }
+            }
+            let (out, consumed, open) = result?;
+            self.head = head + consumed;
+            self.covered = open;
+            self.exact = false;
+            self.compact();
+            Some(out)
+        }
+    }
+
+    pub(crate) fn finish(
+        &self,
+        matcher: Option<&AhoCorasick>,
+        values: &[&[u8]],
+        borders: &[Borders],
+        replacements: &[&[u8]],
+        limit: usize,
+    ) -> (r: Option<Vec<u8>>)
+        ensures
+            r matches Some(out) ==> out.len() <= limit,
+            streams(matcher, values@, borders@, replacements@) && self.sound(texts(values@)) ==> match r {
+                Some(out) => out@ == run(self.bytes(), texts(values@), texts(replacements@), 0, self.hidden()),
+                None => run(self.bytes(), texts(values@), texts(replacements@), 0, self.hidden()).len() > limit,
+            },
+    {
+        if self.head > self.pending.len() {
+            return None;
+        }
+        replace(matcher, values, borders, replacements, &self.pending.as_slice()[self.head..], self.covered, limit)
+    }
 }
 
 pub(crate) proof fn a_new_stream_agrees(patterns: Seq<Seq<u8>>, replacements: Seq<Seq<u8>>)
@@ -1936,6 +2711,19 @@ pub(crate) proof fn a_finished_stream_equals_the_one_shot_scrub(
         == scrub(received + nothing, patterns, replacements));
 }
 
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.pending);
+    }
+}
+
+#[cfg(test)]
+impl Stream {
+    pub(crate) fn held_back(&self) -> usize {
+        self.pending.len() - self.head
+    }
 }
 
 #[cfg(test)]
@@ -2012,39 +2800,54 @@ mod tests {
         dictionary: &Dictionary<'_>,
         haystack: &[u8],
         limit: usize,
-        seed: &mut u64,
+        sizes: &mut dyn FnMut(usize) -> usize,
     ) -> Option<Vec<u8>> {
+        let mut stream = Stream::new();
         let mut out = Vec::new();
-        let mut pending = Vec::new();
-        let mut covered = 0;
         let mut rest = haystack;
         while !rest.is_empty() {
-            let take = 1 + roll(seed, rest.len().min(12));
-            pending.extend_from_slice(&rest[..take]);
-            rest = &rest[take..];
-            let (emitted, consumed, open) = scan(
+            let take = sizes(rest.len()).min(rest.len());
+            out.extend(stream.push(
                 Some(dictionary.matcher),
                 dictionary.values,
                 dictionary.borders,
                 dictionary.replacements,
-                &pending,
-                covered,
+                &rest[..take],
                 limit - out.len(),
-            )?;
-            out.extend(emitted);
-            pending.drain(..consumed);
-            covered = open;
+            )?);
+            rest = &rest[take..];
         }
-        out.extend(replace(
+        out.extend(stream.finish(
             Some(dictionary.matcher),
             dictionary.values,
             dictionary.borders,
             dictionary.replacements,
-            &pending,
-            covered,
             limit - out.len(),
         )?);
         Some(out)
+    }
+
+    fn chunkings(seed: u64) -> Vec<Box<dyn FnMut(usize) -> usize>> {
+        let mut small = seed;
+        let mut mixed = seed ^ 0x5bd1_e995;
+        let mut empty = seed ^ 0x27d4_eb2f;
+        let mut flip = false;
+        vec![
+            Box::new(|_| 1),
+            Box::new(move |left| 1 + roll(&mut small, left.min(12))),
+            Box::new(move |left| roll(&mut empty, left.min(4) + 1)),
+            Box::new(move |left| {
+                if roll(&mut mixed, 4) == 0 {
+                    1 + roll(&mut mixed, left)
+                } else {
+                    1 + roll(&mut mixed, left.min(3))
+                }
+            }),
+            Box::new(move |left| {
+                flip = !flip;
+                if flip { 1 + left / 2 } else { 1 }
+            }),
+        ]
     }
 
     #[test]
@@ -2117,14 +2920,21 @@ mod tests {
                 borders: &borders,
                 replacements: &reps,
             };
-            assert_eq!(
-                streamed(&dictionary, &haystack, expected.len(), &mut seed).as_ref(),
-                Some(&expected),
-                "{patterns:?} {haystack:?}"
-            );
-            if !expected.is_empty() {
-                assert!(streamed(&dictionary, &haystack, expected.len() - 1, &mut seed).is_none());
+            for (index, mut sizes) in chunkings(seed).into_iter().enumerate() {
+                assert_eq!(
+                    streamed(&dictionary, &haystack, expected.len(), &mut sizes).as_ref(),
+                    Some(&expected),
+                    "chunking {index} {patterns:?} {haystack:?}"
+                );
             }
+            for mut sizes in chunkings(seed) {
+                if !expected.is_empty() {
+                    assert!(
+                        streamed(&dictionary, &haystack, expected.len() - 1, &mut sizes).is_none()
+                    );
+                }
+            }
+            roll(&mut seed, 2);
         }
     }
 
@@ -2162,6 +2972,49 @@ mod tests {
             replace(Some(&matcher), &values, &borders, &reps, haystack, 0, 4096).unwrap(),
             b"a #1 and a #2"
         );
+        let warmed = || {
+            let mut stream = Stream::new();
+            let mut out = Vec::new();
+            for part in [&b"a secret-o"[..], b"n"] {
+                out.extend(
+                    stream
+                        .push(Some(&matcher), &values, &borders, &reps, part, 4096)
+                        .unwrap(),
+                );
+            }
+            assert_eq!(stream.held_back(), 9);
+            (stream, out)
+        };
+        for (tables, replacements) in [
+            (&swapped[..], &reps[..]),
+            (&short[..], &reps[..]),
+            (&borders[..], &reps[..1]),
+        ] {
+            let (mut stream, _) = warmed();
+            assert!(
+                stream
+                    .push(Some(&matcher), &values, tables, replacements, b"e", 4096)
+                    .is_none()
+            );
+        }
+        let (mut stream, _) = warmed();
+        assert!(
+            stream
+                .push(None, &values, &borders, &reps, b"e", 4096)
+                .is_none()
+        );
+        let (mut stream, mut out) = warmed();
+        out.extend(
+            stream
+                .push(Some(&matcher), &values, &borders, &reps, b"e", 4096)
+                .unwrap(),
+        );
+        out.extend(
+            stream
+                .finish(Some(&matcher), &values, &borders, &reps, 4096)
+                .unwrap(),
+        );
+        assert_eq!(out, b"a #1");
     }
 
     #[test]
