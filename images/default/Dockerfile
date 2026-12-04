@@ -25,7 +25,7 @@ RUN useradd --uid 1000 --create-home --shell /bin/bash kumoba \
 
 COPY kumoba-guest kumoba-view /usr/local/bin/
 COPY rootfs/ /
-RUN chmod 0755 /usr/local/bin/kumoba-guest /usr/local/bin/kumoba-view /usr/local/bin/kumoba-desktop
+RUN chmod 0755 /usr/local/bin/kumoba-guest /usr/local/bin/kumoba-view /usr/local/bin/kumoba-desktop /usr/local/bin/kumoba-browse
 
 ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
 WORKDIR /workspace

@@ -127,6 +127,9 @@ A coding agent with a shell, such as Claude Code or Codex, can see the desktop a
      leading `@` as `@@`.
    - Keys: `kumoba key Return`, or a combination such as `kumoba key ctrl+l`.
    - Scroll and drag: `kumoba scroll X Y down --amount 5`, `kumoba drag X1 Y1 X2 Y2`.
+   - Web pages: `kumoba exec --user kumoba -- kumoba-browse https://example.com`
+     opens Chromium on a page, and `ui-tree` then lists its address bar, buttons
+     and the page's links.
    - Shell work: `kumoba exec -- <command>` runs a command in the sandbox, which
      is faster than typing it into a terminal.
    - When a command fails, run the command its `hint:` line names.
