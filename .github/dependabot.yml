@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+      day: saturday
+    cooldown:
+      default-days: 7
     ignore:
       - dependency-name: vstd
     groups:
@@ -14,6 +17,9 @@ updates:
     directory: /sdk/typescript
     schedule:
       interval: weekly
+      day: saturday
+    cooldown:
+      default-days: 7
     ignore:
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
@@ -22,9 +28,12 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
   - package-ecosystem: npm
-    directory: /docs
+    directory: /site
     schedule:
-      interval: monthly
+      interval: weekly
+      day: saturday
+    cooldown:
+      default-days: 7
     groups:
       site:
         patterns: ["*"]
@@ -32,6 +41,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+      day: saturday
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
@@ -39,6 +51,9 @@ updates:
     directories: ["/images/default", "/images/mkfs", "/images/linux-build"]
     schedule:
       interval: weekly
+      day: saturday
+    cooldown:
+      default-days: 7
     ignore:
       - dependency-name: almalinux
         update-types: ["version-update:semver-major"]
