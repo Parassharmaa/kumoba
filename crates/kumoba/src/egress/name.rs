@@ -109,7 +109,6 @@ pub(crate) fn at_or_below(domain: &[u8], host: &[u8]) -> (r: bool)
     (host.len() == domain.len() && ends_with(host, domain)) || below(domain, host)
 }
 
-
 pub(crate) open spec fn alnum(byte: u8) -> bool {
     (b'a' <= byte <= b'z') || (b'0' <= byte <= b'9')
 }
