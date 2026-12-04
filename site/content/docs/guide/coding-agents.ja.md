@@ -23,6 +23,10 @@ kumoba skill desktop     # 参照ファイルの1つ: arguments、desktop、erro
 
 スキルに対応していないエージェントには、`AGENTS.md`に「kumobaを使う前に`kumoba skill`を実行して、その内容に従う」のような1行を加えます。
 
+## エージェントにデスクトップを使わせる
+
+スキルがあれば、エージェントはCLIだけでサンドボックスのLinuxデスクトップを見て操作できます。その様子はライブビューで見守れます。画面は`kumoba screenshot --settle`と`kumoba ui-tree`で確かめ、操作には`kumoba click`、`kumoba type`、`kumoba key`を使い、Chromiumでページを開くときは`kumoba-browse`を使います。サンドボックスの準備と、スキルのないエージェント向けに`CLAUDE.md`や`AGENTS.md`へ貼る指示は、[エージェントにデスクトップを操作させる](/ja/guide/desktop#エージェントにデスクトップを操作させる)にあります。
+
 ## スキルをCLIに合わせる
 
 `npx skills add`は、リポジトリの`main`ブランチからスキルをコピーします。`kumoba skill`はインストール済みのCLIに組み込まれたスキルを表示するので、アップグレードの後は両者が異なることがあります。どちらの場合も、スキルはフラグの確認に`kumoba commands`と`kumoba <command> --help`を使うようエージェントに伝えます。これらは常にデーモンから届きます。

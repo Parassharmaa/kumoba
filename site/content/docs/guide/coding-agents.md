@@ -10,6 +10,19 @@ Before you begin, [install kumoba and start `kumobad`](/getting-started).
 
 <!--@include: ../../../../README.md#agent-skill-->
 
+Add `-g` to install it for every project, and `-a claude-code` to pick one agent. The CLI also prints the skill for its own version, with no install, so an agent can read it directly:
+
+```sh
+kumoba skill             # SKILL.md
+kumoba skill desktop     # one of its references: arguments, desktop, errors or network
+```
+
+For an agent without skill support, add a line such as "Before you use kumoba, run `kumoba skill` and follow it" to its `AGENTS.md`.
+
+## Let the agent use the desktop
+
+With the skill, an agent can see and use a sandbox's Linux desktop through the CLI alone, while you watch in the live view. It looks with `kumoba screenshot --settle` and `kumoba ui-tree`, acts with `kumoba click`, `kumoba type` and `kumoba key`, and opens a page in Chromium with `kumoba-browse`. [Let an agent drive the desktop](/guide/desktop#let-an-agent-drive-the-desktop) shows how to set up the sandbox, and has instructions to paste into `CLAUDE.md` or `AGENTS.md` for an agent without the skill.
+
 ## Keep the skill in step with the CLI
 
 `npx skills add` copies the skill from the repository's `main` branch. `kumoba skill` prints the copy built into the CLI you have installed, so the two can differ after an upgrade. Either way, the skill points the agent at `kumoba commands` and `kumoba <command> --help` for every flag, and those always come from the daemon.

@@ -4,7 +4,7 @@
 
 **Fast sandboxes for AI agents.**
 
-Each sandbox is a real VM that boots in under a second, on your laptop, your servers or your cloud.
+Each sandbox is a real VM that boots in under a second, with a desktop your agent can see and use. Run it on your laptop, your servers or your cloud.
 
 [Documentation](https://kumoba.dev) · [日本語](https://kumoba.dev/ja) · [Quick start](#quick-start) · [Changelog](CHANGELOG.md)
 
@@ -13,75 +13,67 @@ Each sandbox is a real VM that boots in under a second, on your laptop, your ser
 [![npm](https://img.shields.io/npm/v/kumoba?label=npm)](https://www.npmjs.com/package/kumoba)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-<img src="https://raw.githubusercontent.com/Parassharmaa/kumoba/main/docs/assets/demo.gif" alt="A terminal runs Python in a fresh kumoba VM, creates and starts a sandbox, runs commands in it, then opens its desktop in the browser, where a terminal is typed into through the live view" width="820">
+<img src="https://raw.githubusercontent.com/Parassharmaa/kumoba/main/docs/assets/demo.gif" alt="Claude Code in a terminal uses a kumoba sandbox desktop with kumoba commands: it opens Chromium, goes to kumoba.dev, searches the docs and answers with the command that opens the live view, while the live view window shows every click." width="820">
 
 </div>
 
 ## Why kumoba
 
-- **Real VMs that start fast.** Each sandbox is a hardware-isolated VM with its own kernel, not a shared one. A sandbox boots and runs its first command in about half a second on an Apple silicon Mac.
-- **Runs where you are.** One daemon on your laptop, your servers or your cloud. No account and no hosted service.
+- **Your agent gets a computer.** Plain CLI commands take a screenshot, list the buttons on screen, click and type, so any coding agent with a shell can use a Linux desktop with Chromium. You watch every step live in your browser.
+- **Real VMs that start fast.** Each sandbox is a hardware-isolated VM with its own kernel. It boots and runs its first command in about half a second on an Apple silicon Mac.
+- **Runs where you are.** One daemon on your laptop, your servers or your cloud, with no account and no hosted service. On an Apple silicon Mac, a sandbox can run macOS too.
 - **Safe by default.** Egress allowlists, secrets that never enter the VM, and a log of every connection.
-- **Live desktop.** Watch and drive a sandbox's desktop from your browser, with kumoba's own viewer.
-- **Linux and macOS.** On an Apple silicon Mac, a sandbox can run macOS too, with the same CLI, SDK and network rules.
-- **Built for agents.** Every CLI command has a JSON Schema and returns the guest's exit code. When one fails, it prints the next command to run.
+- **Built for agents.** Every CLI command has a JSON Schema and returns the guest's exit code, and a failed one prints the next command to run.
 
 ## Quick start
 
-You need an Apple silicon Mac with macOS 14 or later, or a Linux machine (x86_64 or arm64) with `/dev/kvm`. On macOS, install libkrun first:
-
-```sh
-brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd
-```
-
-On Linux, install `zstd`. See [all requirements](https://kumoba.dev/getting-started#before-you-begin).
+You need an Apple silicon Mac with macOS 14 or later, or a Linux machine (x86_64 or arm64) with `/dev/kvm` and `zstd`. On macOS, install libkrun first with `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd`. See [all requirements](https://kumoba.dev/getting-started#before-you-begin).
 
 <!-- #region getting-started -->
 
-**1. Install** the `kumobad` daemon, the `kumoba` CLI and the `default` image (Debian with Python, Node, Chromium and a desktop) into `~/.kumoba`:
-
 ```sh
-curl -fsSL https://kumoba.dev/install.sh | bash
-export PATH="$HOME/.kumoba/bin:$PATH"     # add this to your shell profile
+curl -fsSL https://kumoba.dev/install.sh | bash   # kumobad, the kumoba CLI and the default image
+export PATH="$HOME/.kumoba/bin:$PATH"            # add this to your shell profile
+kumobad                                          # the daemon; leave it running
 ```
 
-**2. Start the daemon.** It needs no configuration. Leave it running:
-
-```sh
-kumobad
-```
-
-**3. Run code in a VM.** In another terminal:
+In another terminal, run code in a fresh VM, which is deleted afterwards:
 
 ```sh
 kumoba run -- python3 -c 'import platform; print(platform.platform())'
 ```
 
-`kumoba run` boots a fresh sandbox, runs the command, prints its output and deletes the sandbox. To keep a sandbox and work in it:
+<!-- #endregion getting-started -->
+
+## Give your agent a computer
+
+<!-- #region agent-skill -->
+
+Install the kumoba [agent skill](https://agentskills.io) so Claude Code, Codex, Cursor and other agents know how to use sandboxes, the network rules, secrets and the desktop:
 
 ```sh
-id=$(kumoba create --image default -q)
-kumoba start "$id" -q
-kumoba exec "$id" -- pip install requests
-kumoba shell "$id"                           # a terminal inside the sandbox; exit to leave
-kumoba desktop "$id" --user kumoba --open    # the desktop, live in your browser
-kumoba delete "$id"
+npx skills add Parassharmaa/kumoba   # or have the agent run: kumoba skill
 ```
 
-Run `kumoba` to list every command, and `kumoba <command> --help` for its options.
+<!-- #endregion agent-skill -->
 
-<!-- #endregion getting-started -->
+Then give your agent a sandbox's desktop. You start it with the first two commands, and the agent works with the rest, one command at a time. The [desktop guide](https://kumoba.dev/guide/desktop#let-an-agent-drive-the-desktop) has instructions to paste into its `CLAUDE.md` or `AGENTS.md`:
+
+```sh
+export KUMOBA_SANDBOX=$(kumoba create --image default --start -q)
+kumoba desktop --user kumoba --open                       # starts the desktop and opens the live view
+kumoba exec --user kumoba -- kumoba-browse https://kumoba.dev
+kumoba screenshot --settle                                # saves a PNG and prints its path
+kumoba ui-tree                                            # push button "Send" at 812,440
+kumoba click 812 440 && kumoba type "hello" && kumoba key Return
+```
 
 ## Use it from code
 
 <!-- #region sdk -->
 
-```sh
-npm install kumoba
-```
-
 ```ts
-import { Kumoba } from "kumoba";
+import { Kumoba } from "kumoba";   // npm install kumoba
 
 const kumoba = new Kumoba();
 
@@ -98,67 +90,21 @@ await sandbox.delete();
 
 <!-- #endregion sdk -->
 
-## Use kumoba from your coding agent
-
-<!-- #region agent-skill -->
-
-kumoba ships an [agent skill](https://agentskills.io) that teaches coding agents such as Claude Code, Codex and Cursor to use sandboxes well: one-off runs, sandboxes that stay, network allowlists, secrets, driving the desktop, cleanup, and kumoba's errors and hints. Install it into your project:
-
-```sh
-npx skills add Parassharmaa/kumoba
-```
-
-Add `-g` to install it for every project, and `-a claude-code` to pick one agent. The CLI also prints the skill for its own version, with no install, so an agent can read it directly:
-
-```sh
-kumoba skill             # SKILL.md
-kumoba skill desktop     # one of its references: arguments, desktop, errors or network
-```
-
-For an agent without skill support, add a line such as "Before you use kumoba, run `kumoba skill` and follow it" to its `AGENTS.md`.
-
-<!-- #endregion agent-skill -->
-
-## What you can build
-
-- **Coding agents** that install packages and run code they wrote, with network access limited to the hosts you allow and API keys the code never sees. See [network access](https://kumoba.dev/guide/network) and [secrets](https://kumoba.dev/guide/secrets).
-- **Computer-use agents** that see and drive a full desktop with Chromium: screenshots, clicks, typing and an accessibility tree from the SDK, and a [live view](https://kumoba.dev/guide/desktop) for the people watching.
-- **Code interpreters** that give every snippet a fresh VM with [`run`](https://kumoba.dev/guide/run-code), or keep one sandbox per session with its files.
-- **CI and eval runs** that need a clean machine per job, on one host or a [fleet of hosts](https://kumoba.dev/guide/fleet).
-- **macOS builds and tests** with Apple's compilers, in a [macOS sandbox](https://kumoba.dev/guide/macos) on an Apple silicon Mac.
-
 ## How it compares
 
 | | kumoba | Containers (Docker) | Hosted sandboxes (such as E2B) |
 | --- | --- | --- | --- |
-| Isolation | A VM with its own kernel | Containers share one kernel | Varies by provider; E2B uses Firecracker VMs |
-| Where it runs | Your laptop, your servers or your cloud | Anywhere Docker runs | The provider's cloud; E2B can also be self-hosted on a Linux host with KVM or in your own cloud |
-| Needs an account | No | No | Yes, for the hosted service |
-| Live desktop in the browser | Built in, for Linux and macOS | Not built in | Some offer one, such as E2B Desktop |
+| Isolation | A VM with its own kernel | One shared kernel | Varies; E2B uses Firecracker VMs |
+| Where it runs | Your laptop, servers or cloud | Anywhere Docker runs | The provider's cloud; E2B can also be self-hosted |
+| Desktop an agent can use | Built in, with a live view | Not built in | Some offer one, such as E2B Desktop |
 | macOS sandboxes | Yes, on Apple silicon | No | Not on E2B |
-| Open source | Apache-2.0 | Docker Engine (Moby) is Apache-2.0 | Varies; E2B is Apache-2.0 |
 
 ## Learn more
 
-| | |
-| --- | --- |
-| Start here | [Getting started](https://kumoba.dev/getting-started) · [How it works](https://kumoba.dev/architecture) · [FAQ](https://kumoba.dev/faq) · [Install options](https://kumoba.dev/install) |
-| Guides | [Run code once](https://kumoba.dev/guide/run-code) · [Use from a coding agent](https://kumoba.dev/guide/coding-agents) · [Work in a sandbox](https://kumoba.dev/guide/sandboxes) · [Live desktop](https://kumoba.dev/guide/desktop) · [macOS sandboxes](https://kumoba.dev/guide/macos) · [Network access](https://kumoba.dev/guide/network) · [Secrets](https://kumoba.dev/guide/secrets) |
-| Reference | [CLI](https://kumoba.dev/cli) · [TypeScript SDK](https://kumoba.dev/typescript) · [Rust](https://kumoba.dev/rust) · [HTTP API](https://kumoba.dev/http-api) · [Configuration](https://kumoba.dev/configuration) |
-| Operate | [Run as a service](https://kumoba.dev/service) · [Another machine](https://kumoba.dev/guide/remote-daemon) · [Security](https://kumoba.dev/security) · [Troubleshooting](https://kumoba.dev/troubleshooting) |
+[Getting started](https://kumoba.dev/getting-started) · [Coding agents](https://kumoba.dev/guide/coding-agents) · [Live desktop](https://kumoba.dev/guide/desktop) · [Network access](https://kumoba.dev/guide/network) · [Secrets](https://kumoba.dev/guide/secrets) · [macOS sandboxes](https://kumoba.dev/guide/macos) · [CLI](https://kumoba.dev/cli) · [How it works](https://kumoba.dev/architecture) · [FAQ](https://kumoba.dev/faq)
 
-## Status
-
-kumoba is **alpha**. Every release is installed and tested on real VMs, but the API, CLI and image format may change between 0.x releases. Pin a version with `KUMOBA_VERSION` for anything you depend on.
-
-## Contributing
-
-Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers building from source, the tests and writing docs. Report security problems privately, as [SECURITY.md](SECURITY.md) describes.
-
-## License
+kumoba is **alpha**: every release is tested on real VMs, but the API, CLI and image format may change between 0.x releases, so pin a version with `KUMOBA_VERSION`. Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md), and report security problems as [SECURITY.md](SECURITY.md) describes.
 
 Apache-2.0. libkrun is Apache-2.0; libkrunfw ships a GPL-2.0 Linux kernel. See [NOTICE](NOTICE).
-
----
 
 If kumoba is useful to you, a star helps others find it.
