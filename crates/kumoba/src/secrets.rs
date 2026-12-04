@@ -1,5 +1,5 @@
 use crate::{EgressEndpoint, Error, HttpConnectPolicy, Result};
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,6 +8,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod grant;
 mod scrub;
 
 const TOKEN_PREFIX: &str = "kmb_secret_";
@@ -495,21 +496,12 @@ impl SecretSession {
             .collect();
         drop(records);
         drop(bindings);
-        let authorized: Vec<_> = bound
-            .iter()
-            .filter(|record| record.metadata.scope.allows(endpoint))
-            .cloned()
-            .collect();
-        let substitutions = matcher(
-            authorized
-                .iter()
-                .map(|record| record.metadata.placeholder.as_bytes()),
-        )?;
+        let grants = grant::Grants::new(&bound, endpoint)
+            .ok_or_else(|| invalid("secret matcher capacity exceeded"))?;
         let scrubber = matcher(bound.iter().map(|record| record.value.0.as_bytes()))?;
         Ok(RequestSecrets {
             bound,
-            authorized,
-            substitutions,
+            grants,
             scrubber,
         })
     }
@@ -520,32 +512,26 @@ fn matcher<'a>(patterns: impl IntoIterator<Item = &'a [u8]>) -> Result<Option<Ah
     if patterns.is_empty() {
         return Ok(None);
     }
-    AhoCorasickBuilder::new()
-        .match_kind(MatchKind::LeftmostLongest)
-        .build(patterns)
+    scrub::automaton(&patterns)
         .map(Some)
-        .map_err(|_| invalid("secret matcher capacity exceeded"))
+        .ok_or_else(|| invalid("secret matcher capacity exceeded"))
 }
 
 pub(crate) struct RequestSecrets {
     bound: Vec<Arc<StoredSecret>>,
-    authorized: Vec<Arc<StoredSecret>>,
-    substitutions: Option<AhoCorasick>,
+    grants: grant::Grants,
     scrubber: Option<AhoCorasick>,
 }
 
 impl RequestSecrets {
     pub(crate) fn authorizes_any(&self) -> bool {
-        !self.authorized.is_empty()
+        self.grants.authorizes_any()
     }
 
     pub(crate) fn substitute(&self, bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
-        let values: Vec<&[u8]> = self
-            .authorized
-            .iter()
-            .map(|record| record.value.0.as_bytes())
-            .collect();
-        transform(bytes, 0, limit, self.substitutions.as_ref(), &values)
+        self.grants
+            .substitute(bytes, limit)
+            .ok_or_else(|| invalid("secret transformation exceeds output limit"))
     }
 
     pub(crate) fn scrub(&self, bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
