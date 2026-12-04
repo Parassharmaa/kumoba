@@ -1,3 +1,9 @@
+mod layout;
+
+use layout::{
+    CLUSTER, COMPRESSED, COPIED, Damage, ENTRY_BYTES, L2_BYTES, L2_ENTRIES, Layout, MAX_SIZE,
+    Mapper, Mapping, OFFSET_MASK, REFBLOCK_ENTRIES, SPARE_DATA_FACTOR,
+};
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -9,31 +15,21 @@ pub(crate) const BASE_FILE: &str = "base.raw";
 pub(crate) const LAYER_FILE: &str = "root.qcow2";
 
 const CLUSTER_BITS: u32 = 16;
-const CLUSTER: u64 = 1 << CLUSTER_BITS;
-const ENTRY_BYTES: u64 = 8;
-const L2_ENTRIES: u64 = CLUSTER / ENTRY_BYTES;
 const REFCOUNT_ORDER: u32 = 4;
-const REFCOUNT_BYTES: u64 = 2;
-const REFBLOCK_ENTRIES: u64 = CLUSTER / REFCOUNT_BYTES;
-const COPIED: u64 = 1 << 63;
-const COMPRESSED: u64 = 1 << 62;
-const ZERO: u64 = 1;
-const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 const MAGIC: u32 = 0x5146_49fb;
 const HEADER_LENGTH: u32 = 104;
 const BACKING_FORMAT_EXTENSION: u32 = 0xe279_2aca;
 const BACKING_NAME_OFFSET: u64 = 128;
-const SPARE_DATA_FACTOR: u64 = 2;
-const SPARE_CLUSTERS: u64 = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Layout {
-    size: u64,
-    l1_entries: u64,
-    l1_clusters: u64,
-    reftable_clusters: u64,
-    refblocks: u64,
-}
+const _: () = assert!(
+    CLUSTER == 1 << CLUSTER_BITS
+        && L2_ENTRIES == CLUSTER / ENTRY_BYTES
+        && L2_BYTES == CLUSTER * L2_ENTRIES
+        && REFBLOCK_ENTRIES == CLUSTER / ((1 << REFCOUNT_ORDER) / 8)
+        && COPIED == 1 << 63
+        && COMPRESSED == 1 << 62
+        && MAX_SIZE == (OFFSET_MASK & !(CLUSTER - 1)) / SPARE_DATA_FACTOR
+);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Repair {
@@ -53,52 +49,11 @@ fn index(value: u64) -> io::Result<usize> {
 }
 
 impl Layout {
-    fn for_size(size: u64) -> io::Result<Self> {
-        if size == 0 || size > (OFFSET_MASK & !(CLUSTER - 1)) / SPARE_DATA_FACTOR {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("a disk layer cannot cover a {size}-byte image"),
-            ));
-        }
-        let l1_entries = size.div_ceil(CLUSTER * L2_ENTRIES);
-        let l1_clusters = (l1_entries * ENTRY_BYTES).div_ceil(CLUSTER);
-        let data = size.div_ceil(CLUSTER) * SPARE_DATA_FACTOR + SPARE_CLUSTERS;
-        let mut refblocks = 1;
-        loop {
-            let layout = Self {
-                size,
-                l1_entries,
-                l1_clusters,
-                reftable_clusters: (refblocks * ENTRY_BYTES).div_ceil(CLUSTER),
-                refblocks,
-            };
-            if layout.covered_clusters() >= layout.metadata_clusters() + data {
-                return Ok(layout);
-            }
-            refblocks += 1;
-        }
-    }
-
-    fn reftable(&self) -> u64 {
-        1
-    }
     fn refblock(&self, index: u64) -> u64 {
         self.reftable() + self.reftable_clusters + index
     }
-    fn l1(&self) -> u64 {
-        self.refblock(self.refblocks)
-    }
     fn l2(&self, index: u64) -> u64 {
         self.l1() + self.l1_clusters + index
-    }
-    fn metadata_clusters(&self) -> u64 {
-        self.l2(self.l1_entries)
-    }
-    fn covered_clusters(&self) -> u64 {
-        self.refblocks * REFBLOCK_ENTRIES
-    }
-    fn guest_clusters(&self) -> u64 {
-        self.size.div_ceil(CLUSTER)
     }
 
     fn header(&self) -> io::Result<Vec<u8>> {
@@ -154,7 +109,7 @@ impl Layout {
         file.read_exact_at(&mut fixed, 0)
             .map_err(|_| invalid("header is truncated"))?;
         let size = u64::from_be_bytes(fixed[24..32].try_into().expect("eight bytes"));
-        let layout = Self::for_size(size).map_err(|_| invalid("unexpected disk size"))?;
+        let layout = Self::for_size(size).ok_or_else(|| invalid("unexpected disk size"))?;
         let padded = |mut bytes: Vec<u8>, clusters: u64| -> io::Result<Vec<u8>> {
             bytes.resize(index(clusters * CLUSTER)?, 0);
             Ok(bytes)
@@ -192,54 +147,15 @@ impl Layout {
             .collect())
     }
 
-    fn mappings(&self, file: &File) -> io::Result<Vec<(u64, Mapping)>> {
-        let mut mappings = Vec::new();
-        let mut referenced = vec![false; index(self.covered_clusters())?];
+    fn mapper(&self, file: &File) -> io::Result<Mapper> {
+        let mut mapper =
+            Mapper::new(*self).ok_or_else(|| invalid("layer is too large for this host"))?;
         for table in 0..self.l1_entries {
-            for (slot, entry) in (0u64..).zip(self.l2_entries(file, table)?) {
-                if entry == 0 {
-                    continue;
-                }
-                let guest = table * L2_ENTRIES + slot;
-                if guest >= self.guest_clusters() {
-                    return Err(invalid("a mapping lies beyond the disk size"));
-                }
-                if entry & COMPRESSED != 0 {
-                    return Err(invalid("compressed clusters are not supported"));
-                }
-                if entry & !(OFFSET_MASK | COPIED | ZERO) != 0 {
-                    return Err(invalid("a mapping has reserved bits set"));
-                }
-                let offset = entry & OFFSET_MASK;
-                if offset == 0 {
-                    if entry & ZERO != 0 {
-                        mappings.push((guest, Mapping::Zero));
-                    }
-                    continue;
-                }
-                if !offset.is_multiple_of(CLUSTER) {
-                    return Err(invalid("a mapping is not cluster aligned"));
-                }
-                let host = offset / CLUSTER;
-                if host < self.metadata_clusters() || host >= self.covered_clusters() {
-                    return Err(invalid("a mapping points outside the data area"));
-                }
-                let seen = &mut referenced[index(host)?];
-                if *seen {
-                    return Err(invalid("two mappings share one cluster"));
-                }
-                *seen = true;
-                mappings.push((
-                    guest,
-                    if entry & ZERO != 0 {
-                        Mapping::ZeroAt(host)
-                    } else {
-                        Mapping::Data(host)
-                    },
-                ));
-            }
+            mapper = mapper
+                .table(&self.l2_entries(file, table)?)
+                .map_err(damaged)?;
         }
-        Ok(mappings)
+        Ok(mapper)
     }
 
     fn refcounts(&self, file: &File) -> io::Result<Vec<u16>> {
@@ -260,11 +176,15 @@ impl Layout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mapping {
-    Data(u64),
-    Zero,
-    ZeroAt(u64),
+fn damaged(damage: Damage) -> io::Error {
+    invalid(match damage {
+        Damage::BeyondDisk => "a mapping lies beyond the disk size",
+        Damage::Compressed => "compressed clusters are not supported",
+        Damage::Reserved => "a mapping has reserved bits set",
+        Damage::Unaligned => "a mapping is not cluster aligned",
+        Damage::OutsideData => "a mapping points outside the data area",
+        Damage::Shared => "two mappings share one cluster",
+    })
 }
 
 fn read_full_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -291,7 +211,12 @@ fn write_refcounts(file: &File, layout: &Layout, counts: &[u16]) -> io::Result<(
 }
 
 pub(crate) fn create(path: &Path, size: u64) -> io::Result<()> {
-    let layout = Layout::for_size(size)?;
+    let layout = Layout::for_size(size).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a disk layer cannot cover a {size}-byte image"),
+        )
+    })?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -323,15 +248,7 @@ pub(crate) fn repair(path: &Path, base: &Path) -> io::Result<Repair> {
         .open(path)?;
     let layout = Layout::read(&file)?;
     check_base(&layout, base)?;
-    let mut counts = vec![0u16; index(layout.covered_clusters())?];
-    counts[..index(layout.metadata_clusters())?].fill(1);
-    let mut last = layout.metadata_clusters();
-    for (_, mapping) in layout.mappings(&file)? {
-        if let Mapping::Data(host) | Mapping::ZeroAt(host) = mapping {
-            counts[index(host)?] = 1;
-            last = last.max(host + 1);
-        }
-    }
+    let (counts, live) = layout.mapper(&file)?.refcounts();
     let mut repair = Repair::default();
     for (found, wanted) in layout.refcounts(&file)?.iter().zip(&counts) {
         match (*found, *wanted) {
@@ -341,7 +258,7 @@ pub(crate) fn repair(path: &Path, base: &Path) -> io::Result<Repair> {
         }
     }
     write_refcounts(&file, &layout, &counts)?;
-    file.set_len(last * CLUSTER)?;
+    file.set_len(live)?;
     file.sync_all()?;
     Ok(repair)
 }
@@ -358,12 +275,11 @@ pub(crate) fn sources(layer: &Path, base: &Path) -> io::Result<Vec<(u64, u64, So
         .custom_flags(libc::O_NOFOLLOW)
         .open(layer)?;
     let layout = Layout::read(&file)?;
-    let mut mappings = layout.mappings(&file)?.into_iter().peekable();
+    let mut mappings = layout.mapper(&file)?.mappings.into_iter().peekable();
     check_base(&layout, base)?;
     let mut runs: Vec<(u64, u64, Source)> = Vec::new();
     for guest in 0..layout.guest_clusters() {
-        let offset = guest * CLUSTER;
-        let length = CLUSTER.min(layout.size - offset);
+        let (offset, length) = layout.extent(guest);
         let source = match mappings.next_if(|(mapped, _)| *mapped == guest) {
             Some((_, Mapping::Data(host))) => Some(Source::Layer(host * CLUSTER)),
             Some((_, Mapping::Zero | Mapping::ZeroAt(_))) => None,
@@ -399,15 +315,15 @@ pub(crate) fn flatten(
         .custom_flags(libc::O_NOFOLLOW)
         .open(layer)?;
     let layout = Layout::read(&source)?;
-    let mappings = layout.mappings(&source)?;
+    let mappings = layout.mapper(&source)?.mappings;
     check_base(&layout, base)?;
     copy(base, target)?;
     std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600))?;
     let output = OpenOptions::new().write(true).open(target)?;
     let mut buffer = vec![0u8; index(CLUSTER)?];
     for (guest, mapping) in mappings {
-        let offset = guest * CLUSTER;
-        let length = index(CLUSTER.min(layout.size - offset))?;
+        let (offset, length) = layout.extent(guest);
+        let length = index(length)?;
         match mapping {
             Mapping::Data(host) => {
                 if read_full_at(&source, &mut buffer[..length], host * CLUSTER)? < length {
