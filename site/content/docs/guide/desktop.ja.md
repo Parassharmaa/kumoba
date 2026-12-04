@@ -62,7 +62,7 @@ macOSのサンドボックスでは、どの環境から使っても、コピー
 
 ## 見るだけのリンクを共有する
 
-`kumoba desktop`は`watchUrl`も表示します。同じデスクトップを、キーボード、マウス、クリップボードなしで開くリンクです。操作には加わらず様子だけ見てほしい人に渡します。ビューアページには「Watching only」と表示されます。有効期限は`url`と同じです。
+`kumoba desktop`は`watchUrl`も表示します。同じデスクトップを、キーボード、マウス、クリップボードなしで開くリンクです。操作には加わらず様子だけ見てほしい人に渡します。ビューアページには「Watching only」と表示され、**Copy from desktop** ボタンは表示されません。有効期限は`url`と同じです。
 
 ```sh
 kumoba desktop "$id" --user kumoba --json | jq -r .watchUrl
