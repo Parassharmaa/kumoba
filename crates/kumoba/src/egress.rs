@@ -68,32 +68,17 @@ impl EgressEndpoint {
     }
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self> {
         let host = host.into();
-        let host = host.strip_suffix('.').unwrap_or(&host);
+        let host = host.strip_suffix('.').unwrap_or(&host).to_ascii_lowercase();
         if port == 0
-            || host.is_empty()
-            || host.len() > 253
-            || !host.is_ascii()
+            || !name::hostname(host.as_bytes())
             || host.parse::<IpAddr>().is_ok()
-            || numeric_ipv4_name(host)
-            || host.split('.').any(|label| {
-                label.is_empty()
-                    || label.len() > 63
-                    || !label.as_bytes()[0].is_ascii_alphanumeric()
-                    || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
-                    || !label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            })
-            || numeric_host(host)
+            || numeric_host(&host)
         {
             return Err(Error::InvalidInput(
                 "egress requires an ASCII DNS hostname and a nonzero port".into(),
             ));
         }
-        Ok(Self {
-            host: host.to_ascii_lowercase(),
-            port,
-        })
+        Ok(Self { host, port })
     }
 }
 
@@ -311,21 +296,6 @@ fn numeric_host(host: &str) -> bool {
         unsafe { libc::freeaddrinfo(addresses) };
     }
     code == 0
-}
-
-fn numeric_ipv4_name(host: &str) -> bool {
-    let mut labels = host.split('.');
-    labels.clone().count() <= 4
-        && labels.all(|label| {
-            if let Some(hex) = label
-                .strip_prefix("0x")
-                .or_else(|| label.strip_prefix("0X"))
-            {
-                hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-            } else {
-                !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit())
-            }
-        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1811,12 +1781,11 @@ fn address_permitted(
     egress: &EgressConfig,
 ) -> bool {
     let ip = canonical_ip(ip);
-    !local.contains(&ip)
-        && match address::reach(ip.into()) {
-            Reach::Never => false,
-            Reach::Public => true,
-            Reach::Private => egress.private_allowed(host.filter(|_| ip.is_ipv4()), ip, port),
-        }
+    match address::gate(ip.into(), local.contains(&ip)) {
+        Reach::Never => false,
+        Reach::Public => true,
+        Reach::Private => egress.private_allowed(host.filter(|_| ip.is_ipv4()), ip, port),
+    }
 }
 
 fn checked_addresses(

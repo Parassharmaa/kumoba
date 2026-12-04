@@ -1,4 +1,4 @@
-use aho_corasick::{AhoCorasick, Input};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, Input, MatchKind};
 use vstd::prelude::*;
 
 verus! {
@@ -232,6 +232,14 @@ fn find(matcher: &AhoCorasick, haystack: &[u8], from: usize) -> (hit: Option<(us
     matcher
         .find(Input::new(haystack).span(from..haystack.len()))
         .map(|found| (found.start(), found.end(), found.pattern().as_usize()))
+}
+
+#[verifier::external_body]
+pub(crate) fn automaton(words: &[&[u8]]) -> (r: Option<AhoCorasick>)
+    ensures
+        r matches Some(matcher) ==> patterns(matcher) == texts(words@),
+{
+    AhoCorasickBuilder::new().match_kind(MatchKind::LeftmostLongest).build(words).ok()
 }
 
 proof fn shorter_is_a_border(text: Seq<u8>, pattern: Seq<u8>, m: int, k: int)
@@ -2730,7 +2738,6 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aho_corasick::{AhoCorasickBuilder, MatchKind};
 
     fn leftmost_longest(
         haystack: &[u8],
@@ -3055,10 +3062,8 @@ mod tests {
                 .collect();
             let length = roll(&mut seed, 80);
             let haystack = word(&mut seed, alphabet, length);
-            let matcher = AhoCorasickBuilder::new()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(&patterns)
-                .unwrap();
+            let words: Vec<&[u8]> = patterns.iter().map(Vec::as_slice).collect();
+            let matcher = automaton(&words).unwrap();
             for from in 0..=haystack.len() + 1 {
                 assert_eq!(
                     find(&matcher, &haystack, from),
