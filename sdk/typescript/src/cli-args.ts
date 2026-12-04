@@ -45,6 +45,7 @@ export type Parsed = {
   json: boolean;
   open: boolean;
   output?: string;
+  defaultedId?: boolean;
 };
 
 export class UsageError extends Error {
@@ -317,7 +318,11 @@ export function parseArgs(
       return;
     }
     const schema = property(spec.inputSchema, path) as JsonSchema;
-    insert(parsed.values, path, coerce(schema, raw, kebab(name), get(parsed.values, path), stdin));
+    const current = get(parsed.values, path);
+    if (current !== undefined && !["array", "object"].includes(primary(schema))) {
+      throw new UsageError(`${kebab(name)} given twice`);
+    }
+    insert(parsed.values, path, coerce(schema, raw, kebab(name), current, stdin));
   };
   let positional = 0;
   for (let index = 0; index < before.length; index += 1) {
@@ -433,7 +438,10 @@ export function parseDefaulted(
       throw leftOut;
     }
   }
-  if (!("id" in parsed.values)) parsed.values.id = sandbox;
+  if (!("id" in parsed.values)) {
+    parsed.values.id = sandbox;
+    parsed.defaultedId = true;
+  }
   return parsed;
 }
 

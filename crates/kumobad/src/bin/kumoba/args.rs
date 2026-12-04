@@ -93,6 +93,7 @@ pub struct Parsed {
     pub json: bool,
     pub open: bool,
     pub output: Option<String>,
+    pub defaulted_id: bool,
 }
 
 pub fn camel(name: &str) -> String {
@@ -400,7 +401,11 @@ impl<'a> Command<'a> {
             return Ok(());
         }
         let schema = property(self.schema, path).expect("known property");
-        let value = coerce(schema, raw, &kebab(&name), get(&parsed.values, path))?;
+        let current = get(&parsed.values, path);
+        if current.is_some() && !matches!(primary(schema), "array" | "object") {
+            return Err(format!("{} given twice", kebab(&name)));
+        }
+        let value = coerce(schema, raw, &kebab(&name), current)?;
         insert(&mut parsed.values, path, value);
         Ok(())
     }
@@ -517,10 +522,12 @@ impl<'a> Command<'a> {
         };
         match self.parse_with(tokens, &positional[1..]) {
             Ok(mut parsed) => {
-                parsed
-                    .values
-                    .entry("id")
-                    .or_insert_with(|| Value::String(id.to_string()));
+                if !parsed.values.contains_key("id") {
+                    parsed
+                        .values
+                        .insert("id".into(), Value::String(id.to_string()));
+                    parsed.defaulted_id = true;
+                }
                 Ok(parsed)
             }
             Err(left_out) => self.parse_with(tokens, &positional).map_err(|_| left_out),
@@ -982,6 +989,31 @@ mod tests {
                 "{lifecycle} needs its id"
             );
         }
+    }
+
+    #[test]
+    fn an_explicit_id_is_never_replaced_by_the_default() {
+        let env = Some("sbx-env");
+        assert_eq!(
+            defaulted("type", &["sbx-1", "--text=-v"], env).unwrap(),
+            json!({"id": "sbx-1", "text": "-v"})
+        );
+        assert_eq!(
+            defaulted("type", &["sbx-1", "text=hello"], env).unwrap(),
+            json!({"id": "sbx-1", "text": "hello"})
+        );
+        assert_eq!(
+            defaulted("key", &["sbx-1", "--key", "Return"], env).unwrap(),
+            json!({"id": "sbx-1", "key": "Return"})
+        );
+        assert_eq!(
+            defaulted("type", &["a", "b", "--text", "c"], None).unwrap_err(),
+            "text given twice"
+        );
+        assert_eq!(
+            defaulted("click", &["sbx-1", "1", "2", "--x", "3"], None).unwrap_err(),
+            "x given twice"
+        );
     }
 
     #[test]

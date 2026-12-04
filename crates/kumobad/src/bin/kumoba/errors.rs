@@ -307,6 +307,7 @@ pub const TABLE: &[Entry] = &[
 pub struct Context {
     pub command: Option<String>,
     pub id: Option<String>,
+    pub id_from_env: bool,
     pub token_source: Option<String>,
 }
 
@@ -348,6 +349,9 @@ pub fn hint(failure: &Failure, context: &Context) -> Option<String> {
                 .unwrap_or("KUMOBA_TOKEN, KUMOBA_TOKEN_FILE or $KUMOBA_HOME/token"),
         );
     let next = match id {
+        Some(id) if context.id_from_env && failure.code == "not_found" => format!(
+            "KUMOBA_SANDBOX={id} is not a sandbox on this daemon; unset it, or set it to one `kumoba list` shows"
+        ),
         Some(id) => next.replace("<id>", id),
         None => next,
     };
@@ -357,8 +361,26 @@ pub fn hint(failure: &Failure, context: &Context) -> Option<String> {
     })
 }
 
+const LINE_LIMIT: usize = 1000;
+
+fn printable(line: &str) -> String {
+    let clean: String = line
+        .chars()
+        .map(|each| if each.is_control() { ' ' } else { each })
+        .collect();
+    match clean.char_indices().nth(LINE_LIMIT) {
+        Some((end, _)) => format!("{}...", &clean[..end]),
+        None => clean,
+    }
+}
+
 pub fn plain(failure: &Failure, hint: Option<&str>) -> String {
-    let mut lines = failure.message.split('\n');
+    let message = failure
+        .message
+        .split('\n')
+        .map(printable)
+        .collect::<Vec<_>>();
+    let mut lines = message.iter().map(String::as_str);
     let mut text = format!(
         "kumoba: {} [{}]\n",
         lines.next().unwrap_or_default(),
@@ -372,7 +394,7 @@ pub fn plain(failure: &Failure, hint: Option<&str>) -> String {
         text.push('\n');
     }
     if let Some(hint) = hint {
-        text.push_str(&format!("hint: {hint}\n"));
+        text.push_str(&format!("hint: {}\n", printable(hint)));
     }
     text
 }

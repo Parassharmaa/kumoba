@@ -501,6 +501,7 @@ async fn invoke(
         .get("id")
         .and_then(Value::as_str)
         .map(str::to_string);
+    context.id_from_env = parsed.defaulted_id;
     if parsed.help {
         print_command(spec);
         return Ok(0);
@@ -668,16 +669,30 @@ fn screenshot_path(home: &std::path::Path, id: Option<&str>, now_ms: u128) -> st
     home.join("screenshots").join(format!("{id}-{now_ms}.png"))
 }
 
+fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let metadata = std::fs::symlink_metadata(dir)?;
+    let owner = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        return Err(std::io::Error::other(format!(
+            "{} must be a directory that only you can open (mode 0700)",
+            args::said_path(&dir.display().to_string())
+        )));
+    }
+    Ok(())
+}
+
 fn write_image(path: &std::path::Path, png: &[u8], fresh: bool) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
     if fresh {
         if let Some(parent) = path.parent() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
+            private_dir(parent)?;
         }
         options.create_new(true).mode(0o600);
     } else {
@@ -738,11 +753,12 @@ fn printable(text: &str) -> String {
 fn element_line(element: &Value) -> String {
     let depth = element["depth"].as_u64().unwrap_or(0).min(6);
     let depth = usize::try_from(depth).unwrap_or(6);
-    let name = serde_json::to_string(element["name"].as_str().unwrap_or("")).expect("json");
+    let name =
+        serde_json::to_string(&printable(element["name"].as_str().unwrap_or(""))).expect("json");
     format!(
         "{}{} {name} at {},{}",
         "  ".repeat(depth),
-        printable(element["role"].as_str().unwrap_or("unknown")),
+        printable(element["role"].as_str().unwrap_or("unknown")).trim(),
         element["center"]["x"].as_i64().unwrap_or(0),
         element["center"]["y"].as_i64().unwrap_or(0),
     )
@@ -1323,6 +1339,7 @@ mod tests {
                 let context = Context {
                     command: Some("events".into()),
                     id,
+                    id_from_env: false,
                     token_source: Some("KUMOBA_TOKEN".into()),
                 };
                 texts.push(errors::hint(&failure, &context).unwrap());
@@ -1391,6 +1408,7 @@ mod tests {
         let context = Context {
             command: Some("run".into()),
             id: None,
+            id_from_env: false,
             token_source: Some("KUMOBA_TOKEN".into()),
         };
         for entry in errors::TABLE {
@@ -1493,6 +1511,16 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(super::write_image(&link, b"evil", true).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        let open = home.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::write_image(&open.join("x.png"), b"png", true).is_err());
+        let elsewhere = home.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let linked = home.path().join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        assert!(super::write_image(&linked.join("x.png"), b"png", true).is_err());
         super::write_image(&path, b"chosen", false).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"chosen");
     }
@@ -1500,12 +1528,12 @@ mod tests {
     #[test]
     fn control_characters_from_the_guest_never_reach_the_terminal() {
         let element = serde_json::json!({
-            "role": "push\u{1b}]0;owned\u{7}button", "name": "a\u{1b}[2Jb",
+            "role": "push\u{1b}]52;c;ZXZpbA==\u{7}button\u{9b}", "name": "a\u{1b}[2Jb\u{7f}\u{9b}c",
             "center": {"x": 1, "y": 2}, "depth": 0
         });
         let line = super::element_line(&element);
         assert!(!line.chars().any(char::is_control), "{line:?}");
-        assert_eq!(line, "push ]0;owned button \"a\\u001b[2Jb\" at 1,2");
+        assert_eq!(line, "push ]52;c;ZXZpbA== button \"a [2Jb  c\" at 1,2");
     }
 
     #[test]

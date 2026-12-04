@@ -123,7 +123,8 @@ Claude CodeやCodexのようにシェルを使えるコーディングエージ�
    - Click: `kumoba click X Y`, with `--button right` or `--double` when needed.
      `kumoba hover X Y` moves the pointer without clicking.
    - Type: click the field first, then `kumoba type "text"`. Write text that
-     starts with `-` as `--text=-...`, and a leading `@` as `@@`.
+     starts with `-`, or looks like `name=value`, as `--text=...`, and a
+     leading `@` as `@@`.
    - Keys: `kumoba key Return`, or a combination such as `kumoba key ctrl+l`.
    - Scroll and drag: `kumoba scroll X Y down --amount 5`, `kumoba drag X1 Y1 X2 Y2`.
    - Shell work: `kumoba exec -- <command>` runs a command in the sandbox, which

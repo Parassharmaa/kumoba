@@ -305,6 +305,7 @@ export type Failure = {
 export type Context = {
   command?: string;
   id?: string;
+  idFromEnv?: boolean;
   tokenSource?: string;
 };
 
@@ -332,17 +333,27 @@ export function hint(failure: Failure, context: Context): string | undefined {
     .replaceAll("<retry>", retry)
     .replaceAll("<version>", VERSION)
     .replaceAll("<token>", context.tokenSource ?? ANY_TOKEN);
-  if (id !== undefined) next = next.replaceAll("<id>", id);
+  if (id !== undefined && context.idFromEnv === true && failure.code === "not_found") {
+    next = `KUMOBA_SANDBOX=${id} is not a sandbox on this daemon; unset it, or set it to one \`kumoba list\` shows`;
+  } else if (id !== undefined) next = next.replaceAll("<id>", id);
   return failure.suggestion === undefined ? next : `${failure.suggestion} ${next}`;
 }
 
+const LINE_LIMIT = 1000;
+
+function printable(line: string): string {
+  const clean = line.replace(/\p{Cc}/gu, " ");
+  const characters = [...clean];
+  return characters.length > LINE_LIMIT ? `${characters.slice(0, LINE_LIMIT).join("")}...` : clean;
+}
+
 export function plain(failure: Failure, hintText: string | undefined): string {
-  const [first, ...more] = failure.message.split("\n");
+  const [first, ...more] = failure.message.split("\n").map(printable);
   const lines = [
     `kumoba: ${first ?? ""} [${failure.code}]`,
     ...more.map((line) => (line === "" ? "" : `  ${line}`)),
   ];
-  if (hintText !== undefined) lines.push(`hint: ${hintText}`);
+  if (hintText !== undefined) lines.push(`hint: ${printable(hintText)}`);
   return `${lines.join("\n")}\n`;
 }
 

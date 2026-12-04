@@ -1,5 +1,7 @@
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -126,6 +128,11 @@ describe("argument parsing", () => {
     expect(() => parseArgs(spec("create"), ["--network.mode", "sometimes"])).toThrow(/one of/);
     expect(() => parseArgs(spec("create"), ["--cpu", "two"])).toThrow(/integer/);
     expect(() => parseArgs(spec("create"), ["--nope", "1"])).toThrow(/unknown option/);
+  });
+
+  it("refuses a single value given twice", () => {
+    expect(() => parseArgs(spec("type"), ["a", "b", "--text", "c"])).toThrow("text given twice");
+    expect(() => parseArgs(spec("click"), ["a", "1", "2", "y=3"])).toThrow("y given twice");
   });
 
   it("takes a boolean flag without a value", () => {
@@ -369,6 +376,9 @@ describe("kumoba CLI", () => {
     expect(await main(["key", other.id, "ctrl+l"], io(env))).toBe(0);
     expect(await main(["scroll", "10", "20", "down", "--amount", "5"], io(env))).toBe(0);
     expect(await main(["drag", "1", "2", "3", "4"], io(env))).toBe(0);
+    expect(await main(["type", other.id, "--text=-v"], io(env))).toBe(0);
+    expect(await main(["type", other.id, "text=hello"], io(env))).toBe(0);
+    expect(await main(["key", other.id, "--key", "Return"], io(env))).toBe(0);
     expect(await main(["hover", "5", "6"], io(env))).toBe(0);
     expect(fake.desktopActions).toEqual([
       { id, action: "click", query: "", body: { x: 300, y: 200, button: "right" } },
@@ -376,6 +386,9 @@ describe("kumoba CLI", () => {
       { id: other.id, action: "key", query: "", body: { key: "ctrl+l" } },
       { id, action: "scroll", query: "", body: { x: 10, y: 20, direction: "down", amount: 5 } },
       { id, action: "drag", query: "", body: { fromX: 1, fromY: 2, toX: 3, toY: 4 } },
+      { id: other.id, action: "type", query: "", body: { text: "-v" } },
+      { id: other.id, action: "type", query: "", body: { text: "hello" } },
+      { id: other.id, action: "key", query: "", body: { key: "Return" } },
       { id, action: "hover", query: "", body: { x: 5, y: 6 } },
     ]);
     expect(await main(["delete"], io(env))).toBe(2);
@@ -501,6 +514,14 @@ describe("desktop output", () => {
       symlinkSync(target, link);
       expect(() => writeImage(link, Buffer.from("evil"), true)).toThrow();
       expect(readFileSync(target, "utf8")).toBe("keep");
+      const open = join(dir, "open");
+      mkdirSync(open);
+      chmodSync(open, 0o755);
+      expect(() => writeImage(join(open, "x.png"), Buffer.from("png"), true)).toThrow();
+      const elsewhere = join(dir, "elsewhere");
+      mkdirSync(elsewhere, { mode: 0o700 });
+      symlinkSync(elsewhere, join(dir, "linked"));
+      expect(() => writeImage(join(dir, "linked", "x.png"), Buffer.from("png"), true)).toThrow();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -508,12 +529,12 @@ describe("desktop output", () => {
 
   it("keeps control characters from the guest out of the terminal", () => {
     const line = elementLine({
-      role: "push\u001b]0;owned\u0007button",
-      name: "a\u001b[2Jb",
+      role: "push\u001b]52;c;ZXZpbA==\u0007button\u009b",
+      name: "a\u001b[2Jb\u007f\u009bc",
       center: { x: 1, y: 2 },
       depth: 0,
     });
-    expect(line).toBe('push ]0;owned button "a\\u001b[2Jb" at 1,2');
+    expect(line).toBe('push ]52;c;ZXZpbA== button "a [2Jb  c" at 1,2');
     expect(/\p{Cc}/u.test(line)).toBe(false);
   });
 

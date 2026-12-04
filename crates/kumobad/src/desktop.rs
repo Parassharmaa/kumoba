@@ -23,10 +23,13 @@ const SETTLE_INTERVAL: Duration = Duration::from_millis(300);
 const SETTLE_LIMIT: Duration = Duration::from_secs(3);
 const PAINT_INTERVAL: Duration = Duration::from_millis(250);
 pub const PAINT_LIMIT: Duration = Duration::from_secs(20);
-const MAX_PIXELS: usize = 64 << 20;
+const MAX_SIDE: usize = 16_384;
+const RAW_LIMIT: usize = 32 << 20;
 const SCREENSHOT_LIMIT: usize = 32 << 20;
-const TREE_LIMIT: usize = 64 << 20;
+const TREE_LIMIT: usize = 8 << 20;
 const NAME_LIMIT: usize = 120;
+const LINE_LIMIT: usize = 300;
+const OUTPUT_LIMIT_ERROR: &str = "guest exceeded output limit";
 const DEFAULT_DEPTH: u32 = 30;
 const MAX_DEPTH: u32 = 64;
 const DEFAULT_ELEMENTS: usize = 200;
@@ -92,13 +95,21 @@ impl Guest for Sandbox<'_> {
             .running_agent(self.id, Some(command), false)
             .await?;
         let mut ran = Ran::default();
-        let summary = agent
+        let summary = match agent
             .exec_streamed(
                 command.expect("prepared command"),
                 &mut ran.stdout,
                 &mut ran.stderr,
             )
-            .await?;
+            .await
+        {
+            Ok(summary) => summary,
+            Err(kumoba::Error::Protocol(message)) if message == OUTPUT_LIMIT_ERROR => {
+                ran.truncated = true;
+                return Ok(ran);
+            }
+            Err(error) => return Err(error.into()),
+        };
         ran.truncated = summary.truncated;
         match summary.termination {
             Termination::Exited(code) => ran.exit = Some(code),
@@ -132,8 +143,13 @@ fn detail(ran: &Ran) -> String {
         &ran.stderr
     };
     let text = String::from_utf8_lossy(text);
-    let text = text.trim();
-    let tail: Vec<&str> = text.lines().rev().take(5).collect();
+    let tail: Vec<String> = text
+        .trim()
+        .lines()
+        .rev()
+        .take(5)
+        .map(|line| cut(printable(line).trim(), LINE_LIMIT))
+        .collect();
     tail.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
@@ -343,14 +359,14 @@ fn screenshot_invocation(user: String) -> Invocation {
 
 async fn capture(guest: &impl Guest, user: &str) -> ApiResult<Vec<u8>> {
     let ran = guest.run(screenshot_invocation(user.to_string())).await?;
-    if ran.exit != Some(0) {
-        return Err(failed("screenshot", &ran));
-    }
     if ran.truncated {
         return Err(ApiError::Status(
             502,
             format!("the screenshot is over {} MiB", SCREENSHOT_LIMIT >> 20),
         ));
+    }
+    if ran.exit != Some(0) {
+        return Err(failed("screenshot", &ran));
     }
     if png_size(&ran.stdout).is_none() {
         return Err(ApiError::Status(
@@ -383,7 +399,7 @@ pub async fn screenshot(
         while tokio::time::Instant::now() + SETTLE_INTERVAL <= deadline {
             tokio::time::sleep(SETTLE_INTERVAL).await;
             let next = capture(guest, &user).await?;
-            let settled = next == last && !blank(&next);
+            let settled = next == last && !blank_checked(&next).await;
             last = next;
             if settled {
                 break;
@@ -400,7 +416,7 @@ pub async fn wait_painted(guest: &impl Guest, id: &str, limit: Duration) -> bool
     };
     loop {
         if let Ok(png) = capture(guest, &user).await
-            && !blank(&png)
+            && !blank_checked(&png).await
         {
             return true;
         }
@@ -416,7 +432,16 @@ pub async fn painted(service: &Service, id: &str) -> bool {
 }
 
 pub fn blank(png: &[u8]) -> bool {
-    uniform(png).unwrap_or(false)
+    uniform(png, RAW_LIMIT).unwrap_or(false)
+}
+
+static BLANK_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+async fn blank_checked(png: &[u8]) -> bool {
+    let Ok(_permit) = BLANK_CHECKS.acquire().await else {
+        return false;
+    };
+    blank(png)
 }
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
@@ -436,7 +461,87 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn uniform(png: &[u8]) -> Option<bool> {
+struct Rows {
+    channels: usize,
+    line: Vec<u8>,
+    filled: usize,
+    previous: Vec<u8>,
+    current: Vec<u8>,
+    first: Option<Vec<u8>>,
+    left: usize,
+}
+
+impl Rows {
+    fn new(channels: usize, row: usize, height: usize) -> Self {
+        Self {
+            channels,
+            line: vec![0; row + 1],
+            filled: 0,
+            previous: vec![0; row],
+            current: vec![0; row],
+            first: None,
+            left: height,
+        }
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) -> Option<bool> {
+        while !bytes.is_empty() && self.left > 0 {
+            let take = (self.line.len() - self.filled).min(bytes.len());
+            self.line[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
+            self.filled += take;
+            bytes = &bytes[take..];
+            if self.filled == self.line.len() {
+                self.filled = 0;
+                self.left -= 1;
+                if !self.unfilter()? {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
+
+    fn unfilter(&mut self) -> Option<bool> {
+        let channels = self.channels;
+        for index in 0..self.current.len() {
+            let left = if index >= channels {
+                self.current[index - channels]
+            } else {
+                0
+            };
+            let up = self.previous[index];
+            let corner = if index >= channels {
+                self.previous[index - channels]
+            } else {
+                0
+            };
+            let byte = self.line[index + 1];
+            self.current[index] = match self.line[0] {
+                0 => byte,
+                1 => byte.wrapping_add(left),
+                2 => byte.wrapping_add(up),
+                3 => byte.wrapping_add(u8::try_from((u16::from(left) + u16::from(up)) / 2).ok()?),
+                4 => byte.wrapping_add(paeth(left, up, corner)),
+                _ => return None,
+            };
+        }
+        let pixel = self
+            .first
+            .get_or_insert_with(|| self.current[..channels].to_vec());
+        let same = self
+            .current
+            .chunks_exact(channels)
+            .all(|each| each == pixel.as_slice());
+        std::mem::swap(&mut self.previous, &mut self.current);
+        Some(same)
+    }
+}
+
+fn uniform(png: &[u8], raw_limit: usize) -> Option<bool> {
+    use miniz_oxide::{
+        DataFormat, MZError, MZFlush, MZStatus,
+        inflate::stream::{InflateState, inflate},
+    };
     let (width, height) = png_size(png)?;
     if png.len() < 29 || png[24] != 8 || png[28] != 0 {
         return None;
@@ -450,10 +555,16 @@ fn uniform(png: &[u8]) -> Option<bool> {
     };
     let width = usize::try_from(width).ok()?;
     let height = usize::try_from(height).ok()?;
-    if width == 0 || height == 0 || width.checked_mul(height)? > MAX_PIXELS {
+    if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
         return None;
     }
-    let mut compressed = Vec::new();
+    let row = width * channels;
+    if (row + 1).checked_mul(height)? > raw_limit {
+        return None;
+    }
+    let mut rows = Rows::new(channels, row, height);
+    let mut state = InflateState::new_boxed(DataFormat::Zlib);
+    let mut output = vec![0u8; 64 * 1024];
     let mut at = PNG_SIGNATURE.len();
     while at + 12 <= png.len() {
         let length = usize::try_from(u32::from_be_bytes(png[at..at + 4].try_into().ok()?)).ok()?;
@@ -462,55 +573,36 @@ fn uniform(png: &[u8]) -> Option<bool> {
             return None;
         }
         match &png[at + 4..at + 8] {
-            b"IDAT" => compressed.extend_from_slice(&png[at + 8..end]),
+            b"IDAT" => {
+                let mut input = &png[at + 8..end];
+                loop {
+                    let result = inflate(&mut state, input, &mut output, MZFlush::None);
+                    input = &input[result.bytes_consumed..];
+                    if !rows.feed(&output[..result.bytes_written])? {
+                        return Some(false);
+                    }
+                    if rows.left == 0 {
+                        return Some(true);
+                    }
+                    match result.status {
+                        Ok(MZStatus::StreamEnd) => return None,
+                        Ok(_) | Err(MZError::Buf) => {}
+                        Err(_) => return None,
+                    }
+                    if result.bytes_consumed == 0 && result.bytes_written == 0 {
+                        break;
+                    }
+                    if input.is_empty() && result.bytes_written < output.len() {
+                        break;
+                    }
+                }
+            }
             b"IEND" => break,
             _ => {}
         }
         at = end + 4;
     }
-    let row = width * channels;
-    let expected = (row + 1) * height;
-    let raw =
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed, expected).ok()?;
-    if raw.len() != expected {
-        return None;
-    }
-    let mut previous = vec![0u8; row];
-    let mut current = vec![0u8; row];
-    let mut first: Option<Vec<u8>> = None;
-    for line in raw.chunks_exact(row + 1) {
-        for index in 0..row {
-            let left = if index >= channels {
-                current[index - channels]
-            } else {
-                0
-            };
-            let up = previous[index];
-            let corner = if index >= channels {
-                previous[index - channels]
-            } else {
-                0
-            };
-            let byte = line[index + 1];
-            current[index] = match line[0] {
-                0 => byte,
-                1 => byte.wrapping_add(left),
-                2 => byte.wrapping_add(up),
-                3 => byte.wrapping_add(u8::try_from((u16::from(left) + u16::from(up)) / 2).ok()?),
-                4 => byte.wrapping_add(paeth(left, up, corner)),
-                _ => return None,
-            };
-        }
-        let pixel = first.get_or_insert_with(|| current[..channels].to_vec());
-        if current
-            .chunks_exact(channels)
-            .any(|each| each != pixel.as_slice())
-        {
-            return Some(false);
-        }
-        std::mem::swap(&mut previous, &mut current);
-    }
-    Some(true)
+    None
 }
 
 fn printable(text: &str) -> String {
@@ -519,15 +611,19 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+fn cut(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
 fn clean_name(name: &str) -> String {
     let joined = printable(name)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    match joined.char_indices().nth(NAME_LIMIT) {
-        Some((cut, _)) => format!("{}...", &joined[..cut]),
-        None => joined,
-    }
+    cut(&joined, NAME_LIMIT)
 }
 
 fn number(bounds: &Value, key: &str) -> Option<i64> {
@@ -591,7 +687,7 @@ pub async fn ui_tree(
     invocation.timeout = Duration::from_secs(60);
     invocation.limit = TREE_LIMIT;
     let ran = guest.run(invocation).await?;
-    if ran.exit != Some(0) {
+    if !ran.truncated && ran.exit != Some(0) {
         return Err(failed("ui-tree", &ran));
     }
     if ran.truncated {
@@ -719,6 +815,8 @@ mod tests {
         helper_exit: i32,
         frames: Mutex<Vec<Vec<u8>>>,
         tree: &'static str,
+        stderr: &'static str,
+        cut_output: bool,
     }
 
     fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
@@ -779,6 +877,12 @@ mod tests {
                     ..Ran::default()
                 });
             }
+            if self.cut_output {
+                return Ok(Ran {
+                    truncated: true,
+                    ..Ran::default()
+                });
+            }
             if script.contains("screenshot") {
                 let mut frames = self.frames.lock().unwrap();
                 let frame = if frames.len() > 1 {
@@ -803,8 +907,10 @@ mod tests {
                 exit: Some(self.helper_exit),
                 stderr: if self.helper_exit == 0 {
                     Vec::new()
-                } else {
+                } else if self.stderr.is_empty() {
                     b"Error: Can't open display\n".to_vec()
+                } else {
+                    self.stderr.as_bytes().to_vec()
                 },
                 ..Ran::default()
             })
@@ -1093,12 +1199,72 @@ mod tests {
     #[test]
     fn control_characters_from_the_guest_are_dropped_from_roles_and_names() {
         let tree = json!({
-            "role": "push\u{1b}]0;owned\u{7}button", "name": "a\u{1b}[2Jb",
+            "role": "push\u{1b}]0;owned\u{7}button\u{9b}", "name": "a\u{1b}[2Jb\u{7f}",
             "bounds": {"x": 0, "y": 0, "width": 4, "height": 4}
         });
         let (elements, _) = flatten(&tree, 10);
         assert_eq!(elements[0]["role"], "push ]0;owned button");
         assert_eq!(elements[0]["name"], "a [2Jb");
+    }
+
+    #[test]
+    fn a_hostile_header_is_never_trusted_for_memory_or_time() {
+        let mut huge = solid(2, 2);
+        huge[16..20].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+        huge[20..24].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+        assert!(!blank(&huge));
+        let mut wide = solid(2, 2);
+        wide[16..20].copy_from_slice(&u32::try_from(MAX_SIDE + 1).unwrap().to_be_bytes());
+        assert!(!blank(&wide));
+        let big = solid(64, 64);
+        assert_eq!(uniform(&big, RAW_LIMIT), Some(true));
+        assert_eq!(uniform(&big, 64 * (64 * 3 + 1) - 1), None);
+        let mut short = solid(4, 4);
+        short[20..24].copy_from_slice(&8u32.to_be_bytes());
+        assert!(!blank(&short));
+    }
+
+    #[tokio::test]
+    async fn guest_error_text_loses_control_characters_and_long_lines() {
+        let fake = Fake {
+            helper_exit: 1,
+            stderr: "\u{1b}]52;c;ZXZpbA==\u{7}boom\u{9b}2J\nok",
+            ..Fake::default()
+        };
+        let error = perform(&fake, "s1", &click()).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message
+                .chars()
+                .any(|each| each.is_control() && each != '\n'),
+            "{message:?}"
+        );
+        assert!(message.ends_with("ok"), "{message}");
+        let long = Fake {
+            helper_exit: 1,
+            stderr: Box::leak("x".repeat(LINE_LIMIT * 3).into_boxed_str()),
+            ..Fake::default()
+        };
+        let message = perform(&long, "s1", &click())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(message.len() < LINE_LIMIT + 40, "{}", message.len());
+    }
+
+    #[tokio::test]
+    async fn output_over_the_limit_gets_the_friendly_message() {
+        let fake = Fake {
+            cut_output: true,
+            ..Fake::default()
+        };
+        let error = ui_tree(&fake, "s1", 30, 200, None).await.unwrap_err();
+        assert!(error.to_string().contains("lower maxDepth"), "{error}");
+        let error = screenshot(&fake, "s1", false, None).await.unwrap_err();
+        assert!(
+            error.to_string().contains("the screenshot is over"),
+            "{error}"
+        );
     }
 
     #[test]

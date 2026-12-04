@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { createWriteStream, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  createWriteStream,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { dirname, join } from "node:path";
@@ -532,12 +539,20 @@ export function screenshotPath(root: string, id: string | undefined, nowMs: numb
   return join(root, "screenshots", `${safe}-${String(nowMs)}.png`);
 }
 
+function privateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stats = lstatSync(dir);
+  if (!stats.isDirectory() || stats.uid !== process.geteuid?.() || (stats.mode & 0o077) !== 0) {
+    throw new Error(`${saidPath(dir)} must be a directory that only you can open (mode 0700)`);
+  }
+}
+
 export function writeImage(path: string, png: Buffer, fresh: boolean): void {
   if (!fresh) {
     writeFileSync(path, png);
     return;
   }
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  privateDir(dirname(path));
   writeFileSync(path, png, { flag: "wx", mode: 0o600 });
 }
 
@@ -577,7 +592,7 @@ type Element = {
 
 export function elementLine(element: Element): string {
   const depth = Math.min(element.depth ?? 0, 6);
-  return `${"  ".repeat(depth)}${printable(element.role ?? "unknown")} ${JSON.stringify(element.name ?? "")} at ${String(element.center?.x ?? 0)},${String(element.center?.y ?? 0)}`;
+  return `${"  ".repeat(depth)}${printable(element.role ?? "unknown").trim()} ${JSON.stringify(printable(element.name ?? ""))} at ${String(element.center?.x ?? 0)},${String(element.center?.y ?? 0)}`;
 }
 
 function printElements(io: Io, value: unknown): void {
@@ -607,6 +622,7 @@ async function invoke(
   const sandbox = io.env[SANDBOX_VARIABLE];
   const parsed: Parsed = parseDefaulted(spec, tokens, io.stdin, sandbox);
   if (typeof parsed.values.id === "string") context.id = parsed.values.id;
+  context.idFromEnv = parsed.defaultedId === true;
   if (parsed.help) {
     commandHelp(io, spec);
     return 0;
