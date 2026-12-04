@@ -116,5 +116,14 @@ describe.skipIf(!live)("default image desktop", () => {
     expect(await firstFrame(base)).toMatchObject({ width: 1024, watch: false });
     const again = await sandbox.desktop.liveView({ ttlSeconds: 60 });
     expect(await firstFrame(again.url ?? "")).toMatchObject({ watch: false });
+
+    await sandbox.run("setsid exo-open --launch WebBrowser about:blank >/dev/null 2>&1 &", {
+      env: { DISPLAY: ":0" },
+    });
+    const browser = await sandbox.run(
+      "for _ in $(seq 150); do pgrep -u kumoba -x chromium >/dev/null && exit 0; sleep 0.2; done; exit 1"
+    );
+    expect(browser.ok, "the dock's web browser launcher did not start Chromium").toBe(true);
+    await sandbox.run("pkill -u kumoba -x chromium || true");
   }, 600_000);
 });

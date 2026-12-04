@@ -819,8 +819,13 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         }
       }
     };
-    if (head.length > 0) handle(head);
-    socket.on("data", handle);
+    request.on("data", (chunk: Buffer) => {
+      skip -= chunk.length;
+    });
+    request.on("end", () => {
+      if (head.length > 0) handle(head);
+      socket.on("data", handle);
+    });
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   const forward = (each: Server): Server =>

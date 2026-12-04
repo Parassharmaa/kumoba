@@ -9,7 +9,7 @@ Two builds behave the same:
 | Build | Install |
 | --- | --- |
 | Native, no runtime needed | `scripts/install.sh` puts it in `~/.kumoba/bin`; also `cargo install kumobad` |
-| Node.js 20.3 or later | `npm install -g kumoba`, or `npx kumoba <command>` |
+| Node.js 22 or later | `npm install -g kumoba`, or `npx kumoba <command>` |
 
 ## Connecting
 

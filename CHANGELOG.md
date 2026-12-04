@@ -8,6 +8,12 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 - Agents can see and drive a sandbox's desktop from the shell. `kumoba screenshot` saves a PNG of the screen and prints its path and size, and with `--settle` waits up to 3 s for the screen to stop changing. `kumoba ui-tree` lists the visible buttons, fields and windows, one per line as `push button "Send" at 812,440`, with the point to click. `kumoba click`, `hover`, `drag`, `scroll`, `type` and `key` drive the mouse and keyboard, as in `kumoba click 812 440 --double` or `kumoba key ctrl+l`. They act as the user who started the desktop, and before `kumoba desktop` they fail with a hint to run it. kumobad implements them once, so the native CLI, the npm CLI, `kumoba commands --json` and the HTTP API (`/v1/sandboxes/{id}/desktop/screenshot`, `/click` and the rest) all have them. [Let an agent drive the desktop](https://kumoba.dev/guide/desktop#let-an-agent-drive-the-desktop) has instructions to hand an agent.
 - `KUMOBA_SANDBOX` names the sandbox the desktop commands use when you leave the id out, so `kumoba click 300 200` works in both CLIs. The catalog marks those commands with `defaultSandbox`, lists body arguments such as `x` and `y` in `positional`, and says with `render` how a command line shows a reply.
+### Changed
+
+- The TypeScript SDK and the npm `kumoba` CLI need Node 22 or later. Node 20 reached end of life in April 2026. CI and releases now run on Node 26, and CI also tests the SDK on Node 22.
+### Fixed
+
+- In the `default` image, the web browser icon in the desktop's dock opens Chromium on the first click instead of xfce's "Choose Preferred Application" dialog. The image's xfce defaults (`/etc/xdg/xfce4/helpers.rc`) name Chromium as the web browser, in place of Debian's `sensible-browser`, which the image does not install. CI's desktop check now launches the preferred web browser the way the dock does and waits for Chromium.
 
 ## [0.16.1] - 2026-12-04
 
