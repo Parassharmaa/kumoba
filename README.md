@@ -4,7 +4,7 @@
 
 **Fast sandboxes for AI agents.**
 
-Each sandbox is a real VM that boots in under a second, with a desktop your agent can see and use. Run it on your laptop, your servers or your cloud.
+Each sandbox is a real VM that boots in under a second, and the default image comes with a desktop your agent can see and use. Run it on your laptop, your servers or your cloud.
 
 [Documentation](https://kumoba.dev) · [日本語](https://kumoba.dev/ja) · [Quick start](#quick-start) · [Changelog](CHANGELOG.md)
 

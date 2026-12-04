@@ -29,10 +29,10 @@ export type HomeCopy = {
 export const homeCopy: Record<Lang, HomeCopy> = {
   en: {
     title: "kumoba | Fast sandboxes for AI agents",
-    description: "Fast sandboxes for AI agents. Each sandbox is a real VM that boots in under a second, with a desktop your agent can see and use, on your laptop, your servers or your cloud.",
+    description: "Fast sandboxes for AI agents. Each sandbox is a real VM that boots in under a second, on your laptop, your servers or your cloud, and the default image comes with a desktop your agent can see and use.",
     badge: "alpha",
     heading: "Fast sandboxes for AI agents",
-    tagline: "Real VMs that boot in under a second, with a desktop your agent can see and use. Run them on your laptop, your servers or your cloud.",
+    tagline: "Real VMs that boot in under a second, on your laptop, your servers or your cloud. The default image comes with a desktop your agent can see and use.",
     primary: { text: "Get started", url: "/getting-started" },
     secondary: { text: "Use from your agent", url: "/guide/coding-agents" },
     demoTitle: "Give your agent a computer",
@@ -92,10 +92,10 @@ export const homeCopy: Record<Lang, HomeCopy> = {
   },
   ja: {
     title: "kumoba | AIエージェントのための高速サンドボックス",
-    description: "AIエージェントのための高速サンドボックスです。1秒未満で起動する本物のVMで、エージェントが見て操作できるデスクトップも付いています。ノートPCでも、サーバーでも、クラウドでも動かせます。",
+    description: "AIエージェントのための高速サンドボックスです。1秒未満で起動する本物のVMを、ノートPCでも、サーバーでも、クラウドでも動かせます。defaultイメージには、エージェントが見て操作できるデスクトップが入っています。",
     badge: "アルファ版",
     heading: "AIエージェントのための高速サンドボックス",
-    tagline: "1秒未満で起動する本物のVMに、エージェントが見て操作できるデスクトップが付いています。ノートPCでも、サーバーでも、クラウドでも動きます。",
+    tagline: "1秒未満で起動する本物のVMです。ノートPCでも、サーバーでも、クラウドでも動き、defaultイメージにはエージェントが見て操作できるデスクトップが入っています。",
     primary: { text: "はじめに", url: "/ja/getting-started" },
     secondary: { text: "エージェントから使う", url: "/ja/guide/coding-agents" },
     demoTitle: "エージェントにコンピューターを渡す",

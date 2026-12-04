@@ -6,6 +6,14 @@ title: FAQ
 
 A sandbox runtime for AI agents and the code they run. Each sandbox is a VM with its own kernel. You start the `kumobad` daemon on a machine with hardware virtualization and drive sandboxes from the `kumoba` CLI, the [TypeScript SDK](/typescript), the [Rust library](/rust) or the [HTTP API](/http-api).
 
+## What can I build with it?
+
+- **Coding agents** that install packages and run code they wrote, with network access limited to the hosts you allow and API keys the code never sees. See [network access](/guide/network) and [secrets](/guide/secrets).
+- **Computer-use agents** that see and drive a Linux desktop with Chromium through [CLI commands or the SDK](/guide/desktop#let-an-agent-drive-the-desktop), while people watch in the live view.
+- **Code interpreters** that give every snippet a fresh VM with [`run`](/guide/run-code), or keep one sandbox per session with its files.
+- **CI and eval runs** that need a clean machine per job, on one host or a [fleet of hosts](/guide/fleet).
+- **macOS builds and tests** with Apple's compilers, in a [macOS sandbox](/guide/macos) on an Apple silicon Mac.
+
 ## How is it different from a container?
 
 A container shares one kernel with every other container on the machine, so a kernel bug or a misconfiguration can expose the host. A kumoba sandbox is a hardware-isolated VM with its own kernel, and its only channels to the host are the guest agent and the network proxy. See the [security model](/security).
