@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-04
+
 ### Added
 
 - An agent skill for coding agents such as Claude Code, Codex and Cursor, in `skills/kumoba`: when to use `kumoba run` and when to keep a sandbox, files, servers, network allowlists, secrets, driving the desktop with the new desktop commands and the live view, cleanup, and reading the CLI's errors and hints. Install it with `npx skills add Parassharmaa/kumoba`. `kumoba skill` prints the copy built into the installed CLI, and `kumoba skill <reference>` one of its references, in both the native and the npm CLI, without a daemon. See [Use kumoba from your coding agent](https://kumoba.dev/guide/coding-agents).
@@ -456,7 +458,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.16.1...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/Parassharmaa/kumoba/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/Parassharmaa/kumoba/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/Parassharmaa/kumoba/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/Parassharmaa/kumoba/compare/v0.14.0...v0.15.0
