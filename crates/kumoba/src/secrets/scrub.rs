@@ -476,7 +476,16 @@ impl Borders {
             decreases input.len() - j,
         {
             let ghost text = input@.subrange(from as int, j as int);
-            let (next, _) = self.step(pattern, matched, input[j], Ghost(text));
+            let next = if matched == 0 && input[j] != pattern[0] {
+                proof {
+                    if valid {
+                        a_miss_from_nothing_holds_nothing(text, pattern@, input@[j as int]);
+                    }
+                }
+                0
+            } else {
+                self.step(pattern, matched, input[j], Ghost(text)).0
+            };
             proof {
                 assert(text.push(input@[j as int]) =~= input@.subrange(from as int, j + 1));
                 if valid {
@@ -1119,16 +1128,32 @@ proof fn a_full_match_is_an_occurrence(haystack: Seq<u8>, from: int, seen: int, 
     }
 }
 
-fn fill(values: &[&[u8]], borders: &[Borders], input: &[u8], base: usize) -> (table: Vec<usize>)
+proof fn a_miss_from_nothing_holds_nothing(text: Seq<u8>, pattern: Seq<u8>, byte: u8)
     requires
-        base < input.len(),
+        pattern.len() > 0,
+        longest_held(text, pattern, 0),
+        byte != pattern[0],
     ensures
-        base + table.len() <= input.len(),
-        tables_fit(texts(values@), borders@) ==> window(input@, texts(values@), table@, base as int),
+        longest_held(text.push(byte), pattern, 0),
+        !ends_with(text.push(byte), pattern, pattern.len() as int),
 {
-    let ghost ps = texts(values@);
-    let ghost fit = tables_fit(ps, borders@);
-    let remaining = input.len() - base;
+    let longer = text.push(byte);
+    assert forall|k: int| 1 <= k && #[trigger] ends_with(longer, pattern, k) implies false by {
+        one_more_byte(text, pattern, byte, k - 1);
+        assert(held(text, pattern, k - 1));
+    }
+    assert(ends_with(longer, pattern, 0));
+    assert forall|other: int| #[trigger] held(longer, pattern, other) implies other <= 0 by {
+        if other >= 1 {
+            assert(ends_with(longer, pattern, other));
+        }
+    }
+}
+
+fn longest(values: &[&[u8]]) -> (r: usize)
+    ensures
+        forall|i: int| 0 <= i < values.len() ==> #[trigger] values@[i].len() <= r,
+{
     let mut longest: usize = 0;
     let mut k: usize = 0;
     while k < values.len()
@@ -1142,10 +1167,59 @@ fn fill(values: &[&[u8]], borders: &[Borders], input: &[u8], base: usize) -> (ta
         }
         k += 1;
     }
-    let count = if 0 < longest && longest < remaining {
-        longest
+    longest
+}
+
+fn shaped(matcher: Option<&AhoCorasick>, values: &[&[u8]], borders: &[Borders], replacements: &[&[u8]]) -> (r: bool)
+    ensures
+        streams(matcher, values@, borders@, replacements@) ==> r,
+{
+    if values.len() != borders.len() || values.len() != replacements.len() || (matcher.is_none() && !values.is_empty()) {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < values.len()
+        invariant
+            k <= values.len() == borders.len(),
+            streams(matcher, values@, borders@, replacements@) ==> tables_fit(texts(values@), borders@),
+        decreases values.len() - k,
+    {
+        proof {
+            if streams(matcher, values@, borders@, replacements@) {
+                assert(texts(values@)[k as int] == values@[k as int]@);
+                assert(failure(texts(values@)[k as int], borders@[k as int]@));
+            }
+        }
+        if values[k].is_empty() || borders[k].table.len() != values[k].len() {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+struct Window {
+    table: Vec<usize>,
+    base: usize,
+    guard: usize,
+    longest: usize,
+}
+
+fn fill(values: &[&[u8]], borders: &[Borders], input: &[u8], base: usize, stop: usize, longest: usize) -> (table: Vec<usize>)
+    requires
+        base < stop <= input.len(),
+        forall|i: int| 0 <= i < values.len() ==> #[trigger] values@[i].len() <= longest,
+    ensures
+        base + table.len() <= input.len(),
+        tables_fit(texts(values@), borders@) ==> window(input@, texts(values@), table@, base as int),
+{
+    let ghost ps = texts(values@);
+    let ghost fit = tables_fit(ps, borders@);
+    let remaining = input.len() - base;
+    let count = if 0 < longest && longest <= (stop - base) / 4 {
+        4 * longest
     } else {
-        remaining
+        stop - base
     };
     let reach = if remaining - count >= longest {
         base + count + longest
@@ -1202,13 +1276,29 @@ fn fill(values: &[&[u8]], borders: &[Borders], input: &[u8], base: usize) -> (ta
                 decreases reach - j,
             {
                 let ghost text = input@.subrange(base as int, j as int);
-                let (next, hit) = borders[k].step(pattern, matched, input[j], Ghost(text));
+                let (next, hit) = if matched == 0 && input[j] != pattern[0] {
+                    proof {
+                        if fit {
+                            a_miss_from_nothing_holds_nothing(text, pattern@, input@[j as int]);
+                        }
+                    }
+                    (0, false)
+                } else {
+                    let stepped = borders[k].step(pattern, matched, input[j], Ghost(text));
+                    proof {
+                        if fit {
+                            assert(ps[here] == pattern@);
+                            assert(failure(ps[here], borders@[here]@));
+                        }
+                    }
+                    stepped
+                };
                 let ghost before = table@;
                 proof {
                     assert(text.push(input@[j as int]) =~= input@.subrange(base as int, j + 1));
                     if fit {
-                        assert(ps[here] == pattern@);
-                        assert(failure(ps[here], borders@[here]@));
+                        assert(longest_held(text.push(input@[j as int]), pattern@, next as int));
+                        assert(hit == ends_with(text.push(input@[j as int]), pattern@, pattern.len() as int));
                         if pattern.len() <= j + 1 - base {
                             a_full_match_is_an_occurrence(input@, base as int, j + 1, pattern@);
                         }
@@ -1303,21 +1393,26 @@ fn fill(values: &[&[u8]], borders: &[Borders], input: &[u8], base: usize) -> (ta
     table
 }
 
+spec fn seated(w: Window, input: Seq<u8>, values: Seq<&[u8]>) -> bool {
+    &&& w.base + w.table.len() <= input.len()
+    &&& forall|i: int| 0 <= i < values.len() ==> #[trigger] values[i].len() <= w.longest
+}
+
 fn locate(
     matcher: &AhoCorasick,
     values: &[&[u8]],
     borders: &[Borders],
     input: &[u8],
-    table: &mut Vec<usize>,
-    base: &mut usize,
+    w: &mut Window,
     from: usize,
+    stop: usize,
 ) -> (hit: Option<(usize, usize, usize)>)
     requires
-        *old(base) + old(table).len() <= input.len(),
-        valid(*matcher, values@, borders@) ==> window(input@, texts(values@), old(table)@, *old(base) as int),
+        seated(*old(w), input@, values@),
+        valid(*matcher, values@, borders@) ==> window(input@, texts(values@), old(w).table@, old(w).base as int),
     ensures
-        *final(base) + final(table).len() <= input.len(),
-        valid(*matcher, values@, borders@) ==> window(input@, texts(values@), final(table)@, *final(base) as int),
+        seated(*final(w), input@, values@),
+        valid(*matcher, values@, borders@) ==> window(input@, texts(values@), final(w).table@, final(w).base as int),
         hit matches Some((start, end, index)) ==> from <= start <= end <= input.len(),
         valid(*matcher, values@, borders@) ==> reports(input@, patterns(*matcher), from as int, hit),
 {
@@ -1329,29 +1424,30 @@ fn locate(
         }
     }
     let mut next = from;
-    if *base <= from && from - *base < table.len() {
-        let mut i = from - *base;
-        while i < table.len()
+    if w.base <= from && from - w.base < w.table.len() {
+        let mut i = from - w.base;
+        while i < w.table.len()
             invariant
-                *base + table.len() <= input.len(),
-                *base <= from,
-                from - *base <= i <= table.len(),
+                seated(*w, input@, values@),
+                w.base + w.table.len() <= input.len(),
+                w.base <= from,
+                from - w.base <= i <= w.table.len(),
                 ps == patterns(*matcher),
                 ok == valid(*matcher, values@, borders@),
                 ok ==> nonempty(ps),
-                ok ==> window(input@, texts(values@), table@, *base as int),
+                ok ==> window(input@, texts(values@), w.table@, w.base as int),
                 ok ==> forall|at: int, other: int|
-                    from <= at < *base + i && 0 <= other < ps.len() ==> !#[trigger] occurs(input@, at, ps[other]),
-            decreases table.len() - i,
+                    from <= at < w.base + i && 0 <= other < ps.len() ==> !#[trigger] occurs(input@, at, ps[other]),
+            decreases w.table.len() - i,
         {
-            let code = table[i];
+            let code = w.table[i];
             proof {
                 if ok {
-                    assert(marks(input@, ps, *base + i, code));
+                    assert(marks(input@, ps, w.base + i, code));
                 }
             }
             if code != 0 {
-                let at = *base + i;
+                let at = w.base + i;
                 if code > values.len() || values[code - 1].len() > input.len() - at {
                     return None;
                 }
@@ -1365,7 +1461,7 @@ fn locate(
             }
             i += 1;
         }
-        next = *base + table.len();
+        next = w.base + w.table.len();
     }
     if next >= input.len() {
         return None;
@@ -1378,7 +1474,7 @@ fn locate(
     }
     match found {
         None => None,
-        Some((at, stop, index)) => {
+        Some((at, end, index)) => {
             if at >= input.len() {
                 proof {
                     if ok {
@@ -1387,9 +1483,12 @@ fn locate(
                 }
                 return None;
             }
-            *table = fill(values, borders, input, at);
-            *base = at;
-            Some((at, stop, index))
+            if at < stop && at < w.guard && stop <= input.len() {
+                w.table = fill(values, borders, input, at, stop, w.longest);
+                w.base = at;
+            }
+            w.guard = if w.longest <= input.len() - at { at + w.longest } else { input.len() };
+            Some((at, end, index))
         },
     }
 }
@@ -1430,6 +1529,9 @@ fn emit(
     let ghost reps = texts(replacements@);
     let ghost ready = streams(matcher, values@, borders@, replacements@);
     let ghost mut scanned: int = 0;
+    if !shaped(matcher, values, borders, replacements) {
+        return None;
+    }
     proof {
         if ready {
             fitted_patterns_are_nonempty(texts(values@), borders@);
@@ -1439,9 +1541,8 @@ fn emit(
     let mut end: usize = covered;
     if let Some(searcher) = matcher {
         let mut start: usize = 0;
-        let mut table: Vec<usize> = Vec::new();
-        let mut base: usize = 0;
-        let mut found = locate(searcher, values, borders, input, &mut table, &mut base, start);
+        let mut w = Window { table: Vec::new(), base: 0, guard: 0, longest: longest(values) };
+        let mut found = locate(searcher, values, borders, input, &mut w, start, boundary);
         while match found {
             Some((at, _, _)) => at < boundary,
             None => false,
@@ -1456,8 +1557,8 @@ fn emit(
                 ready == streams(matcher, values@, borders@, replacements@),
                 ready ==> nonempty(ps) && replacements.len() == ps.len() && valid(*searcher, values@, borders@),
                 reps == texts(replacements@),
-                base + table.len() <= input.len(),
-                valid(*searcher, values@, borders@) ==> window(input@, texts(values@), table@, base as int),
+                seated(w, input@, values@),
+                valid(*searcher, values@, borders@) ==> window(input@, texts(values@), w.table@, w.base as int),
                 found matches Some((at, stop, index)) ==> start <= at <= stop <= input.len(),
                 ready ==> reports(input@, ps, start as int, found),
                 ready ==> forall|rest: Seq<u8>|
@@ -1555,7 +1656,7 @@ fn emit(
             proof {
                 scanned = start as int;
             }
-            found = locate(searcher, values, borders, input, &mut table, &mut base, start);
+            found = locate(searcher, values, borders, input, &mut w, start, boundary);
         }
         proof {
             if ready {
@@ -1900,14 +2001,19 @@ mod tests {
             .collect()
     }
 
+    struct Dictionary<'a> {
+        matcher: &'a AhoCorasick,
+        values: &'a [&'a [u8]],
+        borders: &'a [Borders],
+        replacements: &'a [&'a [u8]],
+    }
+
     fn streamed(
-        matcher: &AhoCorasick,
-        values: &[&[u8]],
-        borders: &[Borders],
-        replacements: &[&[u8]],
+        dictionary: &Dictionary<'_>,
         haystack: &[u8],
+        limit: usize,
         seed: &mut u64,
-    ) -> Vec<u8> {
+    ) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let mut pending = Vec::new();
         let mut covered = 0;
@@ -1917,32 +2023,28 @@ mod tests {
             pending.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
             let (emitted, consumed, open) = scan(
-                Some(matcher),
-                values,
-                borders,
-                replacements,
+                Some(dictionary.matcher),
+                dictionary.values,
+                dictionary.borders,
+                dictionary.replacements,
                 &pending,
                 covered,
-                usize::MAX,
-            )
-            .unwrap();
+                limit - out.len(),
+            )?;
             out.extend(emitted);
             pending.drain(..consumed);
             covered = open;
         }
-        out.extend(
-            replace(
-                Some(matcher),
-                values,
-                borders,
-                replacements,
-                &pending,
-                covered,
-                usize::MAX,
-            )
-            .unwrap(),
-        );
-        out
+        out.extend(replace(
+            Some(dictionary.matcher),
+            dictionary.values,
+            dictionary.borders,
+            dictionary.replacements,
+            &pending,
+            covered,
+            limit - out.len(),
+        )?);
+        Some(out)
     }
 
     #[test]
@@ -2009,9 +2111,57 @@ mod tests {
                 .is_none(),
                 !expected.is_empty(),
             );
-            let stream = streamed(&matcher, &values, &borders, &reps, &haystack, &mut seed);
-            assert_eq!(stream, expected, "{patterns:?} {haystack:?}");
+            let dictionary = Dictionary {
+                matcher: &matcher,
+                values: &values,
+                borders: &borders,
+                replacements: &reps,
+            };
+            assert_eq!(
+                streamed(&dictionary, &haystack, expected.len(), &mut seed).as_ref(),
+                Some(&expected),
+                "{patterns:?} {haystack:?}"
+            );
+            if !expected.is_empty() {
+                assert!(streamed(&dictionary, &haystack, expected.len() - 1, &mut seed).is_none());
+            }
         }
+    }
+
+    #[test]
+    fn mismatched_tables_are_refused_instead_of_passing_bytes_through() {
+        let patterns = [b"secret-one".to_vec(), b"secret-two!".to_vec()];
+        let matcher = AhoCorasickBuilder::new()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&patterns)
+            .unwrap();
+        let values: Vec<&[u8]> = patterns.iter().map(Vec::as_slice).collect();
+        let reps: Vec<&[u8]> = vec![b"#1", b"#2"];
+        let swapped = [Borders::new(&patterns[1]), Borders::new(&patterns[0])];
+        let short = [Borders::new(&patterns[0])];
+        let haystack = b"a secret-one and a secret-two!";
+        for borders in [&swapped[..], &short[..]] {
+            assert!(replace(Some(&matcher), &values, borders, &reps, haystack, 0, 4096).is_none());
+            assert!(scan(Some(&matcher), &values, borders, &reps, haystack, 0, 4096).is_none());
+        }
+        let borders = [Borders::new(&patterns[0]), Borders::new(&patterns[1])];
+        assert!(
+            replace(
+                Some(&matcher),
+                &values,
+                &borders,
+                &reps[..1],
+                haystack,
+                0,
+                4096
+            )
+            .is_none()
+        );
+        assert!(replace(None, &values, &borders, &reps, haystack, 0, 4096).is_none());
+        assert_eq!(
+            replace(Some(&matcher), &values, &borders, &reps, haystack, 0, 4096).unwrap(),
+            b"a #1 and a #2"
+        );
     }
 
     #[test]
