@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- An agent skill for coding agents such as Claude Code, Codex and Cursor, in `skills/kumoba`: when to use `kumoba run` and when to keep a sandbox, files, servers, network allowlists, secrets, the desktop live view, cleanup, and reading the CLI's errors and hints. Install it with `npx skills add Parassharmaa/kumoba`. `kumoba skill` prints the copy built into the installed CLI, and `kumoba skill <reference>` one of its references, in both the native and the npm CLI, without a daemon. See [Use kumoba from your coding agent](https://kumoba.dev/guide/coding-agents).
+
 ### Changed
 
 - The TypeScript SDK and the npm `kumoba` CLI need Node 22 or later. Node 20 reached end of life in April 2026. CI and releases now run on Node 26, and CI also tests the SDK on Node 22.

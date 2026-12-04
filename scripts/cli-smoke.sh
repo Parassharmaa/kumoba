@@ -12,6 +12,9 @@ trap '[[ -n "$id" ]] && "${cli[@]}" delete "$id" >/dev/null 2>&1; rm -rf "$scrat
 check() { if [[ "$2" != "$3" ]]; then printf 'FAIL %s: expected [%s], got [%s]\n' "$1" "$3" "$2" >&2; exit 1; fi; printf 'ok   cli %s\n' "$1"; }
 status() { set +e; "$@" > "$scratch/out" 2> "$scratch/err"; local code=$?; set -e; echo "$code"; }
 
+skill=$(dirname "$0")/../skills/kumoba
+check skill "$("${cli[@]}" skill | cmp -s - "$skill/SKILL.md" && echo same)" same
+check skill-reference "$("${cli[@]}" skill network | cmp -s - "$skill/references/network.md" && echo same)" same
 check catalog "$("${cli[@]}" commands | grep -c '^exec ')" 1
 id=$("${cli[@]}" create --image "$image" --memory-mib 512 -q)
 check create "$("${cli[@]}" get "$id" --json | grep -c '"state":"stopped"')" 1

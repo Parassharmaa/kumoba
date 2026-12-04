@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { createWriteStream, readFileSync, realpathSync } from "node:fs";
+import { createWriteStream, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { pipeline } from "node:stream/promises";
@@ -38,6 +38,7 @@ export const LOCAL_HELP = `Local commands:
   help [command]       this page, or one command's arguments
   help errors          every error code, what it means and what to do next
   commands [--json]    every command the daemon serves; --json prints the full schemas
+  skill [reference]    the agent skill for this CLI version, or one of its references
   version              this CLI's version and the daemon's
 
 Arguments are positional values, key=value pairs or --kebab-case flags, coerced through
@@ -180,7 +181,7 @@ function words(tokens: readonly string[]): string[] {
 
 function unknownCommand(catalog: Catalog, name: string, next: string | undefined): UsageError {
   const names = [
-    ...new Set([...catalog.commands.map((command) => command.name), "help", "version"]),
+    ...new Set([...catalog.commands.map((command) => command.name), "help", "skill", "version"]),
   ].sort();
   const guess =
     (next !== undefined && names.includes(next) ? next : undefined) ??
@@ -189,6 +190,26 @@ function unknownCommand(catalog: Catalog, name: string, next: string | undefined
   return new UsageError(
     plainWord(name) ? `unknown command ${name}` : "unknown command",
     guess === undefined ? undefined : `did you mean \`kumoba ${guess}\`?`
+  );
+}
+
+const SKILL_DIRECTORY = new URL("./skill/", import.meta.url);
+
+export function skill(name: string | undefined): string {
+  if (name === undefined) return readFileSync(new URL("SKILL.md", SKILL_DIRECTORY), "utf8");
+  const names = readdirSync(new URL("references/", SKILL_DIRECTORY))
+    .filter((file) => file.endsWith(".md"))
+    .map((file) => file.slice(0, -".md".length))
+    .sort();
+  if (names.includes(name)) {
+    return readFileSync(new URL(`references/${name}.md`, SKILL_DIRECTORY), "utf8");
+  }
+  const guess = closest(name, names);
+  throw new UsageError(
+    plainWord(name) ? `unknown skill reference ${name}` : "unknown skill reference",
+    guess === undefined
+      ? `the references are ${names.join(", ")}.`
+      : `did you mean \`kumoba skill ${guess}\`?`
   );
 }
 
@@ -598,6 +619,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     }
     if (first === "help" && topic === "errors") {
       io.stdout(errorsHelp());
+      return 0;
+    }
+    if (first === "skill") {
+      io.stdout(skill(topic));
       return 0;
     }
     const wantsHelp =

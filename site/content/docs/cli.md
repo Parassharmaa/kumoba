@@ -32,6 +32,7 @@ kumoba                       # every command, with a one-line summary
 kumoba exec --help           # one command: usage, arguments, types, defaults
 kumoba help exec             # the same
 kumoba commands --json       # every command with its full JSON Schema, for agents
+kumoba skill                 # the agent skill for this CLI version, offline
 kumoba version               # this CLI and the daemon
 ```
 
@@ -196,6 +197,8 @@ kumoba list --label task:fix-tests --json
 ```
 
 Each command's `inputSchema` in `kumoba commands --json` is a JSON Schema, so it can be handed to a model as a tool definition as is.
+
+`kumoba skill` prints the kumoba agent skill built into this CLI, and `kumoba skill <reference>` one of its references (`arguments`, `errors`, `network`), without a daemon. See [Use kumoba from your coding agent](/guide/coding-agents).
 
 With `--json`, a failure is one JSON object on stderr with `code`, `reason`, `message`, `hint` and `status` (see [Errors](#errors)), so an agent can branch on the code and run the command the hint names, such as `kumoba start <id>` for a stopped sandbox.
 
