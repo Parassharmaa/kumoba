@@ -4,6 +4,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+      day: saturday
     cooldown:
       default-days: 7
     ignore:
@@ -16,6 +17,7 @@ updates:
     directory: /sdk/typescript
     schedule:
       interval: weekly
+      day: saturday
     cooldown:
       default-days: 7
     ignore:
@@ -28,7 +30,8 @@ updates:
   - package-ecosystem: npm
     directory: /site
     schedule:
-      interval: monthly
+      interval: weekly
+      day: saturday
     cooldown:
       default-days: 7
     groups:
@@ -38,6 +41,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+      day: saturday
     cooldown:
       default-days: 7
     groups:
@@ -47,6 +51,7 @@ updates:
     directories: ["/images/default", "/images/mkfs", "/images/linux-build"]
     schedule:
       interval: weekly
+      day: saturday
     cooldown:
       default-days: 7
     ignore:
