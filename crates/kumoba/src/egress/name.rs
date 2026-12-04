@@ -35,7 +35,6 @@ pub(crate) proof fn a_name_rule_never_matches_a_look_alike(domain: Seq<u8>, labe
         label.last() != b'.',
     ensures
         !(label + domain == domain || subdomain_of(label + domain, domain)),
-        domain == domain || subdomain_of(domain, domain),
         label + seq![b'.'] + domain == domain || subdomain_of(label + seq![b'.'] + domain, domain),
 {
     a_wildcard_never_matches_its_apex_or_a_look_alike(domain, label);
