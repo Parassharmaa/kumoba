@@ -283,6 +283,43 @@ pub(crate) fn reach(address: Address) -> (r: Reach)
     }
 }
 
+pub(crate) open spec fn gate_spec(address: Address, local: bool) -> Reach {
+    if local {
+        Reach::Never
+    } else {
+        reach_spec(address)
+    }
+}
+
+pub(crate) open spec fn permitted(address: Address, local: bool, private_allowed: bool) -> bool {
+    match gate_spec(address, local) {
+        Reach::Never => false,
+        Reach::Public => true,
+        Reach::Private => private_allowed,
+    }
+}
+
+pub(crate) fn gate(address: Address, local: bool) -> (r: Reach)
+    ensures
+        r == gate_spec(address, local),
+{
+    if local {
+        Reach::Never
+    } else {
+        reach(address)
+    }
+}
+
+pub(crate) proof fn a_blocked_or_local_address_is_refused_whatever_the_config(address: Address, local: bool, private_allowed: bool)
+    ensures
+        local ==> !permitted(address, local, private_allowed),
+        canonical_spec(address) matches Address::V4(ip) && always_blocked_v4(ip) ==> !permitted(address, local, private_allowed),
+        canonical_spec(address) matches Address::V6(ip) && always_blocked_v6(ip) ==> !permitted(address, local, private_allowed),
+        permitted(address, local, false) ==> (canonical_spec(address) matches Address::V4(ip) && !non_public_v4(ip)),
+        permitted(address, local, false) ==> permitted(address, local, private_allowed),
+{
+}
+
 }
 
 impl From<IpAddr> for Address {
