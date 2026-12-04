@@ -6,7 +6,7 @@ title: TypeScript SDK
 npm install kumoba
 ```
 
-The package needs Node 20.3 or later and depends only on `zod`. It also installs the [`kumoba` CLI](/cli).
+The package needs Node 22 or later and depends only on `zod`. It also installs the [`kumoba` CLI](/cli).
 
 ## Connect
 
