@@ -5,7 +5,7 @@ title: Getting started
 > [!WARNING]
 > **Alpha.** The API, CLI, SDK and image format may change between 0.x releases. Pin a version (`KUMOBA_VERSION=@version@`) for anything you depend on.
 
-This page installs kumoba, runs code in a fresh VM, keeps a sandbox to work in, and opens its desktop in your browser.
+This page installs kumoba, runs code in a fresh VM, keeps a sandbox to work in, opens its desktop in your browser, and hands kumoba to your coding agent.
 
 ## Before you begin
 
@@ -38,6 +38,19 @@ If the machine your code runs on has neither, run kumobad on one that does and [
 
 <!--@include: ../../../README.md#getting-started-->
 
+To keep a sandbox and work in it:
+
+```sh
+id=$(kumoba create --image default -q)
+kumoba start "$id" -q
+kumoba exec "$id" -- pip install requests
+kumoba shell "$id"                           # a terminal inside the sandbox; exit to leave
+kumoba desktop "$id" --user kumoba --open    # the desktop, live in your browser
+kumoba delete "$id"
+```
+
+Run `kumoba` to list every command, and `kumoba <command> --help` for its options.
+
 ## What success looks like
 
 - `kumoba --version` prints `kumoba @version@`.
@@ -45,6 +58,10 @@ If the machine your code runs on has neither, run kumobad on one that does and [
 - `kumoba run` prints the platform of the sandbox's own Linux kernel, also on a Mac, such as `Linux-6.12.109-aarch64-with-glibc2.41`. The kernel version depends on your libkrunfw.
 - `kumoba create -q` prints the new sandbox's id, which the commands after it use.
 - `kumoba desktop --open` opens a page in your browser with the sandbox's xfce desktop, which you can use with the keyboard and mouse.
+
+## Hand it to your agent
+
+Install the agent skill with `npx skills add Parassharmaa/kumoba` so a coding agent such as Claude Code knows how to use kumoba, or have the agent run `kumoba skill` to read it. The agent can also use a sandbox's desktop through the CLI: it looks with `kumoba screenshot --settle` and `kumoba ui-tree`, and acts with `kumoba click`, `kumoba type` and `kumoba key`. [Use kumoba from your coding agent](/guide/coding-agents) and [Let an agent drive the desktop](/guide/desktop#let-an-agent-drive-the-desktop) have the details.
 
 ## Use it from code
 
@@ -64,6 +81,6 @@ If the machine your code runs on has neither, run kumobad on one that does and [
 
 - [How kumoba works](/architecture), in brief
 - [Run code once](/guide/run-code) or [work in a sandbox](/guide/sandboxes)
-- [Open the desktop live view](/guide/desktop)
+- [Open the desktop live view](/guide/desktop) and [let an agent drive it](/guide/desktop#let-an-agent-drive-the-desktop)
 - [Control network access](/guide/network) and [use a secret token](/guide/secrets)
 - [Install options](/install) and the [FAQ](/faq)

@@ -5,7 +5,7 @@ title: はじめに
 > [!WARNING]
 > **アルファ版です。** HTTP API、CLI、SDK、イメージ形式はリリース間で変わる可能性があり、プロトコルのバージョンが変わったときはゲストイメージを入れ替える必要があります。依存する用途ではバージョンを固定してください(`KUMOBA_VERSION=@version@`)。
 
-このページでは、kumobaをインストールし、新しいVMでコードを実行し、サンドボックスを残して作業し、そのデスクトップをブラウザで開くところまでを説明します。
+このページでは、kumobaをインストールし、新しいVMでコードを実行し、サンドボックスを残して作業し、そのデスクトップをブラウザで開いて、最後にコーディングエージェントから使えるようにするところまでを説明します。
 
 ## 始める前に
 
@@ -120,6 +120,12 @@ await sandbox.delete();
 
 `new Kumoba()`は`~/.kumoba`のソケットとトークンを自動で見つけます。[Rustライブラリ(英語)](/rust)と[HTTP API(英語)](/http-api)もあります。
 
+## 6. エージェントに渡す
+
+`npx skills add Parassharmaa/kumoba`でエージェントスキルを入れておくと、Claude Codeなどのコーディングエージェントがkumobaの使い方を理解した上で作業できます。インストールしなくても、エージェントに`kumoba skill`を実行させれば同じ内容を読めます。
+
+エージェントはCLIからサンドボックスのデスクトップも操作できます。`kumoba screenshot --settle`と`kumoba ui-tree`で画面を確かめ、`kumoba click`、`kumoba type`、`kumoba key`で操作する流れです。詳しくは[コーディングエージェントからkumobaを使う](/ja/guide/coding-agents)と[エージェントにデスクトップを操作させる](/ja/guide/desktop#エージェントにデスクトップを操作させる)を参照してください。
+
 ## うまくいかないとき
 
 | 表示 | 対処 |
@@ -134,6 +140,6 @@ await sandbox.delete();
 
 - [kumobaの仕組み](/ja/architecture)の概要
 - [コードを1回だけ実行する](/ja/guide/run-code)
-- [デスクトップのライブビューを開く](/ja/guide/desktop)
+- [デスクトップのライブビューを開く](/ja/guide/desktop)と[エージェントに操作させる](/ja/guide/desktop#エージェントにデスクトップを操作させる)
 - [よくある質問](/ja/faq)
 - コマンドの一覧は`kumoba`を引数なしで実行すると表示されます。詳しくは[CLIリファレンス(英語)](/cli)を参照してください。
