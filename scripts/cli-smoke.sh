@@ -28,6 +28,10 @@ check file-roundtrip "$("${cli[@]}" read-file "$id" path=/tmp/cli.txt)" payload
 check list-files "$("${cli[@]}" list-files "$id" --path /tmp --json | grep -c '"cli.txt"')" 1
 printf 'nested' | "${cli[@]}" write-file "$id" --path /home/kumoba/cli/a/b.txt --user kumoba > /dev/null
 check write-parents "$("${cli[@]}" exec "$id" -- stat -c %U:%a /home/kumoba/cli /home/kumoba/cli/a | tr '\n' ' ')" "kumoba:755 kumoba:755 "
+"${cli[@]}" exec "$id" -- sh -c 'echo team:x:4646:kumoba >> /etc/group && mkdir /shared && chown root:4646 /shared && chmod 775 /shared' > /dev/null
+printf 'team' | "${cli[@]}" write-file "$id" --path /shared/team/a.txt --user kumoba > /dev/null
+check write-group "$("${cli[@]}" read-file "$id" path=/shared/team/a.txt user=kumoba)" team
+check write-group-refused "$(status "${cli[@]}" write-file "$id" --path /shared/b.txt --user nobody content=no)" 1
 marker="cli-smoke-$$"
 check run "$("${cli[@]}" run --image "$image" --labels "smoke=$marker" -- echo one-shot)" one-shot
 check run-cleans-up "$("${cli[@]}" list --label "smoke:$marker" -q | wc -l | tr -d ' ')" 0

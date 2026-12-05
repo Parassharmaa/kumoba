@@ -53,6 +53,18 @@ describe.skipIf(!live)("against a real kumobad", () => {
       sandbox.files.write("/root/denied/x.txt", "no", { user: "kumoba" })
     ).rejects.toMatchObject({ code: "guest_error" });
     expect(await sandbox.files.exists("/root/denied")).toBe(false);
+
+    await sandbox.run(
+      "echo team:x:4646:kumoba >> /etc/group && mkdir /shared && chown root:4646 /shared && chmod 775 /shared"
+    );
+    await sandbox.files.write("/shared/team/a.txt", "team", { user: "kumoba" });
+    expect(await sandbox.files.readText("/shared/team/a.txt", { user: "kumoba" })).toBe("team");
+    expect(await sandbox.files.list("/shared", { user: "kumoba" })).toEqual([
+      { name: "team", kind: "directory", size: expect.any(Number) },
+    ]);
+    await expect(
+      sandbox.files.write("/shared/b.txt", "no", { user: "nobody" })
+    ).rejects.toMatchObject({ code: "guest_error" });
     await sandbox.files.remove("/workspace/up");
     expect(await sandbox.files.exists("/workspace/up")).toBe(false);
 

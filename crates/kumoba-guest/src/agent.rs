@@ -222,10 +222,8 @@ async fn upload(
     }
 }
 
-fn owner_of(user: Option<&str>) -> io::Result<Option<crate::files::Account>> {
-    user.map(crate::files::resolve_user)
-        .transpose()
-        .map(|user| user.map(|user| user.account))
+fn owner_of(user: Option<&str>) -> io::Result<Option<crate::files::Owner>> {
+    user.map(crate::files::resolve_owner).transpose()
 }
 
 fn path_valid(path: &str) -> bool {
