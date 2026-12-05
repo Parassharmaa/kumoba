@@ -13,6 +13,7 @@ import { connection } from "../src/cli-config.js";
 import { ERROR_TABLE, errorsHelp, hint, VERSION } from "../src/cli-errors.js";
 import { Http, shownUrl } from "../src/http.js";
 import { resolveOptions } from "../src/kumoba.js";
+import { MCP_HELP } from "../src/mcp.js";
 
 type Case = {
   name: string;
@@ -221,6 +222,7 @@ describe("CLI errors", () => {
   it("prints the same help texts as the native CLI", () => {
     expect(`${LOCAL_HELP}\n`).toBe(fixture("cli-local-help.txt"));
     expect(errorsHelp()).toBe(fixture("cli-errors-help.txt"));
+    expect(`${MCP_HELP}\n`).toBe(fixture("cli-mcp-help.txt"));
   });
 
   it("names only command lines that parse, on a host and on a fleet", () => {

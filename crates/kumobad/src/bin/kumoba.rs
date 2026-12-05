@@ -8,6 +8,8 @@ mod client;
 mod dial;
 #[path = "kumoba/errors.rs"]
 mod errors;
+#[path = "kumoba/mcp.rs"]
+mod mcp;
 #[path = "kumoba/session.rs"]
 mod session;
 #[path = "../terminal.rs"]
@@ -55,6 +57,7 @@ Local commands:
   help errors          every error code, what it means and what to do next
   commands [--json]    every command the daemon serves; --json prints the full schemas
   skill [reference]    the agent skill for this CLI version, or one of its references
+  mcp                  serve the daemon's commands to an MCP client as tools, over stdio
   version              this CLI's version and the daemon's
 
 Arguments are positional values, key=value pairs or --kebab-case flags, coerced through
@@ -88,6 +91,10 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
+    let hoisted = hoist(tokens.clone());
+    if hoisted.first().map(String::as_str) == Some("mcp") {
+        std::process::exit(runtime.block_on(mcp::main(&hoisted[1..])));
+    }
     let mut context = Context::default();
     let code = match runtime.block_on(run(
         tokens,
@@ -197,7 +204,7 @@ fn unknown_command(catalog: &Value, name: &str, next: Option<&str>) -> Failure {
         .into_iter()
         .flatten()
         .filter_map(|command| command["name"].as_str())
-        .chain(["help", "skill", "version"])
+        .chain(["help", "mcp", "skill", "version"])
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -273,6 +280,10 @@ async fn run(
     }
     if first == Some("help") && topic == Some("errors") {
         say!("{}", errors::help().trim_end());
+        return Ok(0);
+    }
+    if first == Some("help") && topic == Some("mcp") {
+        say!("{}", mcp::HELP);
         return Ok(0);
     }
     if first == Some("skill") {
@@ -545,17 +556,73 @@ async fn invoke(
     if command.bytes_field.is_some() && parsed.bytes.is_none() && !std::io::stdin().is_terminal() {
         parsed.bytes = Some(args::Payload::Stdin);
     }
-    let missing = command.missing(&parsed);
-    if !missing.is_empty() {
-        let names: Vec<String> = missing.iter().map(|name| args::kebab(name)).collect();
-        let positional = command.positional();
-        let suggestion = missing
-            .iter()
-            .any(|name| positional.contains(&name.as_str()))
-            .then(|| without_sandbox(&command, sandbox))
-            .flatten();
-        return Err(Failure::usage(format!("missing {}", names.join(", "))).suggest(suggestion));
+    check_missing(&command, &parsed, sandbox)?;
+    let Prepared {
+        path,
+        body,
+        payload,
+    } = prepare(spec, &mut parsed);
+    if spec["output"] == "terminal" {
+        let mut body = body;
+        if let Some((rows, cols)) = session::window_size() {
+            body.entry("rows").or_insert(Value::from(rows));
+            body.entry("cols").or_insert(Value::from(cols));
+        }
+        let payload = serde_json::to_vec(&body).expect("json body");
+        return session::run(connection, &path, payload).await;
     }
+    let method = spec["method"].as_str().unwrap_or("GET");
+    let response = connection.send(method, &path, payload).await?;
+    match spec["output"].as_str() {
+        Some("events") => stream_events(response).await,
+        Some("bytes") if spec["render"] == "image" && parsed.output.as_deref() != Some("-") => {
+            save_image(response, &parsed, context.id.as_deref(), &connection.home).await
+        }
+        Some("bytes") => {
+            let output = parsed.output.as_deref().filter(|file| *file != "-");
+            save_bytes(response, output).await
+        }
+        _ => {
+            let value = read_json(response, method).await?;
+            if spec["render"] == "elements" && !parsed.json && !parsed.quiet {
+                print_elements(&value);
+            } else {
+                print_json(&value, &parsed);
+            }
+            if parsed.open {
+                open_url(&value)?;
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn check_missing(
+    command: &args::Command<'_>,
+    parsed: &args::Parsed,
+    sandbox: Option<&str>,
+) -> Result<(), Failure> {
+    let missing = command.missing(parsed);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = missing.iter().map(|name| args::kebab(name)).collect();
+    let positional = command.positional();
+    let suggestion = missing
+        .iter()
+        .any(|name| positional.contains(&name.as_str()))
+        .then(|| without_sandbox(command, sandbox))
+        .flatten();
+    Err(Failure::usage(format!("missing {}", names.join(", "))).suggest(suggestion))
+}
+
+struct Prepared {
+    path: String,
+    body: serde_json::Map<String, Value>,
+    payload: Option<(&'static str, args::Payload)>,
+}
+
+fn prepare(spec: &Value, parsed: &mut args::Parsed) -> Prepared {
     let mut path = spec["path"].as_str().unwrap_or("").to_string();
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     let mut body = serde_json::Map::new();
@@ -597,52 +664,30 @@ async fn invoke(
         )),
         _ => None,
     };
-    if spec["output"] == "terminal" {
-        let mut body = body;
-        if let Some((rows, cols)) = session::window_size() {
-            body.entry("rows").or_insert(Value::from(rows));
-            body.entry("cols").or_insert(Value::from(cols));
-        }
-        let payload = serde_json::to_vec(&body).expect("json body");
-        return session::run(connection, &path, payload).await;
+    Prepared {
+        path,
+        body,
+        payload,
     }
-    let method = spec["method"].as_str().unwrap_or("GET");
-    let response = connection.send(method, &path, payload).await?;
-    match spec["output"].as_str() {
-        Some("events") => stream_events(response).await,
-        Some("bytes") if spec["render"] == "image" && parsed.output.as_deref() != Some("-") => {
-            save_image(response, &parsed, context.id.as_deref(), &connection.home).await
-        }
-        Some("bytes") => {
-            let output = parsed.output.as_deref().filter(|file| *file != "-");
-            save_bytes(response, output).await
-        }
-        _ => {
-            let unknown = |failure: Failure| client::maybe_ran(method, failure);
-            let bytes = client::read_all(response, usize::MAX)
-                .await
-                .map_err(unknown)?;
-            let value: Value = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes).map_err(|_| {
-                    unknown(Failure::failed(
-                        "protocol",
-                        "kumobad answered with a reply that is not JSON",
-                    ))
-                })?
-            };
-            if spec["render"] == "elements" && !parsed.json && !parsed.quiet {
-                print_elements(&value);
-            } else {
-                print_json(&value, &parsed);
-            }
-            if parsed.open {
-                open_url(&value)?;
-            }
-            Ok(0)
-        }
+}
+
+async fn read_json(
+    response: hyper::Response<hyper::body::Incoming>,
+    method: &str,
+) -> Result<Value, Failure> {
+    let unknown = |failure: Failure| client::maybe_ran(method, failure);
+    let bytes = client::read_all(response, usize::MAX)
+        .await
+        .map_err(unknown)?;
+    if bytes.is_empty() {
+        return Ok(Value::Null);
     }
+    serde_json::from_slice(&bytes).map_err(|_| {
+        unknown(Failure::failed(
+            "protocol",
+            "kumobad answered with a reply that is not JSON",
+        ))
+    })
 }
 
 async fn save_bytes(
@@ -737,12 +782,13 @@ fn write_image(path: &std::path::Path, png: &[u8], fresh: bool) -> std::io::Resu
     options.open(path)?.write_all(png)
 }
 
-async fn save_image(
-    response: hyper::Response<hyper::body::Incoming>,
-    parsed: &args::Parsed,
-    id: Option<&str>,
-    home: &std::path::Path,
-) -> Result<i32, Failure> {
+struct Screenshot {
+    png: bytes::Bytes,
+    width: u32,
+    height: u32,
+}
+
+async fn read_png(response: hyper::Response<hyper::body::Incoming>) -> Result<Screenshot, Failure> {
     let png = client::read_all(response, IMAGE_LIMIT).await?;
     let Some((width, height)) = png_size(&png) else {
         return Err(Failure::failed(
@@ -750,6 +796,16 @@ async fn save_image(
             "kumobad answered with a screenshot that is not a PNG",
         ));
     };
+    Ok(Screenshot { png, width, height })
+}
+
+async fn save_image(
+    response: hyper::Response<hyper::body::Incoming>,
+    parsed: &args::Parsed,
+    id: Option<&str>,
+    home: &std::path::Path,
+) -> Result<i32, Failure> {
+    let Screenshot { png, width, height } = read_png(response).await?;
     let path = match &parsed.output {
         Some(file) => std::path::PathBuf::from(file),
         None => {
@@ -800,16 +856,19 @@ fn element_line(element: &Value) -> String {
     )
 }
 
+const NO_ELEMENTS: &str = "no visible named elements on the screen";
+const MORE_ELEMENTS: &str = "more elements than were listed; raise --limit or --max-depth";
+
 fn print_elements(value: &Value) {
     let elements = value["elements"].as_array().map_or(&[][..], Vec::as_slice);
     for element in elements {
         say!("{}", element_line(element));
     }
     if elements.is_empty() {
-        eprintln!("kumoba: no visible named elements on the screen");
+        eprintln!("kumoba: {NO_ELEMENTS}");
     }
     if value["truncated"] == true {
-        eprintln!("kumoba: more elements than were listed; raise --limit or --max-depth");
+        eprintln!("kumoba: {MORE_ELEMENTS}");
     }
 }
 
@@ -895,11 +954,18 @@ fn print_json(value: &Value, parsed: &args::Parsed) {
     }
 }
 
-async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Result<i32, Failure> {
+enum Ended {
+    Exited(i32),
+    TimedOut,
+    CutOff,
+}
+
+async fn events(
+    response: hyper::Response<hyper::body::Incoming>,
+    mut sink: impl FnMut(bool, &[u8]) -> bool,
+) -> Result<Ended, Failure> {
     let mut body = response.into_body();
     let mut buffer = Vec::new();
-    let mut stdout = std::io::stdout();
-    let mut stderr = std::io::stderr();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| {
             client::maybe_ran(
@@ -921,26 +987,16 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
                     let data = STANDARD
                         .decode(event["data"].as_str().unwrap_or(""))
                         .unwrap_or_default();
-                    let target: &mut dyn Write = if kind == "stdout" {
-                        &mut stdout
-                    } else {
-                        &mut stderr
-                    };
-                    if target
-                        .write_all(&data)
-                        .and_then(|()| target.flush())
-                        .is_err()
-                    {
-                        return Ok(CUT_OFF);
+                    if !sink(kind == "stdout", &data) {
+                        return Ok(Ended::CutOff);
                     }
                 }
                 Some("exit") => {
                     if event["timedOut"] == true {
-                        eprintln!("kumoba: command timed out");
-                        return Ok(124);
+                        return Ok(Ended::TimedOut);
                     }
                     let code = event["exitCode"].as_i64().unwrap_or(1);
-                    return Ok(i32::try_from(code).unwrap_or(1));
+                    return Ok(Ended::Exited(i32::try_from(code).unwrap_or(1)));
                 }
                 Some("error") => {
                     return Err(Failure {
@@ -959,6 +1015,24 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
         "POST",
         Failure::failed("protocol", "output stream ended before the command exited"),
     ))
+}
+
+async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Result<i32, Failure> {
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let ended = events(response, |is_stdout, data| {
+        let target: &mut dyn Write = if is_stdout { &mut stdout } else { &mut stderr };
+        target.write_all(data).and_then(|()| target.flush()).is_ok()
+    })
+    .await?;
+    Ok(match ended {
+        Ended::Exited(code) => code,
+        Ended::TimedOut => {
+            eprintln!("kumoba: command timed out");
+            124
+        }
+        Ended::CutOff => CUT_OFF,
+    })
 }
 
 #[cfg(test)]
@@ -1379,6 +1453,7 @@ mod tests {
         let texts = [
             ("cli-local-help.txt", format!("{LOCAL_HELP}\n")),
             ("cli-errors-help.txt", errors::help()),
+            ("cli-mcp-help.txt", format!("{}\n", super::mcp::HELP)),
         ];
         for (name, text) in texts {
             if std::env::var_os("UPDATE_FIXTURES").is_some() {

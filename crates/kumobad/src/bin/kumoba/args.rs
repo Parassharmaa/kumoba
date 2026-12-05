@@ -534,6 +534,35 @@ impl<'a> Command<'a> {
         }
     }
 
+    pub fn parse_object(
+        &self,
+        mut values: Map<String, Value>,
+        sandbox: Option<&str>,
+    ) -> Result<Parsed, Mistake> {
+        let mut parsed = Parsed::default();
+        if let Some(field) = self.bytes_field
+            && let Some(content) = values.remove(field)
+        {
+            let Value::String(text) = content else {
+                return Err(format!("{} must be text", kebab(field)).into());
+            };
+            parsed.bytes = Some(Payload::Bytes(text.into_bytes()));
+        }
+        parsed.values = values;
+        if let Some(id) = sandbox.filter(|id| !id.is_empty() && self.takes_default_sandbox())
+            && !parsed.values.contains_key("id")
+        {
+            parsed
+                .values
+                .insert("id".into(), Value::String(id.to_string()));
+            parsed.defaulted_id = true;
+        }
+        if let Some(error) = short_list(self.schema, &parsed.values, "") {
+            return Err(error.into());
+        }
+        Ok(parsed)
+    }
+
     fn parse_with(&self, tokens: &[String], positional: &[&str]) -> Result<Parsed, Mistake> {
         let mut parsed = Parsed::default();
         let (before, rest) = match tokens.iter().position(|token| token == "--") {

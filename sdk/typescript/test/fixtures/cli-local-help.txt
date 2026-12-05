@@ -3,6 +3,7 @@ Local commands:
   help errors          every error code, what it means and what to do next
   commands [--json]    every command the daemon serves; --json prints the full schemas
   skill [reference]    the agent skill for this CLI version, or one of its references
+  mcp                  serve the daemon's commands to an MCP client as tools, over stdio
   version              this CLI's version and the daemon's
 
 Arguments are positional values, key=value pairs or --kebab-case flags, coerced through

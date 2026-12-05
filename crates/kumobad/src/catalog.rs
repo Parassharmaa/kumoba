@@ -101,12 +101,19 @@ pub struct Cli {
     pub positional: &'static [&'static str],
     pub render: Render,
     pub default_sandbox: bool,
+    pub mcp: bool,
 }
 
 const PLAIN: Cli = Cli {
     positional: &[],
     render: Render::Json,
     default_sandbox: false,
+    mcp: true,
+};
+
+const NOT_A_TOOL: Cli = Cli {
+    mcp: false,
+    ..PLAIN
 };
 
 const fn defaulted(positional: &'static [&'static str]) -> Cli {
@@ -114,6 +121,7 @@ const fn defaulted(positional: &'static [&'static str]) -> Cli {
         positional,
         render: Render::Json,
         default_sandbox: true,
+        mcp: true,
     }
 }
 
@@ -160,7 +168,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Json,
         rest: None,
-        cli: PLAIN,
+        cli: NOT_A_TOOL,
     },
     Spec {
         operation: Operation::Images,
@@ -409,7 +417,7 @@ pub static SPECS: &[Spec] = &[
         input: Input::None,
         output: Output::Bytes,
         rest: None,
-        cli: PLAIN,
+        cli: NOT_A_TOOL,
     },
     Spec {
         operation: Operation::Import,
@@ -432,12 +440,12 @@ pub static SPECS: &[Spec] = &[
         input: Input::Bytes,
         output: Output::Json,
         rest: None,
-        cli: PLAIN,
+        cli: NOT_A_TOOL,
     },
     Spec {
         operation: Operation::ReadFile,
         name: "read-file",
-        summary: "Print a file from the guest",
+        summary: "Read a file from the guest",
         method: Method::GET,
         path: "/v1/sandboxes/{id}/files",
         query: GUEST_FILE,
@@ -485,7 +493,7 @@ pub static SPECS: &[Spec] = &[
     Spec {
         operation: Operation::Desktop,
         name: "desktop",
-        summary: "Start the desktop and link to a live view; --open opens it in the browser",
+        summary: "Start the desktop and return a link to its live view",
         method: Method::POST,
         path: "/v1/sandboxes/{id}/desktop",
         query: &[],
@@ -497,7 +505,7 @@ pub static SPECS: &[Spec] = &[
     Spec {
         operation: Operation::Screenshot,
         name: "screenshot",
-        summary: "Save a PNG of the desktop and print its path and size; --settle waits for the screen to stop changing",
+        summary: "Capture the desktop as a PNG; settle waits for the screen to stop changing",
         method: Method::GET,
         path: "/v1/sandboxes/{id}/desktop/screenshot",
         query: &[
@@ -519,7 +527,7 @@ pub static SPECS: &[Spec] = &[
     Spec {
         operation: Operation::Click,
         name: "click",
-        summary: "Click at a point on the desktop; --button right or --double for other clicks",
+        summary: "Click at a point on the desktop; button and double pick other clicks",
         method: Method::POST,
         path: "/v1/sandboxes/{id}/desktop/click",
         query: &[],
@@ -817,6 +825,9 @@ fn describe(spec: &Spec) -> Value {
     if spec.cli.default_sandbox {
         described["defaultSandbox"] = true.into();
     }
+    if !spec.cli.mcp {
+        described["mcp"] = false.into();
+    }
     described
 }
 
@@ -904,6 +915,11 @@ mod tests {
         let write = commands.iter().find(|c| c["name"] == "write-file").unwrap();
         assert_eq!(write["in"]["content"], "bytes");
         assert_eq!(write["in"]["path"], "query");
+        for kept_out in ["commands", "export", "import"] {
+            let spec = commands.iter().find(|c| c["name"] == kept_out).unwrap();
+            assert_eq!(spec["mcp"], false, "{kept_out}");
+        }
+        assert!(exec.get("mcp").is_none());
         assert!(!catalog.to_string().contains("$ref"));
     }
 }

@@ -28,6 +28,7 @@ export type CommandSpec = {
   inputSchema: JsonSchema;
   render?: "image" | "elements";
   defaultSandbox?: boolean;
+  mcp?: boolean;
 };
 
 export const SANDBOX_VARIABLE = "KUMOBA_SANDBOX";
@@ -417,6 +418,34 @@ export function parseArgs(
     parsed.values[spec.rest] = [...rest];
   }
   const short = parsed.help ? undefined : shortList(spec.inputSchema, parsed.values, "");
+  if (short !== undefined) throw new UsageError(short);
+  return parsed;
+}
+
+export function parseObject(
+  spec: CommandSpec,
+  values: Record<string, unknown>,
+  sandbox: string | undefined
+): Parsed {
+  const parsed: Parsed = {
+    values: { ...values },
+    help: false,
+    quiet: false,
+    json: false,
+    open: false,
+  };
+  const bytes = bytesField(spec);
+  if (bytes !== undefined && bytes in parsed.values) {
+    const content = parsed.values[bytes];
+    if (typeof content !== "string") throw new UsageError(`${kebab(bytes)} must be text`);
+    parsed.bytes = Buffer.from(content, "utf8");
+    delete parsed.values[bytes];
+  }
+  if (sandbox && takesDefaultSandbox(spec) && !("id" in parsed.values)) {
+    parsed.values.id = sandbox;
+    parsed.defaultedId = true;
+  }
+  const short = shortList(spec.inputSchema, parsed.values, "");
   if (short !== undefined) throw new UsageError(short);
   return parsed;
 }

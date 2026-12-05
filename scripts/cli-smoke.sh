@@ -45,4 +45,5 @@ check piped-help "$piped" 0
 check piped-exec "$(set +e; set -o pipefail; "${cli[@]}" exec "$id" -- sh -c 'yes | head -100000' | head -1 > /dev/null; echo $?)" 141
 check delete "$("${cli[@]}" delete "$id" --json)" '{"deleted":true}'
 id=""
+python3 -I "$(dirname "$0")/mcp-smoke.py" "${cli[@]}"
 echo CLI_SMOKE_PASS
