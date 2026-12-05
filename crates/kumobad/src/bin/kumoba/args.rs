@@ -539,6 +539,19 @@ impl<'a> Command<'a> {
         mut values: Map<String, Value>,
         sandbox: Option<&str>,
     ) -> Result<Parsed, Mistake> {
+        if let Some(properties) = self.schema.get("properties").and_then(Value::as_object)
+            && let Some(unknown) = values.keys().find(|key| !properties.contains_key(*key))
+        {
+            return Err(Mistake {
+                message: if plain(unknown) {
+                    format!("unknown argument {unknown}")
+                } else {
+                    "unknown argument".to_string()
+                },
+                suggestion: closest(unknown, properties.keys().map(String::as_str))
+                    .map(|name| format!("did you mean `{name}`?")),
+            });
+        }
         let mut parsed = Parsed::default();
         if let Some(field) = self.bytes_field
             && let Some(content) = values.remove(field)

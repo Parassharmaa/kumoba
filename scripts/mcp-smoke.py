@@ -21,6 +21,7 @@ meta = {
     "io.modelcontextprotocol/clientCapabilities": {},
 }
 created = []
+seen = set()
 counter = 0
 
 
@@ -55,6 +56,7 @@ def read(wanted, timeout):
             reply = json.loads(lines.get(timeout=max(0.0, deadline - time.monotonic())))
         except queue.Empty:
             break
+        seen.add(json.dumps(reply.get("id")))
         if reply.get("id") == wanted:
             return reply
     return None
@@ -132,7 +134,8 @@ else:
     time.sleep(1)
     send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "slow"}})
     check("ping-during-call", rpc("ping", timeout=10)["result"] == {})
-    check("cancelled-call-gets-no-reply", read("slow", 3) is None)
+    read("never", 3)
+    check("cancelled-call-gets-no-reply", json.dumps("slow") not in seen, sorted(seen))
     check("delete", value(call("delete", {"id": sandbox})) == {"deleted": True})
     created.remove(sandbox)
 

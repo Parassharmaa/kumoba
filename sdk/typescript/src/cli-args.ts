@@ -427,6 +427,15 @@ export function parseObject(
   values: Record<string, unknown>,
   sandbox: string | undefined
 ): Parsed {
+  const known = spec.inputSchema.properties ?? {};
+  const unknown = Object.keys(values).find((key) => !(key in known));
+  if (unknown !== undefined) {
+    const guess = closest(unknown, Object.keys(known));
+    throw new UsageError(
+      plain(unknown) ? `unknown argument ${unknown}` : "unknown argument",
+      guess === undefined ? undefined : `did you mean \`${guess}\`?`
+    );
+  }
   const parsed: Parsed = {
     values: { ...values },
     help: false,

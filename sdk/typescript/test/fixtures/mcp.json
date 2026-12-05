@@ -1162,6 +1162,61 @@
       }
     },
     {
+      "name": "a misspelled argument is a tool error that names the closest one",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": {
+          "name": "list",
+          "arguments": {
+            "lable": ["team:a"]
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: unknown argument lable [usage]\nhint: did you mean `label`? `kumoba list --help` shows the arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "an unknown argument that is not plain is not echoed",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": "sbx-1",
+            "to ken=s3cret": "x"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: unknown argument [usage]\nhint: `kumoba get --help` shows the arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
       "name": "ui-tree returns one line per element and says when the list was cut",
       "env": {
         "KUMOBA_SANDBOX": "sbx-1"
