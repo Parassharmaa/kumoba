@@ -132,6 +132,30 @@ const agent = new Agent({
 });
 ```
 
+### Sandbox agents
+
+The SDK's `SandboxAgent` gets its shell, file editing and image tools from a sandbox client instead of tools you write. `KumobaSandboxClient`, in the [OpenAI Agents SDK sandbox example](https://github.com/Parassharmaa/kumoba/tree/main/examples/openai-agents-sandbox), is a sandbox client that runs them in a kumoba VM:
+
+```ts
+import { run } from "@openai/agents";
+import { file, Manifest, SandboxAgent } from "@openai/agents/sandbox";
+import { KumobaSandboxClient } from "./src/index.ts";
+
+const agent = new SandboxAgent({
+  name: "Analyst",
+  instructions: "Inspect the workspace with the shell before answering.",
+  defaultManifest: new Manifest({
+    entries: { "data/sales.csv": file({ content: "region,amount\nnorth,120\nsouth,80\n" }) },
+  }),
+});
+
+const client = new KumobaSandboxClient({ image: "default", user: "kumoba", network: "blocked" });
+const result = await run(agent, "Which region sold the most?", { sandbox: { client } });
+console.log(result.finalOutput);
+```
+
+The runner creates a sandbox for the run, writes the manifest's files into `/workspace` and deletes the sandbox when the run ends. To keep one sandbox across runs, create a session with `client.create({ manifest })`, pass it as `sandbox: { session }` and call `session.close()` when you are done. `exec_command` runs the command with `/bin/sh -lc` and returns when it exits, and `apply_patch` and `view_image` read and write files with `sandbox.files`. The client has no PTY, so `tty: true` and `write_stdin` are not available, and it refuses SDK snapshots, mount entries and manifest users and groups with an error. The client is not published to npm yet: copy its `src` folder into your project.
+
 ## Claude Agent SDK
 
 Custom tools reach Claude through an in-process MCP server. Define them with `tool()`, wrap them with `createSdkMcpServer()`, and pass the server to `query()`:

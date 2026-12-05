@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- A sandbox client for the OpenAI Agents SDK, `KumobaSandboxClient` in `examples/openai-agents-sandbox`, so a `SandboxAgent` runs its shell commands, file edits and image views in a kumoba VM. See [Sandbox agents](https://kumoba.dev/guide/agent-frameworks#sandbox-agents).
+
 ### Changed
 
 - The README and the [kumoba.dev](https://kumoba.dev) home page lead with agents using a sandbox's desktop and the agent skill, and the README is shorter. Getting started and the coding agents guide show the skill and the desktop commands, and the [FAQ](https://kumoba.dev/faq) lists what you can build, in English and Japanese.
