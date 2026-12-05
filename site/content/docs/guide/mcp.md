@@ -128,14 +128,16 @@ With Claude Code, pass each one with `--env`, as in `claude mcp add --env KUMOBA
 
 | Tool | Returns |
 | --- | --- |
-| `exec`, `run` | JSON with `exitCode`, `stdout` and `stderr`, or `timedOut: true` instead of the exit code. A command that exits non-zero is a normal result: read `exitCode`. Past 1 MiB, each stream keeps its first and last 512 KiB around a note of how many bytes were cut |
-| `screenshot` | The screen as a PNG image, and a JSON line with its `width`, `height` and `bytes`. `click` and the other desktop tools take points in those pixels |
+| `exec`, `run` | JSON with `exitCode`, `stdout` and `stderr`, or `timedOut: true` instead of the exit code. A command that exits non-zero is a normal result: read `exitCode`. Past 48 KiB, each stream keeps its first and last 24 KiB around a note of how many bytes were cut |
+| `screenshot` | The screen as a PNG image, and a JSON line with its `width`, `height` and `bytes`. `click` and the other desktop tools take points in those pixels. A PNG over 3 MiB is refused with an error; the default 1024x768 screen stays well below that |
 | `ui-tree` | One line per element, as `push button "Send" at 812,440`, the same as the CLI prints |
-| `read-file` | The file as text, or JSON with `base64` and `bytes` when it is not UTF-8 text or holds control characters other than tabs and line breaks. Up to 16 MiB |
+| `read-file` | The file as text, or JSON with `base64` and `bytes` when it is not UTF-8 text or holds control characters other than tabs and line breaks. Past 96 KiB, text keeps its first and last 48 KiB around a note, and base64 holds the first 48 KiB, so read the rest with `exec`, such as with `sed` or `tail` |
 | `write-file` | Takes `content` as UTF-8 text. For a binary file, write it base64-encoded and decode it with `exec`, as in `base64 -d` |
-| every other tool | The daemon's JSON reply |
+| every other tool | The daemon's JSON reply. Past 96 KiB, it keeps its first and last 48 KiB around a note; ask for less with arguments such as `limit` |
 
 Tools that only read, such as `list`, `get` and `screenshot`, carry the `readOnlyHint` annotation. Every tool is listed except `shell`, which needs a terminal, `commands`, which the tool list replaces, and `export` and `import`, which move whole sandbox archives: in the [catalog](/http-api) they are the commands with output `terminal` or `"mcp": false`.
+
+The limits keep a result within what clients pass to a model: Claude Code, for one, warns past 10,000 tokens and caps tool output at 25,000 by default.
 
 A failed call returns the error the CLI would print, as a tool result the agent can read:
 
@@ -144,11 +146,11 @@ kumoba: sandbox 8f0c2d1e not found [not_found]
 hint: `kumoba list` shows the sandboxes on this daemon
 ```
 
-An argument the tool does not take is an error that names the closest one, as in ``did you mean `cwd`?``. The hint names the next step as a CLI command; the tool of the same name does the same, so `kumoba list` means the `list` tool. [Errors](/cli#errors) lists every code.
+The server checks each argument against the tool's input schema before it calls the daemon, so an argument the tool does not take, or one of the wrong type, is an error that names it, as in ``argv must be a list`` or ``did you mean `cwd`?``. A `null` for an argument that does not take one counts as left out, so `KUMOBA_SANDBOX` still fills a `null` id. A hint that names a CLI command means the tool of the same name, so `kumoba list` means the `list` tool. [Errors](/cli#errors) lists every code.
 
 ## Protocol
 
-The server speaks MCP over stdio, one JSON-RPC 2.0 message per line, and writes nothing else to stdout. It serves revision 2026-07-28, with `server/discover` and the protocol version in each request's `_meta`, and the handshake revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 through `initialize`. Calls run concurrently, a `notifications/cancelled` stops its call, and the server exits once stdin closes and the calls in flight finish. `kumoba mcp --help` prints a summary.
+The server speaks MCP over stdio, one JSON-RPC 2.0 message per line, and writes nothing else to stdout. It serves revision 2026-07-28, with `server/discover` and the protocol version in each request's `_meta`, and the handshake revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 through `initialize`. Calls run concurrently, and a `notifications/cancelled` stops its call. Each reply echoes its request's id exactly as sent. When stdin closes, the server gives calls in flight 2 s to finish, cancels the rest and exits. `kumoba mcp --help` prints a summary.
 
 ## Next steps
 
