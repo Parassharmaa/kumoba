@@ -11,6 +11,7 @@ export type HomeCopy = {
   tagline: string;
   primary: { text: string; url: string };
   secondary: { text: string; url: string };
+  star: string;
   heroAlt: string;
   demoTitle: string;
   demoBody: string;
@@ -35,6 +36,7 @@ export const homeCopy: Record<Lang, HomeCopy> = {
     tagline: "Real VMs that boot in under a second, on your laptop, your servers or your cloud. The default image comes with a desktop your agent can see and use.",
     primary: { text: "Get started", url: "/getting-started" },
     secondary: { text: "Use from your agent", url: "/guide/coding-agents" },
+    star: "Star on GitHub",
     demoTitle: "Give your agent a computer",
     demoBody: "A real run on an Apple silicon Mac: Claude Code uses a sandbox desktop with kumoba's CLI, reading the screen's UI tree and clicking, in a VM that can reach only kumoba.dev. Only the prompt typing is sped up.",
     demoLabel: "Claude Code in a terminal uses a kumoba sandbox desktop with kumoba commands: it opens Chromium, goes to kumoba.dev, finds the live view guide in the docs and answers with the command that opens the live view, while the live view window shows every click.",
@@ -98,6 +100,7 @@ export const homeCopy: Record<Lang, HomeCopy> = {
     tagline: "1秒未満で起動する本物のVMです。ノートPCでも、サーバーでも、クラウドでも動き、defaultイメージにはエージェントが見て操作できるデスクトップが入っています。",
     primary: { text: "はじめに", url: "/ja/getting-started" },
     secondary: { text: "エージェントから使う", url: "/ja/guide/coding-agents" },
+    star: "GitHubでスター",
     demoTitle: "エージェントにコンピューターを渡す",
     demoBody: "Apple silicon Macで実際に動かした様子です。Claude CodeがkumobaのCLIでサンドボックスのデスクトップを使い、画面のUIツリーを読みながらクリックして操作します。VMから接続できるのはkumoba.devだけです。早送りしているのはプロンプトの入力だけです。",
     demoLabel: "ターミナルのClaude Codeがkumobaのコマンドでサンドボックスのデスクトップを使う様子。Chromiumを開いてkumoba.devに移動し、ドキュメントからライブビューのガイドを見つけて、ライブビューを開くコマンドを答えます。その間のクリックはすべてライブビューのウィンドウに映ります。",

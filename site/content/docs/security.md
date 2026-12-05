@@ -1,5 +1,6 @@
 ---
 title: Security model
+description: "kumoba's security model for untrusted code: hardware VM isolation, network blocks, secrets, signed preview links, daemon access and vulnerability reports."
 ---
 
 - **VM isolation.** Each sandbox runs in a hardware-isolated VM with its own kernel. Its only channels to the host are the guest agent and the egress proxy.

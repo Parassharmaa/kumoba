@@ -1,0 +1,61 @@
+import { homeCopy } from "./home-copy";
+import type { Lang } from "./i18n";
+import { localePath } from "./i18n";
+import { repoUrl, siteUrl, version } from "./repo";
+
+type StructuredPage = {
+  headings: { id: string; content: string }[];
+  contents: { heading?: string; content: string }[];
+};
+
+export function softwareData(lang: Lang) {
+  const copy = homeCopy[lang];
+  return {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    name: "kumoba",
+    alternateName: ["kumobad", "kumoba sandbox"],
+    url: `${siteUrl}${localePath(lang, "/")}`,
+    description: copy.description,
+    inLanguage: lang,
+    applicationCategory: "DeveloperApplication",
+    applicationSubCategory: "Sandbox runtime for AI agents",
+    operatingSystem: "macOS (Apple silicon), Linux (KVM)",
+    softwareVersion: version,
+    license: "https://www.apache.org/licenses/LICENSE-2.0",
+    isAccessibleForFree: true,
+    offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+    downloadUrl: `${siteUrl}/install.sh`,
+    installUrl: `${siteUrl}/getting-started`,
+    keywords:
+      "AI agent sandbox, microVM, libkrun, code execution, computer use, agent desktop, self-hosted sandbox, E2B alternative, coding agent sandbox, KVM, Apple silicon",
+    sameAs: [repoUrl, "https://www.npmjs.com/package/kumoba", "https://crates.io/crates/kumoba"],
+  };
+}
+
+export function faqData(page: StructuredPage, url: string) {
+  const questions = page.headings
+    .map((heading) => ({
+      name: heading.content,
+      text: page.contents
+        .filter((block) => block.heading === heading.id)
+        .map((block) => block.content.replace(/`/g, "").trim())
+        .filter(Boolean)
+        .join(" "),
+    }))
+    .filter((question) => question.name.endsWith("?") && question.text);
+  return {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    url: `${siteUrl}${url}`,
+    mainEntity: questions.map((question) => ({
+      "@type": "Question",
+      name: question.name,
+      acceptedAnswer: { "@type": "Answer", text: question.text },
+    })),
+  };
+}
+
+export function serializeJsonLd(data: object): string {
+  return JSON.stringify(data).replace(/</g, "\\u003c");
+}

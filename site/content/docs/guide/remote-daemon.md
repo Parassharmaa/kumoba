@@ -1,5 +1,6 @@
 ---
 title: Run sandboxes on another machine
+description: "Run kumobad on a separate machine with KVM or Apple silicon and reach it over TLS: certificates, client certificates, token rotation and fleet pairing."
 ---
 
 kumobad needs hardware virtualization: `/dev/kvm` on Linux, or an Apple silicon Mac. When the application that drives sandboxes runs somewhere without it, such as a cloud VM or a VMware guest without nested virtualization, run kumobad on a second machine that has it and reach it over TLS. It also keeps untrusted code on a host apart from your application and its data.

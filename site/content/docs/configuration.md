@@ -1,5 +1,6 @@
 ---
 title: Configuration
+description: "Every environment variable for kumoba: kumobad daemon settings and log lines, CLI and SDK client settings, and installer options that override defaults."
 ---
 
 kumoba works without configuration. Each setting below overrides one default.

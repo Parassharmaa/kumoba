@@ -1,5 +1,6 @@
 ---
 title: TypeScript SDK
+description: Use the kumoba TypeScript SDK in Node to run code in VM sandboxes, expose ports, set secrets, drive the desktop, follow events and handle errors.
 ---
 
 ```sh

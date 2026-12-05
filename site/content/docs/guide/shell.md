@@ -1,5 +1,6 @@
 ---
 title: Open a shell in a sandbox
+description: Open an interactive terminal inside a kumoba sandbox with kumoba shell, like docker exec -it, and choose the user, working directory or program to run.
 ---
 
 `kumoba shell` gives you an interactive terminal inside a sandbox, like `docker exec -it`. Arrow keys, tab completion, Ctrl-C and full-screen terminal programs work, and the terminal follows your window size.

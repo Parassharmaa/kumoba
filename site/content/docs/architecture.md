@@ -1,5 +1,6 @@
 ---
 title: How it works
+description: "How kumoba runs each sandbox as a VM with its own kernel: the kumobad daemon, a libkrun worker per VM, the guest agent, disks, network proxy and live view."
 ---
 
 ![Your code calls kumobad over HTTP. kumobad starts one kumoba-worker per sandbox, and each worker boots a VM with its own kernel and talks to the kumoba-guest agent inside it over vsock. Each sandbox's disk comes from an image.](/how-it-works.svg)

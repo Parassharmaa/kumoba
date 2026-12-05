@@ -1,5 +1,6 @@
 ---
 title: Use the live view in any container
+description: Use kumoba's live view engine as a VNC replacement in any Linux container or VM with an X display, and embed the desktop stream in your own web page.
 ---
 
 kumoba's live view engine, `kumoba-view`, also works on its own, as a replacement for VNC on any Linux desktop with an X display: a Docker container, a VM, or another company's sandbox. It is one static binary with no dependencies. It serves the viewer page itself, so the browser needs nothing installed, and there is no websockify or noVNC to run next to it.

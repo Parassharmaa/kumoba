@@ -1,5 +1,6 @@
 ---
 title: Work in a sandbox
+description: "Keep a VM sandbox between commands: create and start it, run commands, copy files in and out, stop or delete it, and export it to another host."
 ---
 
 Create a sandbox when you need state between commands: installed packages, files, a running server. A sandbox keeps its disk until you delete it, across stops and daemon restarts.

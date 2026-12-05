@@ -1,5 +1,6 @@
 ---
 title: Install options
+description: "Every way to install kumoba: the install script, a pinned version, release tarballs, cargo or npm for the CLI and TypeScript SDK, and host requirements."
 ---
 
 The [getting started guide](/getting-started) uses the installer. These are all the ways to get kumoba.

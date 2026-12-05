@@ -4,9 +4,11 @@ import { Code } from "@/components/home/code";
 import { InlineCode } from "@/components/home/inline-code";
 import { SceneFigure } from "@/components/home/scene";
 import { SceneMotion } from "@/components/home/scene-motion";
+import { JsonLd } from "@/components/site/json-ld";
 import { homeCopy, installCommand, macosInstall, quickstart, sdkSample } from "@/lib/home-copy";
 import { i18n, type Lang, localePath } from "@/lib/i18n";
-import { alternates } from "@/lib/metadata";
+import { alternates, socialMetadata } from "@/lib/metadata";
+import { softwareData } from "@/lib/structured-data";
 import { release, repoUrl } from "@/lib/repo";
 
 const projectLinks = [
@@ -29,8 +31,7 @@ export function homeMetadata(lang: Lang): Metadata {
     title: { absolute: copy.title },
     description: copy.description,
     alternates: { canonical: localePath(lang, "/"), ...alternates("/", i18n.languages) },
-    openGraph: { title: copy.title, description: copy.description, url: localePath(lang, "/"), locale: lang === "ja" ? "ja_JP" : "en_US" },
-    twitter: { title: copy.title, description: copy.description },
+    ...socialMetadata(lang, copy.title, copy.description, "/"),
   };
 }
 
@@ -38,6 +39,7 @@ export function HomePage({ lang }: { lang: Lang }) {
   const copy = homeCopy[lang];
   return (
     <main className="k-home mx-auto w-full max-w-(--fd-layout-width) px-4 sm:px-8 lg:px-12">
+      <JsonLd data={softwareData(lang)} />
       <section className="k-hero relative grid gap-8 pt-10 pb-14 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] lg:items-center lg:gap-12 lg:pt-20 lg:pb-24">
         <div className="min-w-0">
           <Link
@@ -59,8 +61,11 @@ export function HomePage({ lang }: { lang: Lang }) {
             <Link href={copy.secondary.url} className="k-button inline-flex min-h-11 items-center rounded-xl border bg-fd-background px-5 text-[15px] font-semibold">
               {copy.secondary.text}
             </Link>
-            <a href={repoUrl} className="k-button inline-flex min-h-11 items-center rounded-xl border bg-fd-background px-5 text-[15px] font-semibold">
-              GitHub
+            <a href={repoUrl} className="k-button inline-flex min-h-11 items-center gap-2 rounded-xl border bg-fd-background px-5 text-[15px] font-semibold">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12 2.5l2.9 6.1 6.6.8-4.9 4.6 1.3 6.5L12 17.3l-5.9 3.2 1.3-6.5L2.5 9.4l6.6-.8z" />
+              </svg>
+              {copy.star}
             </a>
           </div>
         </div>

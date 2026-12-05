@@ -15,3 +15,13 @@ export function summarize(text: string | undefined, fallback: string): string {
   const cut = clean.slice(0, 157);
   return `${cut.slice(0, cut.lastIndexOf(" ") > 100 ? cut.lastIndexOf(" ") : 157)}...`;
 }
+
+export const ogImage = { url: "/og.png", width: 1200, height: 630, alt: "kumoba: fast sandboxes for AI agents" };
+
+export function socialMetadata(lang: Lang, title: string, description: string, path: string): Pick<Metadata, "openGraph" | "twitter"> {
+  const url = localePath(lang, path);
+  return {
+    openGraph: { type: "website", siteName: "kumoba", title, description, url, locale: lang === "ja" ? "ja_JP" : "en_US", images: [ogImage] },
+    twitter: { card: "summary_large_image", title, description, images: [ogImage.url] },
+  };
+}

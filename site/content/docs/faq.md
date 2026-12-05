@@ -1,5 +1,6 @@
 ---
 title: FAQ
+description: "Answers about kumoba: what to build with VM sandboxes for AI agents, how it differs from containers, Firecracker and hosted services, platforms and cost."
 ---
 
 ## What is kumoba?

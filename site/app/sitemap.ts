@@ -1,14 +1,34 @@
 import type { MetadataRoute } from "next";
-import { localePath } from "@/lib/i18n";
+import { i18n, localePath } from "@/lib/i18n";
 import { siteUrl } from "@/lib/repo";
 import { source } from "@/lib/source";
 
 export const dynamic = "force-static";
 
+function languages(slugs: string[]): Record<string, string> {
+  const path = slugs.length === 0 ? "/" : `/${slugs.join("/")}`;
+  const entries = i18n.languages
+    .filter((lang) => slugs.length === 0 || source.getPage(slugs, lang) !== undefined)
+    .map((lang) => [lang, `${siteUrl}${localePath(lang, path)}`]);
+  return Object.fromEntries(entries);
+}
+
 export default function sitemap(): MetadataRoute.Sitemap {
-  const home = [`${siteUrl}/`, `${siteUrl}${localePath("ja", "/")}`].map((url) => ({ url }));
-  const pages = source.getLanguages().flatMap(({ pages }) =>
-    pages.map((page) => ({ url: `${siteUrl}${page.url}`, lastModified: page.data.lastModified })),
-  );
-  return [...home, ...pages];
+  const pages = source.getLanguages().flatMap(({ pages }) => pages);
+  const newest = pages.reduce<Date | undefined>((latest, page) => {
+    const modified = page.data.lastModified;
+    return modified && (!latest || modified > latest) ? modified : latest;
+  }, undefined);
+  const home = i18n.languages.map((lang) => ({
+    url: `${siteUrl}${localePath(lang, "/")}`,
+    lastModified: newest,
+    priority: 1,
+    alternates: { languages: languages([]) },
+  }));
+  const docs = pages.map((page) => ({
+    url: `${siteUrl}${page.url}`,
+    lastModified: page.data.lastModified,
+    alternates: { languages: languages(page.slugs) },
+  }));
+  return [...home, ...docs];
 }

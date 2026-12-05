@@ -1,5 +1,6 @@
 ---
 title: Run kumobad as a service
+description: "Run kumobad as a systemd service on a Linux server: explicit paths, clean shutdown, reverse proxy for preview links, TLS, intranets and corporate proxies."
 ---
 
 On a server, give each setting an explicit path instead of relying on `~/.kumoba`. [Configuration](/configuration) lists every setting.

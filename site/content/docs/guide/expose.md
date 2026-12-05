@@ -1,5 +1,6 @@
 ---
 title: Open a web app from a sandbox
+description: Open a web app running inside a kumoba sandbox from your browser with kumoba expose, which gives the sandbox port a signed link that expires.
 ---
 
 `kumoba expose` gives a port inside a sandbox a signed link that your browser can open. The link expires, and it works only for that sandbox and port.

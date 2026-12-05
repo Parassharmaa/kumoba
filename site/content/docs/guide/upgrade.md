@@ -1,5 +1,6 @@
 ---
 title: Upgrade or uninstall
+description: Upgrade kumoba with the installer while your sandboxes stay, drain a shared host first, install a specific version, or uninstall kumoba completely.
 ---
 
 ## Upgrade

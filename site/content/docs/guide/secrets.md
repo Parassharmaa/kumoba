@@ -1,5 +1,6 @@
 ---
 title: Give a sandbox a token without revealing it
+description: "Give code in a sandbox an API token it can use but never see: the guest gets a placeholder, and kumobad sends the real value only to the hosts you allow."
 ---
 
 A secret lets code in a sandbox call an API without ever seeing the credential. The guest gets a placeholder in an environment variable, and kumobad swaps in the real value only in HTTPS requests to the hosts you allow.

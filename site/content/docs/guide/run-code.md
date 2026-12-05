@@ -1,5 +1,6 @@
 ---
 title: Run code once
+description: Run one command in a fresh VM sandbox with kumoba run and get its output and exit status, with optional network limits, timeouts and CPU or memory caps.
 ---
 
 Use `kumoba run` when you want an answer, not a machine: it creates a sandbox, runs one command, prints its output and deletes the sandbox. Nothing is left behind.

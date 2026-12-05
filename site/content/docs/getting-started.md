@@ -1,5 +1,6 @@
 ---
 title: Getting started
+description: Install kumoba on an Apple silicon Mac or Linux with KVM, run code in a fresh VM sandbox, open its desktop in a browser and hand it to your coding agent.
 ---
 
 > [!WARNING]

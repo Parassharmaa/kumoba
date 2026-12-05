@@ -1,5 +1,6 @@
 ---
 title: Open the desktop live view
+description: Open a sandbox's Linux desktop with Chromium in your browser, share a watch-only link, and let an AI agent drive it with screenshots, clicks and typing.
 ---
 
 The `default` image includes an xfce desktop with Chromium. You can watch it and use it from your browser, while an agent drives it through screenshots and input.

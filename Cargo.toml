@@ -9,7 +9,7 @@ rust-version = "1.99"
 license = "Apache-2.0"
 repository = "https://github.com/Parassharmaa/kumoba"
 homepage = "https://kumoba.dev"
-keywords = ["sandbox", "microvm", "libkrun", "agents", "isolation"]
+keywords = ["sandbox", "microvm", "ai-agents", "libkrun", "computer-use"]
 categories = ["virtualization", "development-tools"]
 
 [workspace.dependencies]

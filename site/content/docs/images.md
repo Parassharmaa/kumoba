@@ -1,5 +1,6 @@
 ---
 title: Images
+description: What kumoba's default Debian image with desktop and Chromium contains, how to build your own VM image or convert a container image, and disk use.
 ---
 
 An image is a raw ext4 disk. kumobad boots every image in `~/.kumoba/images`, or the ones `KUMOBAD_IMAGES` lists, so you can build your own.
