@@ -24,6 +24,7 @@ export const DESKTOP_VNC_PORT = 6080;
 export const DESKTOP_STREAM_PORT = 6090;
 
 const runningSchema = z.object({ running: z.boolean() });
+const processesSchema = z.record(z.string(), z.boolean());
 const displaySchema = z.object({
   displays: z.array(z.object({ isActive: z.boolean(), width: z.number(), height: z.number() })),
 });
@@ -55,8 +56,13 @@ export type DesktopStarted = Partial<Record<DesktopProcess, boolean>> & {
 };
 
 type Daemon = {
-  start: (signal: Signal) => Promise<DesktopStarted>;
+  start: (signal: Signal) => Promise<{
+    processes?: unknown;
+    painted?: boolean | undefined;
+    warning?: string | undefined;
+  }>;
   settledScreenshot: (signal: Signal) => Promise<Buffer>;
+  key: (key: string, signal: Signal) => Promise<void>;
   liveView: (options: LiveViewOptions) => Promise<LiveView>;
 };
 
@@ -82,6 +88,25 @@ type Sh = (
 
 type Signal = AbortSignal | undefined;
 
+async function newerDaemon<T>(what: string, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    if (
+      error instanceof KumobaError &&
+      error.status === 404 &&
+      error.reason !== "sandbox_not_found"
+    ) {
+      throw new KumobaError(`${what} needs kumobad 0.17 or later`, {
+        status: 404,
+        code: "upgrade_required",
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
 function unexpectedOutput(args: readonly (string | number)[], cause: unknown): KumobaError {
   return new KumobaError(`desktop ${String(args[0])} printed unexpected output`, {
     status: 502,
@@ -92,7 +117,7 @@ function unexpectedOutput(args: readonly (string | number)[], cause: unknown): K
 
 /**
  * Drive the Xvfb/xfce desktop in images built from `images/default`.
- * `start()`, `liveView()` and a settled screenshot ask kumobad; the other calls shell out to
+ * `start()`, `press()`, `hotkey()`, `liveView()` and a settled screenshot ask kumobad; the other calls shell out to
  * `/usr/local/bin/kumoba-desktop` inside the guest.
  */
 export class Desktop {
@@ -157,7 +182,14 @@ export class Desktop {
 
   /** Start Xvfb, the window manager and the live views if they are not running. */
   async start(options: CallOptions = {}): Promise<DesktopStarted> {
-    return withDeadline(options, (signal) => this.daemon.start(signal));
+    const started = await withDeadline(options, (signal) => this.daemon.start(signal));
+    const processes = processesSchema.safeParse(started.processes);
+    if (!processes.success) throw unexpectedOutput(["start"], processes.error);
+    return {
+      ...processes.data,
+      ...(started.painted === undefined ? {} : { painted: started.painted }),
+      ...(started.warning === undefined ? {} : { warning: started.warning }),
+    };
   }
 
   async status(process: DesktopProcess, options: CallOptions = {}): Promise<boolean> {
@@ -192,7 +224,9 @@ export class Desktop {
     const path = `${SCRATCH}/${randomUUID()}.${format === "jpeg" ? "jpg" : "png"}`;
     return withDeadline(options, async (signal) => {
       if (options.settle === true) {
-        const settled = await this.daemon.settledScreenshot(signal);
+        const settled = await newerDaemon("screenshot({ settle: true })", () =>
+          this.daemon.settledScreenshot(signal)
+        );
         if (format === "png" && !compressed && options.cursor !== true) return settled;
       }
       await this.helper(
@@ -267,12 +301,14 @@ export class Desktop {
 
   /** Press one key with optional modifiers, for example `press("a", ["ctrl"])`. */
   async press(key: string, modifiers: string[] = [], options: CallOptions = {}): Promise<void> {
-    await this.command(["press", key, ...modifiers], options);
+    await this.hotkey([...modifiers, key].join("+"), options);
   }
 
   /** Press a combination written as `"ctrl+shift+t"`. */
   async hotkey(keys: string, options: CallOptions = {}): Promise<void> {
-    await this.command(["hotkey", keys], options);
+    await withDeadline(options, (signal) =>
+      newerDaemon("hotkey()", () => this.daemon.key(keys, signal))
+    );
   }
 
   /** Dump the AT-SPI accessibility tree. */

@@ -104,6 +104,8 @@ export type FakeKumobad = {
   watchLinks: boolean;
   desktop: "linux" | "linux-vnc-only" | "macos";
   desktopPainted: boolean | undefined;
+  desktopGarbled: boolean;
+  desktopRoutes: boolean;
   desktopRequests: unknown[];
   desktopActions: { id: string; action: string; query: string; body: unknown }[];
   stall: (method: string, path: string) => boolean;
@@ -228,6 +230,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     watchLinks: false,
     desktop: "linux",
     desktopPainted: true,
+    desktopGarbled: false,
+    desktopRoutes: true,
     desktopRequests: [],
     stall: () => false,
     stalled: [],
@@ -553,7 +557,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         return;
       }
       if (!sandbox) {
-        send(response, 404, { error: "not_found", message: "sandbox not found" });
+        send(response, 404, {
+          error: "not_found",
+          reason: "sandbox_not_found",
+          message: "sandbox not found",
+        });
         return;
       }
       const action = parts[3];
@@ -647,6 +655,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           ...link(fake, `/v1/preview/token-${String(port)}/`),
           expiresAtMs: Date.now() + 60_000,
         });
+      } else if (action === "desktop" && parts[4] !== undefined && !fake.desktopRoutes) {
+        send(response, 404, { error: "not_found", message: "route not found" });
       } else if (action === "desktop" && parts[4] !== undefined) {
         const raw = method === "POST" ? (await body(request)).toString() : "";
         const asked = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
@@ -691,23 +701,25 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         const started =
           fake.desktop === "macos"
             ? { processes: { view: true } }
-            : {
-                processes: {
-                  xvfb: true,
-                  xfce4: true,
-                  x11vnc: true,
-                  novnc: true,
-                  view: !vnc,
-                  watch: !vnc,
-                },
-                ...(fake.desktopPainted === undefined ? {} : { painted: fake.desktopPainted }),
-                ...(fake.desktopPainted === false
-                  ? {
-                      warning:
-                        "the desktop did not draw within 20 s; take a screenshot to see whether it is still starting",
-                    }
-                  : {}),
-              };
+            : fake.desktopGarbled
+              ? { processes: null }
+              : {
+                  processes: {
+                    xvfb: true,
+                    xfce4: true,
+                    x11vnc: true,
+                    novnc: true,
+                    view: !vnc,
+                    watch: !vnc,
+                  },
+                  ...(fake.desktopPainted === undefined ? {} : { painted: fake.desktopPainted }),
+                  ...(fake.desktopPainted === false
+                    ? {
+                        warning:
+                          "the desktop did not draw within 20 s; take a screenshot to see whether it is still starting",
+                      }
+                    : {}),
+                };
         if (vnc) {
           send(response, 200, {
             ...link(

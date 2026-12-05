@@ -196,7 +196,7 @@ const desktopSchema = previewSchema.extend({
   viewer: z.enum(["stream", "vnc"]),
   watchUrl: z.string().nullish(),
   watchPath: z.string().optional(),
-  processes: z.record(z.string(), z.boolean()).nullish(),
+  processes: z.unknown().optional(),
   painted: z.boolean().optional(),
   warning: z.string().optional(),
 });
@@ -549,6 +549,20 @@ export class Api {
       signal,
     });
     return readBody(checkedDownload(response, signal), MAX_SCREENSHOT_BYTES);
+  }
+
+  async key(
+    id: string,
+    key: string,
+    user: string | undefined,
+    signal?: AbortSignal
+  ): Promise<void> {
+    await this.http.json(anySchema, {
+      method: "POST",
+      path: sandboxPath(id, "/desktop/key"),
+      json: { key, ...(user === undefined ? {} : { user }) },
+      signal,
+    });
   }
 
   async putSecrets(

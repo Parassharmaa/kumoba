@@ -44,7 +44,6 @@ KEYS = {
     "enter": "Return", "return": "Return", "escape": "Escape", "esc": "Escape", "tab": "Tab",
     "backspace": "BackSpace", "delete": "Delete", "del": "Delete", "insert": "Insert",
     "space": "space", "up": "Up", "down": "Down", "left": "Left", "right": "Right",
-    "arrowup": "Up", "arrowdown": "Down", "arrowleft": "Left", "arrowright": "Right",
     "pageup": "Prior", "page_up": "Prior", "pagedown": "Next", "page_down": "Next",
     "home": "Home", "end": "End", "capslock": "Caps_Lock", "printscreen": "Print",
     "=": "equal", "-": "minus", ",": "comma", ".": "period", "/": "slash", ";": "semicolon",
@@ -52,7 +51,6 @@ KEYS = {
     "ctrl": "ctrl", "control": "ctrl", "alt": "alt", "shift": "shift", "cmd": "super",
     "super": "super", "meta": "super", "win": "super", "plus": "plus",
 }
-MODIFIERS = {"ctrl", "alt", "shift", "super"}
 BUTTONS = {"left": "1", "middle": "2", "right": "3"}
 
 
@@ -256,13 +254,6 @@ def keysym(key):
     return key
 
 
-def chord(parts):
-    keys = [keysym(part) for part in parts]
-    if len(keys) > 1 and any(key in MODIFIERS for key in keys):
-        keys = [key.lower() if len(key) == 1 and key.isascii() and key.isalpha() else key for key in keys]
-    return "+".join(keys)
-
-
 def accessibility_with_retry(args, attempts=5):
     for attempt in range(attempts):
         result = subprocess.run([sys.executable, __file__, "a11y-once", *args], capture_output=True, text=True)
@@ -359,9 +350,9 @@ def main():
         xdotool("type", "--delay", "12", "--", sys.stdin.read())
     elif command == "press":
         key, *modifiers = args
-        xdotool("key", "--", chord([*modifiers, key]))
+        xdotool("key", "--", "+".join([keysym(modifier) for modifier in modifiers] + [keysym(key)]))
     elif command == "hotkey":
-        xdotool("key", "--", chord(args[0].split("+")))
+        xdotool("key", "--", "+".join(keysym(part) for part in args[0].split("+")))
     elif command == "a11y-once":
         accessibility(int(args[0]), args[1] if len(args) > 1 else None)
     elif command in ("a11y", "a11y-file"):

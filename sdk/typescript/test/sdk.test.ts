@@ -1126,12 +1126,8 @@ describe("Sandbox extras", () => {
     expect(await sandbox.desktop.display()).toEqual({ width: 1024, height: 768 });
     expect([...(await sandbox.desktop.screenshot())]).toEqual([...png]);
     await sandbox.desktop.click(10, 20, { button: "right" });
-    await sandbox.desktop.hotkey("ctrl+l");
     expect(fake.execs.map((call) => call.argv[2])).toEqual(
-      expect.arrayContaining([
-        "/usr/local/bin/kumoba-desktop 'click' '10' '20' 'right' '0'",
-        "/usr/local/bin/kumoba-desktop 'hotkey' 'ctrl+l'",
-      ])
+      expect.arrayContaining(["/usr/local/bin/kumoba-desktop 'click' '10' '20' 'right' '0'"])
     );
     expect(await sandbox.desktop.liveView()).toMatchObject({
       path: "/v1/preview/token-6090/",
@@ -1209,6 +1205,48 @@ describe("Sandbox extras", () => {
     expect(fake.desktopActions.map(({ action, query }) => ({ action, query }))).toEqual(
       Array(3).fill({ action: "screenshot", query: "?settle=true&user=kumoba" })
     );
+  });
+
+  it("presses keys through kumobad, which reads the key names", async () => {
+    const sandbox = await kumoba.create({ user: "kumoba" });
+    await sandbox.desktop.hotkey("ctrl+A");
+    await sandbox.desktop.press("ArrowLeft", ["shift"]);
+    await sandbox.desktop.press("Enter");
+    expect(fake.desktopActions.map(({ action, body }) => ({ action, body }))).toEqual([
+      { action: "key", body: { key: "ctrl+A", user: "kumoba" } },
+      { action: "key", body: { key: "shift+ArrowLeft", user: "kumoba" } },
+      { action: "key", body: { key: "Enter", user: "kumoba" } },
+    ]);
+    expect(fake.execs).toEqual([]);
+  });
+
+  it("throws upgrade_required where kumobad has no desktop routes", async () => {
+    fake.desktopRoutes = false;
+    const sandbox = await kumoba.create();
+    for (const call of [
+      () => sandbox.desktop.hotkey("ctrl+l"),
+      () => sandbox.desktop.press("a"),
+      () => sandbox.desktop.screenshot({ settle: true }),
+    ]) {
+      const error = await call().catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(KumobaError);
+      expect(error).toMatchObject({ code: "upgrade_required" });
+    }
+  });
+
+  it("keeps not_found for a sandbox that is gone", async () => {
+    const sandbox = await kumoba.create();
+    await sandbox.delete();
+    const error = await sandbox.desktop.hotkey("ctrl+l").catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ code: "not_found" });
+  });
+
+  it("throws when kumobad could not read which processes started", async () => {
+    fake.desktopGarbled = true;
+    const sandbox = await kumoba.create();
+    const error = await sandbox.desktop.start().catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(KumobaError);
+    expect(error).toMatchObject({ code: "protocol" });
   });
 
   it("raises a KumobaError when the desktop helper prints something unexpected", async () => {
