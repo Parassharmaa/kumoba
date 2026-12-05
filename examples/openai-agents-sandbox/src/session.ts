@@ -39,13 +39,15 @@ import type {
   Exposed,
   FileEntry,
   Files,
+  NetworkOption,
   RunOptions,
   RunResult,
   Sandbox,
   SandboxInfo,
 } from "kumoba";
 import { KumobaError } from "kumoba";
-import { isNotFound, provider, providerError } from "./errors.ts";
+import { archiveReadLimit, validateWorkspaceArchive } from "./archive.ts";
+import { deleteSandbox, provider, providerError } from "./errors.ts";
 import {
   assertEntrySupported,
   assertManifestSupported,
@@ -62,9 +64,20 @@ export type KumobaSandboxHandle = Pick<
   readonly files: Pick<Files, "read" | "write" | "list">;
 };
 
+export type KumobaSandboxSettings = {
+  image?: string;
+  cpu?: number;
+  memoryMib?: number;
+  network?: NetworkOption;
+  labels?: Record<string, string>;
+  autoStopMinutes?: number;
+};
+
 export interface KumobaSandboxSessionState extends SandboxSessionState {
   sandboxId: string;
+  settings: KumobaSandboxSettings;
   environment: Record<string, string>;
+  localDirFiles?: number;
   user?: string;
   commandTimeoutMs?: number;
   previewTtlSeconds?: number;
@@ -76,19 +89,16 @@ const DEFAULT_LOCAL_DIR_FILES = 8;
 export class KumobaSandboxSession implements SandboxSession<KumobaSandboxSessionState> {
   readonly state: KumobaSandboxSessionState;
   readonly sandbox: KumobaSandboxHandle;
-  readonly #localDirFiles: number;
   #archiveLimits: SandboxArchiveLimits | null | undefined;
   #deleted: Promise<void> | undefined;
 
   constructor(args: {
     state: KumobaSandboxSessionState;
     sandbox: KumobaSandboxHandle;
-    localDirFiles?: number;
     archiveLimits?: SandboxArchiveLimits | null;
   }) {
     this.state = args.state;
     this.sandbox = args.sandbox;
-    this.#localDirFiles = args.localDirFiles ?? DEFAULT_LOCAL_DIR_FILES;
     this.#archiveLimits = args.archiveLimits;
   }
 
@@ -106,13 +116,7 @@ export class KumobaSandboxSession implements SandboxSession<KumobaSandboxSession
   }
 
   async delete(): Promise<void> {
-    this.#deleted ??= provider("delete the sandbox", this.state.sandboxId, async () => {
-      try {
-        await this.sandbox.delete();
-      } catch (error) {
-        if (!isNotFound(error)) throw error;
-      }
-    });
+    this.#deleted ??= deleteSandbox(this.state.sandboxId, () => this.sandbox.delete());
     try {
       await this.#deleted;
     } catch (error) {
@@ -159,6 +163,9 @@ export class KumobaSandboxSession implements SandboxSession<KumobaSandboxSession
     });
     const notes = [
       result.timedOut ? `[kumoba: the command timed out after ${timeoutMs} ms]` : "",
+      result.signal === undefined
+        ? ""
+        : `[kumoba: the command was killed by signal ${result.signal}]`,
       result.truncated ? "[kumoba: output over 1 MiB was cut]" : "",
     ];
     const combined = [result.stdout, result.stderr, ...notes]
@@ -271,7 +278,11 @@ export class KumobaSandboxSession implements SandboxSession<KumobaSandboxSession
         entries: { [resolved.workspaceRelativePath]: structuredClone(args.entry) },
         extraPathGrants: this.state.manifest.extraPathGrants,
       });
-      await materializeManifest(this.#writer(args.runAs), single, this.#localDirFiles);
+      await materializeManifest(
+        this.#writer(args.runAs),
+        single,
+        this.state.localDirFiles ?? DEFAULT_LOCAL_DIR_FILES
+      );
       this.state.manifest = mergeManifestEntryDelta(
         this.state.manifest,
         resolved.workspaceRelativePath,
@@ -283,13 +294,17 @@ export class KumobaSandboxSession implements SandboxSession<KumobaSandboxSession
   async applyManifest(manifest: Manifest, runAs?: string): Promise<void> {
     await withExclusiveSandboxManifestMutation(this.state, async () => {
       assertManifestSupported(manifest);
-      await materializeManifest(this.#writer(runAs), manifest, this.#localDirFiles);
+      await materializeManifest(
+        this.#writer(runAs),
+        manifest,
+        this.state.localDirFiles ?? DEFAULT_LOCAL_DIR_FILES
+      );
       this.state.manifest = mergeManifestDelta(this.state.manifest, manifest);
     });
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
-    const root = this.state.manifest.root;
+    const root = this.#archiveRoot("persist");
     const excludes = [...this.state.manifest.ephemeralPersistencePaths()].flatMap((path) => [
       "--exclude",
       `./${path}`,
@@ -297,7 +312,7 @@ export class KumobaSandboxSession implements SandboxSession<KumobaSandboxSession
     const archive = this.#archivePath();
     try {
       await this.#must(["tar", "-C", root, ...excludes, "-cf", archive, "."]);
-      return await this.#read(archive, undefined, this.#archiveLimits?.maxInputBytes ?? undefined);
+      return await this.#read(archive, undefined, archiveReadLimit(this.#archiveLimits));
     } finally {
       await this.#run(["rm", "-f", "--", archive], {}).catch(() => undefined);
     }
@@ -310,20 +325,21 @@ export class KumobaSandboxSession implements SandboxSession<KumobaSandboxSession
     const limits =
       options.archiveLimits === undefined ? this.#archiveLimits : options.archiveLimits;
     const bytes = await toUint8Array(data);
-    if (typeof limits?.maxInputBytes === "number" && bytes.byteLength > limits.maxInputBytes) {
-      throw new SandboxArchiveError(
-        `Workspace archive is ${bytes.byteLength} bytes, over the ${limits.maxInputBytes} byte limit.`
-      );
-    }
-    const root = this.state.manifest.root;
+    validateWorkspaceArchive(bytes, limits);
+    const root = this.#archiveRoot("hydrate");
     const archive = this.#archivePath();
     try {
       await provider("upload the workspace archive", this.state.sandboxId, () =>
         this.sandbox.files.write(archive, bytes, this.#fileOptions())
       );
-      await this.#checkArchive(archive, limits);
-      await this.#must(["mkdir", "-p", "--", root]);
-      await this.#must(["tar", "-C", root, "-xf", archive]);
+      await this.#must([
+        "/bin/sh",
+        "-c",
+        'mkdir -p -- "$1" && find "$1" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -C "$1" -xf "$2"',
+        "hydrate",
+        root,
+        archive,
+      ]);
     } finally {
       await this.#run(["rm", "-f", "--", archive], {}).catch(() => undefined);
     }
@@ -356,36 +372,14 @@ export class KumobaSandboxSession implements SandboxSession<KumobaSandboxSession
     };
   }
 
-  async #checkArchive(
-    archive: string,
-    limits: SandboxArchiveLimits | null | undefined
-  ): Promise<void> {
-    const names = (await this.#must(["tar", "-tf", archive])).stdout
-      .split("\n")
-      .filter((name) => name.length > 0);
-    const unsafe = names.find(
-      (name) => name.startsWith("/") || name.split("/").some((segment) => segment === "..")
-    );
-    if (unsafe !== undefined) {
-      throw new SandboxArchiveError(`Workspace archive member escapes the workspace: ${unsafe}`);
-    }
-    if (typeof limits?.maxMembers === "number" && names.length > limits.maxMembers) {
+  #archiveRoot(operation: string): string {
+    const root = this.state.manifest.root;
+    if (root === "/") {
       throw new SandboxArchiveError(
-        `Workspace archive has ${names.length} members, over the ${limits.maxMembers} member limit.`
+        `KumobaSandboxClient refuses to ${operation} a workspace archive at the filesystem root.`
       );
     }
-    if (typeof limits?.maxExtractedBytes === "number") {
-      const listing = (await this.#must(["tar", "-tvf", archive])).stdout;
-      const total = listing
-        .split("\n")
-        .map((line) => Number(line.trim().split(/\s+/)[2] ?? 0))
-        .reduce((sum, size) => sum + (Number.isFinite(size) ? size : 0), 0);
-      if (total > limits.maxExtractedBytes) {
-        throw new SandboxArchiveError(
-          `Workspace archive extracts to ${total} bytes, over the ${limits.maxExtractedBytes} byte limit.`
-        );
-      }
-    }
+    return root;
   }
 
   #archivePath(): string {

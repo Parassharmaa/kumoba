@@ -34,6 +34,7 @@ export class FakeSandbox {
   starts = 0;
   deletes = 0;
   failWrites = false;
+  deleteFailures = 0;
   previewUrl: string | null = "http://127.0.0.1:7789/v1/preview/token/";
   exec: (argv: readonly string[]) => RunResult = () => result(0, "ok\n");
   readonly files = {
@@ -118,6 +119,15 @@ export class FakeSandbox {
   }
 
   async delete(): Promise<void> {
+    if (this.deleteFailures > 0) {
+      this.deleteFailures -= 1;
+      throw new KumobaError("busy", {
+        status: 409,
+        code: "conflict",
+        retryable: true,
+        retryAfterSeconds: 0,
+      });
+    }
     this.deletes += 1;
     this.state = "destroyed";
   }
@@ -152,7 +162,11 @@ export class FakeKumoba implements KumobaLike {
     this.gets.push({ id, options });
     const sandbox = this.sandboxes.get(id);
     if (sandbox === undefined || sandbox.state === "destroyed") {
-      throw new KumobaError("no such sandbox", { status: 404, code: "not_found" });
+      throw new KumobaError("no such sandbox", {
+        status: 404,
+        code: "not_found",
+        reason: "sandbox_not_found",
+      });
     }
     return sandbox;
   }

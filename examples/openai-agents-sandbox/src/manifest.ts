@@ -3,6 +3,7 @@ import { lstat, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { promisify } from "node:util";
+import { UserError } from "@openai/agents";
 import {
   type Entry,
   type GitRepo,
@@ -113,13 +114,17 @@ class Materializer {
   async #localSource(type: string, src: string): Promise<string> {
     const base = await realpath(process.cwd());
     const source = await realpath(resolve(base, src));
-    const granted = this.#grants.some((grant) =>
-      isHostPathWithinRoot(resolve(sandboxPathGrantHostPath(grant)), source)
+    const grants = await Promise.all(
+      this.#grants.map((grant) =>
+        realpath(resolve(sandboxPathGrantHostPath(grant))).catch(() => undefined)
+      )
+    );
+    const granted = grants.some(
+      (grant) => grant !== undefined && isHostPathWithinRoot(grant, source)
     );
     if (!isHostPathWithinRoot(base, source) && !granted) {
-      throw new SandboxUnsupportedFeatureError(
-        `${type} source must stay within the working directory or manifest.extraPathGrants: ${source}`,
-        { provider: "kumoba", feature: type, source }
+      throw new UserError(
+        `${type} source must stay within the working directory or manifest.extraPathGrants: ${source} (base: ${base})`
       );
     }
     return source;
@@ -202,7 +207,18 @@ async function readRegularFile(path: string): Promise<Uint8Array> {
 async function cloneRepo(url: string, destination: string, ref: string | undefined): Promise<void> {
   if (ref !== undefined && COMMIT_REF.test(ref)) {
     await run("git", ["init", "-q", destination]);
-    await run("git", ["-C", destination, "fetch", "-q", "--depth", "1", "--no-tags", url, ref]);
+    await run("git", [
+      "-C",
+      destination,
+      "fetch",
+      "-q",
+      "--depth",
+      "1",
+      "--no-tags",
+      "--",
+      url,
+      ref,
+    ]);
     await run("git", ["-C", destination, "checkout", "-q", "--detach", "FETCH_HEAD"]);
     return;
   }

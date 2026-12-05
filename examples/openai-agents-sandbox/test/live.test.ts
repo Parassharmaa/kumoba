@@ -11,11 +11,11 @@ import {
 } from "@openai/agents/sandbox";
 import { assistantMessage, functionCall, ScriptedModel } from "@openai/agents/testing";
 import { Kumoba } from "kumoba";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { KumobaSandboxClient, type KumobaSandboxSession } from "../src/index.ts";
 
-const live = process.env.KUMOBA_LIVE === "1" && process.env.KUMOBA_URL !== undefined;
+const live = process.env.KUMOBA_LIVE === "1";
 const image = process.env.KUMOBA_TEST_IMAGE_NAME ?? "test";
 const label = { suite: `openai-agents-${process.pid}` };
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
@@ -35,6 +35,10 @@ describe.skipIf(!live)("KumobaSandboxClient against a real kumobad", () => {
     env: { FROM_CLIENT: "client" },
   });
   const sessions: KumobaSandboxSession[] = [];
+
+  beforeAll(async () => {
+    expect(await kumoba?.images()).toContain(image);
+  });
 
   afterEach(async () => {
     await Promise.all(sessions.splice(0).map((session) => session.close()));
@@ -103,10 +107,14 @@ describe.skipIf(!live)("KumobaSandboxClient against a real kumobad", () => {
     await expect(session.readFile({ path: "missing.txt" })).rejects.toBeInstanceOf(
       SandboxWorkspaceReadNotFoundError
     );
-    await session.execCommand({ cmd: "ln -s /etc etc-link" });
+    await session.execCommand({ cmd: "ln -s /etc etc-link && ln -s nonexist/../etc-link tricky" });
     await expect(session.readFile({ path: "etc-link/passwd" })).rejects.toBeInstanceOf(
       SandboxPathResolutionError
     );
+    await expect(
+      editor.createFile({ type: "create_file", path: "tricky/escaped", diff: "+x\n" })
+    ).rejects.toBeInstanceOf(SandboxPathResolutionError);
+    expect((await session.exec({ cmd: "test -e /etc/escaped" })).exitCode).toBe(1);
 
     await session.materializeEntry({ path: "pixel.png", entry: file({ content: PNG }) });
     const image = await session.viewImage({ path: "pixel.png" });
@@ -126,12 +134,15 @@ describe.skipIf(!live)("KumobaSandboxClient against a real kumobad", () => {
     await first.execCommand({ cmd: "mkdir -p data && echo made > data/later.txt" });
     const archive = await first.persistWorkspace();
 
-    const second = await client.create(new Manifest());
+    const second = await client.create(
+      new Manifest({ entries: { "old.txt": file({ content: "old\n" }) } })
+    );
     sessions.push(second);
     await second.hydrateWorkspace(archive);
     expect(text(await second.readFile({ path: "data/later.txt" }))).toBe("made\n");
     expect(text(await second.readFile({ path: "keep.txt" }))).toBe("kept\n");
     expect(await second.pathExists("cache/scratch.txt")).toBe(false);
+    expect(await second.pathExists("old.txt")).toBe(false);
 
     const serialized = JSON.parse(JSON.stringify(await client.serializeSessionState(first.state)));
     const resumed = await client.resume(await client.deserializeSessionState(serialized));

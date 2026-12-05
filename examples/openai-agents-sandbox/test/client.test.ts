@@ -10,6 +10,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { KumobaSandboxClient } from "../src/index.ts";
 import { FakeKumoba, type FakeSandbox } from "./fake.ts";
+import { tar } from "./tar.ts";
 
 function setup(options: ConstructorParameters<typeof KumobaSandboxClient>[0] = {}) {
   const kumoba = new FakeKumoba();
@@ -320,5 +321,79 @@ describe("KumobaSandboxClient state", () => {
     await client.delete(session.state);
     await client.delete(session.state);
     expect(only(kumoba).deletes).toBe(1);
+  });
+});
+
+describe("review fixes", () => {
+  it("merges per-run labels into client labels", async () => {
+    const { kumoba, client } = setup({ labels: { app: "agents", team: "a" } });
+    await client.create({ manifest: new Manifest(), options: { labels: { team: "b", run: "1" } } });
+    expect(kumoba.creates[0]?.labels).toEqual({ app: "agents", team: "b", run: "1" });
+  });
+
+  it("refuses a command timeout over kumobad's one hour limit", async () => {
+    const { kumoba, client } = setup({ commandTimeoutMs: 2 * 60 * 60 * 1000 });
+    await expect(client.create(new Manifest())).rejects.toThrow("1 hour");
+    expect(kumoba.creates).toHaveLength(0);
+  });
+
+  it("recreates a missing sandbox with the per-run settings it was created with", async () => {
+    const { kumoba, client } = setup({ image: "default" });
+    const session = await client.create({
+      manifest: new Manifest(),
+      options: { image: "python", network: "blocked", labels: { a: "b" }, cpu: 1 },
+    });
+    const restored = await client.deserializeSessionState(
+      JSON.parse(JSON.stringify(await client.serializeSessionState(session.state)))
+    );
+    await session.delete();
+    await client.resume(restored);
+    expect(kumoba.creates[1]).toEqual({
+      image: "python",
+      network: "blocked",
+      labels: { a: "b" },
+      cpu: 1,
+    });
+  });
+
+  it("applies resume archive limits to the reattached session", async () => {
+    const { client } = setup();
+    const session = await client.create(new Manifest());
+    const resumed = await client.resume(session.state, { archiveLimits: { maxInputBytes: 10 } });
+    await expect(resumed.hydrateWorkspace(new Uint8Array(1024))).rejects.toThrow("byte limit");
+  });
+
+  it("retries a delete the daemon reports as retryable", async () => {
+    const { kumoba, client } = setup();
+    const session = await client.create(new Manifest());
+    only(kumoba).deleteFailures = 2;
+    await session.close();
+    expect(only(kumoba).deletes).toBe(1);
+  });
+
+  it("says when a command was killed by a signal", async () => {
+    const { kumoba, client } = setup();
+    const session = await client.create(new Manifest());
+    only(kumoba).exec = () => ({
+      exitCode: 137,
+      signal: 9,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      ok: false,
+      truncated: false,
+    });
+    expect((await session.exec({ cmd: "kill -9 $$" })).output).toContain("killed by signal 9");
+  });
+
+  it("clears the workspace before extracting an archive", async () => {
+    const { kumoba, client } = setup();
+    const session = await client.create(new Manifest());
+    await session.hydrateWorkspace(tar([{ name: "./a.txt", body: "a" }]));
+    const script = only(kumoba).runs.find(
+      (call) => call.argv[1] === "-c" && call.argv[3] === "hydrate"
+    );
+    expect(script?.argv[2]).toContain("-mindepth 1 -maxdepth 1 -exec rm -rf");
+    expect(script?.argv.slice(4, 5)).toEqual(["/workspace"]);
   });
 });
