@@ -34,6 +34,7 @@ kumoba exec --help           # one command: usage, arguments, types, defaults
 kumoba help exec             # the same
 kumoba commands --json       # every command with its full JSON Schema, for agents
 kumoba skill                 # the agent skill for this CLI version, offline
+kumoba mcp                   # serve the commands to an MCP client as tools, over stdio
 kumoba version               # this CLI and the daemon
 ```
 
@@ -204,7 +205,7 @@ kumoba exec "$id" --cwd /workspace -- pytest -q; echo "exit $?"
 kumoba list --label task:fix-tests --json
 ```
 
-Each command's `inputSchema` in `kumoba commands --json` is a JSON Schema, so it can be handed to a model as a tool definition as is.
+Each command's `inputSchema` in `kumoba commands --json` is a JSON Schema, so it can be handed to a model as a tool definition as is. An agent without a shell, or a client that takes MCP servers, can have the same commands as tools through `kumoba mcp`: see [Use kumoba as an MCP server](/guide/mcp).
 
 `kumoba skill` prints the kumoba agent skill built into this CLI, and `kumoba skill <reference>` one of its references (`arguments`, `desktop`, `errors`, `network`), without a daemon. See [Use kumoba from your coding agent](/guide/coding-agents).
 

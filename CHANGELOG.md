@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `kumoba mcp` serves the daemon's commands to an MCP client such as Claude Code, Claude Desktop, Cursor, VS Code or Codex as tools over stdio, in both the native and the npm CLI (`npx -y kumoba mcp`): `exec` returns the exit code and output, `screenshot` returns the screen as an image, and errors carry the CLI's hint. The catalog marks commands left out with `"mcp": false`. See [Use kumoba as an MCP server](https://kumoba.dev/guide/mcp).
+
 ### Changed
 
 - The README and the [kumoba.dev](https://kumoba.dev) home page lead with agents using a sandbox's desktop and the agent skill, and the README is shorter. Getting started and the coding agents guide show the skill and the desktop commands, and the [FAQ](https://kumoba.dev/faq) lists what you can build, in English and Japanese.
