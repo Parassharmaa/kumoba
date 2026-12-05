@@ -583,7 +583,7 @@ const {chromium}=require('playwright-core');
         .await?;
     let result = sandbox
         .exec(
-            Command::new("/usr/bin/node")
+            Command::new("/usr/local/bin/node")
                 .args(["/workspace/browser-secrets.cjs"])
                 .timeout(Duration::from_secs(30)),
         )

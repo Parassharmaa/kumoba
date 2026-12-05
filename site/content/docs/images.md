@@ -10,7 +10,8 @@ An image is a raw ext4 disk. kumobad boots every image in `~/.kumoba/images`, or
 `images/default/Dockerfile` builds a Debian 13 system with:
 
 - `bash`, `git`, `curl`, `jq`, `sudo` (passwordless for the `kumoba` user)
-- Python 3 with `pip` and `venv`, and Node.js with `npm`. `pip install` works directly, as root or as `kumoba`
+- Python 3 with `pip` and `venv`. `pip install` works directly, as root or as `kumoba`
+- Node.js 26.14.0 LTS with `npm` and `npx`, from the official Node.js binaries in `/usr/local`, so the [TypeScript SDK](/typescript) and the npm CLI run inside a sandbox
 - Chromium, fonts for Latin and CJK text
 - An xfce desktop on Xvfb with kumoba's live view and noVNC, plus `scrot`, `xdotool` and AT-SPI for the `desktop` API
 - The `kumoba` user (uid 1000) and a `/workspace` it owns
