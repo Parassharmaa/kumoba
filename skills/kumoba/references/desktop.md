@@ -19,7 +19,7 @@ kumoba desktop --user kumoba
 
 | Command | Example | What it does |
 | --- | --- | --- |
-| `screenshot` | `kumoba screenshot --settle` | Saves a PNG into `$KUMOBA_HOME/screenshots` and prints `<path> <width>x<height>`. `--settle` waits up to 3 s for the screen to stop changing. `-o FILE` picks the file, `-o -` writes the PNG to stdout, `--json` prints `path`, `width`, `height` and `bytes` |
+| `screenshot` | `kumoba screenshot --settle` | Saves a PNG and prints `<path> <width>x<height>`; open that path exactly as printed (`~/.kumoba/screenshots` is only the default folder). `--settle` waits up to 3 s for the screen to stop changing. `-o FILE` picks the file, `-o -` writes the PNG to stdout, `--json` prints `path`, `width`, `height` and `bytes` |
 | `ui-tree` | `kumoba ui-tree` | One line per visible named element, indented by nesting: `push button "Send" at 812,440`. `--limit` (default 200) and `--max-depth` bound it, and `--json` adds each element's `bounds` |
 | `click` | `kumoba click 812 440` | Clicks at a point. `--button right` or `middle`, `--double` for a double-click |
 | `hover` | `kumoba hover 812 440` | Moves the pointer without clicking |
