@@ -1021,10 +1021,8 @@ async fn previews_go_to_their_host_with_websockets_and_redirects() {
         Bytes::from_static(b"<script>steal()</script>")
     );
     let redirect = fleet
-        .sender
-        .send_request(get(&format!("/v1/preview/{}/tok/page", host.id)))
-        .await
-        .unwrap();
+        .send(|| get(&format!("/v1/preview/{}/tok/page", host.id)))
+        .await;
     assert_eq!(redirect.status(), 302);
     assert!(
         redirect.headers().get("location").is_none(),
