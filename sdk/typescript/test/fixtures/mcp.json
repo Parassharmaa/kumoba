@@ -1,0 +1,1716 @@
+{
+  "cases": [
+    {
+      "name": "initialize answers with the version the client asked for when it is a legacy one",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-06-18",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "t",
+            "version": "1"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "protocolVersion": "2025-06-18",
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "serverInfo": {
+            "name": "kumoba",
+            "title": "kumoba",
+            "version": "<version>",
+            "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
+            "websiteUrl": "https://kumoba.dev"
+          },
+          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step."
+        }
+      }
+    },
+    {
+      "name": "initialize answers an unknown version with the newest legacy one",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "1999-01-01",
+          "capabilities": {}
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "serverInfo": {
+            "name": "kumoba",
+            "title": "kumoba",
+            "version": "<version>",
+            "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
+            "websiteUrl": "https://kumoba.dev"
+          },
+          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step."
+        }
+      }
+    },
+    {
+      "name": "initialize never negotiates a modern version, which has no handshake",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "a",
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2026-07-28",
+          "capabilities": {}
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": "a",
+        "result": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "serverInfo": {
+            "name": "kumoba",
+            "title": "kumoba",
+            "version": "<version>",
+            "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
+            "websiteUrl": "https://kumoba.dev"
+          },
+          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step."
+        }
+      }
+    },
+    {
+      "name": "notifications get no reply",
+      "request": {
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+      },
+      "reply": null
+    },
+    {
+      "name": "an unknown notification gets no reply either",
+      "request": {
+        "jsonrpc": "2.0",
+        "method": "notifications/whatever",
+        "params": {}
+      },
+      "reply": null
+    },
+    {
+      "name": "a response from the client gets no reply",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {}
+      },
+      "reply": null
+    },
+    {
+      "name": "ping answers an empty result",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "ping"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {}
+      }
+    },
+    {
+      "name": "a modern ping carries the result type",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "ping",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "resultType": "complete",
+          "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+              "name": "kumoba",
+              "title": "kumoba",
+              "version": "<version>",
+              "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
+              "websiteUrl": "https://kumoba.dev"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "server/discover lists every version and the tools capability",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "server/discover",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "supportedVersions": [
+            "2026-07-28",
+            "2025-11-25",
+            "2025-06-18",
+            "2025-03-26",
+            "2024-11-05"
+          ],
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step.",
+          "ttlMs": 60000,
+          "cacheScope": "public",
+          "resultType": "complete",
+          "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+              "name": "kumoba",
+              "title": "kumoba",
+              "version": "<version>",
+              "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
+              "websiteUrl": "https://kumoba.dev"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a modern request with a version the server lacks names the ones it has",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2099-01-01",
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "error": {
+          "code": -32022,
+          "message": "Unsupported protocol version",
+          "data": {
+            "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"],
+            "requested": "2099-01-01"
+          }
+        }
+      }
+    },
+    {
+      "name": "a modern request without client capabilities is invalid",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "error": {
+          "code": -32602,
+          "message": "_meta needs io.modelcontextprotocol/clientCapabilities"
+        }
+      }
+    },
+    {
+      "name": "an unknown method is not found",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "resources/list"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "error": {
+          "code": -32601,
+          "message": "Method not found"
+        }
+      }
+    },
+    {
+      "name": "a line that is not JSON is a parse error",
+      "line": "{not json",
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+          "code": -32700,
+          "message": "Parse error"
+        }
+      }
+    },
+    {
+      "name": "a request without a method is invalid",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 6
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        }
+      }
+    },
+    {
+      "name": "a request that is not JSON-RPC 2.0 is invalid",
+      "request": {
+        "jsonrpc": "1.0",
+        "id": 6,
+        "method": "ping"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        }
+      }
+    },
+    {
+      "name": "a null id is invalid",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "method": "ping"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        }
+      }
+    },
+    {
+      "name": "params that are not an object are invalid",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/list",
+        "params": [1]
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "error": {
+          "code": -32602,
+          "message": "params must be an object"
+        }
+      }
+    },
+    {
+      "name": "an empty batch is invalid",
+      "line": "[]",
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        }
+      }
+    },
+    {
+      "name": "a batch answers its requests and skips its notifications",
+      "request": [
+        {
+          "jsonrpc": "2.0",
+          "id": 1,
+          "method": "ping"
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "notifications/initialized"
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": 2,
+          "method": "nope"
+        }
+      ],
+      "reply": [
+        {
+          "jsonrpc": "2.0",
+          "id": 1,
+          "result": {}
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": 2,
+          "error": {
+            "code": -32601,
+            "message": "Method not found"
+          }
+        }
+      ]
+    },
+    {
+      "name": "tools/list turns every command into a tool except the shell and archive commands",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/list"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {
+          "tools": "<tools>"
+        }
+      }
+    },
+    {
+      "name": "a modern tools/list says how long the list may be cached",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/list",
+        "params": {
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {
+          "tools": "<tools>",
+          "ttlMs": 60000,
+          "cacheScope": "private",
+          "resultType": "complete",
+          "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+              "name": "kumoba",
+              "title": "kumoba",
+              "version": "<version>",
+              "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
+              "websiteUrl": "https://kumoba.dev"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "with KUMOBA_SANDBOX the id of a sandbox tool is optional",
+      "env": {
+        "KUMOBA_SANDBOX": "sbx-1"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/list"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {
+          "tools": "<tools-with-sandbox>"
+        }
+      }
+    },
+    {
+      "name": "tools/list has no pages, so any cursor is invalid",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/list",
+        "params": {
+          "cursor": "x"
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "error": {
+          "code": -32602,
+          "message": "Invalid cursor"
+        }
+      }
+    },
+    {
+      "name": "tools/list on an unreachable daemon is an error with the CLI's message and hint",
+      "unreachable": true,
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/list"
+      },
+      "prefixes": {
+        "/error/message": "kumoba: Cannot reach kumobad at unix:///nonexistent/kumobad.sock: ",
+        "/error/data/message": "Cannot reach kumobad at unix:///nonexistent/kumobad.sock: "
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "error": {
+          "code": -32603,
+          "message": null,
+          "data": {
+            "code": "unreachable",
+            "message": null,
+            "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
+          }
+        }
+      }
+    },
+    {
+      "name": "a call on an unreachable daemon is a tool error with the hint",
+      "unreachable": true,
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+          "name": "list"
+        }
+      },
+      "prefixes": {
+        "/result/content/0/text": "kumoba: Cannot reach kumobad at unix:///nonexistent/kumobad.sock: "
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": null
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "an unknown tool is invalid params",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "name": "nope"
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "error": {
+          "code": -32602,
+          "message": "Unknown tool: nope"
+        }
+      }
+    },
+    {
+      "name": "the interactive shell is not a tool",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "name": "shell",
+          "arguments": {
+            "id": "sbx-1"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "error": {
+          "code": -32602,
+          "message": "Unknown tool: shell"
+        }
+      }
+    },
+    {
+      "name": "a command the catalog keeps out of MCP is not a tool",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "name": "export",
+          "arguments": {
+            "id": "sbx-1"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "error": {
+          "code": -32602,
+          "message": "Unknown tool: export"
+        }
+      }
+    },
+    {
+      "name": "an unknown tool name that is not plain is not echoed",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "name": "no\u001bpe"
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "error": {
+          "code": -32602,
+          "message": "Unknown tool"
+        }
+      }
+    },
+    {
+      "name": "tools/call needs a name",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "arguments": {}
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "error": {
+          "code": -32602,
+          "message": "tools/call needs the tool's name"
+        }
+      }
+    },
+    {
+      "name": "arguments that are not an object are invalid params",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+          "name": "list",
+          "arguments": [1]
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "error": {
+          "code": -32602,
+          "message": "arguments must be an object"
+        }
+      }
+    },
+    {
+      "name": "a JSON command returns the daemon's reply as JSON text",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": "sbx-1"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": "sbx-1",
+          "state": "started"
+        }
+      },
+      "sent": {
+        "method": "GET",
+        "path": "/v1/sandboxes/sbx-1"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"id\": \"sbx-1\", \"state\": \"started\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a modern call carries the result type",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": "sbx-1"
+          },
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": "sbx-1"
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"id\":\"sbx-1\"}"
+            }
+          ],
+          "resultType": "complete",
+          "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+              "name": "kumoba",
+              "title": "kumoba",
+              "version": "<version>",
+              "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
+              "websiteUrl": "https://kumoba.dev"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a rejected call is a tool error with the CLI's message and hint",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": "sbx-404"
+          }
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "error": "not_found",
+          "reason": "sandbox_not_found",
+          "message": "sandbox sbx-404 not found"
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: sandbox sbx-404 not found [not_found]\nhint: `kumoba list` shows the sandboxes on this daemon"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "KUMOBA_SANDBOX fills a left out id and the hint says when it names no sandbox",
+      "env": {
+        "KUMOBA_SANDBOX": "sbx-404"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "tools/call",
+        "params": {
+          "name": "get"
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "error": "not_found",
+          "reason": "sandbox_not_found",
+          "message": "sandbox sbx-404 not found"
+        }
+      },
+      "sent": {
+        "method": "GET",
+        "path": "/v1/sandboxes/sbx-404"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: sandbox sbx-404 not found [not_found]\nhint: KUMOBA_SANDBOX=sbx-404 is not a sandbox on this daemon; unset it, or set it to one `kumoba list` shows"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a missing argument is a tool error that says what is missing",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {}
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: missing id, argv [usage]\nhint: pass id, or set KUMOBA_SANDBOX in the server's environment; the exec tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "exec returns the exit code, stdout and stderr",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["sh", "-c", "echo hi; echo oops >&2; exit 3"]
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"type\": \"stdout\", \"data\": \"aGkK\"}\n{\"type\": \"stderr\", \"data\": \"b29wcwo=\"}\n{\"type\": \"exit\", \"exitCode\": 3}\n"
+      },
+      "sent": {
+        "method": "POST",
+        "path": "/v1/sandboxes/sbx-1/exec",
+        "body": {
+          "argv": ["sh", "-c", "echo hi; echo oops >&2; exit 3"]
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"exitCode\": 3, \"stderr\": \"oops\\n\", \"stdout\": \"hi\\n\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "exec that timed out says so instead of an exit code",
+      "env": {
+        "KUMOBA_SANDBOX": "sbx-1"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "argv": ["sleep", "9"],
+            "timeoutMs": 10
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"type\": \"stdout\", \"data\": \"aGkK\"}\n{\"type\": \"exit\", \"timedOut\": true}\n"
+      },
+      "sent": {
+        "method": "POST",
+        "path": "/v1/sandboxes/sbx-1/exec",
+        "body": {
+          "argv": ["sleep", "9"],
+          "timeoutMs": 10
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"stderr\": \"\", \"stdout\": \"hi\\n\", \"timedOut\": true}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an error event is a tool error",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["x"]
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"type\": \"error\", \"error\": \"command_failed\", \"message\": \"no such program x\"}\n"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: no such program x [command_failed]\nhint: `kumoba get sbx-1` shows whether the sandbox is still started"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "screenshot returns the PNG as an image and its size",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "tools/call",
+        "params": {
+          "name": "screenshot",
+          "arguments": {
+            "id": "sbx-1"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "image/png"
+        },
+        "bodyBase64": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAA="
+      },
+      "sent": {
+        "method": "GET",
+        "path": "/v1/sandboxes/sbx-1/desktop/screenshot"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "result": {
+          "content": [
+            {
+              "type": "image",
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAA=",
+              "mimeType": "image/png"
+            },
+            {
+              "type": "text",
+              "text": "{\"bytes\": 29, \"height\": 1, \"width\": 2}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a screenshot that is not a PNG is a tool error",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "tools/call",
+        "params": {
+          "name": "screenshot",
+          "arguments": {
+            "id": "sbx-1"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "GIF89a"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: kumobad answered with a screenshot that is not a PNG [protocol]\nhint: retry; `kumoba version` shows whether this CLI and the daemon differ"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "read-file returns a text file as it is",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "method": "tools/call",
+        "params": {
+          "name": "read-file",
+          "arguments": {
+            "id": "sbx-1",
+            "path": "/tmp/a b.txt"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "line one\n\tline two\r\n"
+      },
+      "sent": {
+        "method": "GET",
+        "path": "/v1/sandboxes/sbx-1/files?path=%2Ftmp%2Fa+b.txt"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "line one\n\tline two\r\n"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "read-file returns a file with control characters as base64",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "method": "tools/call",
+        "params": {
+          "name": "read-file",
+          "arguments": {
+            "id": "sbx-1",
+            "path": "/tmp/x"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "bodyBase64": "G1szMW1yZWQA"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"base64\": \"G1szMW1yZWQA\", \"bytes\": 9}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "write-file sends content as the raw body",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": {
+          "name": "write-file",
+          "arguments": {
+            "id": "sbx-1",
+            "path": "/tmp/a.txt",
+            "content": "héllo\n"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "path": "/tmp/a.txt",
+          "bytes": 7
+        }
+      },
+      "sent": {
+        "method": "PUT",
+        "path": "/v1/sandboxes/sbx-1/files?path=%2Ftmp%2Fa.txt",
+        "body": "héllo\n"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"bytes\": 7, \"path\": \"/tmp/a.txt\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "write-file content must be text",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": {
+          "name": "write-file",
+          "arguments": {
+            "id": "sbx-1",
+            "path": "/tmp/a.txt",
+            "content": 5
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: content must be text [usage]\nhint: the write-file tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a misspelled argument is a tool error that names the closest one",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": {
+          "name": "list",
+          "arguments": {
+            "lable": ["team:a"]
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: unknown argument lable [usage]\nhint: did you mean `label`? the list tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "an unknown argument that is not plain is not echoed",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": "sbx-1",
+            "to ken=s3cret": "x"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: unknown argument [usage]\nhint: the get tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "ui-tree returns one line per element and says when the list was cut",
+      "env": {
+        "KUMOBA_SANDBOX": "sbx-1"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 18,
+        "method": "tools/call",
+        "params": {
+          "name": "ui-tree"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "elements": [
+            {
+              "role": "frame",
+              "name": "Terminal",
+              "center": {
+                "x": 10,
+                "y": 20
+              },
+              "depth": 0
+            },
+            {
+              "role": "push button",
+              "name": "Say \"hi\"\u001b",
+              "center": {
+                "x": 40,
+                "y": 35
+              },
+              "depth": 1
+            }
+          ],
+          "truncated": true
+        }
+      },
+      "sent": {
+        "method": "GET",
+        "path": "/v1/sandboxes/sbx-1/desktop/ui-tree"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 18,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "frame \"Terminal\" at 10,20\n  push button \"Say \\\"hi\\\" \" at 40,35\nmore elements than were listed; raise limit or maxDepth"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ui-tree with nothing on the screen says so",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 18,
+        "method": "tools/call",
+        "params": {
+          "name": "ui-tree",
+          "arguments": {
+            "id": "sbx-1"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "elements": [],
+          "truncated": false
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 18,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "no visible named elements on the screen"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a fleet reply with hosts that did not answer carries the CLI's note",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 19,
+        "method": "tools/call",
+        "params": {
+          "name": "list",
+          "arguments": {
+            "label": ["team:a"]
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "sandboxes": [],
+          "truncated": false,
+          "unavailableHosts": ["h2"]
+        }
+      },
+      "sent": {
+        "method": "GET",
+        "path": "/v1/sandboxes?label=team%3Aa"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 19,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"sandboxes\": [], \"truncated\": false, \"unavailableHosts\": [\"h2\"]}"
+            },
+            {
+              "type": "text",
+              "text": "h2 did not answer, so this is incomplete"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "click sends its coordinates to the default sandbox",
+      "env": {
+        "KUMOBA_SANDBOX": "sbx-1"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+          "name": "click",
+          "arguments": {
+            "x": 300,
+            "y": 200
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "x": 300,
+          "y": 200,
+          "button": "left"
+        }
+      },
+      "sent": {
+        "method": "POST",
+        "path": "/v1/sandboxes/sbx-1/desktop/click",
+        "body": {
+          "x": 300,
+          "y": 200
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 20,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"button\": \"left\", \"x\": 300, \"y\": 200}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an argument of the wrong type is a tool error that names it",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": "ls -la"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: argv must be a list [usage]\nhint: the exec tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a number given as text is a tool error",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["ls"],
+            "timeoutMs": "5000"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: timeoutMs must be an integer [usage]\nhint: the exec tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "an id that is not text is a tool error and never reaches the daemon",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": {
+              "a": 1
+            }
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: id must be text [usage]\nhint: the get tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "list items are checked one by one",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["echo", 1]
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: argv[1] must be text [usage]\nhint: the exec tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "map values are checked against the schema",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["env"],
+            "env": {
+              "A": 1
+            }
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: env.A must be text [usage]\nhint: the exec tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a nested value outside its enum is a tool error that lists the choices",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "create",
+          "arguments": {
+            "image": "test",
+            "network": {
+              "mode": "closed"
+            }
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: network.mode must be one of open, allowlist, blocked [usage]\nhint: the create tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a nullable argument takes null",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["pwd"],
+            "cwd": null
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"type\": \"exit\", \"exitCode\": 0}\n"
+      },
+      "sent": {
+        "method": "POST",
+        "path": "/v1/sandboxes/sbx-1/exec",
+        "body": {
+          "argv": ["pwd"],
+          "cwd": null
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"exitCode\": 0, \"stderr\": \"\", \"stdout\": \"\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "null for an argument that is not nullable counts as left out, so KUMOBA_SANDBOX applies",
+      "env": {
+        "KUMOBA_SANDBOX": "sbx-1"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": null
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": "sbx-1"
+        }
+      },
+      "sent": {
+        "method": "GET",
+        "path": "/v1/sandboxes/sbx-1"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"id\":\"sbx-1\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an argument named like an object property is unknown",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": "sbx-1",
+            "constructor": "x"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: unknown argument constructor [usage]\nhint: the get tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a fleet note names the cursor argument, not the CLI flag",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 23,
+        "method": "tools/call",
+        "params": {
+          "name": "events",
+          "arguments": {}
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "events": [],
+          "truncated": false,
+          "nextCursor": "c1",
+          "unavailableHosts": ["h2"]
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 23,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"events\": [], \"nextCursor\": \"c1\", \"truncated\": false, \"unavailableHosts\": [\"h2\"]}"
+            },
+            {
+              "type": "text",
+              "text": "h2 did not answer; pass cursor c1 later to read what they still owe"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

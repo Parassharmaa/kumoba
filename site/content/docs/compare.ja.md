@@ -17,7 +17,7 @@ kumobaは、各サンドボックスを独自のカーネルを持つVMとして
 | エージェント用のデスクトップ | defaultイメージに内蔵: スクリーンショット、UIツリー、クリック、入力、キー操作のCLIコマンド、スクリーンショット、アクセシビリティツリー、クリック、入力、キー操作のSDKメソッド、ブラウザのライブビュー | E2B Desktop: マウス、キーボード、スクリーンショットのAPIを持つLinuxデスクトップ。VNCで配信 | Computer Use APIとVNC。Linux、Windows、macOSのサンドボックスで利用可能 | ハウツーガイドでVNCデスクトップを自分で構築 | 記載なし | 記載なし | ネイティブのビューアかVNC。エージェントはCua Driverで操作 |
 | 外向き通信の制御 | `open`、`allowlist`(ホスト名、ワイルドカード、IP、ポート)、`blocked`。動作中にも変更可能。すべての接続を記録 | オンかオフ、およびIP、範囲、ドメインの許可リストと、IPと範囲の拒否リスト。動作中にも変更可能 | IPとドメインの許可リスト、またはすべて遮断。プランごとの制限あり | デフォルトで公開インターネットに接続でき、プライベートアドレスとメタデータのアドレスは遮断。許可リストかネットワークなし | `--network none`でネットワークを止める | 記載なし | NATかブリッジ接続。許可リストは記載なし |
 | シークレット | ゲストはプレースホルダーだけを持ち、許可したホストへのHTTPSリクエストにkumobadが本当の値を入れる | 保存したシークレットを、外向き通信のプロキシが該当するHTTPSリクエストに入れる | サンドボックスにはプレースホルダー。許可したホスト宛てのときプロキシが値に置き換える | ゲストにはプレースホルダー。許可したホスト宛てのとき、ゲストの外で値に置き換える | Swarmのシークレット。コンテナ内にファイルとしてマウント | 記載なし | 記載なし |
-| インターフェース | CLI、TypeScript SDK、Rustクレート、HTTP API、エージェントスキル | JavaScriptとPythonのSDK、CLI | Python、TypeScript、Ruby、Go、JavaのSDK、CLI、API、MCPサーバー | CLI、TypeScript、Rust、Python、Go、RubyのSDK、MCPサーバー、エージェントスキル | CLI、Engine API、GoとPythonのSDK | ホスト上のAPI(OpenAPI) | CLI、ローカルのHTTP API、MCPサーバー |
+| インターフェース | CLI、TypeScript SDK、Rustクレート、HTTP API、MCPサーバー、エージェントスキル | JavaScriptとPythonのSDK、CLI | Python、TypeScript、Ruby、Go、JavaのSDK、CLI、API、MCPサーバー | CLI、TypeScript、Rust、Python、Go、RubyのSDK、MCPサーバー、エージェントスキル | CLI、Engine API、GoとPythonのSDK | ホスト上のAPI(OpenAPI) | CLI、ローカルのHTTP API、MCPサーバー |
 | ライセンス | Apache-2.0 | Apache-2.0(SDKとランタイム) | ホスティング型のサービス。公開リポジトリはAGPL-3.0で、メンテナンス終了 | Apache-2.0 | Docker Engine: Apache-2.0 | Apache-2.0 | MIT |
 
 「記載なし」は、そのプロジェクト自身のドキュメントに見つからなかったという意味です(2026年12月時点)。kumobaはアルファ版で、APIとCLIは0.xのリリース間で変わる可能性があります。

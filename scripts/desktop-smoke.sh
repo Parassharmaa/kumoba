@@ -65,6 +65,7 @@ exact browse "$(status "${cli[@]}" exec "$id" --user kumoba -- kumoba-browse fil
 for _ in $(seq 90); do browser_link && break; sleep 1; done
 check browser-page-link "$("${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
 check browser-control "$("${cli[@]}" ui-tree --limit 500)" 'entry "Address and search bar"'
+python3 -I "$(dirname "$0")/mcp-smoke.py" --desktop "${cli[@]}"
 "${cli[@]}" delete "$id" > /dev/null
 id=""
 echo DESKTOP_SMOKE_PASS
