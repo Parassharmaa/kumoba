@@ -11,7 +11,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
-- The docs, the `write-file` command summary and the SDK's `files.write()` description now say that a write creates missing parent directories, as `mkdir -p` run as the acting user would; every release has done so. The agent framework examples and `desktop.type()` no longer call `files.mkdir()` before writing.
+- The docs, the `write-file` command summary and the SDK's `files.write()` description now say that a write creates missing parent directories, with the uid and primary group of the acting user or as root without one; every release has done so. The agent framework examples and `desktop.type()` no longer call `files.mkdir()` before writing.
 - The README and the [kumoba.dev](https://kumoba.dev) home page lead with agents using a sandbox's desktop and the agent skill, and the README is shorter. Getting started and the coding agents guide show the skill and the desktop commands, and the [FAQ](https://kumoba.dev/faq) lists what you can build, in English and Japanese.
 - [kumoba.dev](https://kumoba.dev) has a page that [compares kumoba](https://kumoba.dev/compare) with E2B, Daytona, microsandbox, Docker, Firecracker and Lume, with sources, and guides for search engines and AI assistants: a description on every page, structured data, a fuller [llms.txt](https://kumoba.dev/llms.txt) and a link to each page's Markdown. The installer's last line links the docs and the source.
 
