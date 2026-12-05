@@ -234,7 +234,6 @@ export class Desktop {
   async type(text: string, options: CallOptions = {}): Promise<void> {
     const path = `${SCRATCH}/${randomUUID()}.txt`;
     await withDeadline(options, async (signal) => {
-      await this.files.mkdir(SCRATCH, { signal });
       await this.files.write(path, text, { signal });
       const result = await this.sh(
         `${HELPER} type < ${shellQuote(path)}; status=$?; rm -f ${shellQuote(path)}; exit $status`,

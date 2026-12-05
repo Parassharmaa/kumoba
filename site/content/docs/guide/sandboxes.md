@@ -59,7 +59,7 @@ kumoba list-files "$id" --path /workspace
 kumoba read-file "$id" --path /workspace/out.png -o out.png
 ```
 
-`content=@file` reads a local file. Without it, `write-file` reads stdin.
+`content=@file` reads a local file. Without it, `write-file` reads stdin. Missing parent directories are created, so `--path /workspace/src/app/main.py` works without a `mkdir` first.
 
 ## Stop, restart and delete
 

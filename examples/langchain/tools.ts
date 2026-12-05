@@ -1,4 +1,3 @@
-import { posix } from "node:path";
 import type { Sandbox } from "kumoba";
 import { tool } from "langchain";
 import { z } from "zod";
@@ -39,7 +38,6 @@ export function createTools(sandbox: Sandbox) {
     ),
     tool(
       async ({ path, content }) => {
-        await sandbox.files.mkdir(posix.dirname(path));
         await sandbox.files.write(path, content);
         return `Wrote ${path}`;
       },

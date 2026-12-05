@@ -749,6 +749,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_creates_missing_parents_and_leaves_existing_ones_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = existing.join("a/b/c.txt");
+        let mut upload = Upload::begin(path.to_str().unwrap(), None).await.unwrap();
+        upload.write(&STANDARD.encode(b"hello")).await.unwrap();
+        upload.commit().await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&existing), 0o700);
+        assert_eq!(mode(&existing.join("a")), 0o777 & !umask());
+        assert_eq!(mode(&existing.join("a/b")), 0o777 & !umask());
+    }
+
+    #[tokio::test]
+    async fn write_creates_missing_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x/y/z.txt");
+        write_at(
+            path.to_str().unwrap(),
+            0,
+            &STANDARD.encode(b"z"),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"z");
+    }
+
+    #[tokio::test]
+    async fn upload_under_a_regular_file_fails_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"keep").unwrap();
+        let path = dir.path().join("file/sub/c.txt");
+        assert!(Upload::begin(path.to_str().unwrap(), None).await.is_err());
+        assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), b"keep");
+        assert_eq!(names_in(dir.path()), ["file"]);
+    }
+
+    #[tokio::test]
+    async fn upload_with_parent_traversal_is_refused_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}/new/../c.txt", dir.path().display());
+        let begun = Upload::begin(&path, None).await;
+        assert_eq!(begun.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        let written = write_at(&path, 0, &STANDARD.encode(b"x"), true, None).await;
+        assert_eq!(written.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(names_in(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_cannot_create_parents_in_a_directory_it_cannot_write() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root bypasses file permissions");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let begun = Upload::begin(locked.join("a/c.txt").to_str().unwrap(), None).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(begun.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+        assert!(names_in(&locked).is_empty());
+    }
+
+    #[tokio::test]
     async fn upload_keeps_the_mode_of_the_file_it_replaces() {
         let dir = tempfile::tempdir().unwrap();
         for mode in [0o755, 0o600] {
@@ -1041,6 +1111,64 @@ mod tests {
         let metadata = std::fs::metadata(&path).unwrap();
         assert_eq!((metadata.uid(), metadata.gid()), (4242, 4242));
         assert_eq!(names_in(dir.path()), ["new.txt"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
+    async fn upload_by_an_account_creates_parents_it_owns() {
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = dir.path().join("a/b/new.txt");
+        let account = Some(Account {
+            uid: 4242,
+            gid: 4343,
+        });
+        let upload = Upload::begin(path.to_str().unwrap(), account)
+            .await
+            .unwrap();
+        upload.commit().await.unwrap();
+        for created in [dir.path().join("a"), dir.path().join("a/b"), path] {
+            let metadata = std::fs::metadata(&created).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid()),
+                (4242, 4343),
+                "{created:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
+    async fn upload_by_an_account_cannot_create_parents_where_it_cannot_write() {
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        let account = Some(Account {
+            uid: 4242,
+            gid: 4242,
+        });
+        for path in [dir.path().join("a/new.txt"), link.join("a/new.txt")] {
+            let begun = Upload::begin(path.to_str().unwrap(), account).await;
+            assert_eq!(
+                begun.err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{path:?}"
+            );
+            let written = write_at(path.to_str().unwrap(), 0, "", true, account).await;
+            assert_eq!(
+                written.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{path:?}"
+            );
+        }
+        assert_eq!(names_in(dir.path()), ["link", "private"]);
+        assert!(names_in(&private).is_empty());
     }
 
     #[test]

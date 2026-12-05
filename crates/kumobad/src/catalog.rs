@@ -457,7 +457,7 @@ pub static SPECS: &[Spec] = &[
     Spec {
         operation: Operation::WriteFile,
         name: "write-file",
-        summary: "Write a file into the guest",
+        summary: "Write a file into the guest, creating missing parent directories",
         method: Method::PUT,
         path: "/v1/sandboxes/{id}/files",
         query: GUEST_FILE,

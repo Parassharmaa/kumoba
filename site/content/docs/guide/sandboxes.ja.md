@@ -59,7 +59,7 @@ kumoba list-files "$id" --path /workspace
 kumoba read-file "$id" --path /workspace/out.png -o out.png
 ```
 
-`content=@file`を指定するとローカルファイルを読み込みます。省略すると`write-file`は標準入力から読み込みます。
+`content=@file`を指定するとローカルファイルを読み込みます。省略すると`write-file`は標準入力から読み込みます。親ディレクトリがなければ作成するので、`--path /workspace/src/app/main.py`も事前の`mkdir`なしで書き込めます。
 
 ## 停止・再起動・削除する
 

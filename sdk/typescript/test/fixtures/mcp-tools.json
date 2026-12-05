@@ -562,7 +562,7 @@
       "annotations": {
         "readOnlyHint": false
       },
-      "description": "Write a file into the guest.",
+      "description": "Write a file into the guest, creating missing parent directories.",
       "inputSchema": {
         "properties": {
           "content": {
@@ -1655,7 +1655,7 @@
       "annotations": {
         "readOnlyHint": false
       },
-      "description": "Write a file into the guest. Leave out id to act on sandbox sbx-1.",
+      "description": "Write a file into the guest, creating missing parent directories. Leave out id to act on sandbox sbx-1.",
       "inputSchema": {
         "properties": {
           "content": {
