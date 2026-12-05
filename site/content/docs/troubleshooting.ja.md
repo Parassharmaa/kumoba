@@ -1,5 +1,6 @@
 ---
 title: トラブルシューティング
+description: kumobaのよくあるエラーの対処法です。libkrunや/dev/kvm、kumobadに接続できない、TLS、容量やディスク不足、macOSサンドボックスの問題を扱います。
 ---
 
 ## インストーラーがlibkrunが見つからないと表示する(macOS)

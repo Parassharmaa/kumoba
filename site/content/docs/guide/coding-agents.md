@@ -1,5 +1,6 @@
 ---
 title: Use kumoba from your coding agent
+description: Install the kumoba agent skill so coding agents like Claude Code, Codex and Cursor can run sandboxes, limit the network, use secrets and drive the desktop.
 ---
 
 A coding agent with a shell can run everything through the `kumoba` CLI. The kumoba agent skill tells it how: when to use a one-off `kumoba run` and when to keep a sandbox, how to limit the network and hand it secrets, how to see and drive the desktop while a person watches, how to clean up, and how to read the CLI's errors and follow their hints. The skill is a `SKILL.md` file with references, in the format Claude Code, Codex, Cursor and other agents read.

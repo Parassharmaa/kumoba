@@ -1,5 +1,6 @@
 ---
 title: Control network access
+description: Control what a sandbox can reach with open, allowlist or blocked network modes, change the policy while it runs, read the access log, and reach intranets.
 ---
 
 A sandbox has no network device of its own. Its traffic goes through a proxy in kumobad, which enforces the sandbox's policy and logs every connection.

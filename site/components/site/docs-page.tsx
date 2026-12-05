@@ -9,10 +9,12 @@ import {
 } from "fumadocs-ui/layouts/docs/page";
 import { createRelativeLink } from "fumadocs-ui/mdx";
 import { getMDXComponents } from "@/components/mdx";
+import { JsonLd } from "@/components/site/json-ld";
 import { i18n, type Lang, localePath } from "@/lib/i18n";
-import { alternates, summarize } from "@/lib/metadata";
+import { alternates, socialMetadata, summarize } from "@/lib/metadata";
 import { repoUrl } from "@/lib/repo";
 import { source } from "@/lib/source";
+import { faqData } from "@/lib/structured-data";
 
 function load(lang: Lang, slug: string[]) {
   const page = source.getPage(slug, lang);
@@ -31,8 +33,10 @@ function markdownUrl(url: string): string {
 export function DocsPageView({ lang, slug }: { lang: Lang; slug: string[] }) {
   const page = load(lang, slug);
   const MDX = page.data.body;
+  const faq = slug.join("/") === "faq" ? faqData(page.data.structuredData, page.url) : undefined;
   return (
     <DocsPage toc={page.data.toc} full={page.data.full}>
+      {faq && faq.mainEntity.length > 0 ? <JsonLd data={faq} /> : null}
       <DocsTitle>{page.data.title}</DocsTitle>
       <div className="flex flex-row flex-wrap items-center gap-2 border-b pb-5">
         <MarkdownCopyButton markdownUrl={markdownUrl(page.url)} />
@@ -70,8 +74,7 @@ export function docsMetadata(lang: Lang, slug: string[]): Metadata {
   return {
     title: `${page.data.title} | kumoba`,
     description,
-    alternates: { canonical: localePath(lang, path), ...alternates(path, langs) },
-    openGraph: { title: page.data.title, description, url: localePath(lang, path), locale: lang === "ja" ? "ja_JP" : "en_US" },
-    twitter: { title: page.data.title, description },
+    alternates: { canonical: localePath(lang, path), ...alternates(path, langs), types: { "text/markdown": markdownUrl(localePath(lang, path)) } },
+    ...socialMetadata(lang, page.data.title, description, path),
   };
 }

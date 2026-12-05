@@ -1,5 +1,6 @@
 ---
 title: Run a fleet of hosts
+description: "Spread sandboxes across hosts with kumobad fleet: pair hosts with a one-time code, place sandboxes by capacity, drain hosts, move sandboxes, read metrics."
 ---
 
 One kumobad runs as many sandboxes as one machine can hold. When you need more, or your application runs where there is no `/dev/kvm`, run kumobad on several machines and put `kumobad fleet` in front of them. The fleet serves kumobad's own HTTP API, so the CLI and the SDKs work against it once you change their URL. It picks a host for each new sandbox, tries the next one when a host is full, and forwards every later call and preview to the host that runs the sandbox.

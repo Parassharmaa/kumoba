@@ -1,5 +1,6 @@
 ---
 title: Troubleshooting
+description: "Fixes for common kumoba errors: libkrun or /dev/kvm at install, cannot reach kumobad, TLS failures, capacity and disk full errors, macOS sandbox issues."
 ---
 
 ## The installer says libkrun is missing (macOS)

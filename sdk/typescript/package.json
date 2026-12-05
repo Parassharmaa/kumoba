@@ -1,7 +1,7 @@
 {
   "name": "kumoba",
   "version": "0.17.0",
-  "description": "TypeScript SDK, CLI and browser live view client for kumoba: fast sandboxes for AI agents",
+  "description": "Fast VM sandboxes for AI agents: run code and drive a desktop in a real microVM on your Mac or Linux machine. TypeScript SDK, CLI and browser live view.",
   "license": "Apache-2.0",
   "homepage": "https://kumoba.dev/typescript",
   "bugs": "https://github.com/Parassharmaa/kumoba/issues",
@@ -12,11 +12,19 @@
   },
   "keywords": [
     "sandbox",
-    "microvm",
-    "libkrun",
+    "ai-sandbox",
+    "agent-sandbox",
     "ai-agents",
+    "microvm",
+    "vm",
+    "libkrun",
     "code-execution",
-    "isolation"
+    "code-interpreter",
+    "computer-use",
+    "coding-agent",
+    "self-hosted",
+    "isolation",
+    "e2b-alternative"
   ],
   "type": "module",
   "sideEffects": false,

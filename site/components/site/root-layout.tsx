@@ -4,17 +4,14 @@ import { RootProvider } from "fumadocs-ui/provider/next";
 import { i18nProvider } from "fumadocs-ui/i18n";
 import type { Lang } from "@/lib/i18n";
 import { translations } from "@/lib/layout.shared";
+import { ogImage } from "@/lib/metadata";
 import { siteUrl } from "@/lib/repo";
 
 export const rootMetadata: Metadata = {
   metadataBase: new URL(siteUrl),
   icons: { icon: { url: "/favicon.svg", type: "image/svg+xml" } },
-  openGraph: {
-    type: "website",
-    siteName: "kumoba",
-    images: [{ url: "/og.png", width: 1200, height: 630, alt: "kumoba: fast sandboxes for AI agents" }],
-  },
-  twitter: { card: "summary_large_image", images: ["/og.png"] },
+  openGraph: { type: "website", siteName: "kumoba", images: [ogImage] },
+  twitter: { card: "summary_large_image", images: [ogImage.url] },
 };
 
 export const rootViewport: Viewport = {

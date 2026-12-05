@@ -1,5 +1,6 @@
 ---
 title: 仕組み
+description: kumobaの仕組み。kumobadデーモンがサンドボックスごとに独自のカーネルを持つVMを起動する流れと、ゲストエージェント、ディスク、ネットワーク、ライブビューを説明します。
 ---
 
 ![あなたのコードはHTTPでkumobadを呼び出します。kumobadはサンドボックスごとにkumoba-workerを1つ起動し、各ワーカーは独自のカーネルを持つVMを起動して、その中のkumoba-guestとvsockで通信します。各サンドボックスのディスクはイメージから作られます。](/how-it-works.svg)

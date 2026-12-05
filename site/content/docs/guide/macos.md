@@ -1,5 +1,6 @@
 ---
 title: Run macOS in a sandbox
+description: "Run macOS in a VM sandbox on an Apple silicon Mac: build the macOS image, build and test with Apple's compilers, see the screen live, and know the limits."
 ---
 
 On an Apple silicon Mac, a sandbox can run macOS instead of Linux. Use it for work that needs a real Mac, such as building and testing with Apple's compilers, running a macOS build script or checking a command-line tool on macOS. The same CLI, SDKs, network rules and secrets apply.

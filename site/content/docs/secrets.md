@@ -1,5 +1,6 @@
 ---
 title: How secrets work
+description: "How kumoba keeps API keys out of sandboxes: the guest holds only a placeholder, the proxy adds the real value to HTTPS headers, and responses are scrubbed."
 ---
 
 Agents need API keys, but code in a sandbox shouldn't be able to read or leak them. kumoba keeps the values on the host and lets the guest use them without seeing them. To set one up, see [Use a secret token](/guide/secrets).

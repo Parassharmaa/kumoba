@@ -1,5 +1,6 @@
 ---
 title: Rust
+description: Use the kumoba Rust crate to boot VM sandboxes directly from Rust without the daemon, with an example that boots an image, runs a command and exits.
 ---
 
 The [`kumoba`](https://crates.io/crates/kumoba) crate runs VMs directly, without the daemon. It needs the `kumoba-worker` binary, which the installer and `cargo install kumobad` provide.

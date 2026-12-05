@@ -1,0 +1,22 @@
+{
+  "name": "kumoba-example-openai-agents",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.ts",
+    "computer": "node computer.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "@openai/agents": "0.22.0",
+    "kumoba": "0.17.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "7.0.2"
+  }
+}

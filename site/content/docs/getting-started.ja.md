@@ -1,5 +1,6 @@
 ---
 title: はじめに
+description: Apple silicon MacかKVMが使えるLinuxにkumobaをインストールし、VMでコードを実行して、デスクトップをブラウザで開き、エージェントに渡すまでの手順です。
 ---
 
 > [!WARNING]
