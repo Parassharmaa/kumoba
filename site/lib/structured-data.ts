@@ -1,6 +1,7 @@
 import { homeCopy } from "./home-copy";
 import type { Lang } from "./i18n";
 import { localePath } from "./i18n";
+import { plainText } from "./metadata";
 import { repoUrl, siteUrl, version } from "./repo";
 
 type StructuredPage = {
@@ -39,7 +40,7 @@ export function faqData(page: StructuredPage, url: string) {
       name: heading.content,
       text: page.contents
         .filter((block) => block.heading === heading.id)
-        .map((block) => block.content.replace(/[`*]/g, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").trim())
+        .map((block) => plainText(block.content))
         .filter(Boolean)
         .join(" "),
     }))

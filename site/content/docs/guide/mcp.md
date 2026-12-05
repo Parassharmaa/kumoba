@@ -1,5 +1,6 @@
 ---
 title: Use kumoba as an MCP server
+description: Give Claude Code, Claude Desktop, Cursor, VS Code or Codex kumoba sandboxes as MCP tools with kumoba mcp, so an agent can run code and drive a desktop in a VM.
 ---
 
 `kumoba mcp` serves kumoba to any [Model Context Protocol](https://modelcontextprotocol.io) client, such as Claude Code, Claude Desktop, Cursor, VS Code and Codex. Each command the daemon serves becomes a tool with the same name and arguments, so an agent can create a sandbox, run programs in it, move files and drive its desktop through tool calls, without a shell. The tools come from the daemon's command catalog, the same one the CLI is built from, so a newer daemon's commands show up as tools with no change to the client.
