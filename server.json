@@ -3,7 +3,7 @@
   "name": "io.github.Parassharmaa/kumoba",
   "title": "kumoba",
   "description": "Sandboxes for AI agents: run code, move files and drive a desktop in local microVMs",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "websiteUrl": "https://kumoba.dev/guide/mcp",
   "repository": {
     "url": "https://github.com/Parassharmaa/kumoba",
@@ -15,7 +15,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "kumoba",
-      "version": "0.17.0",
+      "version": "0.18.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

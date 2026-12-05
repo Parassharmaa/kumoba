@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-05
+
 ### Added
 
 - `kumoba mcp` serves the daemon's commands to an MCP client such as Claude Code, Claude Desktop, Cursor, VS Code or Codex as tools over stdio, in both the native and the npm CLI (`npx -y kumoba mcp`): `exec` returns the exit code and output, `screenshot` returns the screen as an image, and errors carry the CLI's hint. The catalog marks commands left out with `"mcp": false`, and the summaries of `read-file`, `screenshot`, `desktop` and `click` no longer describe CLI output or flags. See [Use kumoba as an MCP server](https://kumoba.dev/guide/mcp).
@@ -479,7 +481,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/Parassharmaa/kumoba/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/Parassharmaa/kumoba/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/Parassharmaa/kumoba/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/Parassharmaa/kumoba/compare/v0.15.0...v0.16.0
