@@ -144,7 +144,7 @@ kumoba: sandbox 8f0c2d1e not found [not_found]
 hint: `kumoba list` shows the sandboxes on this daemon
 ```
 
-The hint names the next step as a CLI command; the tool of the same name does the same, so `kumoba list` means the `list` tool. [Errors](/cli#errors) lists every code.
+An argument the tool does not take is an error that names the closest one, as in ``did you mean `cwd`?``. The hint names the next step as a CLI command; the tool of the same name does the same, so `kumoba list` means the `list` tool. [Errors](/cli#errors) lists every code.
 
 ## Protocol
 
