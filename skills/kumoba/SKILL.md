@@ -161,7 +161,7 @@ The `default` image has an xfce desktop (1024x768) with Chromium. You can see it
    kumoba key Return
    ```
 
-   - `screenshot` saves a PNG into `$KUMOBA_HOME/screenshots` (`~/.kumoba/screenshots`) and prints its path and size. Open that file to see the screen. `--settle` waits up to 3 s for the screen to stop changing.
+   - `screenshot` saves a PNG and prints its path and size. Open the path exactly as printed rather than constructing it; `~/.kumoba/screenshots` is only the default folder. `--settle` waits up to 3 s for the screen to stop changing.
    - `ui-tree` lists visible buttons, fields and windows as `role "name" at X,Y`. Click those points rather than guessing from the image. It also lists elements below the fold; a point past 1024x768 needs a `scroll` first.
    - Click a field before you type. Write text that starts with `-` or looks like `name=value` as `--text=...`, and a leading `@` as `@@`.
 

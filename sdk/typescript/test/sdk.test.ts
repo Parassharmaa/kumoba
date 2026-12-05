@@ -1119,24 +1119,16 @@ describe("Sandbox extras", () => {
       }
       if (args[0] === "display")
         return { stdout: '{"displays":[{"isActive":true,"width":1024,"height":768}]}\n' };
-      if (args[0] === "start")
-        return { stdout: '{"xvfb":true,"xfce4":true,"x11vnc":true,"novnc":true}\n' };
       if (args[0] === "status") return { stdout: '{"running":true}\n' };
       return { stdout: "" };
     };
     const sandbox = await kumoba.create({ user: "kumoba" });
-    expect(await sandbox.desktop.start()).toMatchObject({ xvfb: true });
     expect(await sandbox.desktop.display()).toEqual({ width: 1024, height: 768 });
     expect([...(await sandbox.desktop.screenshot())]).toEqual([...png]);
     await sandbox.desktop.click(10, 20, { button: "right" });
-    await sandbox.desktop.hotkey("ctrl+l");
     expect(fake.execs.map((call) => call.argv[2])).toEqual(
-      expect.arrayContaining([
-        "/usr/local/bin/kumoba-desktop 'click' '10' '20' 'right' '0'",
-        "/usr/local/bin/kumoba-desktop 'hotkey' 'ctrl+l'",
-      ])
+      expect.arrayContaining(["/usr/local/bin/kumoba-desktop 'click' '10' '20' 'right' '0'"])
     );
-    fake.desktopRequests.length = 0;
     expect(await sandbox.desktop.liveView()).toMatchObject({
       path: "/v1/preview/token-6090/",
       url: "http://127.0.0.1:7789/v1/preview/token-6090/",
@@ -1156,6 +1148,105 @@ describe("Sandbox extras", () => {
       { ttlSeconds: 60, viewer: "vnc", user: "kumoba" },
       { ttlSeconds: 600, user: "kumoba" },
     ]);
+  });
+
+  it("starts the desktop through kumobad and returns once it has drawn", async () => {
+    const sandbox = await kumoba.create({ user: "kumoba" });
+    expect(await sandbox.desktop.start()).toEqual({
+      xvfb: true,
+      xfce4: true,
+      x11vnc: true,
+      novnc: true,
+      view: true,
+      watch: true,
+      painted: true,
+    });
+    expect(fake.desktopRequests).toEqual([{ ttlSeconds: 60, user: "kumoba" }]);
+    expect(fake.execs).toEqual([]);
+  });
+
+  it("passes on the warning when the desktop has not drawn in time", async () => {
+    fake.desktopPainted = false;
+    const sandbox = await kumoba.create();
+    const started = await sandbox.desktop.start();
+    expect(started).toMatchObject({ xvfb: true, painted: false });
+    expect(started.warning).toMatch(/did not draw within 20 s/);
+  });
+
+  it("leaves painted out where kumobad does not wait for the first screen", async () => {
+    fake.desktopPainted = undefined;
+    const sandbox = await kumoba.create();
+    expect(await sandbox.desktop.start()).not.toHaveProperty("painted");
+    fake.desktop = "macos";
+    expect(await sandbox.desktop.start()).toEqual({ view: true });
+  });
+
+  it("asks kumobad to wait for the screen to settle before a screenshot", async () => {
+    const shots: string[][] = [];
+    fake.onExec = (call) => {
+      const args = [...(call.argv[2] ?? "").matchAll(/'([^']*)'/g)].map((match) => match[1] ?? "");
+      if (args[0] === "screenshot") {
+        shots.push(args.slice(2));
+        fake.sandboxes.get(call.sandboxId)?.files.set(args[1] ?? "", Buffer.from("jpeg"));
+      }
+      return { stdout: "" };
+    };
+    const sandbox = await kumoba.create({ user: "kumoba" });
+    const settled = await sandbox.desktop.screenshot({ settle: true });
+    expect(settled.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    expect(shots).toEqual([]);
+    expect(await sandbox.desktop.screenshot({ settle: true, format: "jpeg", scale: 0.5 })).toEqual(
+      Buffer.from("jpeg")
+    );
+    expect(shots).toEqual([["compressed", "jpeg", "75", "0.5", "0"]]);
+    await sandbox.desktop.screenshot({ settle: true, cursor: true });
+    await sandbox.desktop.screenshot();
+    expect(shots).toHaveLength(3);
+    expect(fake.desktopActions.map(({ action, query }) => ({ action, query }))).toEqual(
+      Array(3).fill({ action: "screenshot", query: "?settle=true&user=kumoba" })
+    );
+  });
+
+  it("presses keys through kumobad, which reads the key names", async () => {
+    const sandbox = await kumoba.create({ user: "kumoba" });
+    await sandbox.desktop.hotkey("ctrl+A");
+    await sandbox.desktop.press("ArrowLeft", ["shift"]);
+    await sandbox.desktop.press("Enter");
+    expect(fake.desktopActions.map(({ action, body }) => ({ action, body }))).toEqual([
+      { action: "key", body: { key: "ctrl+A", user: "kumoba" } },
+      { action: "key", body: { key: "shift+ArrowLeft", user: "kumoba" } },
+      { action: "key", body: { key: "Enter", user: "kumoba" } },
+    ]);
+    expect(fake.execs).toEqual([]);
+  });
+
+  it("throws upgrade_required where kumobad has no desktop routes", async () => {
+    fake.desktopRoutes = false;
+    const sandbox = await kumoba.create();
+    for (const call of [
+      () => sandbox.desktop.hotkey("ctrl+l"),
+      () => sandbox.desktop.press("a"),
+      () => sandbox.desktop.screenshot({ settle: true }),
+    ]) {
+      const error = await call().catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(KumobaError);
+      expect(error).toMatchObject({ code: "upgrade_required" });
+    }
+  });
+
+  it("keeps not_found for a sandbox that is gone", async () => {
+    const sandbox = await kumoba.create();
+    await sandbox.delete();
+    const error = await sandbox.desktop.hotkey("ctrl+l").catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ code: "not_found" });
+  });
+
+  it("throws when kumobad could not read which processes started", async () => {
+    fake.desktopGarbled = true;
+    const sandbox = await kumoba.create();
+    const error = await sandbox.desktop.start().catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(KumobaError);
+    expect(error).toMatchObject({ code: "protocol" });
   });
 
   it("raises a KumobaError when the desktop helper prints something unexpected", async () => {
@@ -1517,7 +1608,6 @@ describe("cancellation and timeouts", () => {
     if (command.includes("'position'")) return { stdout: '{"x":1,"y":2}\n' };
     if (command.includes("'status'") || command.includes("'restart'"))
       return { stdout: '{"running":true}\n' };
-    if (command.includes("'start'")) return { stdout: '{"xvfb":true}\n' };
     return { stdout: "" };
   };
   const calls: [string, (target: Target, options: Call) => Promise<unknown>][] = [
@@ -1564,6 +1654,7 @@ describe("cancellation and timeouts", () => {
     ["desktop.restart", (t, o) => t.sandbox.desktop.restart("view", o)],
     ["desktop.display", (t, o) => t.sandbox.desktop.display(o)],
     ["desktop.screenshot", (t, o) => t.sandbox.desktop.screenshot(o)],
+    ["desktop.screenshot settle", (t, o) => t.sandbox.desktop.screenshot({ ...o, settle: true })],
     ["desktop.click", (t, o) => t.sandbox.desktop.click(1, 2, o)],
     ["desktop.move", (t, o) => t.sandbox.desktop.move(1, 2, o)],
     ["desktop.drag", (t, o) => t.sandbox.desktop.drag({ x: 1, y: 2 }, { x: 3, y: 4 }, "left", o)],
