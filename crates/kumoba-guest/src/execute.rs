@@ -231,7 +231,11 @@ pub(crate) async fn exec(stream: &mut UnixStream, request: ExecRequest) -> io::R
     let user = match request
         .user
         .as_deref()
-        .map(crate::files::resolve_user)
+        .map(|name| {
+            let user = crate::files::resolve_user(name)?;
+            let owner = crate::files::Owner::of(&user)?;
+            Ok::<_, io::Error>((user, owner))
+        })
         .transpose()
     {
         Ok(user) => user,
@@ -248,23 +252,13 @@ pub(crate) async fn exec(stream: &mut UnixStream, request: ExecRequest) -> io::R
     };
     let mut command = tokio::process::Command::new(request.program);
     command.env_clear();
-    if let Some(user) = &user {
+    if let Some((user, owner)) = user {
         command
             .env("HOME", &user.home)
             .env("USER", &user.name)
             .env("LOGNAME", &user.name);
-        let name = std::ffi::CString::new(user.name.clone()).map_err(io::Error::other)?;
-        let account = user.account;
         unsafe {
-            command.pre_exec(move || {
-                if libc::initgroups(name.as_ptr(), crate::agent::initgroups_gid(account.gid)) != 0
-                    || libc::setgid(account.gid) != 0
-                    || libc::setuid(account.uid) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            command.pre_exec(move || owner.become_in_child());
         }
     }
     command

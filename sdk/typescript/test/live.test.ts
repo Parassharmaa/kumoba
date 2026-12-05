@@ -55,16 +55,25 @@ describe.skipIf(!live)("against a real kumobad", () => {
     expect(await sandbox.files.exists("/root/denied")).toBe(false);
 
     await sandbox.run(
-      "echo team:x:4646:kumoba >> /etc/group && mkdir /shared && chown root:4646 /shared && chmod 775 /shared"
+      'for n in $(seq 1 40); do echo "g$n:x:$((4600 + n)):kumoba"; done >> /etc/group && mkdir /shared && echo secret > /shared/secret.txt && chown root:4640 /shared /shared/secret.txt && chmod 770 /shared && chmod 640 /shared/secret.txt'
     );
-    await sandbox.files.write("/shared/team/a.txt", "team", { user: "kumoba" });
-    expect(await sandbox.files.readText("/shared/team/a.txt", { user: "kumoba" })).toBe("team");
-    expect(await sandbox.files.list("/shared", { user: "kumoba" })).toEqual([
-      { name: "team", kind: "directory", size: expect.any(Number) },
+    const asMember = { user: "kumoba" };
+    expect((await sandbox.run("cat /shared/secret.txt", asMember)).stdout).toBe("secret\n");
+    await sandbox.files.write("/shared/team/a.txt", "team", asMember);
+    expect(await sandbox.files.readText("/shared/team/a.txt", asMember)).toBe("team");
+    expect(await sandbox.files.readText("/shared/secret.txt", asMember)).toBe("secret\n");
+    expect((await sandbox.files.list("/shared", asMember)).map((entry) => entry.name)).toEqual([
+      "secret.txt",
+      "team",
     ]);
-    await expect(
-      sandbox.files.write("/shared/b.txt", "no", { user: "nobody" })
-    ).rejects.toMatchObject({ code: "guest_error" });
+    const asOutsider = { user: "nobody" };
+    for (const attempt of [
+      () => sandbox.files.write("/shared/b.txt", "no", asOutsider),
+      () => sandbox.files.read("/shared/secret.txt", asOutsider),
+      () => sandbox.files.list("/shared", asOutsider),
+    ]) {
+      await expect(attempt()).rejects.toMatchObject({ code: "guest_error" });
+    }
     await sandbox.files.remove("/workspace/up");
     expect(await sandbox.files.exists("/workspace/up")).toBe(false);
 

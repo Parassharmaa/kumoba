@@ -107,18 +107,46 @@ pub(crate) struct Owner {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn resolve_owner(name: &str) -> io::Result<Owner> {
-    let account = resolve_user(name)?.account;
-    #[cfg(target_os = "linux")]
-    let owner = Owner {
-        account,
-        groups: group_list(name, account.gid)?,
-    };
-    #[cfg(target_os = "macos")]
-    let owner = Owner {
-        account,
-        name: std::ffi::CString::new(name).map_err(|_| invalid("unknown guest user"))?,
-    };
-    Ok(owner)
+    Owner::of(&resolve_user(name)?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Owner {
+    pub(crate) fn of(user: &User) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let owner = Self {
+            account: user.account,
+            groups: group_list(&user.name, user.account.gid)?,
+        };
+        #[cfg(target_os = "macos")]
+        let owner = Self {
+            account: user.account,
+            name: std::ffi::CString::new(user.name.as_str())
+                .map_err(|_| invalid("unknown guest user"))?,
+        };
+        Ok(owner)
+    }
+
+    pub(crate) fn become_in_child(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        set_thread_groups(&self.groups)?;
+        #[cfg(target_os = "macos")]
+        if unsafe {
+            libc::initgroups(
+                self.name.as_ptr(),
+                crate::agent::initgroups_gid(self.account.gid),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::setgid(self.account.gid) } != 0
+            || unsafe { libc::setuid(self.account.uid) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -137,10 +165,13 @@ fn group_list(name: &str, gid: libc::gid_t) -> io::Result<Vec<libc::gid_t>> {
             groups.truncate(count);
             return Ok(groups);
         }
+        if count <= groups.len() {
+            return Err(io::Error::last_os_error());
+        }
         if groups.len() >= GROUPS_MAX {
             return Err(invalid("guest user is in too many groups"));
         }
-        groups.resize(count.max(groups.len() * 2).min(GROUPS_MAX), 0);
+        groups.resize(count.min(GROUPS_MAX), 0);
     }
 }
 
@@ -163,20 +194,38 @@ fn set_thread_groups(groups: &[libc::gid_t]) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn fs_ids() -> (libc::uid_t, libc::gid_t) {
+    let unchanged = libc::uid_t::MAX;
+    let uid = unsafe { libc::setfsuid(unchanged) };
+    let gid = unsafe { libc::setfsgid(unchanged) };
+    (uid.cast_unsigned(), gid.cast_unsigned())
+}
+
+#[cfg(target_os = "linux")]
 struct Assumed {
+    uid: libc::uid_t,
+    gid: libc::gid_t,
     groups: Vec<libc::gid_t>,
 }
 
 #[cfg(target_os = "linux")]
 impl Assumed {
     fn new(owner: &Owner) -> io::Result<Self> {
-        let groups = thread_groups()?;
+        let (uid, gid) = fs_ids();
+        let assumed = Self {
+            uid,
+            gid,
+            groups: thread_groups()?,
+        };
         set_thread_groups(&owner.groups)?;
         unsafe {
             libc::setfsgid(owner.account.gid);
             libc::setfsuid(owner.account.uid);
         }
-        Ok(Self { groups })
+        if fs_ids() != (owner.account.uid, owner.account.gid) {
+            return Err(io::Error::other("could not act as the guest user"));
+        }
+        Ok(assumed)
     }
 }
 
@@ -184,11 +233,15 @@ impl Assumed {
 impl Drop for Assumed {
     fn drop(&mut self) {
         unsafe {
-            libc::setfsuid(0);
-            libc::setfsgid(0);
+            libc::setfsuid(self.uid);
+            libc::setfsgid(self.gid);
         }
-        if let Err(error) = set_thread_groups(&self.groups) {
-            eprintln!("agent: restoring the agent's groups after a file operation failed: {error}");
+        let restored = fs_ids() == (self.uid, self.gid)
+            && set_thread_groups(&self.groups).is_ok()
+            && thread_groups().is_ok_and(|groups| groups == self.groups);
+        if !restored {
+            eprintln!("agent: could not restore its own identity after a file operation");
+            std::process::abort();
         }
     }
 }
@@ -1304,7 +1357,11 @@ mod tests {
         let shared = dir.join("shared");
         std::fs::create_dir(&shared).unwrap();
         std::os::unix::fs::chown(&shared, Some(0), Some(4646)).unwrap();
-        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let secret = shared.join("secret.txt");
+        std::fs::write(&secret, b"for the group").unwrap();
+        std::os::unix::fs::chown(&secret, Some(0), Some(4646)).unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o640)).unwrap();
         shared
     }
 
@@ -1338,16 +1395,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let (data, _) = read_at(written.to_str().unwrap(), 0, 16, member.clone())
+        let secret = shared.join("secret.txt");
+        let (data, _) = read_at(secret.to_str().unwrap(), 0, 64, member.clone())
             .await
             .unwrap();
-        assert_eq!(data, b"w");
+        assert_eq!(data, b"for the group");
         let names: Vec<String> = list(shared.to_str().unwrap(), member)
             .unwrap()
             .into_iter()
             .map(|entry| entry.name)
             .collect();
-        assert_eq!(names, ["made", "written.txt"]);
+        assert_eq!(names, ["made", "secret.txt", "written.txt"]);
         for created in [
             shared.join("made"),
             shared.join("made/by"),
@@ -1381,11 +1439,47 @@ mod tests {
             0,
             "",
             true,
-            outsider,
+            outsider.clone(),
         )
         .await;
         assert_eq!(written.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert!(names_in(&shared).is_empty());
+        let read = read_at(
+            shared.join("secret.txt").to_str().unwrap(),
+            0,
+            64,
+            outsider.clone(),
+        )
+        .await;
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let listed = list(shared.to_str().unwrap(), outsider);
+        assert_eq!(listed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(names_in(&shared), ["secret.txt"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
+    fn a_command_as_an_account_gets_every_group_past_32() {
+        use std::os::unix::process::CommandExt;
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+        let groups: Vec<libc::gid_t> = (5000..5040).collect();
+        let member = owner(4242, 5000, &groups);
+        let output = unsafe {
+            std::process::Command::new("id")
+                .arg("-G")
+                .pre_exec(move || member.become_in_child())
+                .output()
+                .unwrap()
+        };
+        assert!(output.status.success(), "{output:?}");
+        let mut seen: Vec<libc::gid_t> = String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|gid| gid.parse().unwrap())
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, groups);
     }
 
     #[cfg(target_os = "linux")]

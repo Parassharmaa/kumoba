@@ -19,6 +19,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 ### Fixed
 
 - File operations run as a user (`files.write()`, `files.upload()`, `files.read()`, `files.list()`, `write-file`, `read-file`, `list-files` and the HTTP file endpoints with `user`) have the permissions a command run as that user has, supplementary groups included, on Linux and macOS sandboxes. Before, they used only the user's primary group, so a directory writable through another group refused them. Sandboxes from images built by an older release keep the old behaviour.
+- On Linux sandboxes, `exec`, `run()` and `shell` as a user in more than 32 groups failed with `No such file or directory`; they now run with all of the user's groups.
 
 ## [0.17.0] - 2026-12-04
 

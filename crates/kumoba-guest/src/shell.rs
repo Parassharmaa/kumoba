@@ -103,27 +103,16 @@ fn start(request: ShellRequest) -> io::Result<(AsyncFd<OwnedFd>, Child)> {
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave))
         .kill_on_drop(true);
-    let account = user
-        .as_ref()
-        .map(|user| {
-            std::ffi::CString::new(user.name.clone())
-                .map(|name| (name, user.account))
-                .map_err(io::Error::other)
-        })
-        .transpose()?;
+    let owner = user.as_ref().map(crate::files::Owner::of).transpose()?;
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if let Some((name, account)) = &account
-                && (libc::initgroups(name.as_ptr(), crate::agent::initgroups_gid(account.gid)) != 0
-                    || libc::setgid(account.gid) != 0
-                    || libc::setuid(account.uid) != 0)
-            {
-                return Err(io::Error::last_os_error());
+            match &owner {
+                Some(owner) => owner.become_in_child(),
+                None => Ok(()),
             }
-            Ok(())
         });
     }
     let child = command.spawn()?;

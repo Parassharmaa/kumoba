@@ -28,10 +28,15 @@ check file-roundtrip "$("${cli[@]}" read-file "$id" path=/tmp/cli.txt)" payload
 check list-files "$("${cli[@]}" list-files "$id" --path /tmp --json | grep -c '"cli.txt"')" 1
 printf 'nested' | "${cli[@]}" write-file "$id" --path /home/kumoba/cli/a/b.txt --user kumoba > /dev/null
 check write-parents "$("${cli[@]}" exec "$id" -- stat -c %U:%a /home/kumoba/cli /home/kumoba/cli/a | tr '\n' ' ')" "kumoba:755 kumoba:755 "
-"${cli[@]}" exec "$id" -- sh -c 'echo team:x:4646:kumoba >> /etc/group && mkdir /shared && chown root:4646 /shared && chmod 775 /shared' > /dev/null
+"${cli[@]}" exec "$id" -- sh -c 'for n in $(seq 1 40); do echo "g$n:x:$((4600 + n)):kumoba"; done >> /etc/group && mkdir /shared && echo secret > /shared/secret.txt && chown root:4640 /shared /shared/secret.txt && chmod 770 /shared && chmod 640 /shared/secret.txt' > /dev/null
+check exec-group "$("${cli[@]}" exec "$id" --user kumoba -- cat /shared/secret.txt)" secret
 printf 'team' | "${cli[@]}" write-file "$id" --path /shared/team/a.txt --user kumoba > /dev/null
 check write-group "$("${cli[@]}" read-file "$id" path=/shared/team/a.txt user=kumoba)" team
+check read-group "$("${cli[@]}" read-file "$id" path=/shared/secret.txt user=kumoba)" secret
+check list-group "$("${cli[@]}" list-files "$id" --path /shared --user kumoba --json | grep -c '"secret.txt"')" 1
 check write-group-refused "$(status "${cli[@]}" write-file "$id" --path /shared/b.txt --user nobody content=no)" 1
+check read-group-refused "$(status "${cli[@]}" read-file "$id" path=/shared/secret.txt user=nobody)" 1
+check list-group-refused "$(status "${cli[@]}" list-files "$id" --path /shared --user nobody)" 1
 marker="cli-smoke-$$"
 check run "$("${cli[@]}" run --image "$image" --labels "smoke=$marker" -- echo one-shot)" one-shot
 check run-cleans-up "$("${cli[@]}" list --label "smoke:$marker" -q | wc -l | tr -d ' ')" 0

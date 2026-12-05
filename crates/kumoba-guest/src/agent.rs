@@ -323,11 +323,6 @@ pub(crate) fn initgroups_gid(gid: u32) -> libc::c_int {
     gid.cast_signed()
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn initgroups_gid(gid: u32) -> libc::gid_t {
-    gid
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
