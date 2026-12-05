@@ -872,7 +872,7 @@
       "path": "/v1/sandboxes/{id}/files",
       "positional": ["id"],
       "rest": null,
-      "summary": "Write a file into the guest"
+      "summary": "Write a file into the guest, creating missing parent directories"
     },
     {
       "defaultSandbox": true,

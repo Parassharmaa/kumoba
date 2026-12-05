@@ -79,7 +79,7 @@ Create a sandbox when you need state between commands: installed packages, files
    kumoba read-file "$id" --path /workspace/out.png -o out.png
    ```
 
-   `content=@file` reads a local file, and without it `write-file` reads stdin. Paths inside the guest are absolute. For a whole project, pack it: `tar czf - . | kumoba write-file "$id" --path /workspace/src.tgz`, then `kumoba exec "$id" --cwd /workspace -- tar xzf src.tgz`.
+   `content=@file` reads a local file, and without it `write-file` reads stdin. Paths inside the guest are absolute, and missing parent directories are created. For a whole project, pack it: `tar czf - . | kumoba write-file "$id" --path /workspace/src.tgz`, then `kumoba exec "$id" --cwd /workspace -- tar xzf src.tgz`.
 
 4. Stop or delete it when you are done:
 

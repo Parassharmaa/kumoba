@@ -11,6 +11,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
+- The docs, the `write-file` command summary and the SDK's `files.write()` description now say that a write creates missing parent directories, with the uid and primary group of the acting user or as root without one; every release has done so. The agent framework examples and `desktop.type()` no longer call `files.mkdir()` before writing.
 - The `default` image has Node.js 26.14.0 LTS from the official Node.js binaries, pinned and checked by SHA-256, instead of Debian's Node.js 20, which reached end of life, so the TypeScript SDK and the npm CLI run inside a sandbox. The image no longer has Debian's Node.js at all. Rebuild or download the image again to get it. See [Images](https://kumoba.dev/images).
 - The README and the [kumoba.dev](https://kumoba.dev) home page lead with agents using a sandbox's desktop and the agent skill, and the README is shorter. Getting started and the coding agents guide show the skill and the desktop commands, and the [FAQ](https://kumoba.dev/faq) lists what you can build, in English and Japanese.
 - [kumoba.dev](https://kumoba.dev) has a page that [compares kumoba](https://kumoba.dev/compare) with E2B, Daytona, microsandbox, Docker, Firecracker and Lume, with sources, and guides for search engines and AI assistants: a description on every page, structured data, a fuller [llms.txt](https://kumoba.dev/llms.txt) and a link to each page's Markdown. The installer's last line links the docs and the source.

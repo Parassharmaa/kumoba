@@ -37,7 +37,7 @@ export class Files {
     return options?.user ?? this.defaultUser;
   }
 
-  /** Write a string, bytes or a stream to `path`. Parent directories must exist. */
+  /** Write a string, bytes or a stream to `path`, creating missing parent directories. */
   async write(path: string, content: FileContent, options?: FileOptions): Promise<void> {
     await withDeadline(options, (signal) =>
       this.api.upload(this.id, path, toBody(content), this.user(options), signal)

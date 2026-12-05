@@ -37,13 +37,22 @@ describe.skipIf(!live)("against a real kumobad", () => {
     expect(slow.timedOut).toBe(true);
 
     const bytes = Buffer.alloc(2_500_000, 7);
-    await sandbox.files.mkdir("/workspace/up");
-    await sandbox.files.write("/workspace/up/blob", bytes);
-    expect((await sandbox.files.read("/workspace/up/blob")).equals(bytes)).toBe(true);
-    expect(await sandbox.files.list("/workspace/up")).toEqual([
+    await sandbox.files.write("/workspace/up/nested/blob", bytes);
+    expect((await sandbox.files.read("/workspace/up/nested/blob")).equals(bytes)).toBe(true);
+    expect(await sandbox.files.list("/workspace/up/nested")).toEqual([
       { name: "blob", kind: "file", size: bytes.length },
     ]);
-    expect(await sandbox.files.exists("/workspace/up/blob")).toBe(true);
+    expect(await sandbox.files.exists("/workspace/up/nested/blob")).toBe(true);
+
+    await sandbox.files.write("/home/kumoba/made/by/user.txt", "mine", { user: "kumoba" });
+    const owners = await sandbox.run(
+      "stat -c %U /home/kumoba/made /home/kumoba/made/by /home/kumoba/made/by/user.txt"
+    );
+    expect(owners.stdout).toBe("kumoba\nkumoba\nkumoba\n");
+    await expect(
+      sandbox.files.write("/root/denied/x.txt", "no", { user: "kumoba" })
+    ).rejects.toMatchObject({ code: "guest_error" });
+    expect(await sandbox.files.exists("/root/denied")).toBe(false);
     await sandbox.files.remove("/workspace/up");
     expect(await sandbox.files.exists("/workspace/up")).toBe(false);
 
