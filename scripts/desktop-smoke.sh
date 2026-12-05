@@ -29,6 +29,11 @@ else:
 id=$("${cli[@]}" create --image default --cpu 2 --memory-mib 2048 -q)
 "${cli[@]}" start "$id" -q > /dev/null
 export KUMOBA_SANDBOX=$id
+node_version=$(sed -n 's/^ARG NODE_VERSION=//p' "$(dirname "$0")/../images/default/Dockerfile")
+exact node-root "$("${cli[@]}" exec "$id" -- node --version)" "v$node_version"
+exact node-user "$("${cli[@]}" exec "$id" --user kumoba -- node --version)" "v$node_version"
+check npm "$("${cli[@]}" exec "$id" --user kumoba -- npm --version)" .
+check npx "$("${cli[@]}" exec "$id" --user kumoba -- npx --version)" .
 exact not-started-exit "$(status "${cli[@]}" screenshot)" 1
 check not-started-hint "$(cat "$scratch/err")" "kumoba desktop $id"
 check painted "$("${cli[@]}" desktop --user kumoba --json)" '"painted":true'

@@ -59,7 +59,7 @@ The guest only ever sees a placeholder. The real value stays in kumobad's memory
 
 ## What is in the default image?
 
-Debian 13 with Python, Node.js, Chromium, an xfce desktop and a `kumoba` user who owns `/workspace`. You can [build your own image](/images).
+Debian 13 with Python, Node.js 26 LTS, Chromium, an xfce desktop and a `kumoba` user who owns `/workspace`. You can [build your own image](/images).
 
 ## Is it ready for production?
 

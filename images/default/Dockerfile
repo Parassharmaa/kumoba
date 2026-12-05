@@ -8,13 +8,36 @@ RUN apt-get update \
     bash ca-certificates curl wget git jq unzip zip xz-utils procps sudo locales less file \
     openssh-client iproute2 \
     python3 python3-pip python3-venv python3-pil python3-pyatspi gir1.2-atspi-2.0 \
-    nodejs npm \
     chromium fonts-dejavu fonts-liberation fonts-noto-cjk \
     xvfb xfce4-session xfwm4 xfdesktop4 xfce4-panel xfce4-terminal xfce4-settings \
-    dbus-x11 at-spi2-core libglib2.0-bin gsettings-desktop-schemas x11-utils x11vnc novnc websockify scrot xdotool libnss3-tools \
-  && rm -rf /var/lib/apt/lists/* \
+    dbus-x11 at-spi2-core libglib2.0-bin gsettings-desktop-schemas x11-utils x11vnc websockify scrot xdotool libnss3-tools \
+  && novnc=$(mktemp -d) && chown _apt "$novnc" \
+  && (cd "$novnc" && apt-get download novnc) \
+  && dpkg-deb -x "$novnc"/novnc_*.deb "$novnc/root" \
+  && cp -a "$novnc/root/usr/share/novnc" /usr/share/ \
+  && cp -a "$novnc/root/usr/share/doc/novnc" /usr/share/doc/ \
+  && rm -rf "$novnc" /var/lib/apt/lists/* \
+  && test -f /usr/share/novnc/vnc.html \
   && sed -i 's/^# *\(en_US.UTF-8\)/\1/' /etc/locale.gen \
   && locale-gen
+
+ARG NODE_VERSION=26.14.0
+RUN case "$(dpkg --print-architecture)" in \
+    amd64) node_arch=x64 node_sha256=9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1 ;; \
+    arm64) node_arch=arm64 node_sha256=99064162db575e6a4cf77a6c34ea278b41d535808078766ec6ebd833915e872b ;; \
+    *) echo "no Node.js build for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+  esac \
+  && archive=/tmp/node-v$NODE_VERSION-linux-$node_arch.tar.xz \
+  && curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$node_arch.tar.xz" -o "$archive" \
+  && printf '%s  %s\n' "$node_sha256" "$archive" | sha256sum -c - \
+  && tar -xJf "$archive" -C /usr/local --strip-components=1 --no-same-owner \
+  && rm "$archive" /usr/local/CHANGELOG.md /usr/local/README.md \
+  && mv /usr/local/LICENSE /usr/local/share/doc/node/LICENSE \
+  && if dpkg -s nodejs > /dev/null 2>&1; then echo "Debian's nodejs is installed" >&2; exit 1; fi \
+  && node_reported=$(node --version) \
+  && if [[ "$node_reported" != "v$NODE_VERSION" ]]; then echo "node --version is $node_reported, not v$NODE_VERSION" >&2; exit 1; fi \
+  && npm --version \
+  && npx --version
 
 RUN useradd --uid 1000 --create-home --shell /bin/bash kumoba \
   && printf '%s\n' 'kumoba ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/kumoba \
