@@ -302,6 +302,7 @@ export type ScreenshotOptions = CallOptions & {
   scale?: number;
   /** Draw the mouse cursor. Defaults to false. */
   cursor?: boolean;
+  settle?: boolean;
 };
 
 export type MouseButton = "left" | "middle" | "right";

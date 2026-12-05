@@ -108,7 +108,7 @@ await sandbox.setSecrets([
 ]);
 
 await sandbox.desktop.start();
-const png = await sandbox.desktop.screenshot();
+const png = await sandbox.desktop.screenshot({ settle: true });
 await sandbox.desktop.click(200, 300);
 await sandbox.desktop.type("hello");
 await sandbox.desktop.hotkey("ctrl+s");
@@ -119,7 +119,9 @@ console.log(view.url, view.viewer);
 
 `expose()` and `liveView()` return the link kumobad sends, on its preview listener. When browsers reach that listener at another address, for example through a reverse proxy, pass `publicUrl` and the links start with it instead. Never point `publicUrl` at the API address: it serves previews only as downloads. `url` is `null` when kumobad has no preview listener and `publicUrl` is not set; `path` is always there.
 
-`liveView()` returns a link to the [live view](/guide/desktop) and which viewer it opens: `stream`, kumoba's own, or `vnc`, the noVNC bridge that older images have, whose link is its ready-to-open `vnc.html` page. It asks kumobad, which starts the desktop when it isn't running. `liveView({ watchOnly: true })` returns a link that only watches: kumobad starts the desktop for it, and the engine ignores the page's keyboard, mouse and clipboard. When the sandbox has no such link, with the noVNC viewer, an image from 0.7.1 or earlier, or an older kumobad, it throws a `KumobaError` with code `upgrade_required` rather than return a link that controls the desktop. On a macOS sandbox `liveView()` is the one `desktop` method that works: kumobad reads the screen on the host, and there is no desktop helper inside macOS for the others.
+`desktop.start()` asks kumobad to start the desktop, like `kumoba desktop`. On a Linux sandbox it returns once the desktop has drawn its first screen, so the next screenshot shows it, with the running processes and `painted: true`, such as `{ xvfb: true, xfce4: true, view: true, painted: true }`. When the screen is still one colour after 20 s it returns anyway, with `painted: false` and a `warning`. It throws a `KumobaError` with status 422 when the image has no desktop or its live view does not start listening. A macOS sandbox, or a kumobad from 0.16 or earlier, leaves `painted` out. `desktop.screenshot({ settle: true })` first waits up to 3 s for two captures in a row to match and not be one colour, like `kumoba screenshot --settle`, then takes the picture with the other options; it needs kumobad 0.17 or later. `hotkey()` and `press()` send the keys to kumobad, the same call `kumoba key` makes. It takes key names such as `Enter`, `ArrowLeft`, `PageUp` or `F5` in any case, and a letter after a modifier is the same key in either case, so `hotkey("ctrl+A")` is `ctrl+a`; a single letter on its own types that letter as written. The names are read by kumobad from the release after 0.17, with any image. Against kumobad 0.16 or earlier, which has no key route, `hotkey()`, `press()` and `screenshot({ settle: true })` throw `upgrade_required`.
+
+`liveView()` returns a link to the [live view](/guide/desktop) and which viewer it opens: `stream`, kumoba's own, or `vnc`, the noVNC bridge that older images have, whose link is its ready-to-open `vnc.html` page. It asks kumobad, which starts the desktop when it isn't running. `liveView({ watchOnly: true })` returns a link that only watches: kumobad starts the desktop for it, and the engine ignores the page's keyboard, mouse and clipboard. When the sandbox has no such link, with the noVNC viewer, an image from 0.7.1 or earlier, or an older kumobad, it throws a `KumobaError` with code `upgrade_required` rather than return a link that controls the desktop. On a macOS sandbox `start()` and `liveView()` are the `desktop` methods that work: kumobad reads the screen on the host, and there is no desktop helper inside macOS for the others.
 
 ## Find sandboxes and read the access log
 

@@ -71,13 +71,32 @@ describe.skipIf(!live)("default image desktop", () => {
       x11vnc: true,
       novnc: true,
       view: true,
+      painted: true,
     });
+    await sandbox.files.write("/tmp/first.png", await sandbox.desktop.screenshot());
+    const colours = await sandbox.run(
+      `python3 -c 'from PIL import Image; print(len(Image.open("/tmp/first.png").convert("RGB").getcolors(1 << 24)))'`
+    );
+    expect(colours.ok, colours.stderr).toBe(true);
+    expect(Number(colours.stdout.trim())).toBeGreaterThan(8);
     expect(await sandbox.desktop.display()).toEqual({ width: 1024, height: 768 });
 
     await sandbox.run("setsid xfce4-terminal >/dev/null 2>&1 &", { env: { DISPLAY: ":0" } });
     await sandbox.run("sleep 2");
     await sandbox.desktop.type("echo kumoba-desktop-ok\n");
     await sandbox.run("sleep 1");
+    await sandbox.desktop.type("cho sdk-home-ok > /tmp/sdk-home");
+    await sandbox.desktop.hotkey("ctrl+A");
+    await sandbox.desktop.type("e");
+    await sandbox.desktop.press("Enter");
+    await sandbox.desktop.type("echo sdk-arrow-ok > /tmp/sdk-arrowx1");
+    await sandbox.desktop.press("ARROWLEFT");
+    await sandbox.desktop.hotkey("BackSpace");
+    await sandbox.desktop.hotkey("ENTER");
+    const keyed = await sandbox.run(
+      "for _ in $(seq 20); do [ -s /tmp/sdk-arrow1 ] && break; sleep 0.5; done; cat /tmp/sdk-home /tmp/sdk-arrow1"
+    );
+    expect(keyed.stdout).toBe("sdk-home-ok\nsdk-arrow-ok\n");
 
     const png = await sandbox.desktop.screenshot({ cursor: true });
     expect([...png.subarray(0, 4)]).toEqual([0x89, 0x50, 0x4e, 0x47]);
@@ -86,6 +105,11 @@ describe.skipIf(!live)("default image desktop", () => {
     const jpeg = await sandbox.desktop.screenshot({ format: "jpeg", scale: 0.5, quality: 60 });
     expect(jpeg.length).toBeGreaterThan(0);
     expect(jpeg.length).toBeLessThan(png.length);
+
+    const settled = await sandbox.desktop.screenshot({ settle: true });
+    expect([...settled.subarray(0, 4)]).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    const settledJpeg = await sandbox.desktop.screenshot({ settle: true, format: "jpeg" });
+    expect([...settledJpeg.subarray(0, 2)]).toEqual([0xff, 0xd8]);
 
     await sandbox.desktop.click(10, 10);
     expect(await sandbox.desktop.position()).toEqual({ x: 10, y: 10 });

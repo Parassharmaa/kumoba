@@ -149,6 +149,6 @@ Claude CodeやCodexのようにシェルを使えるコーディングエージ�
 | `drag` | `kumoba drag 100 200 400 200` | 1つ目の位置でボタンを押し、2つ目の位置まで動かして離します |
 | `scroll` | `kumoba scroll 500 400 down --amount 5` | 指定した位置でホイールを`up`または`down`に回します。`--amount`を省くと3段です |
 | `type` | `kumoba type "hello world"` | フォーカスのある欄に文字を入力します。改行はReturnキーになります |
-| `key` | `kumoba key ctrl+shift+t` | `Return`、`Tab`、`Escape`、`F5`などのキー、または`+`でつないだ組み合わせを押します |
+| `key` | `kumoba key ctrl+shift+t` | `Return`、`Tab`、`Escape`、`F5`などのキー、または`+`でつないだ組み合わせを押します。`Enter`、`ArrowLeft`、`PageUp`などのキー名は大文字と小文字を区別せず、修飾キーと組み合わせた英字も大文字と小文字を区別しないので、`ctrl+A`は`ctrl+a`と同じです |
 
 これらのコマンドはデスクトップを起動したユーザーとして動くので、画面、入力、アクセシビリティツリーはすべて同じセッションのものです。`kumoba desktop`の前に実行すると、それを実行するようにというヒント付きで終了ステータス1で終わります。Linuxのサンドボックスで動き、macOSのサンドボックスにはライブビューだけがあります。同じコマンドは[HTTP API(英語)](/http-api#screenshots-and-input)のルートとしても使えます。

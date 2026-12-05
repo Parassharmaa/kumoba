@@ -26,7 +26,7 @@ kumoba desktop --user kumoba
 | `drag` | `kumoba drag 100 200 400 200` | Presses at the first point, moves to the second and releases |
 | `scroll` | `kumoba scroll 500 400 down --amount 5` | Turns the wheel `up` or `down` at a point, 3 steps unless `--amount` says otherwise |
 | `type` | `kumoba type "hello world"` | Types at the focused field, up to 10000 characters. A newline presses Return |
-| `key` | `kumoba key ctrl+l` | Presses a key such as `Return`, `Tab`, `Escape` or `F5`, or keys joined with `+` |
+| `key` | `kumoba key ctrl+l` | Presses a key such as `Return`, `Tab`, `Escape` or `F5`, or keys joined with `+`. `Enter`, `ArrowLeft`, `PageUp` and the other common names work in any case, and `ctrl+A` is `ctrl+a` |
 
 Coordinates are pixels from the top left of the screen, the same as in the screenshot.
 
