@@ -103,6 +103,7 @@ export type FakeKumobad = {
   shellDrop: boolean;
   watchLinks: boolean;
   desktop: "linux" | "linux-vnc-only" | "macos";
+  desktopPainted: boolean | undefined;
   desktopRequests: unknown[];
   desktopActions: { id: string; action: string; query: string; body: unknown }[];
   stall: (method: string, path: string) => boolean;
@@ -226,6 +227,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     shellDrop: false,
     watchLinks: false,
     desktop: "linux",
+    desktopPainted: true,
     desktopRequests: [],
     stall: () => false,
     stalled: [],
@@ -686,6 +688,26 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         fake.desktopRequests.push(asked);
         const vnc =
           fake.desktop === "linux-vnc-only" || (fake.desktop === "linux" && asked.viewer === "vnc");
+        const started =
+          fake.desktop === "macos"
+            ? { processes: { view: true } }
+            : {
+                processes: {
+                  xvfb: true,
+                  xfce4: true,
+                  x11vnc: true,
+                  novnc: true,
+                  view: !vnc,
+                  watch: !vnc,
+                },
+                ...(fake.desktopPainted === undefined ? {} : { painted: fake.desktopPainted }),
+                ...(fake.desktopPainted === false
+                  ? {
+                      warning:
+                        "the desktop did not draw within 20 s; take a screenshot to see whether it is still starting",
+                    }
+                  : {}),
+              };
         if (vnc) {
           send(response, 200, {
             ...link(
@@ -694,6 +716,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
             ),
             expiresAtMs: Date.now() + asked.ttlSeconds * 1000,
             viewer: "vnc",
+            ...started,
           });
           return;
         }
@@ -701,6 +724,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           ...link(fake, `/v1/preview/token-${fake.desktop === "macos" ? "host" : "6090"}/`),
           expiresAtMs: Date.now() + asked.ttlSeconds * 1000,
           viewer: "stream",
+          ...started,
           ...(fake.watchLinks
             ? (({ url, path }) => ({ watchUrl: url, watchPath: path }))(
                 link(fake, "/v1/preview/token-watch/")

@@ -24,7 +24,6 @@ export const DESKTOP_VNC_PORT = 6080;
 export const DESKTOP_STREAM_PORT = 6090;
 
 const runningSchema = z.object({ running: z.boolean() });
-const startSchema = z.record(z.string(), z.boolean());
 const displaySchema = z.object({
   displays: z.array(z.object({ isActive: z.boolean(), width: z.number(), height: z.number() })),
 });
@@ -48,6 +47,18 @@ const nodeSchema: z.ZodType<AccessibilityNode> = z.lazy(() =>
 const treeSchema = z.object({ root: nodeSchema.nullable(), truncated: z.boolean() });
 
 export type DesktopProcess = "xvfb" | "xfce4" | "x11vnc" | "novnc" | "view";
+
+export type DesktopStarted = Partial<Record<DesktopProcess, boolean>> & {
+  watch?: boolean;
+  painted?: boolean;
+  warning?: string;
+};
+
+type Daemon = {
+  start: (signal: Signal) => Promise<DesktopStarted>;
+  settledScreenshot: (signal: Signal) => Promise<Buffer>;
+  liveView: (options: LiveViewOptions) => Promise<LiveView>;
+};
 
 export type LiveView = Exposed & {
   /** The viewer the link opens. */
@@ -81,13 +92,14 @@ function unexpectedOutput(args: readonly (string | number)[], cause: unknown): K
 
 /**
  * Drive the Xvfb/xfce desktop in images built from `images/default`.
- * Every call shells out to `/usr/local/bin/kumoba-desktop` inside the guest.
+ * `start()`, `liveView()` and a settled screenshot ask kumobad; the other calls shell out to
+ * `/usr/local/bin/kumoba-desktop` inside the guest.
  */
 export class Desktop {
   constructor(
     private readonly sh: Sh,
     private readonly files: Files,
-    private readonly hosted: (options: LiveViewOptions) => Promise<LiveView>
+    private readonly daemon: Daemon
   ) {}
 
   private async helper(
@@ -144,8 +156,8 @@ export class Desktop {
   }
 
   /** Start Xvfb, the window manager and the live views if they are not running. */
-  async start(options: CallOptions = {}): Promise<Record<string, boolean>> {
-    return withDeadline(options, (signal) => this.json(startSchema, ["start"], signal, 60_000));
+  async start(options: CallOptions = {}): Promise<DesktopStarted> {
+    return withDeadline(options, (signal) => this.daemon.start(signal));
   }
 
   async status(process: DesktopProcess, options: CallOptions = {}): Promise<boolean> {
@@ -179,6 +191,10 @@ export class Desktop {
     const compressed = format === "jpeg" || (options.scale !== undefined && options.scale !== 1);
     const path = `${SCRATCH}/${randomUUID()}.${format === "jpeg" ? "jpg" : "png"}`;
     return withDeadline(options, async (signal) => {
+      if (options.settle === true) {
+        const settled = await this.daemon.settledScreenshot(signal);
+        if (format === "png" && !compressed && options.cursor !== true) return settled;
+      }
       await this.helper(
         [
           "screenshot",
@@ -289,7 +305,7 @@ export class Desktop {
       });
     }
     return withDeadline(options, async (signal) =>
-      this.hosted({
+      this.daemon.liveView({
         ...(options.ttlSeconds === undefined ? {} : { ttlSeconds: options.ttlSeconds }),
         ...(options.viewer === undefined ? {} : { viewer: options.viewer }),
         ...(options.watchOnly === true ? { watchOnly: true } : {}),

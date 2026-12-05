@@ -148,6 +148,57 @@ class Helper(unittest.TestCase):
         self.assertFalse(start())
         self.assertTrue((self.helper.STATE / "start.lock").is_file())
 
+    def test_a_letter_with_modifiers_is_the_same_key_in_either_case(self):
+        for written in ["ctrl+a", "ctrl+A", "CTRL+A", "Control+A"]:
+            self.assertEqual(self.helper.chord(written.split("+")), "ctrl+a", written)
+        self.assertEqual(self.helper.chord(["ctrl", "shift", "T"]), "ctrl+shift+t")
+        self.assertEqual(self.helper.chord(["shift", "A"]), "shift+a")
+        self.assertEqual(self.helper.chord(["Meta", "Q"]), "super+q")
+
+    def test_a_letter_on_its_own_keeps_its_case(self):
+        self.assertEqual(self.helper.chord(["A"]), "A")
+        self.assertEqual(self.helper.chord(["a"]), "a")
+
+    def test_common_key_names_are_accepted_in_any_case(self):
+        names = {
+            "Up": ["ArrowUp", "ARROWUP", "arrowup", "Up", "UP"],
+            "Down": ["ArrowDown", "ARROWDOWN", "down"],
+            "Left": ["ArrowLeft", "ARROWLEFT", "LEFT"],
+            "Right": ["ArrowRight", "arrowright", "Right"],
+            "Return": ["Enter", "ENTER", "Return", "RETURN"],
+            "Escape": ["Escape", "ESCAPE", "Esc"],
+            "Tab": ["Tab", "TAB"],
+            "BackSpace": ["Backspace", "BACKSPACE", "BackSpace"],
+            "Delete": ["Delete", "DELETE", "Del"],
+            "Home": ["Home", "HOME"],
+            "End": ["End", "END"],
+            "Prior": ["PageUp", "PAGEUP", "Page_Up"],
+            "Next": ["PageDown", "pagedown", "PAGE_DOWN"],
+        }
+        for keysym, written in names.items():
+            for name in written:
+                self.assertEqual(self.helper.chord([name]), keysym, name)
+        for number in range(1, 13):
+            for name in [f"F{number}", f"f{number}"]:
+                self.assertEqual(self.helper.chord([name]), f"F{number}", name)
+
+    def test_names_combine_with_modifiers(self):
+        self.assertEqual(self.helper.chord("ctrl+shift+ArrowLeft".split("+")), "ctrl+shift+Left")
+        self.assertEqual(self.helper.chord("alt+F4".split("+")), "alt+F4")
+        self.assertEqual(self.helper.chord("SHIFT+TAB".split("+")), "shift+Tab")
+
+    def test_other_key_names_pass_through_unchanged(self):
+        self.assertEqual(self.helper.chord(["XF86AudioPlay"]), "XF86AudioPlay")
+        self.assertEqual(self.helper.chord(["ctrl", "XF86AudioPlay"]), "ctrl+XF86AudioPlay")
+
+    def test_press_and_hotkey_send_the_same_chord(self):
+        sent = []
+        self.helper.xdotool = lambda *args: sent.append(args)
+        for argv in (["hotkey", "ctrl+A"], ["press", "A", "ctrl"], ["hotkey", "ArrowLeft"], ["press", "arrowleft"]):
+            self.patch(sys, "argv", ["kumoba-desktop", *argv])
+            self.helper.main()
+        self.assertEqual(sent, [("key", "--", "ctrl+a")] * 2 + [("key", "--", "Left")] * 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,8 +2,17 @@ import type { IncomingMessage } from "node:http";
 import type { Readable } from "node:stream";
 import { z } from "zod";
 import { KumobaError } from "./errors.js";
-import { type Body, checkedDownload, failedHostSchema, Http, type TlsOptions } from "./http.js";
+import {
+  type Body,
+  checkedDownload,
+  failedHostSchema,
+  Http,
+  readBody,
+  type TlsOptions,
+} from "./http.js";
 import type { Network, SandboxInfo, Secret } from "./types.js";
+
+const MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024;
 
 const networkSchema = z.object({
   mode: z.enum(["open", "allowlist", "blocked"]),
@@ -187,6 +196,9 @@ const desktopSchema = previewSchema.extend({
   viewer: z.enum(["stream", "vnc"]),
   watchUrl: z.string().nullish(),
   watchPath: z.string().optional(),
+  processes: z.record(z.string(), z.boolean()).nullish(),
+  painted: z.boolean().optional(),
+  warning: z.string().optional(),
 });
 const mountedSchema = z.object({ mountedEnvVars: z.array(z.string()) });
 const deletedSchema = z.object({ deletedNames: z.array(z.string()) });
@@ -520,6 +532,23 @@ export class Api {
       },
       signal,
     });
+  }
+
+  async screenshot(
+    id: string,
+    settle: boolean,
+    user: string | undefined,
+    signal?: AbortSignal
+  ): Promise<Buffer> {
+    const query = new URLSearchParams();
+    if (settle) query.set("settle", "true");
+    if (user) query.set("user", user);
+    const response = await this.http.open({
+      method: "GET",
+      path: sandboxPath(id, "/desktop/screenshot", query),
+      signal,
+    });
+    return readBody(checkedDownload(response, signal), MAX_SCREENSHOT_BYTES);
   }
 
   async putSecrets(
