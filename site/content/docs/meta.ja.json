@@ -15,6 +15,7 @@
     "guide/macos",
     "guide/remote-daemon",
     "guide/fleet",
+    "guide/upgrade",
     "troubleshooting",
     "---英語のドキュメント---",
     "[インストール方法](/install)",
