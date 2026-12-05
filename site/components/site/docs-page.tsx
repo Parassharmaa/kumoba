@@ -33,9 +33,10 @@ function markdownUrl(url: string): string {
 export function DocsPageView({ lang, slug }: { lang: Lang; slug: string[] }) {
   const page = load(lang, slug);
   const MDX = page.data.body;
+  const faq = slug.join("/") === "faq" ? faqData(page.data.structuredData, page.url) : undefined;
   return (
     <DocsPage toc={page.data.toc} full={page.data.full}>
-      {slug.join("/") === "faq" ? <JsonLd data={faqData(page.data.structuredData, page.url)} /> : null}
+      {faq && faq.mainEntity.length > 0 ? <JsonLd data={faq} /> : null}
       <DocsTitle>{page.data.title}</DocsTitle>
       <div className="flex flex-row flex-wrap items-center gap-2 border-b pb-5">
         <MarkdownCopyButton markdownUrl={markdownUrl(page.url)} />

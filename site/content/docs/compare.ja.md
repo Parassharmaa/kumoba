@@ -1,6 +1,6 @@
 ---
-title: kumobaとE2B、Docker、Firecrackerなどのサンドボックスの比較
-description: kumobaとE2B、Daytona、microsandbox、Docker、Firecracker、Lumeを、分離、macOS対応、デスクトップ、シークレットで比べます。
+title: kumobaとE2B、Docker、Firecrackerなどの比較
+description: kumobaとE2B、Daytona、microsandbox、Docker、Firecracker、Lumeを、分離、動く場所、macOS対応、デスクトップ、通信制御、シークレットで比べます。
 ---
 
 kumobaは、各サンドボックスを独自のカーネルを持つVMとして、自分で動かすマシン(Apple silicon MacかKVMが使えるLinuxサーバー)の上でアカウントなしに動かします。defaultイメージにはLinuxデスクトップが入っていて、エージェントは普通のCLIコマンドでそれを操作し、人はその様子をブラウザで見られます。
@@ -10,12 +10,12 @@ kumobaは、各サンドボックスを独自のカーネルを持つVMとして
 | | kumoba | E2B | Daytona | microsandbox | Dockerのコンテナ | Firecracker | Lume |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 分離 | 独自のカーネルを持つVM | サンドボックスごとのFirecrackerのmicroVM | デフォルトはLinuxコンテナ。Linux VM、Windows、macOSのサンドボックスもあり | 独自のLinuxカーネルを持つmicroVM | コンテナはホストのカーネルを共有 | LinuxのKVM上のmicroVM | AppleのVirtualization framework上のVM |
-| 動く場所 | ノートPC、サーバー、クラウド | E2Bのクラウド、または自分のホスト | Daytonaのクラウド。自分のマシンをランナーとして追加可能 | 自分のマシン、またはmicrosandboxのマネージドクラウド | Dockerが動く任意のマシン | 自分で用意したLinuxホスト | 自分のMac |
+| 動く場所 | ノートPC、サーバー、クラウド | E2Bのクラウド、または自分のホスト | Daytonaのクラウド。自分のマシンをランナーとして追加可能 | 自分のマシン。マネージドクラウドを準備中 | Dockerが動く任意のマシン | 自分で用意したLinuxホスト | 自分のMac |
 | セルフホスト | 可能。アカウント不要 | 可能: E2B Embed。E2Bのアカウント不要 | ランナーのみ。管理はDaytonaのコントロールプレーン | 可能。クラウドのアカウント不要 | 可能 | 可能 | 可能 |
-| ホストOS | macOS 14以降(Apple silicon)、KVMが使えるLinux | Embed: KVMが使えるLinux | 記載なし | macOS(Apple silicon)、KVMが使えるLinux、Windows | Linux。Docker DesktopでmacOSとWindowsも | KVMが使えるLinux | macOS 13以降(Apple silicon) |
+| ホストOS | macOS 14以降(Apple silicon)、KVMが使えるLinux | Embed: ハードウェア仮想化が使えるLinux | 記載なし | macOS(Apple silicon)、KVMが使えるLinux、Windows | Linux。Docker DesktopでmacOSとWindowsも | KVMが使えるLinux | macOS 13以降(Apple silicon) |
 | ゲストOS | Linux。ホストがmacOS 27以降のApple silicon MacならmacOSも | Linux | Linux、Windows、macOS | Linux | LinuxコンテナとWindowsコンテナ | Linux | macOS、Linux |
-| エージェント用のデスクトップ | defaultイメージに内蔵: スクリーンショット、UIツリー、クリック、入力、キー操作のCLIコマンド、スクリーンショット、クリック、入力、キー操作のSDKメソッド、ブラウザのライブビュー | E2B Desktop: マウス、キーボード、スクリーンショットのAPIを持つLinuxデスクトップ。VNCで配信 | Computer Use APIとVNC。Linux、Windows、macOSのサンドボックスで利用可能 | ハウツーガイドでVNCデスクトップを自分で構築 | 記載なし | 記載なし | ネイティブのビューアかVNC。エージェントはCua Driverで操作 |
-| 外向き通信の制御 | `open`、`allowlist`(ホスト名、ワイルドカード、IP、ポート)、`blocked`。動作中にも変更可能。すべての接続を記録 | オンかオフ、およびIP、範囲、ドメインの許可リストと拒否リスト | IPとドメインの許可リスト、またはすべて遮断。プランごとの制限あり | デフォルトで公開インターネットに接続でき、プライベートアドレスとメタデータのアドレスは遮断。許可リストかネットワークなし | `--network none`でネットワークを止める | 記載なし | NATかブリッジ接続。許可リストは記載なし |
+| エージェント用のデスクトップ | defaultイメージに内蔵: スクリーンショット、UIツリー、クリック、入力、キー操作のCLIコマンド、スクリーンショット、アクセシビリティツリー、クリック、入力、キー操作のSDKメソッド、ブラウザのライブビュー | E2B Desktop: マウス、キーボード、スクリーンショットのAPIを持つLinuxデスクトップ。VNCで配信 | Computer Use APIとVNC。Linux、Windows、macOSのサンドボックスで利用可能 | ハウツーガイドでVNCデスクトップを自分で構築 | 記載なし | 記載なし | ネイティブのビューアかVNC。エージェントはCua Driverで操作 |
+| 外向き通信の制御 | `open`、`allowlist`(ホスト名、ワイルドカード、IP、ポート)、`blocked`。動作中にも変更可能。すべての接続を記録 | オンかオフ、およびIP、範囲、ドメインの許可リストと、IPと範囲の拒否リスト。動作中にも変更可能 | IPとドメインの許可リスト、またはすべて遮断。プランごとの制限あり | デフォルトで公開インターネットに接続でき、プライベートアドレスとメタデータのアドレスは遮断。許可リストかネットワークなし | `--network none`でネットワークを止める | 記載なし | NATかブリッジ接続。許可リストは記載なし |
 | シークレット | ゲストはプレースホルダーだけを持ち、許可したホストへのHTTPSリクエストにkumobadが本当の値を入れる | 保存したシークレットを、外向き通信のプロキシが該当するHTTPSリクエストに入れる | サンドボックスにはプレースホルダー。許可したホスト宛てのときプロキシが値に置き換える | ゲストにはプレースホルダー。許可したホスト宛てのとき、ゲストの外で値に置き換える | Swarmのシークレット。コンテナ内にファイルとしてマウント | 記載なし | 記載なし |
 | インターフェース | CLI、TypeScript SDK、Rustクレート、HTTP API、エージェントスキル | JavaScriptとPythonのSDK、CLI | Python、TypeScript、Ruby、Go、JavaのSDK、CLI、API、MCPサーバー | CLI、TypeScript、Rust、Python、Go、RubyのSDK、MCPサーバー、エージェントスキル | CLI、Engine API、GoとPythonのSDK | ホスト上のAPI(OpenAPI) | CLI、ローカルのHTTP API、MCPサーバー |
 | ライセンス | Apache-2.0 | Apache-2.0(SDKとランタイム) | ホスティング型のサービス。公開リポジトリはAGPL-3.0で、メンテナンス終了 | Apache-2.0 | Docker Engine: Apache-2.0 | Apache-2.0 | MIT |
@@ -24,15 +24,15 @@ kumobaは、各サンドボックスを独自のカーネルを持つVMとして
 
 ## kumobaとE2Bの違い
 
-E2Bは、エージェントのコードを自社のクラウドのFirecracker microVMで動かすサービスで、JavaScriptとPythonのSDKがあります。ランタイムはApache-2.0で、E2B Embedを使うと、KVMが使えるLinuxホスト1台でE2Bのアカウントなしにすべてを動かせます。どちらも、外向き通信の許可リスト、サンドボックスの外で入れるシークレット、コンピューター操作用のデスクトップをドキュメントに載せています。kumobaはApple silicon Macでも動き、そこでmacOSのサンドボックスも動かせます。セルフホストの場合、E2B Embedは設計上1台のマシンで動きますが、kumobaは[フリート](/ja/guide/fleet)で複数のホストにサンドボックスを分散できます。E2Bは、メモリごとのサンドボックスの一時停止と、動いているサンドボックスのフォークをドキュメントに載せています。
+E2Bは、エージェントのコードを自社のクラウドのFirecracker microVMで動かすサービスで、JavaScriptとPythonのSDKがあります。ランタイムはApache-2.0で、E2B Embedを使うと、ハードウェア仮想化が使えるLinuxマシン1台でE2Bのアカウントなしにすべてを動かせます。どちらも、外向き通信の許可リスト、サンドボックスの外で入れるシークレット、コンピューター操作用のデスクトップをドキュメントに載せています。kumobaはApple silicon Macでも動き、そこでmacOSのサンドボックスも動かせます。セルフホストの場合、E2B Embedは設計上1台のマシンで動きますが、kumobaは[フリート](/ja/guide/fleet)で複数のホストにサンドボックスを分散できます。E2Bは、メモリごとのサンドボックスの一時停止と、動いているサンドボックスのフォークをドキュメントに載せています。
 
 ## kumobaとDaytonaの違い
 
-Daytonaはホスティング型のサンドボックスのプラットフォームです。サンドボックスはデフォルトでLinuxコンテナで、Linux VM、Windows、macOSのサンドボックスもあり、5つの言語のSDKがあります。自分のマシンをランナーとして追加できますが、管理するのはDaytonaのコントロールプレーンです。公開リポジトリ(AGPL-3.0)は2026年6月からメンテナンスされていません。DaytonaのmacOSサンドボックスは、組織が予約したDaytonaのホスト上のMacで動き、kumobaの[macOSのサンドボックス](/ja/guide/macos)は自分のMacで動きます。
+Daytonaはホスティング型のサンドボックスのプラットフォームです。サンドボックスはデフォルトでLinuxコンテナで、Linux VM、Windows、macOSのサンドボックスもあり、5つの言語のSDKがあります。自分のマシンをランナーとして追加できますが、管理するのはDaytonaのコントロールプレーンです。公開リポジトリ(AGPL-3.0)は、中心的な開発が非公開のコードベースに移った2026年6月からメンテナンスされていません。DaytonaのmacOSサンドボックスは、組織が予約したDaytonaのホスト上のMacで動き、kumobaの[macOSのサンドボックス](/ja/guide/macos)は自分のMacで動きます。
 
 ## kumobaとmicrosandboxの違い
 
-microsandboxは設計がもっとも近いツールです。独自のLinuxカーネルを持つmicroVMをローカルで動かすランタイムで、Apple silicon Mac、KVMが使えるLinux、Windowsで動きます。kumobaも使っているlibkrunへの謝辞があり、OCIイメージを動かし、デーモンなしでSDKからサンドボックスを起動します。マネージドクラウドもあります。kumobaと同じく、許可リストとプレースホルダーによるシークレットをドキュメントに載せています。kumobaのCLIとTypeScript SDKはデーモンを通す方式で、共通のHTTP API、署名付きのブラウザ用リンク、複数ホストのフリートを使えます。さらに、エージェントがCLIで操作できる[デスクトップ](/ja/guide/desktop)と、Mac上のmacOSのサンドボックスがあります。
+microsandboxは設計がもっとも近いツールです。独自のLinuxカーネルを持つmicroVMをローカルで動かすランタイムで、Apple silicon Mac、KVMが使えるLinux、Windowsで動きます。kumobaも使っているlibkrunへの謝辞があり、OCIイメージを動かし、デーモンなしでSDKからサンドボックスを起動します。マネージドクラウドも準備中です。kumobaと同じく、許可リストとプレースホルダーによるシークレットをドキュメントに載せています。kumobaのCLIとTypeScript SDKはデーモンを通す方式で、共通のHTTP API、署名付きのブラウザ用リンク、複数ホストのフリートを使えます。さらに、エージェントがCLIで操作できる[デスクトップ](/ja/guide/desktop)と、Mac上のmacOSのサンドボックスがあります。
 
 ## kumobaとDockerの違い
 

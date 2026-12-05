@@ -26,7 +26,7 @@ export function softwareData(lang: Lang) {
     isAccessibleForFree: true,
     offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
     downloadUrl: `${siteUrl}/install.sh`,
-    installUrl: `${siteUrl}/getting-started`,
+    installUrl: `${siteUrl}${localePath(lang, "/getting-started")}`,
     keywords:
       "AI agent sandbox, microVM, libkrun, code execution, computer use, agent desktop, self-hosted sandbox, E2B alternative, coding agent sandbox, KVM, Apple silicon",
     sameAs: [repoUrl, "https://www.npmjs.com/package/kumoba", "https://crates.io/crates/kumoba"],
@@ -39,11 +39,11 @@ export function faqData(page: StructuredPage, url: string) {
       name: heading.content,
       text: page.contents
         .filter((block) => block.heading === heading.id)
-        .map((block) => block.content.replace(/`/g, "").trim())
+        .map((block) => block.content.replace(/[`*]/g, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").trim())
         .filter(Boolean)
         .join(" "),
     }))
-    .filter((question) => question.name.endsWith("?") && question.text);
+    .filter((question) => /[?？]$/.test(question.name) && question.text && !question.text.includes("|"));
   return {
     "@context": "https://schema.org",
     "@type": "FAQPage",

@@ -13,7 +13,7 @@ Version ${version}, alpha, Apache-2.0. Source: ${repoUrl}
 - Agent skill: \`npx skills add Parassharmaa/kumoba\`, or have the agent run \`kumoba skill\`. It teaches Claude Code, Codex, Cursor and other coding agents to use sandboxes, network rules, secrets and the desktop.
 - Computer use: \`kumoba screenshot\`, \`kumoba ui-tree\`, \`kumoba click\`, \`kumoba type\` and \`kumoba key\` drive the sandbox desktop from any agent with a shell, while a person watches it live in the browser.
 - Safety: per-sandbox egress allowlists, secrets the guest never sees (the host swaps a placeholder for the real value on the way out) and a log of every connection.
-- Platforms: Apple silicon Macs with macOS 14 or later, and Linux on x86_64 or arm64 with /dev/kvm. On an Apple silicon Mac a sandbox can also run macOS.
+- Platforms: Apple silicon Macs with macOS 14 or later, and Linux on x86_64 or arm64 with /dev/kvm. macOS sandboxes need an Apple silicon Mac with macOS 27 or later.
 - Every docs page below is plain Markdown at its URL. The whole documentation as one file: ${siteUrl}/llms-full.txt
 `;
 
@@ -28,8 +28,7 @@ function describe(url: string): string {
 }
 
 function link(url: string, name: string): string {
-  const path = url === "/" ? "/index" : url;
-  return `- [${name}](${siteUrl}${path}.md)${describe(url)}`;
+  return `- [${name}](${siteUrl}${url}.md)${describe(url)}`;
 }
 
 function walk(nodes: Node[], sections: { title: string; lines: string[] }[]) {

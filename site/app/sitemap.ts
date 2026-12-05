@@ -10,7 +10,8 @@ function languages(slugs: string[]): Record<string, string> {
   const entries = i18n.languages
     .filter((lang) => slugs.length === 0 || source.getPage(slugs, lang) !== undefined)
     .map((lang) => [lang, `${siteUrl}${localePath(lang, path)}`]);
-  return Object.fromEntries(entries);
+  if (entries.length < 2) return {};
+  return Object.fromEntries([...entries, ["x-default", `${siteUrl}${path}`]]);
 }
 
 export default function sitemap(): MetadataRoute.Sitemap {
