@@ -583,7 +583,7 @@ async fn invoke(
             save_bytes(response, output).await
         }
         _ => {
-            let value = read_json(response, method).await?;
+            let value = read_json(response, method, usize::MAX).await?;
             if spec["render"] == "elements" && !parsed.json && !parsed.quiet {
                 print_elements(&value);
             } else {
@@ -674,11 +674,10 @@ fn prepare(spec: &Value, parsed: &mut args::Parsed) -> Prepared {
 async fn read_json(
     response: hyper::Response<hyper::body::Incoming>,
     method: &str,
+    limit: usize,
 ) -> Result<Value, Failure> {
     let unknown = |failure: Failure| client::maybe_ran(method, failure);
-    let bytes = client::read_all(response, usize::MAX)
-        .await
-        .map_err(unknown)?;
+    let bytes = client::read_all(response, limit).await.map_err(unknown)?;
     if bytes.is_empty() {
         return Ok(Value::Null);
     }

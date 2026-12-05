@@ -5,7 +5,23 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CommandSpec } from "../src/cli-args.js";
 import { VERSION } from "../src/cli-errors.js";
-import { Capture, jsonText, type McpIo, McpServer, mcpMain, serve, tools } from "../src/mcp.js";
+import {
+  Capture,
+  fileContent,
+  fileNote,
+  IMAGE_LIMIT,
+  imageContent,
+  jsonContent,
+  jsonText,
+  type McpIo,
+  McpServer,
+  mcpMain,
+  outputNote,
+  replyNote,
+  serve,
+  TEXT_LIMIT,
+  tools,
+} from "../src/mcp.js";
 
 type Json = Record<string, unknown>;
 
@@ -124,7 +140,8 @@ describe("kumoba mcp", () => {
         { KUMOBA_URL: daemon.url, KUMOBA_TOKEN: "t", ...test.env },
         () => "/nonexistent-home"
       );
-      const reply = (await server.answer(test.line ?? JSON.stringify(test.request))) ?? null;
+      const answered = await server.answer(test.line ?? JSON.stringify(test.request));
+      const reply: unknown = answered === undefined ? null : JSON.parse(answered);
       for (const [path, prefix] of Object.entries(test.prefixes ?? {})) {
         const { parent, key } = pointer(reply, path);
         expect(String(parent[key]).startsWith(prefix)).toBe(true);
@@ -154,50 +171,100 @@ describe("kumoba mcp", () => {
   });
 
   it("keeps the head and the tail of long output", () => {
-    const capture = new Capture();
-    for (let index = 0; index < 3; index += 1) capture.push(Buffer.alloc(Capture.HALF, "a"));
+    const half = TEXT_LIMIT / 4;
+    const capture = new Capture(TEXT_LIMIT / 2);
+    for (let index = 0; index < 3; index += 1) capture.push(Buffer.alloc(half, "a"));
     capture.push(Buffer.from("end"));
-    const note = `\n... ${String(Capture.HALF + 3)} bytes cut ...\n`;
-    const output = capture.text();
+    const output = capture.text(outputNote);
+    const note = outputNote(half + 3);
     expect(output.includes(note)).toBe(true);
     expect(output.endsWith("aend")).toBe(true);
-    expect(output.length).toBe(2 * Capture.HALF + note.length);
-    const short = new Capture();
+    expect(output.length).toBe(2 * half + note.length);
+    const split = new Capture(8);
+    split.push(Buffer.from("abcé"));
+    split.push(Buffer.from("0123456789"));
+    split.push(Buffer.from("éz"));
+    expect(split.text((cut) => `[${String(cut)}]`)).toBe("abc[11]9éz");
+    const short = new Capture(8);
     const word = Buffer.from("hé");
     short.push(word.subarray(0, 2));
     short.push(word.subarray(2));
-    expect(short.text()).toBe("hé");
+    expect(short.text(outputNote)).toBe("hé");
   });
 
-  it("answers every line but a cancelled call", async () => {
-    const silent = createNetServer(() => {});
-    const url = await listen(silent);
-    const lines = [
-      '{"jsonrpc":"2.0","id":1,"method":"ping"}',
-      "",
-      "garbage",
-      '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get","arguments":{"id":"x"}}}',
-      '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}',
-      '{"jsonrpc":"2.0","method":"notifications/initialized"}',
-      '{"jsonrpc":"2.0","id":"3","method":"ping"}',
-    ];
-    const written: string[] = [];
-    await serve(
-      new McpServer({ KUMOBA_URL: url, KUMOBA_TOKEN: "t" }, () => "/nonexistent-home"),
-      Readable.from([lines.join("\n")]),
-      (line) => written.push(line)
-    );
-    const replies = written
-      .join("")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Json)
-      .sort((a, b) => JSON.stringify(a.id).localeCompare(JSON.stringify(b.id)));
-    expect(replies).toEqual([
-      { jsonrpc: "2.0", id: "3", result: {} },
-      { jsonrpc: "2.0", id: 1, result: {} },
-      { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
+  it("returns a file as text when it reads as text and as base64 otherwise", () => {
+    const file = (data: Buffer) => {
+      const capture = new Capture(TEXT_LIMIT);
+      capture.push(data);
+      return fileContent(capture);
+    };
+    expect(file(Buffer.from("one\n\ttwo\r\n"))).toEqual([{ type: "text", text: "one\n\ttwo\r\n" }]);
+    expect(file(Buffer.from("\u001b[0m"))).toEqual([
+      { type: "text", text: '{"base64":"G1swbQ==","bytes":4}' },
     ]);
+    const shown = file(Buffer.from("0123456789".repeat(20_000)))[0]?.text as string;
+    expect(shown.startsWith("0123456789")).toBe(true);
+    expect(shown.includes(fileNote(200_000 - TEXT_LIMIT))).toBe(true);
+    expect(shown.length).toBe(TEXT_LIMIT + fileNote(200_000 - TEXT_LIMIT).length);
+    const binary = file(Buffer.alloc(200_000));
+    expect(binary.length).toBe(2);
+    expect(binary[1]?.text).toBe(
+      "base64 holds the first 49152 of 200000 bytes; read the rest with exec, such as with dd and base64"
+    );
+  });
+
+  it("keeps the head and the tail of a long reply and says how to ask for less", () => {
+    const value = { entries: Array.from({ length: 20_000 }, () => "x".repeat(10)) };
+    const shown = jsonContent(value)[0]?.text as string;
+    const total = Buffer.byteLength(jsonText(value));
+    expect(shown.startsWith('{"entries":["xxxxxxxxxx"')).toBe(true);
+    expect(shown.endsWith('"xxxxxxxxxx"]}')).toBe(true);
+    expect(shown.includes(replyNote(total - TEXT_LIMIT))).toBe(true);
+    expect(jsonContent({ id: "a" })).toEqual([{ type: "text", text: '{"id":"a"}' }]);
+  });
+
+  it("refuses a screenshot over the reply limit", () => {
+    const shot = (size: number) => ({ png: Buffer.alloc(size), width: 1024, height: 768 });
+    expect(imageContent(shot(10)).length).toBe(2);
+    expect(() => imageContent(shot(IMAGE_LIMIT + 1))).toThrow(
+      "the screenshot is 3145729 bytes, more than the 3 MiB a tool result carries; save it from a shell with `kumoba screenshot -o FILE`"
+    );
+  });
+
+  describe("the stdin loop", () => {
+    const stdinCases = (
+      fixture("mcp-stdin.json") as {
+        cases: {
+          name: string;
+          daemon?: string;
+          input?: string;
+          inputBase64?: string;
+          output: string[];
+        }[];
+      }
+    ).cases;
+    for (const test of stdinCases) {
+      it(`matches the shared fixture: ${test.name}`, async () => {
+        const url =
+          test.daemon === "silent"
+            ? await listen(createNetServer(() => {}))
+            : "unix:///nonexistent/kumobad.sock";
+        const input =
+          test.inputBase64 === undefined
+            ? Buffer.from(test.input ?? "")
+            : Buffer.from(test.inputBase64, "base64");
+        const written: string[] = [];
+        const started = Date.now();
+        await serve(
+          new McpServer({ KUMOBA_URL: url, KUMOBA_TOKEN: "t" }, () => "/nonexistent-home"),
+          Readable.from([input]),
+          (line) => written.push(line)
+        );
+        expect(Date.now() - started).toBeLessThan(4000);
+        const lines = written.join("").split("\n").filter(Boolean).sort();
+        expect(lines).toEqual([...test.output].sort());
+      });
+    }
   });
 
   it("prints its help and refuses arguments", async () => {

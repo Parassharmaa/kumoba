@@ -179,9 +179,13 @@ export function prepare(
   return { path, body };
 }
 
-export async function readJson(response: IncomingMessage, method: string): Promise<unknown> {
+export async function readJson(
+  response: IncomingMessage,
+  method: string,
+  limit = Number.MAX_SAFE_INTEGER
+): Promise<unknown> {
   const reason = method === "GET" ? undefined : "outcome_unknown";
-  const bytes = await readAll(response, Number.MAX_SAFE_INTEGER, reason);
+  const bytes = await readAll(response, limit, reason);
   if (bytes.length === 0) return null;
   try {
     return JSON.parse(bytes.toString("utf8"));

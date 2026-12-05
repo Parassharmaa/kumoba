@@ -834,7 +834,7 @@
           "content": [
             {
               "type": "text",
-              "text": "kumoba: missing id, argv [usage]\nhint: pass the sandbox id first, as in `kumoba exec <id> -- <argv...>`, or set KUMOBA_SANDBOX to it; `kumoba exec --help` shows the arguments"
+              "text": "kumoba: missing id, argv [usage]\nhint: pass id, or set KUMOBA_SANDBOX in the server's environment; the exec tool's input schema lists its arguments"
             }
           ],
           "isError": true
@@ -1154,7 +1154,7 @@
           "content": [
             {
               "type": "text",
-              "text": "kumoba: content must be text [usage]\nhint: `kumoba write-file --help` shows the arguments"
+              "text": "kumoba: content must be text [usage]\nhint: the write-file tool's input schema lists its arguments"
             }
           ],
           "isError": true
@@ -1181,7 +1181,7 @@
           "content": [
             {
               "type": "text",
-              "text": "kumoba: unknown argument lable [usage]\nhint: did you mean `label`? `kumoba list --help` shows the arguments"
+              "text": "kumoba: unknown argument lable [usage]\nhint: did you mean `label`? the list tool's input schema lists its arguments"
             }
           ],
           "isError": true
@@ -1209,7 +1209,7 @@
           "content": [
             {
               "type": "text",
-              "text": "kumoba: unknown argument [usage]\nhint: `kumoba get --help` shows the arguments"
+              "text": "kumoba: unknown argument [usage]\nhint: the get tool's input schema lists its arguments"
             }
           ],
           "isError": true
@@ -1266,7 +1266,7 @@
           "content": [
             {
               "type": "text",
-              "text": "frame \"Terminal\" at 10,20\n  push button \"Say \\\"hi\\\" \" at 40,35\nmore elements than were listed; raise --limit or --max-depth"
+              "text": "frame \"Terminal\" at 10,20\n  push button \"Say \\\"hi\\\" \" at 40,35\nmore elements than were listed; raise limit or maxDepth"
             }
           ]
         }
@@ -1388,6 +1388,325 @@
             {
               "type": "text",
               "text": "{\"button\": \"left\", \"x\": 300, \"y\": 200}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an argument of the wrong type is a tool error that names it",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": "ls -la"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: argv must be a list [usage]\nhint: the exec tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a number given as text is a tool error",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["ls"],
+            "timeoutMs": "5000"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: timeoutMs must be an integer [usage]\nhint: the exec tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "an id that is not text is a tool error and never reaches the daemon",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": {
+              "a": 1
+            }
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: id must be text [usage]\nhint: the get tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "list items are checked one by one",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["echo", 1]
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: argv[1] must be text [usage]\nhint: the exec tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "map values are checked against the schema",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["env"],
+            "env": {
+              "A": 1
+            }
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: env.A must be text [usage]\nhint: the exec tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a nested value outside its enum is a tool error that lists the choices",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+          "name": "create",
+          "arguments": {
+            "image": "test",
+            "network": {
+              "mode": "closed"
+            }
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: network.mode must be one of open, allowlist, blocked [usage]\nhint: the create tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a nullable argument takes null",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+          "name": "exec",
+          "arguments": {
+            "id": "sbx-1",
+            "argv": ["pwd"],
+            "cwd": null
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"type\": \"exit\", \"exitCode\": 0}\n"
+      },
+      "sent": {
+        "method": "POST",
+        "path": "/v1/sandboxes/sbx-1/exec",
+        "body": {
+          "argv": ["pwd"],
+          "cwd": null
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"exitCode\": 0, \"stderr\": \"\", \"stdout\": \"\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "null for an argument that is not nullable counts as left out, so KUMOBA_SANDBOX applies",
+      "env": {
+        "KUMOBA_SANDBOX": "sbx-1"
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": null
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": "sbx-1"
+        }
+      },
+      "sent": {
+        "method": "GET",
+        "path": "/v1/sandboxes/sbx-1"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"id\":\"sbx-1\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an argument named like an object property is unknown",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+          "name": "get",
+          "arguments": {
+            "id": "sbx-1",
+            "constructor": "x"
+          }
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "kumoba: unknown argument constructor [usage]\nhint: the get tool's input schema lists its arguments"
+            }
+          ],
+          "isError": true
+        }
+      }
+    },
+    {
+      "name": "a fleet note names the cursor argument, not the CLI flag",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 23,
+        "method": "tools/call",
+        "params": {
+          "name": "events",
+          "arguments": {}
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "events": [],
+          "truncated": false,
+          "nextCursor": "c1",
+          "unavailableHosts": ["h2"]
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 23,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"events\": [], \"nextCursor\": \"c1\", \"truncated\": false, \"unavailableHosts\": [\"h2\"]}"
+            },
+            {
+              "type": "text",
+              "text": "h2 did not answer; pass cursor c1 later to read what they still owe"
             }
           ]
         }

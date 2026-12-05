@@ -422,13 +422,75 @@ export function parseArgs(
   return parsed;
 }
 
+const EXPECTED: Record<string, string> = {
+  string: "text",
+  integer: "an integer",
+  number: "a number",
+  boolean: "true or false",
+  array: "a list",
+  object: "an object",
+  null: "null",
+};
+
+function fits(kind: string, value: unknown): boolean {
+  switch (kind) {
+    case "string":
+      return typeof value === "string";
+    case "integer":
+      return Number.isInteger(value);
+    case "number":
+      return typeof value === "number";
+    case "boolean":
+      return typeof value === "boolean";
+    case "array":
+      return Array.isArray(value);
+    case "object":
+      return typeof value === "object" && value !== null && !Array.isArray(value);
+    case "null":
+      return value === null;
+    default:
+      return true;
+  }
+}
+
+export function check(schema: JsonSchema, value: unknown, name: string): void {
+  const kinds = types(schema);
+  if (kinds.length > 0 && !kinds.some((kind) => fits(kind, value))) {
+    const wanted = kinds.map((kind) => EXPECTED[kind] ?? "something else");
+    throw new UsageError(`${name} must be ${wanted.join(" or ")}`);
+  }
+  if (schema.enum && typeof value === "string" && !schema.enum.includes(value)) {
+    throw new UsageError(`${name} must be one of ${schema.enum.map(String).join(", ")}`);
+  }
+  if (Array.isArray(value)) {
+    if (schema.items) {
+      const items = schema.items;
+      value.forEach((item, index) => {
+        check(items, item, `${name}[${String(index)}]`);
+      });
+    }
+  } else if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record).sort()) {
+      const field =
+        schema.properties && Object.hasOwn(schema.properties, key)
+          ? schema.properties[key]
+          : typeof schema.additionalProperties === "object" && schema.additionalProperties !== null
+            ? (schema.additionalProperties as JsonSchema)
+            : undefined;
+      if (field) check(field, record[key], `${name}.${said(key)}`);
+    }
+  }
+}
+
 export function parseObject(
   spec: CommandSpec,
   values: Record<string, unknown>,
   sandbox: string | undefined
 ): Parsed {
   const known = spec.inputSchema.properties ?? {};
-  const unknown = Object.keys(values).find((key) => !(key in known));
+  const names = Object.keys(values).sort();
+  const unknown = names.find((key) => !Object.hasOwn(known, key));
   if (unknown !== undefined) {
     const guess = closest(unknown, Object.keys(known));
     throw new UsageError(
@@ -436,25 +498,25 @@ export function parseObject(
       guess === undefined ? undefined : `did you mean \`${guess}\`?`
     );
   }
-  const parsed: Parsed = {
-    values: { ...values },
-    help: false,
-    quiet: false,
-    json: false,
-    open: false,
-  };
-  const bytes = bytesField(spec);
-  if (bytes !== undefined && bytes in parsed.values) {
-    const content = parsed.values[bytes];
-    if (typeof content !== "string") throw new UsageError(`${kebab(bytes)} must be text`);
-    parsed.bytes = Buffer.from(content, "utf8");
-    delete parsed.values[bytes];
+  const given: Record<string, unknown> = {};
+  for (const name of names) {
+    const schema = known[name] as JsonSchema;
+    if (values[name] === null && !types(schema).includes("null")) continue;
+    check(schema, values[name], name);
+    given[name] = values[name];
   }
-  if (sandbox && takesDefaultSandbox(spec) && !("id" in parsed.values)) {
-    parsed.values.id = sandbox;
+  const parsed: Parsed = { values: given, help: false, quiet: false, json: false, open: false };
+  const bytes = bytesField(spec);
+  const content = bytes === undefined ? undefined : given[bytes];
+  if (bytes !== undefined && typeof content === "string") {
+    parsed.bytes = Buffer.from(content, "utf8");
+    delete given[bytes];
+  }
+  if (sandbox && takesDefaultSandbox(spec) && !Object.hasOwn(given, "id")) {
+    given.id = sandbox;
     parsed.defaultedId = true;
   }
-  const short = shortList(spec.inputSchema, parsed.values, "");
+  const short = shortList(spec.inputSchema, given, "");
   if (short !== undefined) throw new UsageError(short);
   return parsed;
 }

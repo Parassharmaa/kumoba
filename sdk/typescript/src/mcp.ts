@@ -6,29 +6,36 @@ import {
   type Catalog,
   type CommandSpec,
   type JsonSchema,
+  missing as missingArguments,
   parseObject,
   SANDBOX_VARIABLE,
   takesDefaultSandbox,
   UsageError,
 } from "./cli-args.js";
 import { connection } from "./cli-config.js";
-import { type Context, hint, json as jsonError, plain, plainWord, VERSION } from "./cli-errors.js";
 import {
-  checkMissing,
+  type Context,
+  hint as cliHint,
+  type Failure,
+  json as jsonError,
+  plain,
+  plainWord,
+  VERSION,
+} from "./cli-errors.js";
+import {
   type Element,
+  Exit,
   elementLine,
   failureFor,
   fetchCatalog,
-  MORE_ELEMENTS,
   NO_ELEMENTS,
   owedNote,
   prepare,
-  readAll,
   readEvents,
   readJson,
   readPng,
 } from "./cli-run.js";
-import { Http, shownUrl } from "./http.js";
+import { checkedDownload, Http, shownUrl } from "./http.js";
 
 const MODERN = ["2026-07-28"];
 const LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -37,9 +44,12 @@ const PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO = "io.modelcontextprotocol/serverInfo";
 const TTL_MS = 60_000;
-const OUTPUT_LIMIT = 1024 * 1024;
-const BYTES_LIMIT = 16 * 1024 * 1024;
+export const TEXT_LIMIT = 96 * 1024;
+export const IMAGE_LIMIT = 3 * 1024 * 1024;
+const READ_LIMIT = 16 * 1024 * 1024;
+const GRACE_MS = 2000;
 const CONTENT_DESCRIPTION = "File content, as UTF-8 text";
+const MORE_ELEMENTS = "more elements than were listed; raise limit or maxDepth";
 
 export const INSTRUCTIONS =
   "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step.";
@@ -76,6 +86,27 @@ const invalidRequest = () => new Rpc(-32600, "Invalid Request");
 const isObject = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+function hint(failure: Failure, context: Context): string | undefined {
+  const next = cliHint(failure, context);
+  if (next === undefined || context.command === undefined) return next;
+  return next.replace(
+    `\`kumoba ${context.command} --help\` shows the arguments`,
+    `the ${context.command} tool's input schema lists its arguments`
+  );
+}
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (isObject(value)) {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, canonical(value[key])])
+    );
+  }
+  return value;
+}
+
 function errorReply(id: unknown, rpc: Rpc): JsonObject {
   return {
     jsonrpc: "2.0",
@@ -88,7 +119,14 @@ function errorReply(id: unknown, rpc: Rpc): JsonObject {
   };
 }
 
-const parseError = () => errorReply(null, new Rpc(-32700, "Parse error"));
+function line(reply: JsonObject, rawId: string | undefined): string {
+  const { jsonrpc: _, id, ...rest } = reply;
+  const shown =
+    id !== null && id !== undefined && rawId !== undefined ? rawId : JSON.stringify(id ?? null);
+  return `{"jsonrpc":"2.0","id":${shown},${JSON.stringify(canonical(rest)).slice(1)}`;
+}
+
+const parseError = () => line(errorReply(null, new Rpc(-32700, "Parse error")), undefined);
 
 function failedRpc(error: unknown, context: Context): Rpc {
   const failure = failureFor(error);
@@ -114,7 +152,7 @@ function era(params: JsonObject): boolean {
   if (typeof version !== "string" || !MODERN.includes(version)) {
     throw new Rpc(-32022, "Unsupported protocol version", {
       supported: SUPPORTED,
-      requested: version,
+      requested: typeof version === "string" ? version : JSON.stringify(version),
     });
   }
   if (!isObject(meta[CLIENT_CAPABILITIES])) {
@@ -175,78 +213,161 @@ export function tools(
 const text = (value: string): Content => ({ type: "text", text: value });
 
 export const jsonText = (value: unknown): string =>
-  (JSON.stringify(value) ?? "null").replace(
+  (JSON.stringify(canonical(value)) ?? "null").replace(
     /[\u007f-\u009f]/g,
     (each) => `\\u${each.charCodeAt(0).toString(16).padStart(4, "0")}`
   );
 
+const fatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function validUtf8(bytes: Buffer, stream = false): boolean {
+  try {
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes, { stream });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function completePrefix(bytes: Buffer): Buffer {
+  if (validUtf8(bytes) || !validUtf8(bytes, true)) return bytes;
+  for (let index = bytes.length - 1; index >= Math.max(0, bytes.length - 3); index -= 1) {
+    if (((bytes[index] as number) & 0xc0) === 0xc0) return bytes.subarray(0, index);
+  }
+  return bytes;
+}
+
+function completeSuffix(bytes: Buffer): Buffer {
+  let skip = 0;
+  while (skip < Math.min(3, bytes.length) && ((bytes[skip] as number) & 0xc0) === 0x80) skip += 1;
+  return bytes.subarray(skip);
+}
+
+const UNPRINTABLE = /(?![\n\r\t])\p{Cc}/u;
+
+function readableText(bytes: Buffer): boolean {
+  try {
+    return !UNPRINTABLE.test(fatal.decode(bytes));
+  } catch {
+    return false;
+  }
+}
+
 export class Capture {
-  static readonly HALF = OUTPUT_LIMIT / 2;
-  private head = Buffer.alloc(0);
+  private readonly half: number;
+  head = Buffer.alloc(0);
   private tail: Buffer[] = [];
   private tailLength = 0;
   private cut = 0;
 
+  constructor(limit: number) {
+    this.half = Math.floor(limit / 2);
+  }
+
   push(data: Buffer): void {
-    const room = Math.min(Math.max(Capture.HALF - this.head.length, 0), data.length);
+    const room = Math.min(Math.max(this.half - this.head.length, 0), data.length);
     if (room > 0) this.head = Buffer.concat([this.head, data.subarray(0, room)]);
     if (data.length > room) {
       this.tail.push(data.subarray(room));
       this.tailLength += data.length - room;
     }
-    if (this.tailLength > 2 * Capture.HALF) this.trim();
+    if (this.tailLength > 2 * this.half) this.trim();
   }
 
   private trim(): void {
-    const extra = Math.max(this.tailLength - Capture.HALF, 0);
-    if (extra === 0) return;
+    const extra = Math.max(this.tailLength - this.half, 0);
     const kept = Buffer.concat(this.tail).subarray(extra);
     this.tail = [kept];
     this.tailLength = kept.length;
     this.cut += extra;
   }
 
-  text(): string {
+  total(): number {
+    return this.head.length + this.tailLength + this.cut;
+  }
+
+  private pieces(): { head: Buffer; tail: Buffer; cut: number } {
     this.trim();
     const tail = Buffer.concat(this.tail);
-    if (this.cut === 0) return Buffer.concat([this.head, tail]).toString("utf8");
-    return `${this.head.toString("utf8")}\n... ${String(this.cut)} bytes cut ...\n${tail.toString("utf8")}`;
+    if (this.cut === 0) return { head: this.head, tail, cut: 0 };
+    const head = completePrefix(this.head);
+    const rest = completeSuffix(tail);
+    return {
+      head,
+      tail: rest,
+      cut: this.cut + (this.head.length - head.length) + (tail.length - rest.length),
+    };
+  }
+
+  readable(): boolean {
+    const { head, tail, cut } = this.pieces();
+    if (cut === 0) return readableText(Buffer.concat([head, tail]));
+    return readableText(head) && readableText(tail);
+  }
+
+  text(note: (cut: number) => string): string {
+    const { head, tail, cut } = this.pieces();
+    if (cut === 0) return Buffer.concat([head, tail]).toString("utf8");
+    return `${head.toString("utf8")}${note(cut)}${tail.toString("utf8")}`;
   }
 }
 
+export const outputNote = (cut: number): string =>
+  `\n... ${String(cut)} bytes cut; write the output to a file in the sandbox and read the part you need ...\n`;
+
+export const fileNote = (cut: number): string =>
+  `\n... ${String(cut)} bytes cut; read-file returns the first and last ${String(TEXT_LIMIT / 2048)} KiB, so read the rest with exec, such as with sed, head or tail ...\n`;
+
+export const replyNote = (cut: number): string =>
+  `\n... ${String(cut)} bytes cut; ask for less with the tool's arguments, such as limit or a filter ...\n`;
+
 async function events(response: IncomingMessage): Promise<Content[]> {
-  const stdout = new Capture();
-  const stderr = new Capture();
+  const stdout = new Capture(TEXT_LIMIT / 2);
+  const stderr = new Capture(TEXT_LIMIT / 2);
   const ended = await readEvents(response, (isStdout, data) => {
     (isStdout ? stdout : stderr).push(data);
     return true;
   });
   const reply = {
     ...("exitCode" in ended ? { exitCode: ended.exitCode } : {}),
-    stderr: stderr.text(),
-    stdout: stdout.text(),
+    stderr: stderr.text(outputNote),
+    stdout: stdout.text(outputNote),
     ...("exitCode" in ended ? {} : { timedOut: true }),
   };
   return [text(jsonText(reply))];
 }
 
-const UNPRINTABLE = /(?![\n\r\t])\p{Cc}/u;
-
-async function bytes(response: IncomingMessage): Promise<Content[]> {
-  const data = await readAll(response, BYTES_LIMIT);
-  let readable: string | undefined;
-  try {
-    readable = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
-  } catch {}
-  if (readable !== undefined && !UNPRINTABLE.test(readable)) return [text(readable)];
-  return [text(jsonText({ base64: data.toString("base64"), bytes: data.length }))];
+export function fileContent(capture: Capture): Content[] {
+  if (capture.readable()) return [text(capture.text(fileNote))];
+  const total = capture.total();
+  const content = [text(jsonText({ base64: capture.head.toString("base64"), bytes: total }))];
+  if (total > capture.head.length) {
+    content.push(
+      text(
+        `base64 holds the first ${String(capture.head.length)} of ${String(total)} bytes; read the rest with exec, such as with dd and base64`
+      )
+    );
+  }
+  return content;
 }
 
-async function image(response: IncomingMessage): Promise<Content[]> {
-  const { png, width, height } = await readPng(response);
+async function file(response: IncomingMessage, signal?: AbortSignal): Promise<Content[]> {
+  const capture = new Capture(TEXT_LIMIT);
+  for await (const chunk of checkedDownload(response, signal)) capture.push(chunk as Buffer);
+  return fileContent(capture);
+}
+
+export function imageContent(shot: { png: Buffer; width: number; height: number }): Content[] {
+  if (shot.png.length > IMAGE_LIMIT) {
+    throw new Exit(
+      1,
+      "cli_error",
+      `the screenshot is ${String(shot.png.length)} bytes, more than the ${String(IMAGE_LIMIT / 2 ** 20)} MiB a tool result carries; save it from a shell with \`kumoba screenshot -o FILE\``
+    );
+  }
   return [
-    { type: "image", data: png.toString("base64"), mimeType: "image/png" },
-    text(JSON.stringify({ bytes: png.length, height, width })),
+    { type: "image", data: shot.png.toString("base64"), mimeType: "image/png" },
+    text(JSON.stringify({ bytes: shot.png.length, height: shot.height, width: shot.width })),
   ];
 }
 
@@ -259,10 +380,12 @@ function elements(value: unknown): Content[] {
   return [text(lines.join("\n"))];
 }
 
-function jsonReply(value: unknown): Content[] {
-  const content = [text(jsonText(value))];
+export function jsonContent(value: unknown): Content[] {
+  const capture = new Capture(TEXT_LIMIT);
+  capture.push(Buffer.from(jsonText(value), "utf8"));
+  const content = [text(capture.text(replyNote))];
   const owed = owedNote(value);
-  if (owed) content.push(text(owed));
+  if (owed) content.push(text(owed.replace("--cursor", "cursor")));
   return content;
 }
 
@@ -276,6 +399,22 @@ function initialize(params: JsonObject): JsonObject {
     serverInfo: serverInfo(),
     instructions: INSTRUCTIONS,
   };
+}
+
+type Source = { source?: string };
+
+function parse(textLine: string): { message: unknown; rawIds: WeakMap<object, string> } {
+  const rawIds = new WeakMap<object, string>();
+  const message: unknown = JSON.parse(
+    textLine,
+    function (this: unknown, key: string, value: unknown, context?: Source) {
+      if (key === "id" && typeof this === "object" && this !== null && context?.source) {
+        rawIds.set(this, context.source);
+      }
+      return value;
+    }
+  );
+  return { message, rawIds };
 }
 
 export class McpServer {
@@ -304,28 +443,30 @@ export class McpServer {
     return this.catalog;
   }
 
-  async answer(line: string, signal?: AbortSignal): Promise<unknown> {
-    let message: unknown;
+  async answer(textLine: string, signal?: AbortSignal): Promise<string | undefined> {
+    let parsed: { message: unknown; rawIds: WeakMap<object, string> };
     try {
-      message = JSON.parse(line);
+      parsed = parse(textLine);
     } catch {
       return parseError();
     }
-    return this.reply(message, signal);
-  }
-
-  async reply(message: unknown, signal?: AbortSignal): Promise<unknown> {
-    if (!Array.isArray(message)) return this.respond(message, signal);
-    if (message.length === 0) return errorReply(null, invalidRequest());
-    const replies: unknown[] = [];
-    for (const item of message) {
+    const { message, rawIds } = parsed;
+    const one = async (item: unknown) => {
       const reply = await this.respond(item, signal);
+      if (reply === undefined) return undefined;
+      return line(reply, isObject(item) ? rawIds.get(item) : undefined);
+    };
+    if (!Array.isArray(message)) return one(message);
+    if (message.length === 0) return line(errorReply(null, invalidRequest()), undefined);
+    const replies: string[] = [];
+    for (const item of message) {
+      const reply = await one(item);
       if (reply !== undefined) replies.push(reply);
     }
-    return replies.length > 0 ? replies : undefined;
+    return replies.length > 0 ? `[${replies.join(",")}]` : undefined;
   }
 
-  private async respond(message: unknown, signal?: AbortSignal): Promise<unknown> {
+  private async respond(message: unknown, signal?: AbortSignal): Promise<JsonObject | undefined> {
     if (!isObject(message)) return errorReply(null, invalidRequest());
     const method = typeof message.method === "string" ? message.method : undefined;
     if (!("id" in message)) return undefined;
@@ -436,7 +577,15 @@ export class McpServer {
     const parsed = parseObject(spec, values, sandbox);
     if (typeof parsed.values.id === "string") context.id = parsed.values.id;
     context.idFromEnv = parsed.defaultedId === true;
-    checkMissing(spec, parsed, sandbox);
+    const absent = missingArguments(spec, parsed);
+    if (absent.length > 0) {
+      throw new UsageError(
+        `missing ${absent.join(", ")}`,
+        !sandbox && takesDefaultSandbox(spec) && absent.includes("id")
+          ? "pass id, or set KUMOBA_SANDBOX in the server's environment;"
+          : undefined
+      );
+    }
     const { path, body } = prepare(spec, parsed);
     const response = await http.open({
       method: spec.method,
@@ -446,10 +595,11 @@ export class McpServer {
       ...(spec.input === "bytes" ? { body: [parsed.bytes ?? Buffer.alloc(0)] } : {}),
     });
     if (spec.output === "events") return events(response);
-    if (spec.output === "bytes" && spec.render === "image") return image(response);
-    if (spec.output === "bytes") return bytes(response);
-    const value = await readJson(response, spec.method);
-    return spec.render === "elements" ? elements(value) : jsonReply(value);
+    if (spec.output === "bytes" && spec.render === "image")
+      return imageContent(await readPng(response));
+    if (spec.output === "bytes") return file(response, signal);
+    const value = await readJson(response, spec.method, READ_LIMIT);
+    return spec.render === "elements" ? elements(value) : jsonContent(value);
   }
 }
 
@@ -475,32 +625,43 @@ export async function serve(
   write: (line: string) => void
 ): Promise<void> {
   const running = new Map<string, AbortController>();
-  const pending = new Set<Promise<void>>();
-  for await (const line of createInterface({ input, crlfDelay: Number.POSITIVE_INFINITY })) {
-    if (line.trim() === "") continue;
+  const inFlight = new Set<{ task: Promise<void>; controller: AbortController }>();
+  for await (const textLine of createInterface({ input, crlfDelay: Number.POSITIVE_INFINITY })) {
+    if (textLine.trim() === "") continue;
     let message: unknown;
     try {
-      message = JSON.parse(line);
+      message = JSON.parse(textLine);
     } catch {
-      write(`${JSON.stringify(parseError())}\n`);
-      continue;
+      message = undefined;
     }
     const cancelledId = cancelled(message);
     if (cancelledId !== undefined) {
       running.get(cancelledId)?.abort(new Error("the client cancelled the request"));
+      running.delete(cancelledId);
       continue;
     }
     const key = requestKey(message);
     const controller = new AbortController();
     if (key !== undefined) running.set(key, controller);
-    const task = server.reply(message, controller.signal).then((reply) => {
-      if (key !== undefined && running.get(key) === controller) running.delete(key);
-      if (!controller.signal.aborted && reply !== undefined) write(`${JSON.stringify(reply)}\n`);
-    });
-    pending.add(task);
-    void task.finally(() => pending.delete(task));
+    const entry = {
+      controller,
+      task: server.answer(textLine, controller.signal).then((reply) => {
+        if (key !== undefined && running.get(key) === controller) running.delete(key);
+        if (!controller.signal.aborted && reply !== undefined) write(`${reply}\n`);
+      }),
+    };
+    inFlight.add(entry);
+    void entry.task.finally(() => inFlight.delete(entry));
   }
-  await Promise.all(pending);
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.all([...inFlight].map((entry) => entry.task)),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, GRACE_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  for (const entry of inFlight) entry.controller.abort(new Error("stdin closed"));
 }
 
 export type McpIo = Pick<Io, "env" | "home" | "stdout" | "stderr"> & {
@@ -515,9 +676,9 @@ export async function mcpMain(tokens: readonly string[], io: McpIo): Promise<num
   if (tokens.length > 0) {
     const error = new UsageError("mcp takes no arguments", "run `kumoba mcp` alone;");
     const failure = failureFor(error);
-    io.stderr(plain(failure, hint(failure, { command: "mcp" })));
+    io.stderr(plain(failure, cliHint(failure, { command: "mcp" })));
     return failure.exit;
   }
-  await serve(new McpServer(io.env, io.home), io.terminal.input, (line) => io.stdout(line));
+  await serve(new McpServer(io.env, io.home), io.terminal.input, (reply) => io.stdout(reply));
   return 0;
 }

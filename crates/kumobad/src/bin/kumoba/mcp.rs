@@ -4,12 +4,13 @@ use crate::{
     errors::{self, Context},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 const MODERN: [&str; 1] = ["2026-07-28"];
@@ -18,9 +19,12 @@ const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const TTL_MS: u64 = 60_000;
-const OUTPUT_LIMIT: usize = 1 << 20;
-const BYTES_LIMIT: usize = 16 << 20;
+const TEXT_LIMIT: usize = 96 << 10;
+const IMAGE_LIMIT: usize = 3 << 20;
+const READ_LIMIT: usize = 16 << 20;
+const GRACE: Duration = Duration::from_secs(2);
 const CONTENT_DESCRIPTION: &str = "File content, as UTF-8 text";
+const MORE_ELEMENTS: &str = "more elements than were listed; raise limit or maxDepth";
 
 pub const INSTRUCTIONS: &str = "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step.";
 
@@ -67,7 +71,7 @@ impl Rpc {
     }
 
     fn failed(failure: &Failure, context: &Context) -> Self {
-        let hint = errors::hint(failure, context);
+        let hint = hint(failure, context);
         let data = serde_json::from_str::<Value>(&errors::json(failure, hint.as_deref()))
             .map(|value| value["error"].clone())
             .ok();
@@ -81,6 +85,17 @@ impl Rpc {
     }
 }
 
+fn hint(failure: &Failure, context: &Context) -> Option<String> {
+    let hint = errors::hint(failure, context)?;
+    Some(match &context.command {
+        Some(command) => hint.replace(
+            &format!("`kumoba {command} --help` shows the arguments"),
+            &format!("the {command} tool's input schema lists its arguments"),
+        ),
+        None => hint,
+    })
+}
+
 fn error_reply(id: Value, rpc: Rpc) -> Value {
     let mut error = json!({"code": rpc.code, "message": rpc.message});
     if let Some(data) = rpc.data {
@@ -89,8 +104,11 @@ fn error_reply(id: Value, rpc: Rpc) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": error})
 }
 
-fn parse_error() -> Value {
-    error_reply(Value::Null, Rpc::new(-32700, "Parse error"))
+fn parse_error() -> String {
+    line(
+        &error_reply(Value::Null, Rpc::new(-32700, "Parse error")),
+        None,
+    )
 }
 
 fn supported() -> Vec<&'static str> {
@@ -122,8 +140,11 @@ fn era(params: &Value) -> Result<bool, Rpc> {
         .as_str()
         .is_some_and(|version| MODERN.contains(&version))
     {
+        let requested = version
+            .as_str()
+            .map_or_else(|| version.to_string(), str::to_string);
         return Err(Rpc {
-            data: Some(json!({"supported": supported(), "requested": version})),
+            data: Some(json!({"supported": supported(), "requested": requested})),
             ..Rpc::new(-32022, "Unsupported protocol version")
         });
     }
@@ -213,49 +234,133 @@ pub fn json_text(value: &Value) -> String {
         .collect()
 }
 
-#[derive(Default)]
+fn complete_prefix(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Err(error) if error.error_len().is_none() => &bytes[..error.valid_up_to()],
+        _ => bytes,
+    }
+}
+
+fn complete_suffix(bytes: &[u8]) -> &[u8] {
+    let skip = bytes
+        .iter()
+        .take(3)
+        .take_while(|byte| **byte & 0xc0 == 0x80)
+        .count();
+    &bytes[skip..]
+}
+
+fn printable(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|each| each.is_control() && !matches!(each, '\n' | '\r' | '\t'))
+}
+
 struct Capture {
+    half: usize,
     head: Vec<u8>,
     tail: Vec<u8>,
     cut: usize,
 }
 
 impl Capture {
-    const HALF: usize = OUTPUT_LIMIT / 2;
+    fn new(limit: usize) -> Self {
+        Self {
+            half: limit / 2,
+            head: Vec::new(),
+            tail: Vec::new(),
+            cut: 0,
+        }
+    }
 
     fn push(&mut self, data: &[u8]) {
-        let room = Self::HALF.saturating_sub(self.head.len()).min(data.len());
+        let room = self.half.saturating_sub(self.head.len()).min(data.len());
         self.head.extend_from_slice(&data[..room]);
         self.tail.extend_from_slice(&data[room..]);
-        if self.tail.len() > 2 * Self::HALF {
+        if self.tail.len() > 2 * self.half {
             self.trim();
         }
     }
 
     fn trim(&mut self) {
-        let extra = self.tail.len().saturating_sub(Self::HALF);
+        let extra = self.tail.len().saturating_sub(self.half);
         self.tail.drain(..extra);
         self.cut += extra;
     }
 
-    fn text(mut self) -> String {
+    fn total(&self) -> usize {
+        self.head.len() + self.tail.len() + self.cut
+    }
+
+    fn pieces(&mut self) -> (&[u8], &[u8], usize) {
         self.trim();
         if self.cut == 0 {
-            self.head.extend_from_slice(&self.tail);
-            return String::from_utf8_lossy(&self.head).into_owned();
+            return (&self.head, &self.tail, 0);
+        }
+        let head = complete_prefix(&self.head);
+        let tail = complete_suffix(&self.tail);
+        let cut = self.cut + (self.head.len() - head.len()) + (self.tail.len() - tail.len());
+        (head, tail, cut)
+    }
+
+    fn readable(&mut self) -> bool {
+        let (head, tail, cut) = self.pieces();
+        if cut == 0 {
+            let whole = [head, tail].concat();
+            return std::str::from_utf8(&whole).is_ok_and(printable);
+        }
+        [head, tail]
+            .iter()
+            .all(|piece| std::str::from_utf8(piece).is_ok_and(printable))
+    }
+
+    fn text(&mut self, note: impl Fn(usize) -> String) -> String {
+        let (head, tail, cut) = self.pieces();
+        if cut == 0 {
+            return String::from_utf8_lossy(&[head, tail].concat()).into_owned();
         }
         format!(
-            "{}\n... {} bytes cut ...\n{}",
-            String::from_utf8_lossy(&self.head),
-            self.cut,
-            String::from_utf8_lossy(&self.tail)
+            "{}{}{}",
+            String::from_utf8_lossy(head),
+            note(cut),
+            String::from_utf8_lossy(tail)
         )
     }
 }
 
+impl std::io::Write for Capture {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.push(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn output_note(cut: usize) -> String {
+    format!(
+        "\n... {cut} bytes cut; write the output to a file in the sandbox and read the part you need ...\n"
+    )
+}
+
+fn file_note(cut: usize) -> String {
+    format!(
+        "\n... {cut} bytes cut; read-file returns the first and last {} KiB, so read the rest with exec, such as with sed, head or tail ...\n",
+        TEXT_LIMIT >> 11
+    )
+}
+
+fn reply_note(cut: usize) -> String {
+    format!(
+        "\n... {cut} bytes cut; ask for less with the tool's arguments, such as limit or a filter ...\n"
+    )
+}
+
 async fn events(response: hyper::Response<hyper::body::Incoming>) -> Result<Vec<Value>, Failure> {
-    let mut stdout = Capture::default();
-    let mut stderr = Capture::default();
+    let mut stdout = Capture::new(TEXT_LIMIT / 2);
+    let mut stderr = Capture::new(TEXT_LIMIT / 2);
     let ended = crate::events(response, |is_stdout, data| {
         if is_stdout {
             stdout.push(data);
@@ -274,31 +379,54 @@ async fn events(response: hyper::Response<hyper::body::Incoming>) -> Result<Vec<
             reply.insert("timedOut".into(), true.into());
         }
     }
-    reply.insert("stdout".into(), stdout.text().into());
-    reply.insert("stderr".into(), stderr.text().into());
+    reply.insert("stdout".into(), stdout.text(output_note).into());
+    reply.insert("stderr".into(), stderr.text(output_note).into());
     Ok(vec![text(json_text(&Value::Object(reply)))])
 }
 
-async fn bytes(response: hyper::Response<hyper::body::Incoming>) -> Result<Vec<Value>, Failure> {
-    let data = client::read_all(response, BYTES_LIMIT).await?;
-    let readable = std::str::from_utf8(&data).ok().filter(|text| {
-        !text
-            .chars()
-            .any(|each| each.is_control() && !matches!(each, '\n' | '\r' | '\t'))
-    });
-    Ok(vec![match readable {
-        Some(readable) => text(readable),
-        None => text(json_text(
-            &json!({"base64": STANDARD.encode(&data), "bytes": data.len()}),
-        )),
-    }])
+fn file_content(mut capture: Capture) -> Vec<Value> {
+    if capture.readable() {
+        return vec![text(capture.text(file_note))];
+    }
+    let total = capture.total();
+    let mut content = vec![text(json_text(
+        &json!({"base64": STANDARD.encode(&capture.head), "bytes": total}),
+    ))];
+    if total > capture.head.len() {
+        content.push(text(format!(
+            "base64 holds the first {} of {total} bytes; read the rest with exec, such as with dd and base64",
+            capture.head.len()
+        )));
+    }
+    content
 }
 
-async fn image(response: hyper::Response<hyper::body::Incoming>) -> Result<Vec<Value>, Failure> {
-    let Screenshot { png, width, height } = crate::read_png(response).await?;
+async fn file(response: hyper::Response<hyper::body::Incoming>) -> Result<Vec<Value>, Failure> {
+    let mut capture = Capture::new(TEXT_LIMIT);
+    match client::copy_body(response, &mut capture).await {
+        Ok(()) | Err(client::CopyError::Write(_)) => Ok(file_content(capture)),
+        Err(client::CopyError::Read(failure)) => Err(failure),
+    }
+}
+
+fn image_content(shot: &Screenshot) -> Result<Vec<Value>, Failure> {
+    if shot.png.len() > IMAGE_LIMIT {
+        return Err(Failure::new(
+            1,
+            "cli_error",
+            format!(
+                "the screenshot is {} bytes, more than the {} MiB a tool result carries; save it from a shell with `kumoba screenshot -o FILE`",
+                shot.png.len(),
+                IMAGE_LIMIT >> 20
+            ),
+        ));
+    }
     Ok(vec![
-        json!({"type": "image", "data": STANDARD.encode(&png), "mimeType": "image/png"}),
-        text(json!({"width": width, "height": height, "bytes": png.len()}).to_string()),
+        json!({"type": "image", "data": STANDARD.encode(&shot.png), "mimeType": "image/png"}),
+        text(
+            json!({"width": shot.width, "height": shot.height, "bytes": shot.png.len()})
+                .to_string(),
+        ),
     ])
 }
 
@@ -309,17 +437,66 @@ fn elements(value: &Value) -> Vec<Value> {
         lines.push(crate::NO_ELEMENTS.into());
     }
     if value["truncated"] == true {
-        lines.push(crate::MORE_ELEMENTS.into());
+        lines.push(MORE_ELEMENTS.into());
     }
     vec![text(lines.join("\n"))]
 }
 
-fn json_reply(value: &Value) -> Vec<Value> {
-    let mut content = vec![text(json_text(value))];
+fn json_content(value: &Value) -> Vec<Value> {
+    let mut capture = Capture::new(TEXT_LIMIT);
+    capture.push(json_text(value).as_bytes());
+    let mut content = vec![text(capture.text(reply_note))];
     if let Some(note) = crate::owed_note(value) {
-        content.push(text(note));
+        content.push(text(note.replace("--cursor", "cursor")));
     }
     content
+}
+
+fn missing(
+    command: &args::Command<'_>,
+    parsed: &args::Parsed,
+    sandbox: Option<&str>,
+) -> Result<(), Failure> {
+    let missing = command.missing(parsed);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let suggestion = (sandbox.is_none()
+        && command.takes_default_sandbox()
+        && missing.iter().any(|name| name == "id"))
+    .then(|| "pass id, or set KUMOBA_SANDBOX in the server's environment;".to_string());
+    Err(Failure::usage(format!("missing {}", missing.join(", "))).suggest(suggestion))
+}
+
+#[derive(serde::Deserialize)]
+struct Envelope<'a> {
+    #[serde(borrow, default)]
+    id: Option<&'a RawValue>,
+}
+
+#[derive(serde::Serialize)]
+struct Line<'a> {
+    jsonrpc: &'a str,
+    id: &'a RawValue,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+
+fn line(reply: &Value, raw_id: Option<&RawValue>) -> String {
+    let mut rest = reply.as_object().cloned().unwrap_or_default();
+    rest.remove("jsonrpc");
+    let id = rest.remove("id").unwrap_or(Value::Null);
+    let shown = serde_json::value::to_raw_value(&id).expect("json id");
+    let id = match raw_id {
+        Some(raw) if !id.is_null() => raw,
+        _ => &shown,
+    };
+    serde_json::to_string(&Line {
+        jsonrpc: "2.0",
+        id,
+        rest,
+    })
+    .expect("json reply")
 }
 
 impl Server {
@@ -361,28 +538,34 @@ impl Server {
         }
     }
 
-    #[cfg(test)]
-    pub async fn answer(&self, line: &str) -> Option<Value> {
-        match serde_json::from_str(line) {
-            Ok(message) => self.reply(message).await,
-            Err(_) => Some(parse_error()),
+    pub async fn answer(&self, text: &str) -> Option<String> {
+        let Ok(raw) = serde_json::from_str::<&RawValue>(text) else {
+            return Some(parse_error());
+        };
+        if !raw.get().starts_with('[') {
+            return self.answer_one(raw).await;
         }
+        let items: Vec<&RawValue> = serde_json::from_str(raw.get()).expect("a JSON array");
+        if items.is_empty() {
+            return Some(line(
+                &error_reply(Value::Null, Rpc::invalid_request()),
+                None,
+            ));
+        }
+        let mut replies = Vec::new();
+        for item in items {
+            replies.extend(self.answer_one(item).await);
+        }
+        (!replies.is_empty()).then(|| format!("[{}]", replies.join(",")))
     }
 
-    pub async fn reply(&self, message: Value) -> Option<Value> {
-        match message {
-            Value::Array(items) if items.is_empty() => {
-                Some(error_reply(Value::Null, Rpc::invalid_request()))
-            }
-            Value::Array(items) => {
-                let mut replies = Vec::new();
-                for item in items {
-                    replies.extend(self.respond(item).await);
-                }
-                (!replies.is_empty()).then_some(Value::Array(replies))
-            }
-            other => self.respond(other).await,
-        }
+    async fn answer_one(&self, raw: &RawValue) -> Option<String> {
+        let message: Value = serde_json::from_str(raw.get()).expect("valid JSON");
+        let raw_id = serde_json::from_str::<Envelope<'_>>(raw.get())
+            .ok()
+            .and_then(|envelope| envelope.id);
+        let reply = self.respond(message).await?;
+        Some(line(&reply, raw_id))
     }
 
     async fn respond(&self, message: Value) -> Option<Value> {
@@ -472,7 +655,7 @@ impl Server {
             Ok(None) if args::plain(name) => Err(Rpc::new(-32602, format!("Unknown tool: {name}"))),
             Ok(None) => Err(Rpc::new(-32602, "Unknown tool")),
             Err(failure) => {
-                let hint = errors::hint(&failure, &context);
+                let hint = hint(&failure, &context);
                 Ok(json!({
                     "content": [text(errors::plain(&failure, hint.as_deref()).trim_end())],
                     "isError": true,
@@ -504,7 +687,7 @@ impl Server {
             .and_then(Value::as_str)
             .map(str::to_string);
         context.id_from_env = parsed.defaulted_id;
-        crate::check_missing(&command, &parsed, sandbox.as_deref())?;
+        missing(&command, &parsed, sandbox.as_deref())?;
         let prepared = crate::prepare(spec, &mut parsed);
         let method = spec["method"].as_str().unwrap_or("GET");
         let response = connection
@@ -512,14 +695,14 @@ impl Server {
             .await?;
         let content = match (spec["output"].as_str(), spec["render"].as_str()) {
             (Some("events"), _) => events(response).await?,
-            (Some("bytes"), Some("image")) => image(response).await?,
-            (Some("bytes"), _) => bytes(response).await?,
+            (Some("bytes"), Some("image")) => image_content(&crate::read_png(response).await?)?,
+            (Some("bytes"), _) => file(response).await?,
             (_, render) => {
-                let value = crate::read_json(response, method).await?;
+                let value = crate::read_json(response, method, READ_LIMIT).await?;
                 if render == Some("elements") {
                     elements(&value)
                 } else {
-                    json_reply(&value)
+                    json_content(&value)
                 }
             }
         };
@@ -540,24 +723,26 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
+fn request_key(message: &Value) -> Option<String> {
+    message
+        .get("id")
+        .filter(|_| message.get("method").is_some())
+        .map(Value::to_string)
+}
+
 fn cancelled(message: &Value) -> Option<String> {
     (message["method"] == "notifications/cancelled" && message.get("id").is_none())
         .then(|| message["params"].get("requestId").map(Value::to_string))
         .flatten()
 }
 
-#[derive(Default)]
-struct Flight {
-    running: HashMap<String, tokio::task::AbortHandle>,
-    cancelled: HashSet<String>,
-}
+type Running = HashMap<String, (u64, tokio::task::AbortHandle)>;
 
-fn write(writer: &Mutex<impl std::io::Write>, reply: &Value) {
-    let mut line = reply.to_string();
-    line.push('\n');
+fn write(writer: &Mutex<impl std::io::Write>, reply: &str) {
     let mut writer = writer.lock().expect("writer lock");
     if writer
-        .write_all(line.as_bytes())
+        .write_all(reply.as_bytes())
+        .and_then(|()| writer.write_all(b"\n"))
         .and_then(|()| writer.flush())
         .is_err()
     {
@@ -567,43 +752,45 @@ fn write(writer: &Mutex<impl std::io::Write>, reply: &Value) {
 
 pub async fn serve(
     server: Arc<Server>,
-    reader: impl tokio::io::AsyncBufRead + Unpin,
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
     writer: impl std::io::Write + Send + 'static,
 ) {
     use tokio::io::AsyncBufReadExt;
     let writer = Arc::new(Mutex::new(writer));
-    let flight = Arc::new(Mutex::new(Flight::default()));
+    let running = Arc::new(Mutex::new(Running::new()));
     let mut tasks = tokio::task::JoinSet::new();
-    let mut lines = reader.lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if line.trim().is_empty() {
+    let mut buffer = Vec::new();
+    for serial in 0u64.. {
+        buffer.clear();
+        if !matches!(reader.read_until(b'\n', &mut buffer).await, Ok(read) if read > 0) {
+            break;
+        }
+        let text = String::from_utf8_lossy(&buffer);
+        let text = text.trim_end_matches(['\n', '\r']);
+        if text.trim().is_empty() {
             continue;
         }
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            write(&writer, &parse_error());
-            continue;
-        };
-        if let Some(id) = cancelled(&message) {
-            let mut flight = flight.lock().expect("flight lock");
-            if let Some(task) = flight.running.remove(&id) {
+        let parsed = serde_json::from_str::<Value>(text).ok();
+        if let Some(id) = parsed.as_ref().and_then(cancelled) {
+            if let Some((_, task)) = running.lock().expect("running lock").remove(&id) {
                 task.abort();
-                flight.cancelled.insert(id);
             }
             continue;
         }
-        let key = message
-            .get("id")
-            .filter(|_| message.get("method").is_some())
-            .map(Value::to_string);
-        let (server, writer, flight_of_task, key_of_task) =
-            (server.clone(), writer.clone(), flight.clone(), key.clone());
+        let key = parsed.as_ref().and_then(request_key);
+        let (server, writer, running_of_task, key_of_task, text) = (
+            server.clone(),
+            writer.clone(),
+            running.clone(),
+            key.clone(),
+            text.to_string(),
+        );
         let task = tasks.spawn(async move {
-            let reply = server.reply(message).await;
+            let reply = server.answer(&text).await;
             if let Some(key) = key_of_task {
-                let mut flight = flight_of_task.lock().expect("flight lock");
-                flight.running.remove(&key);
-                if flight.cancelled.remove(&key) {
-                    return;
+                let mut running = running_of_task.lock().expect("running lock");
+                if running.get(&key).is_some_and(|(owner, _)| *owner == serial) {
+                    running.remove(&key);
                 }
             }
             if let Some(reply) = reply {
@@ -611,15 +798,15 @@ pub async fn serve(
             }
         });
         if let Some(key) = key {
-            flight
+            running
                 .lock()
-                .expect("flight lock")
-                .running
-                .insert(key, task);
+                .expect("running lock")
+                .insert(key, (serial, task));
         }
         while tasks.try_join_next().is_some() {}
     }
-    while tasks.join_next().await.is_some() {}
+    let _ = tokio::time::timeout(GRACE, async { while tasks.join_next().await.is_some() {} }).await;
+    tasks.abort_all();
 }
 
 pub async fn main(tokens: &[String]) -> i32 {
@@ -816,7 +1003,10 @@ mod tests {
                 Value::String(line) => line.clone(),
                 _ => case["request"].to_string(),
             };
-            let mut reply = server(env).answer(&line).await.unwrap_or(Value::Null);
+            let mut reply = server(env)
+                .answer(&line)
+                .await
+                .map_or(Value::Null, |reply| serde_json::from_str(&reply).unwrap());
             for (pointer, prefix) in case["prefixes"].as_object().into_iter().flatten() {
                 let slot = reply
                     .pointer_mut(pointer)
@@ -879,24 +1069,84 @@ mod tests {
 
     #[test]
     fn long_output_keeps_its_head_and_tail() {
-        let mut capture = Capture::default();
+        let half = TEXT_LIMIT / 4;
+        let mut capture = Capture::new(TEXT_LIMIT / 2);
         for _ in 0..3 {
-            capture.push(&vec![b'a'; Capture::HALF]);
+            capture.push(&vec![b'a'; half]);
         }
         capture.push(b"end");
-        let text = capture.text();
-        let note = format!("\n... {} bytes cut ...\n", Capture::HALF + 3);
-        assert!(
-            text.contains(&note),
-            "{}",
-            &text[Capture::HALF - 5..Capture::HALF + 40]
-        );
+        let text = capture.text(output_note);
+        let note = output_note(half + 3);
+        assert!(text.contains(&note));
         assert!(text.ends_with("aend"));
-        assert_eq!(text.len(), 2 * Capture::HALF + note.len());
-        let mut short = Capture::default();
-        short.push("h\u{e9}".as_bytes().split_at(2).0);
-        short.push("h\u{e9}".as_bytes().split_at(2).1);
-        assert_eq!(short.text(), "h\u{e9}");
+        assert_eq!(text.len(), 2 * half + note.len());
+        let mut split = Capture::new(8);
+        split.push("abc\u{e9}".as_bytes());
+        split.push(b"0123456789");
+        split.push("\u{e9}z".as_bytes());
+        assert_eq!(split.text(|cut| format!("[{cut}]")), "abc[11]9\u{e9}z");
+        let mut short = Capture::new(8);
+        short.push(&"h\u{e9}".as_bytes()[..2]);
+        short.push(&"h\u{e9}".as_bytes()[2..]);
+        assert_eq!(short.text(output_note), "h\u{e9}");
+    }
+
+    #[test]
+    fn a_file_is_text_when_it_reads_as_text_and_base64_otherwise() {
+        let file = |data: &[u8]| {
+            let mut capture = Capture::new(TEXT_LIMIT);
+            capture.push(data);
+            file_content(capture)
+        };
+        assert_eq!(file(b"one\n\ttwo\r\n"), [text("one\n\ttwo\r\n")]);
+        assert_eq!(
+            file(b"\x1b[0m"),
+            [text(r#"{"base64":"G1swbQ==","bytes":4}"#)]
+        );
+        let long: Vec<u8> = b"0123456789".repeat(20_000);
+        let content = file(&long);
+        let shown = content[0]["text"].as_str().unwrap();
+        assert!(shown.starts_with("0123456789"));
+        assert!(shown.contains(&file_note(200_000 - TEXT_LIMIT)));
+        assert_eq!(
+            shown.len(),
+            TEXT_LIMIT + file_note(200_000 - TEXT_LIMIT).len()
+        );
+        let binary = file(&vec![0u8; 200_000]);
+        assert_eq!(binary.len(), 2);
+        assert_eq!(
+            binary[1]["text"],
+            "base64 holds the first 49152 of 200000 bytes; read the rest with exec, such as with dd and base64"
+        );
+    }
+
+    #[test]
+    fn a_long_reply_keeps_its_head_and_tail_and_says_how_to_ask_for_less() {
+        let value = json!({"entries": vec!["x".repeat(10); 20_000]});
+        let shown = json_content(&value)[0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let total = json_text(&value).len();
+        assert!(shown.starts_with(r#"{"entries":["xxxxxxxxxx""#));
+        assert!(shown.ends_with(r#""xxxxxxxxxx"]}"#));
+        assert!(shown.contains(&reply_note(total - TEXT_LIMIT)));
+        assert_eq!(json_content(&json!({"id": "a"})), [text(r#"{"id":"a"}"#)]);
+    }
+
+    #[test]
+    fn a_screenshot_over_the_reply_limit_is_refused() {
+        let shot = |size: usize| Screenshot {
+            png: vec![0u8; size].into(),
+            width: 1024,
+            height: 768,
+        };
+        assert_eq!(image_content(&shot(10)).unwrap().len(), 2);
+        let failure = image_content(&shot(IMAGE_LIMIT + 1)).unwrap_err();
+        assert_eq!(
+            failure.message,
+            "the screenshot is 3145729 bytes, more than the 3 MiB a tool result carries; save it from a shell with `kumoba screenshot -o FILE`"
+        );
     }
 
     struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -913,46 +1163,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serve_answers_every_line_but_a_cancelled_call() {
+    async fn the_stdin_loop_matches_the_shared_fixture() {
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let env = HashMap::from([
-            (
-                "KUMOBA_URL".to_string(),
-                OsString::from(format!("http://{}", silent.local_addr().unwrap())),
-            ),
-            ("KUMOBA_TOKEN".to_string(), "t".into()),
-        ]);
-        let input = [
-            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
-            "",
-            "garbage",
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get","arguments":{"id":"x"}}}"#,
-            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            r#"{"jsonrpc":"2.0","id":"3","method":"ping"}"#,
-        ]
-        .join("\n");
-        let output = Arc::new(Mutex::new(Vec::new()));
-        serve(
-            Arc::new(server(env)),
-            input.as_bytes(),
-            Sink(output.clone()),
-        )
-        .await;
-        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        let mut replies: Vec<Value> = output
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        replies.sort_by_key(|reply| reply["id"].to_string());
-        assert_eq!(
-            replies,
-            [
-                json!({"jsonrpc": "2.0", "id": "3", "result": {}}),
-                json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
-                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}),
-            ]
-        );
+        let silent_url = format!("http://{}", silent.local_addr().unwrap());
+        for case in fixture("mcp-stdin.json")["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let url = if case["daemon"] == "silent" {
+                silent_url.clone()
+            } else {
+                "unix:///nonexistent/kumobad.sock".to_string()
+            };
+            let env = HashMap::from([
+                ("KUMOBA_URL".to_string(), OsString::from(url)),
+                ("KUMOBA_TOKEN".to_string(), "t".into()),
+            ]);
+            let input = match &case["inputBase64"] {
+                Value::String(encoded) => STANDARD.decode(encoded).unwrap(),
+                _ => case["input"].as_str().unwrap().as_bytes().to_vec(),
+            };
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let started = std::time::Instant::now();
+            serve(
+                Arc::new(server(env)),
+                input.as_slice(),
+                Sink(output.clone()),
+            )
+            .await;
+            assert!(started.elapsed() < GRACE + Duration::from_secs(2), "{name}");
+            let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+            let mut lines: Vec<&str> = output.lines().collect();
+            lines.sort_unstable();
+            let mut expected: Vec<&str> = case["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|line| line.as_str().unwrap())
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(lines, expected, "{name}");
+        }
         drop(silent);
     }
 }
