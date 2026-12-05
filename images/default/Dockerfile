@@ -3,8 +3,6 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 ARG DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Debian's novnc depends on nodejs only for its developer scripts, so its web files are unpacked
-# from the package without dpkg to keep Debian's Node.js out of the image.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     bash ca-certificates curl wget git jq unzip zip xz-utils procps sudo locales less file \
