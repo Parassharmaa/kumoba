@@ -96,35 +96,200 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 const KAUTH_ID_NONE: u32 = u32::MAX - 100;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Owner {
+    account: Account,
+    #[cfg(target_os = "linux")]
+    groups: Vec<libc::gid_t>,
+    #[cfg(target_os = "macos")]
+    name: std::ffi::CString,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn resolve_owner(name: &str) -> io::Result<Owner> {
+    Owner::of(&resolve_user(name)?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Owner {
+    pub(crate) fn of(user: &User) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let owner = Self {
+            account: user.account,
+            groups: group_list(&user.name, user.account.gid)?,
+        };
+        #[cfg(target_os = "macos")]
+        let owner = Self {
+            account: user.account,
+            name: std::ffi::CString::new(user.name.as_str())
+                .map_err(|_| invalid("unknown guest user"))?,
+        };
+        Ok(owner)
+    }
+
+    pub(crate) fn become_in_child(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        set_thread_groups(&self.groups)?;
+        #[cfg(target_os = "macos")]
+        if unsafe {
+            libc::initgroups(
+                self.name.as_ptr(),
+                crate::agent::initgroups_gid(self.account.gid),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::setgid(self.account.gid) } != 0
+            || unsafe { libc::setuid(self.account.uid) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+const GROUPS_MAX: usize = 65536;
+
+#[cfg(target_os = "linux")]
+fn group_list(name: &str, gid: libc::gid_t) -> io::Result<Vec<libc::gid_t>> {
+    let name = std::ffi::CString::new(name).map_err(|_| invalid("unknown guest user"))?;
+    let mut groups: Vec<libc::gid_t> = vec![0; 32];
+    loop {
+        let mut count = libc::c_int::try_from(groups.len()).map_err(io::Error::other)?;
+        let found =
+            unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &raw mut count) };
+        let count = usize::try_from(count).unwrap_or(0);
+        if found >= 0 {
+            groups.truncate(count);
+            return Ok(groups);
+        }
+        if count <= groups.len() {
+            return Err(io::Error::last_os_error());
+        }
+        if groups.len() >= GROUPS_MAX {
+            return Err(invalid("guest user is in too many groups"));
+        }
+        groups.resize(count.min(GROUPS_MAX), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn thread_groups() -> io::Result<Vec<libc::gid_t>> {
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    let mut groups: Vec<libc::gid_t> =
+        vec![0; usize::try_from(count).map_err(|_| io::Error::last_os_error())?];
+    let count = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    groups.truncate(usize::try_from(count).map_err(|_| io::Error::last_os_error())?);
+    Ok(groups)
+}
+
+#[cfg(target_os = "linux")]
+fn set_thread_groups(groups: &[libc::gid_t]) -> io::Result<()> {
+    if unsafe { libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn fs_ids() -> (libc::uid_t, libc::gid_t) {
+    let unchanged = libc::uid_t::MAX;
+    let uid = unsafe { libc::setfsuid(unchanged) };
+    let gid = unsafe { libc::setfsgid(unchanged) };
+    (uid.cast_unsigned(), gid.cast_unsigned())
+}
+
+#[cfg(target_os = "linux")]
+struct Assumed {
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    groups: Vec<libc::gid_t>,
+}
+
+#[cfg(target_os = "linux")]
+impl Assumed {
+    fn new(owner: &Owner) -> io::Result<Self> {
+        let (uid, gid) = fs_ids();
+        let assumed = Self {
+            uid,
+            gid,
+            groups: thread_groups()?,
+        };
+        set_thread_groups(&owner.groups)?;
+        unsafe {
+            libc::setfsgid(owner.account.gid);
+            libc::setfsuid(owner.account.uid);
+        }
+        if fs_ids() != (owner.account.uid, owner.account.gid) {
+            return Err(io::Error::other("could not act as the guest user"));
+        }
+        Ok(assumed)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Assumed {
+    fn drop(&mut self) {
+        unsafe {
+            libc::setfsuid(self.uid);
+            libc::setfsgid(self.gid);
+        }
+        let restored = fs_ids() == (self.uid, self.gid)
+            && set_thread_groups(&self.groups).is_ok()
+            && thread_groups().is_ok_and(|groups| groups == self.groups);
+        if !restored {
+            eprintln!("agent: could not restore its own identity after a file operation");
+            std::process::abort();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct Assumed;
+
+#[cfg(target_os = "macos")]
+impl Assumed {
+    fn new(owner: &Owner) -> io::Result<Self> {
+        if unsafe { pthread_setugid_np(owner.account.uid, owner.account.gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let assumed = Self;
+        if unsafe {
+            libc::initgroups(
+                owner.name.as_ptr(),
+                crate::agent::initgroups_gid(owner.account.gid),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(assumed)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Assumed {
+    fn drop(&mut self) {
+        unsafe {
+            pthread_setugid_np(KAUTH_ID_NONE, KAUTH_ID_NONE);
+        }
+    }
+}
+
 fn as_account<T>(
-    owner: Option<Account>,
+    owner: Option<&Owner>,
     operation: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
     let Some(owner) = owner else {
         return operation();
     };
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::setfsgid(owner.gid);
-        libc::setfsuid(owner.uid);
-    }
-    #[cfg(target_os = "macos")]
-    if unsafe { pthread_setugid_np(owner.uid, owner.gid) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _assumed = Assumed::new(owner)?;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = owner;
-    let result = operation();
-    #[cfg(target_os = "macos")]
-    unsafe {
-        pthread_setugid_np(KAUTH_ID_NONE, KAUTH_ID_NONE);
-    }
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::setfsuid(0);
-        libc::setfsgid(0);
-    }
-    result
+    operation()
 }
 
 fn create_parents(path: &Path) -> io::Result<()> {
@@ -169,14 +334,14 @@ pub(crate) async fn read_at(
     path: &str,
     offset: u64,
     len: usize,
-    owner: Option<Account>,
+    owner: Option<Owner>,
 ) -> io::Result<(Vec<u8>, u64)> {
     if !path_valid(path) || len == 0 || len > MAX_DATA {
         return Err(invalid("invalid file read"));
     }
     let target = path.to_string();
     tokio::task::spawn_blocking(move || {
-        as_account(owner, || {
+        as_account(owner.as_ref(), || {
             let mut file = open_regular(std::fs::OpenOptions::new().read(true), 0, &target)?;
             let metadata = file.metadata()?;
             use std::io::{Read, Seek};
@@ -198,7 +363,7 @@ pub(crate) async fn write_at(
     offset: u64,
     encoded: &str,
     truncate: bool,
-    owner: Option<Account>,
+    owner: Option<Owner>,
 ) -> io::Result<()> {
     if !path_valid(path) {
         return Err(invalid("invalid guest path"));
@@ -209,7 +374,7 @@ pub(crate) async fn write_at(
     }
     let target = path.to_string();
     tokio::task::spawn_blocking(move || {
-        as_account(owner, || {
+        as_account(owner.as_ref(), || {
             let target = Path::new(&target);
             create_parents(target)?;
             let mut file = open_regular(
@@ -233,7 +398,7 @@ pub(crate) async fn write_at(
 
 pub(crate) struct Upload {
     target: PathBuf,
-    owner: Option<Account>,
+    owner: Option<Owner>,
     file: std::fs::File,
     staged: Option<Staged>,
     truncate: bool,
@@ -320,13 +485,14 @@ fn stage_beside(
 }
 
 impl Upload {
-    pub(crate) async fn begin(path: &str, owner: Option<Account>) -> io::Result<Self> {
+    pub(crate) async fn begin(path: &str, owner: Option<Owner>) -> io::Result<Self> {
         if !path_valid(path) {
             return Err(invalid("invalid guest path"));
         }
         let target = PathBuf::from(path);
         tokio::task::spawn_blocking(move || {
-            as_account(owner, || {
+            let assumed = owner.clone();
+            as_account(assumed.as_ref(), || {
                 create_parents(&target)?;
                 let existing = match open_regular(
                     std::fs::OpenOptions::new().write(true),
@@ -404,7 +570,7 @@ impl Upload {
             let Some(staged) = staged else {
                 return file.sync_all();
             };
-            as_account(owner, || {
+            as_account(owner.as_ref(), || {
                 file.set_permissions(std::fs::Permissions::from_mode(staged.mode))?;
                 file.sync_all()?;
                 refuse_irregular(&target)?;
@@ -423,11 +589,11 @@ impl Upload {
     }
 }
 
-pub(crate) fn list(path: &str, owner: Option<Account>) -> io::Result<Vec<Entry>> {
+pub(crate) fn list(path: &str, owner: Option<Owner>) -> io::Result<Vec<Entry>> {
     if !path_valid(path) {
         return Err(invalid("invalid guest path"));
     }
-    as_account(owner, || list_entries(path))
+    as_account(owner.as_ref(), || list_entries(path))
 }
 
 fn list_entries(path: &str) -> io::Result<Vec<Entry>> {
@@ -1068,6 +1234,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn upload_by_an_account_that_cannot_keep_the_owner_writes_in_place() {
@@ -1077,10 +1244,7 @@ mod tests {
         let path = dir.path().join("shared.txt");
         std::fs::write(&path, b"old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
-        let account = Some(Account {
-            uid: 4242,
-            gid: 4242,
-        });
+        let account = Some(owner(4242, 4242, &[]));
         let mut upload = Upload::begin(path.to_str().unwrap(), account)
             .await
             .unwrap();
@@ -1092,6 +1256,7 @@ mod tests {
         assert_eq!(names_in(dir.path()), ["shared.txt"]);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn upload_by_an_account_creates_files_it_owns() {
@@ -1099,10 +1264,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let path = dir.path().join("new.txt");
-        let account = Some(Account {
-            uid: 4242,
-            gid: 4242,
-        });
+        let account = Some(owner(4242, 4242, &[]));
         let mut upload = Upload::begin(path.to_str().unwrap(), account)
             .await
             .unwrap();
@@ -1113,6 +1275,7 @@ mod tests {
         assert_eq!(names_in(dir.path()), ["new.txt"]);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn upload_by_an_account_creates_parents_it_owns() {
@@ -1120,10 +1283,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let path = dir.path().join("a/b/new.txt");
-        let account = Some(Account {
-            uid: 4242,
-            gid: 4343,
-        });
+        let account = Some(owner(4242, 4343, &[]));
         let upload = Upload::begin(path.to_str().unwrap(), account)
             .await
             .unwrap();
@@ -1138,6 +1298,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn upload_by_an_account_cannot_create_parents_where_it_cannot_write() {
@@ -1149,18 +1310,15 @@ mod tests {
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&private, &link).unwrap();
-        let account = Some(Account {
-            uid: 4242,
-            gid: 4242,
-        });
+        let account = Some(owner(4242, 4242, &[]));
         for path in [dir.path().join("a/new.txt"), link.join("a/new.txt")] {
-            let begun = Upload::begin(path.to_str().unwrap(), account).await;
+            let begun = Upload::begin(path.to_str().unwrap(), account.clone()).await;
             assert_eq!(
                 begun.err().unwrap().kind(),
                 io::ErrorKind::PermissionDenied,
                 "{path:?}"
             );
-            let written = write_at(path.to_str().unwrap(), 0, "", true, account).await;
+            let written = write_at(path.to_str().unwrap(), 0, "", true, account.clone()).await;
             assert_eq!(
                 written.unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied,
@@ -1169,6 +1327,214 @@ mod tests {
         }
         assert_eq!(names_in(dir.path()), ["link", "private"]);
         assert!(names_in(&private).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn owner(uid: u32, gid: u32, groups: &[libc::gid_t]) -> Owner {
+        Owner {
+            account: Account { uid, gid },
+            groups: groups.to_vec(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn credentials() -> Vec<String> {
+        std::fs::read_to_string("/proc/thread-self/status")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                ["Uid:", "Gid:", "Groups:"]
+                    .iter()
+                    .any(|key| line.starts_with(key))
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shared_by_group(dir: &Path) -> PathBuf {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shared = dir.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::os::unix::fs::chown(&shared, Some(0), Some(4646)).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let secret = shared.join("secret.txt");
+        std::fs::write(&secret, b"for the group").unwrap();
+        std::os::unix::fs::chown(&secret, Some(0), Some(4646)).unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o640)).unwrap();
+        shared
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn group_list_includes_the_primary_group() {
+        assert!(group_list("root", 0).unwrap().contains(&0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
+    async fn an_account_uses_its_supplementary_groups_for_file_operations() {
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared_by_group(dir.path());
+        let member = Some(owner(4242, 4242, &[4242, 4646]));
+        let uploaded = shared.join("made/by/upload.txt");
+        let mut upload = Upload::begin(uploaded.to_str().unwrap(), member.clone())
+            .await
+            .unwrap();
+        upload.write(&STANDARD.encode(b"up")).await.unwrap();
+        upload.commit().await.unwrap();
+        let written = shared.join("written.txt");
+        write_at(
+            written.to_str().unwrap(),
+            0,
+            &STANDARD.encode(b"w"),
+            true,
+            member.clone(),
+        )
+        .await
+        .unwrap();
+        let secret = shared.join("secret.txt");
+        let (data, _) = read_at(secret.to_str().unwrap(), 0, 64, member.clone())
+            .await
+            .unwrap();
+        assert_eq!(data, b"for the group");
+        let names: Vec<String> = list(shared.to_str().unwrap(), member)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["made", "secret.txt", "written.txt"]);
+        for created in [
+            shared.join("made"),
+            shared.join("made/by"),
+            uploaded,
+            written,
+        ] {
+            assert_eq!(
+                std::fs::metadata(&created).unwrap().uid(),
+                4242,
+                "{created:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
+    async fn an_account_outside_the_group_is_still_refused() {
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared_by_group(dir.path());
+        let outsider = Some(owner(4343, 4343, &[4343]));
+        let begun = Upload::begin(
+            shared.join("made/upload.txt").to_str().unwrap(),
+            outsider.clone(),
+        )
+        .await;
+        assert_eq!(begun.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+        let written = write_at(
+            shared.join("written.txt").to_str().unwrap(),
+            0,
+            "",
+            true,
+            outsider.clone(),
+        )
+        .await;
+        assert_eq!(written.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let read = read_at(
+            shared.join("secret.txt").to_str().unwrap(),
+            0,
+            64,
+            outsider.clone(),
+        )
+        .await;
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let listed = list(shared.to_str().unwrap(), outsider);
+        assert_eq!(listed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(names_in(&shared), ["secret.txt"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
+    fn a_command_as_an_account_gets_every_group_past_32() {
+        use std::os::unix::process::CommandExt;
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+        let groups: Vec<libc::gid_t> = (5000..5040).collect();
+        let member = owner(4242, 5000, &groups);
+        let output = unsafe {
+            std::process::Command::new("id")
+                .arg("-G")
+                .pre_exec(move || member.become_in_child())
+                .output()
+                .unwrap()
+        };
+        assert!(output.status.success(), "{output:?}");
+        let mut seen: Vec<libc::gid_t> = String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|gid| gid.parse().unwrap())
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, groups);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
+    fn an_account_switch_is_undone_after_success_failure_and_panic() {
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+        let before = credentials();
+        let member = owner(4242, 4242, &[4242, 4646]);
+        let inside = as_account(Some(&member), || Ok(credentials())).unwrap();
+        assert!(inside[0].ends_with("\t4242"), "{inside:?}");
+        assert!(inside[1].ends_with("\t4242"), "{inside:?}");
+        assert_eq!(
+            inside[2].split_whitespace().collect::<Vec<_>>(),
+            ["Groups:", "4242", "4646"]
+        );
+        assert_eq!(credentials(), before);
+        let failed: io::Result<()> = as_account(Some(&member), || Err(io::Error::other("refused")));
+        assert!(failed.is_err());
+        assert_eq!(credentials(), before);
+        let panicked = std::panic::catch_unwind(|| {
+            as_account(Some(&member), || -> io::Result<()> {
+                panic!("operation panicked")
+            })
+        });
+        assert!(panicked.is_err());
+        assert_eq!(credentials(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
+    fn an_account_switch_leaves_other_threads_alone() {
+        assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+        let switched = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let observed = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other = std::thread::spawn({
+            let (switched, observed) = (switched.clone(), observed.clone());
+            move || {
+                let before = credentials();
+                switched.wait();
+                let during = credentials();
+                observed.wait();
+                (before, during)
+            }
+        });
+        let member = owner(4242, 4242, &[4242, 4646]);
+        as_account(Some(&member), || {
+            switched.wait();
+            observed.wait();
+            Ok(())
+        })
+        .unwrap();
+        let (before, during) = other.join().unwrap();
+        assert_eq!(during, before);
     }
 
     #[test]

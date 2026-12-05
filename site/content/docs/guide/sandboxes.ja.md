@@ -59,7 +59,7 @@ kumoba list-files "$id" --path /workspace
 kumoba read-file "$id" --path /workspace/out.png -o out.png
 ```
 
-`content=@file`を指定するとローカルファイルを読み込みます。省略すると`write-file`は標準入力から読み込みます。親ディレクトリがなければ`--user`のuidとプライマリグループで作成し、`--user`を省略するとrootで作成するので、`--path /workspace/src/app/main.py`も事前の`mkdir`なしで書き込めます。作成されるディレクトリのグループ、モード、制限は[Files](/http-api#files)を参照してください。
+`content=@file`を指定するとローカルファイルを読み込みます。省略すると`write-file`は標準入力から読み込みます。親ディレクトリがなければ`--user`として作成し、`--user`を省略するとrootで作成するので、`--path /workspace/src/app/main.py`も事前の`mkdir`なしで書き込めます。`--user`を指定したファイル操作は、補助グループも含めて`exec --user`と同じ権限を持ちます。作成されるディレクトリの所有者、グループ、モードと制限は[Files](/http-api#files)を参照してください。
 
 ## 停止・再起動・削除する
 

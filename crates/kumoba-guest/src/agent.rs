@@ -222,10 +222,8 @@ async fn upload(
     }
 }
 
-fn owner_of(user: Option<&str>) -> io::Result<Option<crate::files::Account>> {
-    user.map(crate::files::resolve_user)
-        .transpose()
-        .map(|user| user.map(|user| user.account))
+fn owner_of(user: Option<&str>) -> io::Result<Option<crate::files::Owner>> {
+    user.map(crate::files::resolve_owner).transpose()
 }
 
 fn path_valid(path: &str) -> bool {
@@ -323,11 +321,6 @@ pub(crate) async fn reply(stream: &mut UnixStream, response: &Response) -> io::R
 #[cfg(target_os = "macos")]
 pub(crate) fn initgroups_gid(gid: u32) -> libc::c_int {
     gid.cast_signed()
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn initgroups_gid(gid: u32) -> libc::gid_t {
-    gid
 }
 
 #[cfg(test)]
