@@ -34,6 +34,7 @@ kumoba exec --help           # one command: usage, arguments, types, defaults
 kumoba help exec             # the same
 kumoba commands --json       # every command with its full JSON Schema, for agents
 kumoba skill                 # the agent skill for this CLI version, offline
+kumoba mcp                   # serve the commands to an MCP client as tools, over stdio
 kumoba version               # this CLI and the daemon
 ```
 
@@ -93,7 +94,7 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 | Image | `screenshot` | Saves the PNG into `-o FILE`, or a new file in `$KUMOBA_HOME/screenshots` (`~/.kumoba/screenshots`). That folder must be yours with mode 0700, and the CLI creates each file new with mode 0600 and refuses to write through an existing file or a symbolic link, and prints its path and size, as in `/home/me/.kumoba/screenshots/sbx-1-1764834000000.png 1024x768`. `--json` prints `{"path", "width", "height", "bytes"}`, `-q` only the path, and `-o -` writes the PNG to stdout |
 | Elements | `ui-tree` | One line per element, indented under the element that holds it: `push button "Send" at 812,440`. The point is the element's centre, ready for `click`. Says on stderr when there were more than `--limit`. `--json` prints the elements with their bounds |
 
-`write-file` reads the file content from `content=@path`, or from stdin when it is piped.
+`write-file` reads the file content from `content=@path`, or from stdin when it is piped. It creates missing parent directories with the uid and primary group of `--user`, or as root without it; [Files](/http-api#files) has their group, mode and limits.
 
 `--open` opens a returned `url` in your browser. That is how `kumoba desktop <id> --open` shows the desktop live, on a Linux or a macOS sandbox, and `kumoba expose <id> --port 3000 --ttl-seconds 600 --open` opens a web app running in the sandbox. Those links point at the daemon's preview listener, which the zero-config daemon starts on `127.0.0.1:7789`, apart from its API. A daemon configured by hand needs `KUMOBAD_PREVIEW_LISTEN`, and behind a reverse proxy `KUMOBAD_PREVIEW_URL`.
 
@@ -204,7 +205,7 @@ kumoba exec "$id" --cwd /workspace -- pytest -q; echo "exit $?"
 kumoba list --label task:fix-tests --json
 ```
 
-Each command's `inputSchema` in `kumoba commands --json` is a JSON Schema, so it can be handed to a model as a tool definition as is.
+Each command's `inputSchema` in `kumoba commands --json` is a JSON Schema, so it can be handed to a model as a tool definition as is. An agent without a shell, or a client that takes MCP servers, can have the same commands as tools through `kumoba mcp`: see [Use kumoba as an MCP server](/guide/mcp).
 
 `kumoba skill` prints the kumoba agent skill built into this CLI, and `kumoba skill <reference>` one of its references (`arguments`, `desktop`, `errors`, `network`), without a daemon. See [Use kumoba from your coding agent](/guide/coding-agents).
 

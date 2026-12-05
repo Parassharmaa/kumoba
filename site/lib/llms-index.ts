@@ -10,6 +10,7 @@ Version ${version}, alpha, Apache-2.0. Source: ${repoUrl}
 
 - Install: \`curl -fsSL ${siteUrl}/install.sh | bash\`, start the daemon with \`kumobad\`, then \`kumoba run -- python3 -c 'print(1)'\` runs code in a fresh VM that is deleted afterwards.
 - Interfaces: the \`kumoba\` CLI (\`kumoba commands --json\` lists every command with its JSON Schema), the TypeScript SDK (npm package \`kumoba\`), the Rust crate \`kumoba\` and the kumobad HTTP API.
+- MCP server: \`kumoba mcp\`, or \`npx -y kumoba mcp\`, serves the daemon's commands as tools to Claude Code, Claude Desktop, Cursor, VS Code, Codex and other MCP clients over stdio, with screenshots returned as images. Setup: ${siteUrl}/guide/mcp
 - Agent skill: \`npx skills add Parassharmaa/kumoba\`, or have the agent run \`kumoba skill\`. It teaches Claude Code, Codex, Cursor and other coding agents to use sandboxes, network rules, secrets and the desktop.
 - Computer use: \`kumoba screenshot\`, \`kumoba ui-tree\`, \`kumoba click\`, \`kumoba type\` and \`kumoba key\` drive the sandbox desktop from any agent with a shell, while a person watches it live in the browser.
 - Safety: per-sandbox egress allowlists, secrets the guest never sees (the host swaps a placeholder for the real value on the way out) and a log of every connection.

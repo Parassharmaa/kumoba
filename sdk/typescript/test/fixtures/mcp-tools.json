@@ -1,0 +1,2188 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List the images sandboxes can boot.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "images"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show how many running slots are in use and the limit.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "capacity"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show this host's id, versions, images, platform, limits and labels.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "info"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Stop creating sandboxes on this host; running ones are untouched.",
+      "inputSchema": {
+        "properties": {
+          "strict": {
+            "description": "Also refuse to start stopped sandboxes",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "drain"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Create sandboxes on this host again.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "undrain"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Run one command in a fresh sandbox and delete it afterwards. Returns the exit code, stdout and stderr as JSON.",
+      "inputSchema": {
+        "properties": {
+          "argv": {
+            "description": "Program and arguments, run without a shell",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cpu": {
+            "default": 2,
+            "description": "Virtual CPUs",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cwd": {
+            "default": null,
+            "description": "Working directory inside the guest",
+            "type": ["string", "null"]
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Extra environment variables",
+            "type": "object"
+          },
+          "image": {
+            "default": "default",
+            "description": "Image to boot, one of the names `images` lists",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Free-form key=value labels for the temporary sandbox; a key is not empty and has no `:`",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "memoryMib": {
+            "default": 4096,
+            "description": "Memory in MiB",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "network": {
+            "additionalProperties": false,
+            "default": {
+              "hosts": [],
+              "mode": "open"
+            },
+            "description": "Outbound network policy",
+            "properties": {
+              "hosts": {
+                "default": [],
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "default": "open",
+                "description": "open reaches the public internet, allowlist only the listed hosts, blocked nothing",
+                "enum": ["open", "allowlist", "blocked"],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "placement": {
+            "additionalProperties": true,
+            "description": "Where a kumobad fleet should place the sandbox, such as {\"zone\": \"a\"}; a single kumobad accepts and ignores it",
+            "type": "object"
+          },
+          "timeoutMs": {
+            "default": 600000,
+            "description": "Kill the command after this many milliseconds",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to run as",
+            "type": ["string", "null"]
+          },
+          "waitMs": {
+            "default": 0,
+            "description": "Wait up to this many milliseconds for a running slot (at most 600000)",
+            "format": "uint64",
+            "maximum": 600000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["argv"],
+        "type": "object"
+      },
+      "name": "run"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Create a sandbox; it stays stopped unless start is set.",
+      "inputSchema": {
+        "properties": {
+          "autoDeleteMinutes": {
+            "default": null,
+            "description": "Delete this many minutes after stopping",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoStopMinutes": {
+            "default": 0,
+            "description": "Stop after this many idle minutes; 0 never stops",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cpu": {
+            "default": 2,
+            "description": "Virtual CPUs",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "image": {
+            "description": "Image to boot, one of the names `images` lists",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Free-form key=value labels to find the sandbox by later; a key is not empty and has no `:`",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "memoryMib": {
+            "default": 4096,
+            "description": "Memory in MiB",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "network": {
+            "additionalProperties": false,
+            "default": {
+              "hosts": [],
+              "mode": "open"
+            },
+            "description": "Outbound network policy",
+            "properties": {
+              "hosts": {
+                "default": [],
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "default": "open",
+                "description": "open reaches the public internet, allowlist only the listed hosts, blocked nothing",
+                "enum": ["open", "allowlist", "blocked"],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "placement": {
+            "additionalProperties": true,
+            "description": "Where a kumobad fleet should place the sandbox, such as {\"zone\": \"a\"}; a single kumobad accepts and ignores it",
+            "type": "object"
+          },
+          "start": {
+            "default": false,
+            "description": "Also boot it; at the running limit this fails with capacity before any disk is copied",
+            "type": "boolean"
+          },
+          "waitMs": {
+            "default": 0,
+            "description": "With start, wait up to this many milliseconds for a running slot (at most 600000)",
+            "format": "uint64",
+            "maximum": 600000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["image"],
+        "type": "object"
+      },
+      "name": "create"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List sandboxes, newest first.",
+      "inputSchema": {
+        "properties": {
+          "idle": {
+            "description": "Only started sandboxes with no open operations, the test auto-stop uses",
+            "type": "boolean"
+          },
+          "idleForMs": {
+            "description": "With idle, only those with no activity for at least this many milliseconds (default 0)",
+            "type": "integer"
+          },
+          "label": {
+            "description": "Only sandboxes with this label, written key:value (not key=value); repeat to require several",
+            "items": {
+              "examples": ["task:fix-tests"],
+              "pattern": "^[^:]+:",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "limit": {
+            "description": "Maximum sandboxes to return",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Delete stopped sandboxes and their disks, oldest first, to free disk space.",
+      "inputSchema": {
+        "properties": {
+          "dryRun": {
+            "description": "List what would be deleted and the bytes it holds, deleting nothing",
+            "type": "boolean"
+          },
+          "host": {
+            "description": "Under kumobad fleet, prune only this host; without it the fleet prunes every host. A single kumobad refuses any host but its own",
+            "type": "string"
+          },
+          "olderThanMs": {
+            "description": "Only sandboxes stopped (or, if never started, created) at least this many milliseconds ago; 0 takes every stopped sandbox",
+            "type": "integer"
+          }
+        },
+        "required": ["olderThanMs"],
+        "type": "object"
+      },
+      "name": "prune-stopped"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show one sandbox.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "get"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Change a sandbox's labels, timers or network policy.",
+      "inputSchema": {
+        "properties": {
+          "autoDeleteMinutes": {
+            "default": null,
+            "description": "Delete this many minutes after stopping; null keeps it",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoStopMinutes": {
+            "default": null,
+            "description": "Stop after this many idle minutes; 0 never stops",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "dropUnreachableSecrets": {
+            "default": false,
+            "description": "With network, remove in the same step every secret the new policy no longer reaches; the answer lists them in droppedSecrets",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": null,
+            "description": "Replace the labels; a key is not empty and has no `:`",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": ["object", "null"]
+          },
+          "network": {
+            "additionalProperties": false,
+            "default": null,
+            "description": "Replace the network policy; on a started sandbox it applies at once and closes open connections it no longer allows",
+            "properties": {
+              "hosts": {
+                "default": [],
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "default": "open",
+                "description": "open reaches the public internet, allowlist only the listed hosts, blocked nothing",
+                "enum": ["open", "allowlist", "blocked"],
+                "type": "string"
+              }
+            },
+            "type": ["object", "null"]
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "update"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Delete a sandbox and its disk.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "ifStoppedAtMs": {
+            "description": "Delete only if the sandbox is still stopped with this stoppedAtMs (0 for one never started); otherwise answer 409 and keep it",
+            "type": "integer"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "delete"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Boot a stopped sandbox.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "start"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Shut a sandbox down, keeping its disk.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "ifIdleForMs": {
+            "description": "Stop only if the sandbox has no open operations and no activity for at least this many milliseconds, checked when the stop takes the sandbox; otherwise answer 409 not_idle and leave it running",
+            "type": "integer"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "stop"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Run a command in a started sandbox and stream its output. Returns the exit code, stdout and stderr as JSON.",
+      "inputSchema": {
+        "properties": {
+          "argv": {
+            "description": "Program and arguments, run without a shell",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "default": null,
+            "description": "Working directory inside the guest",
+            "type": ["string", "null"]
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Extra environment variables",
+            "type": "object"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 600000,
+            "description": "Kill the command after this many milliseconds",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to run as",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "argv"],
+        "type": "object"
+      },
+      "name": "exec"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Read a file from the guest. Returns the content as text, or as JSON with base64 data when it is not text.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path inside the guest",
+            "type": "string"
+          },
+          "user": {
+            "description": "Guest user to act as",
+            "type": "string"
+          }
+        },
+        "required": ["id", "path"],
+        "type": "object"
+      },
+      "name": "read-file"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Write a file into the guest, creating missing parent directories.",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "description": "File content, as UTF-8 text",
+            "type": "string"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path inside the guest",
+            "type": "string"
+          },
+          "user": {
+            "description": "Guest user to act as",
+            "type": "string"
+          }
+        },
+        "required": ["id", "path", "content"],
+        "type": "object"
+      },
+      "name": "write-file"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List a directory in the guest.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path inside the guest",
+            "type": "string"
+          },
+          "user": {
+            "description": "Guest user to act as",
+            "type": "string"
+          }
+        },
+        "required": ["id", "path"],
+        "type": "object"
+      },
+      "name": "list-files"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Create a signed, expiring link to a port inside the sandbox.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "port": {
+            "description": "Port inside the guest",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ttlSeconds": {
+            "description": "Seconds the link stays valid, up to 3600",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["id", "port", "ttlSeconds"],
+        "type": "object"
+      },
+      "name": "expose"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Start the desktop and return a link to its live view.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "ttlSeconds": {
+            "default": 3600,
+            "description": "Seconds the live view link stays valid, up to 3600",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user that owns the desktop session",
+            "type": ["string", "null"]
+          },
+          "viewer": {
+            "default": "stream",
+            "description": "Live view to link to: stream is kumoba's own viewer, vnc is noVNC. An image without the stream viewer gets vnc",
+            "enum": ["stream", "vnc"],
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "desktop"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Capture the desktop as a PNG; settle waits for the screen to stop changing. Returns the screen as a PNG image, with its width and height.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "settle": {
+            "description": "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",
+            "type": "boolean"
+          },
+          "user": {
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "screenshot"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Click at a point on the desktop; button and double pick other clicks.",
+      "inputSchema": {
+        "properties": {
+          "button": {
+            "default": "left",
+            "description": "Mouse button to click",
+            "enum": ["left", "middle", "right"],
+            "type": "string"
+          },
+          "double": {
+            "default": false,
+            "description": "Click twice, as a double-click",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          },
+          "x": {
+            "description": "Pixels from the left edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "description": "Pixels from the top edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["id", "x", "y"],
+        "type": "object"
+      },
+      "name": "click"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Move the pointer to a point on the desktop without clicking.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          },
+          "x": {
+            "description": "Pixels from the left edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "description": "Pixels from the top edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["id", "x", "y"],
+        "type": "object"
+      },
+      "name": "hover"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Press a mouse button at one point, move to another and release it.",
+      "inputSchema": {
+        "properties": {
+          "button": {
+            "default": "left",
+            "description": "Mouse button to hold",
+            "enum": ["left", "middle", "right"],
+            "type": "string"
+          },
+          "fromX": {
+            "description": "Where the drag starts, pixels from the left edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fromY": {
+            "description": "Where the drag starts, pixels from the top edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "toX": {
+            "description": "Where the drag ends, pixels from the left edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "toY": {
+            "description": "Where the drag ends, pixels from the top edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "fromX", "fromY", "toX", "toY"],
+        "type": "object"
+      },
+      "name": "drag"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Scroll the mouse wheel up or down at a point on the desktop.",
+      "inputSchema": {
+        "properties": {
+          "amount": {
+            "default": 3,
+            "description": "Wheel steps, 1 to 50",
+            "format": "uint8",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "direction": {
+            "description": "Which way to scroll",
+            "enum": ["up", "down"],
+            "type": "string"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          },
+          "x": {
+            "description": "Pixels from the left edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "description": "Pixels from the top edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["id", "x", "y", "direction"],
+        "type": "object"
+      },
+      "name": "scroll"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Type text at the focused field of the desktop.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "text": {
+            "description": "Text to type at the focused field, up to 10000 characters; a newline presses Return",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "text"],
+        "type": "object"
+      },
+      "name": "type"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Press a key or combination on the desktop, such as Return or ctrl+l.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "key": {
+            "description": "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "key"],
+        "type": "object"
+      },
+      "name": "key"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List the desktop's visible named UI elements with the point to click each one. Returns one line per element: its role, its name and the point to click.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum elements to return, 1 to 2000 (default 200)",
+            "type": "integer"
+          },
+          "maxDepth": {
+            "description": "How deep to walk the accessibility tree, 1 to 64 (default 30)",
+            "type": "integer"
+          },
+          "user": {
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "ui-tree"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Replace a sandbox's secrets.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "secrets": {
+            "description": "The full set of secrets for this sandbox, as a JSON array",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "envVars": {
+                  "description": "Guest environment variables that hold a placeholder",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "hosts": {
+                  "description": "HTTPS hosts the value is injected into",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "description": "Name to refer to the secret by",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "Secret value; never enters the guest",
+                  "type": "string"
+                }
+              },
+              "required": ["name", "value", "hosts", "envVars"],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["id", "secrets"],
+        "type": "object"
+      },
+      "name": "set-secrets"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Remove secrets by name from every sandbox.",
+      "inputSchema": {
+        "properties": {
+          "names": {
+            "description": "Secret names to remove from every sandbox",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["names"],
+        "type": "object"
+      },
+      "name": "delete-secrets"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show proxied network connections: allowed, denied, or allowed but failed to connect.",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum entries in this page",
+            "type": "integer"
+          },
+          "sinceMs": {
+            "description": "Start of the window, epoch milliseconds (default two hours ago)",
+            "type": "integer"
+          },
+          "untilMs": {
+            "description": "End of the window, epoch milliseconds (default now)",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "access-log"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show sandboxes being created, started, stopped and deleted, and changes to their network and secrets, oldest first; pass nextCursor to read on from where the last page ended.",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page; leave it out to start from the oldest kept event",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum events in this page (default 1000, at most 10000)",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "events"
+    }
+  ],
+  "toolsWithSandbox": [
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List the images sandboxes can boot.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "images"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show how many running slots are in use and the limit.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "capacity"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show this host's id, versions, images, platform, limits and labels.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "info"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Stop creating sandboxes on this host; running ones are untouched.",
+      "inputSchema": {
+        "properties": {
+          "strict": {
+            "description": "Also refuse to start stopped sandboxes",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "drain"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Create sandboxes on this host again.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "undrain"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Run one command in a fresh sandbox and delete it afterwards. Returns the exit code, stdout and stderr as JSON.",
+      "inputSchema": {
+        "properties": {
+          "argv": {
+            "description": "Program and arguments, run without a shell",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cpu": {
+            "default": 2,
+            "description": "Virtual CPUs",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cwd": {
+            "default": null,
+            "description": "Working directory inside the guest",
+            "type": ["string", "null"]
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Extra environment variables",
+            "type": "object"
+          },
+          "image": {
+            "default": "default",
+            "description": "Image to boot, one of the names `images` lists",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Free-form key=value labels for the temporary sandbox; a key is not empty and has no `:`",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "memoryMib": {
+            "default": 4096,
+            "description": "Memory in MiB",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "network": {
+            "additionalProperties": false,
+            "default": {
+              "hosts": [],
+              "mode": "open"
+            },
+            "description": "Outbound network policy",
+            "properties": {
+              "hosts": {
+                "default": [],
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "default": "open",
+                "description": "open reaches the public internet, allowlist only the listed hosts, blocked nothing",
+                "enum": ["open", "allowlist", "blocked"],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "placement": {
+            "additionalProperties": true,
+            "description": "Where a kumobad fleet should place the sandbox, such as {\"zone\": \"a\"}; a single kumobad accepts and ignores it",
+            "type": "object"
+          },
+          "timeoutMs": {
+            "default": 600000,
+            "description": "Kill the command after this many milliseconds",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to run as",
+            "type": ["string", "null"]
+          },
+          "waitMs": {
+            "default": 0,
+            "description": "Wait up to this many milliseconds for a running slot (at most 600000)",
+            "format": "uint64",
+            "maximum": 600000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["argv"],
+        "type": "object"
+      },
+      "name": "run"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Create a sandbox; it stays stopped unless start is set.",
+      "inputSchema": {
+        "properties": {
+          "autoDeleteMinutes": {
+            "default": null,
+            "description": "Delete this many minutes after stopping",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoStopMinutes": {
+            "default": 0,
+            "description": "Stop after this many idle minutes; 0 never stops",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cpu": {
+            "default": 2,
+            "description": "Virtual CPUs",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "image": {
+            "description": "Image to boot, one of the names `images` lists",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Free-form key=value labels to find the sandbox by later; a key is not empty and has no `:`",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "memoryMib": {
+            "default": 4096,
+            "description": "Memory in MiB",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "network": {
+            "additionalProperties": false,
+            "default": {
+              "hosts": [],
+              "mode": "open"
+            },
+            "description": "Outbound network policy",
+            "properties": {
+              "hosts": {
+                "default": [],
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "default": "open",
+                "description": "open reaches the public internet, allowlist only the listed hosts, blocked nothing",
+                "enum": ["open", "allowlist", "blocked"],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "placement": {
+            "additionalProperties": true,
+            "description": "Where a kumobad fleet should place the sandbox, such as {\"zone\": \"a\"}; a single kumobad accepts and ignores it",
+            "type": "object"
+          },
+          "start": {
+            "default": false,
+            "description": "Also boot it; at the running limit this fails with capacity before any disk is copied",
+            "type": "boolean"
+          },
+          "waitMs": {
+            "default": 0,
+            "description": "With start, wait up to this many milliseconds for a running slot (at most 600000)",
+            "format": "uint64",
+            "maximum": 600000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["image"],
+        "type": "object"
+      },
+      "name": "create"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List sandboxes, newest first.",
+      "inputSchema": {
+        "properties": {
+          "idle": {
+            "description": "Only started sandboxes with no open operations, the test auto-stop uses",
+            "type": "boolean"
+          },
+          "idleForMs": {
+            "description": "With idle, only those with no activity for at least this many milliseconds (default 0)",
+            "type": "integer"
+          },
+          "label": {
+            "description": "Only sandboxes with this label, written key:value (not key=value); repeat to require several",
+            "items": {
+              "examples": ["task:fix-tests"],
+              "pattern": "^[^:]+:",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "limit": {
+            "description": "Maximum sandboxes to return",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Delete stopped sandboxes and their disks, oldest first, to free disk space.",
+      "inputSchema": {
+        "properties": {
+          "dryRun": {
+            "description": "List what would be deleted and the bytes it holds, deleting nothing",
+            "type": "boolean"
+          },
+          "host": {
+            "description": "Under kumobad fleet, prune only this host; without it the fleet prunes every host. A single kumobad refuses any host but its own",
+            "type": "string"
+          },
+          "olderThanMs": {
+            "description": "Only sandboxes stopped (or, if never started, created) at least this many milliseconds ago; 0 takes every stopped sandbox",
+            "type": "integer"
+          }
+        },
+        "required": ["olderThanMs"],
+        "type": "object"
+      },
+      "name": "prune-stopped"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show one sandbox. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "get"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Change a sandbox's labels, timers or network policy.",
+      "inputSchema": {
+        "properties": {
+          "autoDeleteMinutes": {
+            "default": null,
+            "description": "Delete this many minutes after stopping; null keeps it",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoStopMinutes": {
+            "default": null,
+            "description": "Stop after this many idle minutes; 0 never stops",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "dropUnreachableSecrets": {
+            "default": false,
+            "description": "With network, remove in the same step every secret the new policy no longer reaches; the answer lists them in droppedSecrets",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": null,
+            "description": "Replace the labels; a key is not empty and has no `:`",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": ["object", "null"]
+          },
+          "network": {
+            "additionalProperties": false,
+            "default": null,
+            "description": "Replace the network policy; on a started sandbox it applies at once and closes open connections it no longer allows",
+            "properties": {
+              "hosts": {
+                "default": [],
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "default": "open",
+                "description": "open reaches the public internet, allowlist only the listed hosts, blocked nothing",
+                "enum": ["open", "allowlist", "blocked"],
+                "type": "string"
+              }
+            },
+            "type": ["object", "null"]
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "update"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Delete a sandbox and its disk.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "ifStoppedAtMs": {
+            "description": "Delete only if the sandbox is still stopped with this stoppedAtMs (0 for one never started); otherwise answer 409 and keep it",
+            "type": "integer"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "delete"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Boot a stopped sandbox.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "start"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Shut a sandbox down, keeping its disk.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "ifIdleForMs": {
+            "description": "Stop only if the sandbox has no open operations and no activity for at least this many milliseconds, checked when the stop takes the sandbox; otherwise answer 409 not_idle and leave it running",
+            "type": "integer"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "stop"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Run a command in a started sandbox and stream its output. Returns the exit code, stdout and stderr as JSON. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "argv": {
+            "description": "Program and arguments, run without a shell",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "default": null,
+            "description": "Working directory inside the guest",
+            "type": ["string", "null"]
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Extra environment variables",
+            "type": "object"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "timeoutMs": {
+            "default": 600000,
+            "description": "Kill the command after this many milliseconds",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to run as",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["argv"],
+        "type": "object"
+      },
+      "name": "exec"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Read a file from the guest. Returns the content as text, or as JSON with base64 data when it is not text. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path inside the guest",
+            "type": "string"
+          },
+          "user": {
+            "description": "Guest user to act as",
+            "type": "string"
+          }
+        },
+        "required": ["path"],
+        "type": "object"
+      },
+      "name": "read-file"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Write a file into the guest, creating missing parent directories. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "description": "File content, as UTF-8 text",
+            "type": "string"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path inside the guest",
+            "type": "string"
+          },
+          "user": {
+            "description": "Guest user to act as",
+            "type": "string"
+          }
+        },
+        "required": ["path", "content"],
+        "type": "object"
+      },
+      "name": "write-file"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List a directory in the guest. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path inside the guest",
+            "type": "string"
+          },
+          "user": {
+            "description": "Guest user to act as",
+            "type": "string"
+          }
+        },
+        "required": ["path"],
+        "type": "object"
+      },
+      "name": "list-files"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Create a signed, expiring link to a port inside the sandbox.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "port": {
+            "description": "Port inside the guest",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ttlSeconds": {
+            "description": "Seconds the link stays valid, up to 3600",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["id", "port", "ttlSeconds"],
+        "type": "object"
+      },
+      "name": "expose"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Start the desktop and return a link to its live view. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "ttlSeconds": {
+            "default": 3600,
+            "description": "Seconds the live view link stays valid, up to 3600",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user that owns the desktop session",
+            "type": ["string", "null"]
+          },
+          "viewer": {
+            "default": "stream",
+            "description": "Live view to link to: stream is kumoba's own viewer, vnc is noVNC. An image without the stream viewer gets vnc",
+            "enum": ["stream", "vnc"],
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "desktop"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Capture the desktop as a PNG; settle waits for the screen to stop changing. Returns the screen as a PNG image, with its width and height. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "settle": {
+            "description": "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",
+            "type": "boolean"
+          },
+          "user": {
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "screenshot"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Click at a point on the desktop; button and double pick other clicks. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "button": {
+            "default": "left",
+            "description": "Mouse button to click",
+            "enum": ["left", "middle", "right"],
+            "type": "string"
+          },
+          "double": {
+            "default": false,
+            "description": "Click twice, as a double-click",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          },
+          "x": {
+            "description": "Pixels from the left edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "description": "Pixels from the top edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["x", "y"],
+        "type": "object"
+      },
+      "name": "click"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Move the pointer to a point on the desktop without clicking. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          },
+          "x": {
+            "description": "Pixels from the left edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "description": "Pixels from the top edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["x", "y"],
+        "type": "object"
+      },
+      "name": "hover"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Press a mouse button at one point, move to another and release it. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "button": {
+            "default": "left",
+            "description": "Mouse button to hold",
+            "enum": ["left", "middle", "right"],
+            "type": "string"
+          },
+          "fromX": {
+            "description": "Where the drag starts, pixels from the left edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fromY": {
+            "description": "Where the drag starts, pixels from the top edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "toX": {
+            "description": "Where the drag ends, pixels from the left edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "toY": {
+            "description": "Where the drag ends, pixels from the top edge",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["fromX", "fromY", "toX", "toY"],
+        "type": "object"
+      },
+      "name": "drag"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Scroll the mouse wheel up or down at a point on the desktop. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "amount": {
+            "default": 3,
+            "description": "Wheel steps, 1 to 50",
+            "format": "uint8",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "direction": {
+            "description": "Which way to scroll",
+            "enum": ["up", "down"],
+            "type": "string"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          },
+          "x": {
+            "description": "Pixels from the left edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y": {
+            "description": "Pixels from the top edge of the screen",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["x", "y", "direction"],
+        "type": "object"
+      },
+      "name": "scroll"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Type text at the focused field of the desktop. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "text": {
+            "description": "Text to type at the focused field, up to 10000 characters; a newline presses Return",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["text"],
+        "type": "object"
+      },
+      "name": "type"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Press a key or combination on the desktop, such as Return or ctrl+l. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "key": {
+            "description": "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t",
+            "type": "string"
+          },
+          "user": {
+            "default": null,
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["key"],
+        "type": "object"
+      },
+      "name": "key"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List the desktop's visible named UI elements with the point to click each one. Returns one line per element: its role, its name and the point to click. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum elements to return, 1 to 2000 (default 200)",
+            "type": "integer"
+          },
+          "maxDepth": {
+            "description": "How deep to walk the accessibility tree, 1 to 64 (default 30)",
+            "type": "integer"
+          },
+          "user": {
+            "description": "Guest user to act as (default: the user who started the desktop)",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "ui-tree"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Replace a sandbox's secrets.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "secrets": {
+            "description": "The full set of secrets for this sandbox, as a JSON array",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "envVars": {
+                  "description": "Guest environment variables that hold a placeholder",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "hosts": {
+                  "description": "HTTPS hosts the value is injected into",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "description": "Name to refer to the secret by",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "Secret value; never enters the guest",
+                  "type": "string"
+                }
+              },
+              "required": ["name", "value", "hosts", "envVars"],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["id", "secrets"],
+        "type": "object"
+      },
+      "name": "set-secrets"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Remove secrets by name from every sandbox.",
+      "inputSchema": {
+        "properties": {
+          "names": {
+            "description": "Secret names to remove from every sandbox",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["names"],
+        "type": "object"
+      },
+      "name": "delete-secrets"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show proxied network connections: allowed, denied, or allowed but failed to connect.",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum entries in this page",
+            "type": "integer"
+          },
+          "sinceMs": {
+            "description": "Start of the window, epoch milliseconds (default two hours ago)",
+            "type": "integer"
+          },
+          "untilMs": {
+            "description": "End of the window, epoch milliseconds (default now)",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "access-log"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show sandboxes being created, started, stopped and deleted, and changes to their network and secrets, oldest first; pass nextCursor to read on from where the last page ended.",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page; leave it out to start from the oldest kept event",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum events in this page (default 1000, at most 10000)",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "events"
+    }
+  ]
+}

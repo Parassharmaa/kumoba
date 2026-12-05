@@ -1,0 +1,49 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Parassharmaa/kumoba",
+  "title": "kumoba",
+  "description": "Sandboxes for AI agents: run code, move files and drive a desktop in local microVMs",
+  "version": "0.17.0",
+  "websiteUrl": "https://kumoba.dev/guide/mcp",
+  "repository": {
+    "url": "https://github.com/Parassharmaa/kumoba",
+    "source": "github",
+    "subfolder": "sdk/typescript"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "kumoba",
+      "version": "0.17.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "KUMOBA_URL",
+          "description": "The kumobad to use, such as https://host:7788; the local daemon's socket when unset",
+          "format": "string"
+        },
+        {
+          "name": "KUMOBA_TOKEN",
+          "description": "The daemon's bearer token; $KUMOBA_HOME/token when unset",
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "KUMOBA_SANDBOX",
+          "description": "Sandbox id that tools acting inside one sandbox use when the id is left out",
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}

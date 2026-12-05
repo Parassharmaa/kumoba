@@ -4,6 +4,7 @@ export {
   DESKTOP_VNC_PORT,
   Desktop,
   type DesktopProcess,
+  type DesktopStarted,
   type LiveView,
   type LiveViewOptions,
 } from "./desktop.js";

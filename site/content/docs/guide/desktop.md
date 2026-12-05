@@ -149,7 +149,7 @@ The [kumoba agent skill](/guide/coding-agents) teaches the same commands, along 
 | `drag` | `kumoba drag 100 200 400 200` | Presses the button at the first point, moves to the second and releases |
 | `scroll` | `kumoba scroll 500 400 down --amount 5` | Turns the wheel `up` or `down` at a point, 3 steps unless `--amount` says otherwise |
 | `type` | `kumoba type "hello world"` | Types text at the focused field. A newline in the text presses Return |
-| `key` | `kumoba key ctrl+shift+t` | Presses a key, such as `Return`, `Tab`, `Escape` or `F5`, or keys joined with `+` |
+| `key` | `kumoba key ctrl+shift+t` | Presses a key, such as `Return`, `Tab`, `Escape` or `F5`, or keys joined with `+`. Key names such as `Enter`, `ArrowLeft` and `PageUp` work in any case, and a letter after a modifier is the same key in either case, so `ctrl+A` is `ctrl+a` |
 
 The commands act as the user who started the desktop, so the screen, input and accessibility tree belong to the same session. Before `kumoba desktop`, they exit 1 with a hint to run it. They work in Linux sandboxes; a macOS sandbox has only the live view. The [HTTP API](/http-api#screenshots-and-input) serves the same commands as routes.
 
@@ -163,4 +163,6 @@ await sandbox.desktop.click(200, 300);
 await sandbox.desktop.type("hello");
 ```
 
-`await sandbox.desktop.liveView()` returns the live view's link, so code can hand a person the page to watch. It is the link kumobad prints, unless the client sets `publicUrl`. See the [TypeScript SDK](/typescript) for every desktop method. These methods drive the desktop of a Linux image; on a macOS sandbox only `liveView()` works.
+Like `kumoba desktop`, `start()` returns once the desktop has drawn its first screen, with `painted: true`, or after 20 s with `painted: false` and a `warning`. `screenshot({ settle: true })` waits for the screen to stop changing, like `kumoba screenshot --settle`.
+
+`await sandbox.desktop.liveView()` returns the live view's link, so code can hand a person the page to watch. It is the link kumobad prints, unless the client sets `publicUrl`. See the [TypeScript SDK](/typescript) for every desktop method. These methods drive the desktop of a Linux image; on a macOS sandbox only `start()` and `liveView()` work.

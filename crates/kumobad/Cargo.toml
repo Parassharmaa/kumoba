@@ -29,7 +29,7 @@ kumoba = { version = "0.17.0", path = "../kumoba" }
 kumoba-protocol.workspace = true
 tokio = { workspace = true, features = ["signal", "io-std"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 base64.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
@@ -39,7 +39,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 libloading.workspace = true
 libc.workspace = true
-miniz_oxide = "0.8"
+miniz_oxide = "0.9"
 subtle = "2"
 hmac = "0.13"
 sha2.workspace = true

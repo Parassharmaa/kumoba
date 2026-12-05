@@ -14,6 +14,8 @@ until_ok() {
   printf 'FAIL %s: timed out\n' "$what" >&2; exit 1
 }
 typed() { [[ "$("${cli[@]}" exec "$id" -- cat /tmp/desktop-smoke.txt 2>/dev/null)" == "$marker" ]]; }
+homed() { [[ "$("${cli[@]}" exec "$id" -- cat /tmp/desktop-smoke-home.txt 2>/dev/null)" == "$marker" ]]; }
+arrowed() { [[ "$("${cli[@]}" exec "$id" -- cat /tmp/desktop-smoke-arrow12 2>/dev/null)" == "$marker" ]]; }
 browser_link() { "${cli[@]}" ui-tree --limit 500 2> /dev/null | grep -q 'link "kumoba smoke link"'; }
 terminal_centre() {
   "${cli[@]}" ui-tree --json | python3 -c '
@@ -29,6 +31,11 @@ else:
 id=$("${cli[@]}" create --image default --cpu 2 --memory-mib 2048 -q)
 "${cli[@]}" start "$id" -q > /dev/null
 export KUMOBA_SANDBOX=$id
+node_version=$(sed -n 's/^ARG NODE_VERSION=//p' "$(dirname "$0")/../images/default/Dockerfile")
+exact node-root "$("${cli[@]}" exec "$id" -- node --version)" "v$node_version"
+exact node-user "$("${cli[@]}" exec "$id" --user kumoba -- node --version)" "v$node_version"
+check npm "$("${cli[@]}" exec "$id" --user kumoba -- npm --version)" .
+check npx "$("${cli[@]}" exec "$id" --user kumoba -- npx --version)" .
 exact not-started-exit "$(status "${cli[@]}" screenshot)" 1
 check not-started-hint "$(cat "$scratch/err")" "kumoba desktop $id"
 check painted "$("${cli[@]}" desktop --user kumoba --json)" '"painted":true'
@@ -42,6 +49,17 @@ check type "$("${cli[@]}" type "echo $marker > /tmp/desktop-smoke.txt" --json)" 
 check key "$("${cli[@]}" key Return --json)" '"key":"Return"'
 until_ok typed-command typed
 check typed-effect "$("${cli[@]}" exec "$id" -- cat /tmp/desktop-smoke.txt)" "$marker"
+"${cli[@]}" type "cho $marker > /tmp/desktop-smoke-home.txt" > /dev/null
+check key-letter-any-case "$("${cli[@]}" key ctrl+A --json)" '"key":"ctrl+A"'
+"${cli[@]}" type e > /dev/null
+check key-name-any-case "$("${cli[@]}" key ENTER --json)" '"key":"ENTER"'
+until_ok key-letter-effect homed
+"${cli[@]}" type "echo $marker > /tmp/desktop-smoke-arrowx12" > /dev/null
+check key-arrow "$("${cli[@]}" key ArrowLeft --json)" '"key":"ArrowLeft"'
+"${cli[@]}" key ARROWLEFT > /dev/null
+"${cli[@]}" key BACKSPACE > /dev/null
+"${cli[@]}" key Enter > /dev/null
+until_ok key-arrow-effect arrowed
 check hotkey "$("${cli[@]}" key ctrl+shift+t --json)" '"key":"ctrl+shift+t"'
 check scroll "$("${cli[@]}" scroll "$x" "$y" up --amount 2 --json)" '"amount":2'
 check hover "$("${cli[@]}" hover 10 10 --json)" '"x":10'
@@ -65,6 +83,7 @@ exact browse "$(status "${cli[@]}" exec "$id" --user kumoba -- kumoba-browse fil
 for _ in $(seq 90); do browser_link && break; sleep 1; done
 check browser-page-link "$("${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
 check browser-control "$("${cli[@]}" ui-tree --limit 500)" 'entry "Address and search bar"'
+python3 -I "$(dirname "$0")/mcp-smoke.py" --desktop "${cli[@]}"
 "${cli[@]}" delete "$id" > /dev/null
 id=""
 echo DESKTOP_SMOKE_PASS

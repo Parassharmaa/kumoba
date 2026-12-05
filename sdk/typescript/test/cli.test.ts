@@ -13,16 +13,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import {
-  elementLine,
-  type Io,
-  main,
-  owedNote,
-  pngSize,
-  screenshotPath,
-  writeImage,
-} from "../src/cli.js";
+import { type Io, main, screenshotPath, writeImage } from "../src/cli.js";
 import { type CommandSpec, parseArgs } from "../src/cli-args.js";
+import { elementLine, owedNote, pngSize } from "../src/cli-run.js";
 import { Kumoba } from "../src/index.js";
 import { encodeFrame, FrameParser } from "../src/terminal.js";
 import { type FakeKumobad, fakePng, startFakeKumobad } from "./fake-kumobad.js";

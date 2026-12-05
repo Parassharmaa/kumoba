@@ -59,7 +59,7 @@ kumobaは、ノートPC、サーバー、クラウドなど、自分で選んだ
 
 ## defaultイメージには何が入っていますか？
 
-Debian 13に、Python、Node.js、Chromium、xfceデスクトップと、`/workspace`を所有する`kumoba`ユーザーが入っています。[独自のイメージ(英語)](/images)も作れます。
+Debian 13に、Python、Node.js 26 LTS、Chromium、xfceデスクトップと、`/workspace`を所有する`kumoba`ユーザーが入っています。[独自のイメージ(英語)](/images)も作れます。
 
 ## 本番環境で使えますか？
 

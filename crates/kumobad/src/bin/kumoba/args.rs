@@ -370,6 +370,78 @@ fn get<'a>(values: &'a Map<String, Value>, path: &[String]) -> Option<&'a Value>
     target.get(last)
 }
 
+fn expected(kind: &str) -> &'static str {
+    match kind {
+        "string" => "text",
+        "integer" => "an integer",
+        "number" => "a number",
+        "boolean" => "true or false",
+        "array" => "a list",
+        "object" => "an object",
+        "null" => "null",
+        _ => "something else",
+    }
+}
+
+fn fits(kind: &str, value: &Value) -> bool {
+    match kind {
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+pub fn check(schema: &Value, value: &Value, name: &str) -> Result<(), String> {
+    let kinds = types(schema);
+    if !kinds.is_empty() && !kinds.iter().any(|kind| fits(kind, value)) {
+        let wanted: Vec<&str> = kinds.iter().map(|kind| expected(kind)).collect();
+        return Err(format!("{name} must be {}", wanted.join(" or ")));
+    }
+    if let (Some(Value::Array(allowed)), Value::String(_)) = (schema.get("enum"), value)
+        && !allowed.contains(value)
+    {
+        let names: Vec<String> = allowed
+            .iter()
+            .map(|each| {
+                each.as_str()
+                    .map_or_else(|| each.to_string(), str::to_string)
+            })
+            .collect();
+        return Err(format!("{name} must be one of {}", names.join(", ")));
+    }
+    match value {
+        Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items") {
+                for (index, item) in items.iter().enumerate() {
+                    check(item_schema, item, &format!("{name}[{index}]"))?;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                let field = schema
+                    .get("properties")
+                    .and_then(|properties| properties.get(key))
+                    .or_else(|| {
+                        schema
+                            .get("additionalProperties")
+                            .filter(|extra| extra.is_object())
+                    });
+                if let Some(field) = field {
+                    check(field, item, &format!("{name}.{}", said(key)))?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub struct Command<'a> {
     pub spec: &'a Value,
     pub schema: &'a Value,
@@ -532,6 +604,53 @@ impl<'a> Command<'a> {
             }
             Err(left_out) => self.parse_with(tokens, &positional).map_err(|_| left_out),
         }
+    }
+
+    pub fn parse_object(
+        &self,
+        mut values: Map<String, Value>,
+        sandbox: Option<&str>,
+    ) -> Result<Parsed, Mistake> {
+        let empty = Map::new();
+        let properties = self
+            .schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        if let Some(unknown) = values.keys().find(|key| !properties.contains_key(*key)) {
+            return Err(Mistake {
+                message: if plain(unknown) {
+                    format!("unknown argument {unknown}")
+                } else {
+                    "unknown argument".to_string()
+                },
+                suggestion: closest(unknown, properties.keys().map(String::as_str))
+                    .map(|name| format!("did you mean `{name}`?")),
+            });
+        }
+        values.retain(|name, value| !value.is_null() || types(&properties[name]).contains(&"null"));
+        for (name, value) in &values {
+            check(&properties[name], value, name)?;
+        }
+        let mut parsed = Parsed::default();
+        if let Some(field) = self.bytes_field
+            && let Some(Value::String(text)) = values.remove(field)
+        {
+            parsed.bytes = Some(Payload::Bytes(text.into_bytes()));
+        }
+        parsed.values = values;
+        if let Some(id) = sandbox.filter(|id| !id.is_empty() && self.takes_default_sandbox())
+            && !parsed.values.contains_key("id")
+        {
+            parsed
+                .values
+                .insert("id".into(), Value::String(id.to_string()));
+            parsed.defaulted_id = true;
+        }
+        if let Some(error) = short_list(self.schema, &parsed.values, "") {
+            return Err(error.into());
+        }
+        Ok(parsed)
     }
 
     fn parse_with(&self, tokens: &[String], positional: &[&str]) -> Result<Parsed, Mistake> {

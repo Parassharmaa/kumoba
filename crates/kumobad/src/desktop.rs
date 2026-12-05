@@ -299,7 +299,7 @@ impl Action {
                 request.amount.to_string(),
             ]),
             Self::Type(_) => helper(&["type".into()]),
-            Self::Key(request) => helper(&["hotkey".into(), request.key.clone()]),
+            Self::Key(request) => helper(&["hotkey".into(), chord(&request.key)]),
         };
         let mut invocation = Invocation::new(argv, Some(user));
         if let Self::Type(request) = self {
@@ -336,6 +336,67 @@ impl Action {
             Self::Key(request) => json!({"key": request.key}),
         }
     }
+}
+
+fn modifier(lower: &str) -> Option<&'static str> {
+    match lower {
+        "ctrl" | "control" => Some("ctrl"),
+        "alt" => Some("alt"),
+        "shift" => Some("shift"),
+        "super" | "cmd" | "meta" | "win" => Some("super"),
+        _ => None,
+    }
+}
+
+fn named(lower: &str) -> Option<&'static str> {
+    Some(match lower {
+        "enter" | "return" => "Return",
+        "escape" | "esc" => "Escape",
+        "tab" => "Tab",
+        "backspace" => "BackSpace",
+        "delete" | "del" => "Delete",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "page_up" | "prior" => "Prior",
+        "pagedown" | "page_down" | "next" => "Next",
+        "up" | "arrowup" => "Up",
+        "down" | "arrowdown" => "Down",
+        "left" | "arrowleft" => "Left",
+        "right" | "arrowright" => "Right",
+        _ => return None,
+    })
+}
+
+fn function_key(lower: &str) -> Option<String> {
+    let number: u8 = lower.strip_prefix('f')?.parse().ok()?;
+    (1..=24).contains(&number).then(|| format!("F{number}"))
+}
+
+fn chord(key: &str) -> String {
+    let parts: Vec<&str> = key.split('+').collect();
+    let modified = parts.len() > 1
+        && parts
+            .iter()
+            .any(|part| modifier(&part.to_ascii_lowercase()).is_some());
+    parts
+        .iter()
+        .map(|part| {
+            let lower = part.to_ascii_lowercase();
+            if let Some(name) = modifier(&lower).or_else(|| named(&lower)) {
+                name.to_string()
+            } else if let Some(name) = function_key(&lower) {
+                name
+            } else if modified
+                && part.len() == 1
+                && part.chars().all(|each| each.is_ascii_alphabetic())
+            {
+                lower
+            } else {
+                (*part).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 pub async fn perform(guest: &impl Guest, id: &str, action: &Action) -> ApiResult<Value> {
@@ -940,6 +1001,80 @@ mod tests {
         assert_eq!(calls[0].user, None);
         assert_eq!(calls[1].argv, [HELPER, "click", "300", "200", "right", "1"]);
         assert_eq!(calls[1].user.as_deref(), Some("kumoba"));
+    }
+
+    #[test]
+    fn a_letter_with_modifiers_is_the_same_key_in_either_case() {
+        for written in ["ctrl+a", "ctrl+A", "CTRL+A", "Control+A"] {
+            assert_eq!(chord(written), "ctrl+a", "{written}");
+        }
+        assert_eq!(chord("ctrl+shift+T"), "ctrl+shift+t");
+        assert_eq!(chord("shift+A"), "shift+a");
+        assert_eq!(chord("Meta+Q"), "super+q");
+    }
+
+    #[test]
+    fn a_letter_on_its_own_keeps_its_case() {
+        assert_eq!(chord("A"), "A");
+        assert_eq!(chord("a"), "a");
+        assert_eq!(chord("A+B"), "A+B");
+    }
+
+    #[test]
+    fn common_key_names_are_accepted_in_any_case() {
+        let names: &[(&str, &[&str])] = &[
+            ("Up", &["ArrowUp", "ARROWUP", "arrowup", "Up", "UP"]),
+            ("Down", &["ArrowDown", "ARROWDOWN", "down"]),
+            ("Left", &["ArrowLeft", "ARROWLEFT", "LEFT"]),
+            ("Right", &["ArrowRight", "arrowright", "Right"]),
+            ("Return", &["Enter", "ENTER", "Return", "RETURN"]),
+            ("Escape", &["Escape", "ESCAPE", "Esc"]),
+            ("Tab", &["Tab", "TAB"]),
+            ("BackSpace", &["Backspace", "BACKSPACE", "BackSpace"]),
+            ("Delete", &["Delete", "DELETE", "Del"]),
+            ("Home", &["Home", "HOME"]),
+            ("End", &["End", "END"]),
+            ("Prior", &["PageUp", "PAGEUP", "Page_Up", "Prior"]),
+            ("Next", &["PageDown", "pagedown", "PAGE_DOWN", "Next"]),
+        ];
+        for (keysym, written) in names {
+            for name in *written {
+                assert_eq!(chord(name), *keysym, "{name}");
+            }
+        }
+        for number in 1..=12 {
+            for name in [format!("F{number}"), format!("f{number}")] {
+                assert_eq!(chord(&name), format!("F{number}"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn key_names_combine_with_modifiers_and_others_pass_through() {
+        assert_eq!(chord("ctrl+shift+ArrowLeft"), "ctrl+shift+Left");
+        assert_eq!(chord("alt+F4"), "alt+F4");
+        assert_eq!(chord("SHIFT+TAB"), "shift+Tab");
+        assert_eq!(chord("XF86AudioPlay"), "XF86AudioPlay");
+        assert_eq!(chord("ctrl+XF86AudioPlay"), "ctrl+XF86AudioPlay");
+        assert_eq!(chord("F0"), "F0");
+        assert_eq!(chord("ctrl+plus"), "ctrl+plus");
+    }
+
+    #[tokio::test]
+    async fn the_key_route_sends_the_normalised_chord_and_echoes_the_request() {
+        let fake = Fake::default();
+        let action = Action::Key(KeyRequest {
+            key: "CTRL+A".into(),
+            user: None,
+        });
+        assert_eq!(
+            perform(&fake, "s1", &action).await.unwrap(),
+            json!({"key": "CTRL+A"})
+        );
+        assert_eq!(
+            fake.calls.lock().unwrap()[1].argv,
+            [HELPER, "hotkey", "ctrl+a"]
+        );
     }
 
     #[tokio::test]

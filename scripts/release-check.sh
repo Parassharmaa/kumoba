@@ -17,6 +17,8 @@ check "kumoba-protocol requirement" "$(perl -ne 'print $1 if /^kumoba-protocol =
 check "kumoba requirement" "$(perl -ne 'print $1 if /^kumoba = \{ version = "([^"]+)"/' crates/kumobad/Cargo.toml)"
 check package.json "$npm_version"
 check package-lock.json "$lock_version"
+check server.json "$(node -p 'require("./server.json").version')"
+check "server.json package" "$(node -p 'require("./server.json").packages[0].version')"
 if grep -q "^## \[$version\] - [0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}$" CHANGELOG.md; then
   printf 'ok   CHANGELOG.md has %s\n' "$version"
 else

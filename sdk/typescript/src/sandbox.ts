@@ -22,6 +22,7 @@ import type {
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+const DESKTOP_START_LINK_SECONDS = 60;
 
 export type SandboxContext = {
   api: Api;
@@ -47,10 +48,19 @@ export class Sandbox implements AsyncDisposable {
     this.files = new Files(context.api, this.id, this.defaultUser, async (command, options) =>
       this.run(command, options)
     );
-    this.desktop = new Desktop(
-      async (command, options) => this.run(command, options),
-      this.files,
-      async (options) => {
+    this.desktop = new Desktop(async (command, options) => this.run(command, options), this.files, {
+      start: async (signal) =>
+        context.api.desktop(
+          this.id,
+          DESKTOP_START_LINK_SECONDS,
+          undefined,
+          signal,
+          this.defaultUser
+        ),
+      settledScreenshot: async (signal) =>
+        context.api.screenshot(this.id, true, this.defaultUser, signal),
+      key: async (key, signal) => context.api.key(this.id, key, this.defaultUser, signal),
+      liveView: async (options) => {
         const view = await context.api.desktop(
           this.id,
           options.ttlSeconds ?? 600,
@@ -69,8 +79,8 @@ export class Sandbox implements AsyncDisposable {
           ...this.link({ url: view.watchUrl, path: view.watchPath, expiresAtMs: view.expiresAtMs }),
           viewer: "stream",
         };
-      }
-    );
+      },
+    });
   }
 
   /** Last known state. Call `refresh()` for a fresh copy. */

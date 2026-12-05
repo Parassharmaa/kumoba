@@ -1,0 +1,53 @@
+{
+  "cases": [
+    {
+      "name": "a request that reuses the id of a cancelled call is answered",
+      "daemon": "silent",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"get\",\"arguments\":{\"id\":\"x\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n",
+      "output": [
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}"
+      ]
+    },
+    {
+      "name": "a line that is not UTF-8 is a parse error and the server goes on",
+      "inputBase64": "//4KCnsianNvbnJwYyI6IjIuMCIsImlkIjoxLCJtZXRob2QiOiJwaW5nIn0NCnsianNvbnJwYyI6IjIuMCIsImlkIjoyLCJtZXRob2QiOiJwaW5nIn0K",
+      "output": [
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+      ]
+    },
+    {
+      "name": "ids are echoed exactly as they were sent",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":-0,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":1e2,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":1.50,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":\"a\\u0062\",\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":123456789012345678901234,\"method\":\"ping\"}\n",
+      "output": [
+        "{\"jsonrpc\":\"2.0\",\"id\":-0,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1e2,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1.50,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"a\\u0062\",\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":123456789012345678901234,\"result\":{}}"
+      ]
+    },
+    {
+      "name": "a batch echoes each id exactly",
+      "input": "[{\"jsonrpc\":\"2.0\",\"id\":1e2,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},{\"jsonrpc\":\"2.0\",\"id\":\"z\",\"method\":\"nope\"}]\n",
+      "output": [
+        "[{\"jsonrpc\":\"2.0\",\"id\":1e2,\"result\":{}},{\"jsonrpc\":\"2.0\",\"id\":\"z\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}]"
+      ]
+    },
+    {
+      "name": "notifications, client responses and blank lines get no reply",
+      "input": "\n   \n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}\ngarbage\n",
+      "output": [
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+      ]
+    },
+    {
+      "name": "a call still running when stdin closes is cancelled, and the server exits",
+      "daemon": "silent",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get\",\"arguments\":{\"id\":\"x\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+      "output": ["{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"]
+    }
+  ]
+}

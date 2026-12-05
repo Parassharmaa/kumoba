@@ -26,6 +26,8 @@ check exec-env "$("${cli[@]}" exec "$id" env=GREETING=hi -- sh -c 'echo $GREETIN
 printf 'payload' | "${cli[@]}" write-file "$id" --path /tmp/cli.txt > /dev/null
 check file-roundtrip "$("${cli[@]}" read-file "$id" path=/tmp/cli.txt)" payload
 check list-files "$("${cli[@]}" list-files "$id" --path /tmp --json | grep -c '"cli.txt"')" 1
+printf 'nested' | "${cli[@]}" write-file "$id" --path /home/kumoba/cli/a/b.txt --user kumoba > /dev/null
+check write-parents "$("${cli[@]}" exec "$id" -- stat -c %U:%a /home/kumoba/cli /home/kumoba/cli/a | tr '\n' ' ')" "kumoba:755 kumoba:755 "
 marker="cli-smoke-$$"
 check run "$("${cli[@]}" run --image "$image" --labels "smoke=$marker" -- echo one-shot)" one-shot
 check run-cleans-up "$("${cli[@]}" list --label "smoke:$marker" -q | wc -l | tr -d ' ')" 0
@@ -45,4 +47,5 @@ check piped-help "$piped" 0
 check piped-exec "$(set +e; set -o pipefail; "${cli[@]}" exec "$id" -- sh -c 'yes | head -100000' | head -1 > /dev/null; echo $?)" 141
 check delete "$("${cli[@]}" delete "$id" --json)" '{"deleted":true}'
 id=""
+python3 -I "$(dirname "$0")/mcp-smoke.py" "${cli[@]}"
 echo CLI_SMOKE_PASS
