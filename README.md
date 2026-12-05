@@ -13,7 +13,7 @@ Each sandbox is a real VM that boots in under a second, and the default image co
 [![npm](https://img.shields.io/npm/v/kumoba?label=npm)](https://www.npmjs.com/package/kumoba)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-<img src="https://raw.githubusercontent.com/Parassharmaa/kumoba/main/docs/assets/demo.gif" alt="Claude Code in a terminal uses a kumoba sandbox desktop with kumoba commands: it opens Chromium, goes to kumoba.dev, searches the docs and answers with the command that opens the live view, while the live view window shows every click." width="820">
+<img src="https://raw.githubusercontent.com/Parassharmaa/kumoba/main/docs/assets/demo.gif" alt="Claude Code in a terminal uses a kumoba sandbox desktop with kumoba commands: it opens Chromium, goes to kumoba.dev, finds the live view guide in the docs and answers with the command that opens the live view, while the live view window shows every click." width="820">
 
 </div>
 
