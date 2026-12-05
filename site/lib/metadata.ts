@@ -8,8 +8,16 @@ export function alternates(path: string, langs: readonly Lang[]): Metadata["alte
   return langs.length > 1 ? { languages } : undefined;
 }
 
+export function plainText(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[`*]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function summarize(text: string | undefined, fallback: string): string {
-  const clean = (text ?? "").replace(/\s+/g, " ").trim();
+  const clean = plainText(text ?? "");
   if (!clean) return fallback;
   if (clean.length <= 160) return clean;
   const cut = clean.slice(0, 157);
