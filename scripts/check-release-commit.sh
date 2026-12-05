@@ -2,7 +2,7 @@
 # Called by scripts/release-pr.sh before it pushes a release commit built in a job without a
 # token: the commit must have the base commit as its only parent, the title
 # "Release vX.Y.Z", and edit only the files scripts/prepare-release.sh may change, as regular
-# files. Cargo.toml, crates/kumobad/Cargo.toml, sdk/typescript/package.json and CHANGELOG.md
+# files. Cargo.toml, crates/kumobad/Cargo.toml, sdk/typescript/package.json, server.json and CHANGELOG.md
 # must be exactly what scripts/release-edits.sh makes of the base's files; Cargo.lock may
 # change only the versions of the workspace crates, and package-lock.json only its own
 # version. The live view client (codec.ts, view.js) is not checked here, as that needs a
@@ -30,7 +30,7 @@ done < <(git diff --raw --no-renames --no-abbrev "$base" "$commit")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/crates/kumobad" "$work/sdk/typescript"
-edited=(Cargo.toml crates/kumobad/Cargo.toml sdk/typescript/package.json CHANGELOG.md)
+edited=(Cargo.toml crates/kumobad/Cargo.toml sdk/typescript/package.json server.json CHANGELOG.md)
 for file in "${edited[@]}"; do git show "$base:$file" > "$work/$file"; done
 previous=$(git describe --tags --abbrev=0 --match 'v*' "$base")
 date=$(git show "$commit:CHANGELOG.md" | V=$version perl -ne 'print $1 if /^## \[\Q$ENV{V}\E\] - (\d{4}-\d{2}-\d{2})$/')
