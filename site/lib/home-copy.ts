@@ -36,8 +36,8 @@ export const homeCopy: Record<Lang, HomeCopy> = {
     primary: { text: "Get started", url: "/getting-started" },
     secondary: { text: "Use from your agent", url: "/guide/coding-agents" },
     demoTitle: "Give your agent a computer",
-    demoBody: "A real run on an Apple silicon Mac: Claude Code uses a sandbox desktop with kumoba's CLI, one screenshot at a time, in a VM that can reach only kumoba.dev. Thinking time is sped up.",
-    demoLabel: "Claude Code in a terminal uses a kumoba sandbox desktop with kumoba commands: it opens Chromium, goes to kumoba.dev, searches the docs and answers with the command that opens the live view, while the live view window shows every click.",
+    demoBody: "A real run on an Apple silicon Mac: Claude Code uses a sandbox desktop with kumoba's CLI, reading the screen's UI tree and clicking, in a VM that can reach only kumoba.dev. Only the prompt typing is sped up.",
+    demoLabel: "Claude Code in a terminal uses a kumoba sandbox desktop with kumoba commands: it opens Chromium, goes to kumoba.dev, finds the live view guide in the docs and answers with the command that opens the live view, while the live view window shows every click.",
     heroAlt: "A field of small cubes where one cube at a time rises and lights up, like a sandbox booting, then settles",
     sections: [
       {
@@ -99,8 +99,8 @@ export const homeCopy: Record<Lang, HomeCopy> = {
     primary: { text: "はじめに", url: "/ja/getting-started" },
     secondary: { text: "エージェントから使う", url: "/ja/guide/coding-agents" },
     demoTitle: "エージェントにコンピューターを渡す",
-    demoBody: "Apple silicon Macで実際に動かした様子です。Claude CodeがkumobaのCLIでサンドボックスのデスクトップを使い、スクリーンショットを1枚ずつ確かめながら操作します。VMから接続できるのはkumoba.devだけです。考えている時間は早送りしています。",
-    demoLabel: "ターミナルのClaude Codeがkumobaのコマンドでサンドボックスのデスクトップを使う様子。Chromiumを開いてkumoba.devに移動し、ドキュメントを検索して、ライブビューを開くコマンドを答えます。その間のクリックはすべてライブビューのウィンドウに映ります。",
+    demoBody: "Apple silicon Macで実際に動かした様子です。Claude CodeがkumobaのCLIでサンドボックスのデスクトップを使い、画面のUIツリーを読みながらクリックして操作します。VMから接続できるのはkumoba.devだけです。早送りしているのはプロンプトの入力だけです。",
+    demoLabel: "ターミナルのClaude Codeがkumobaのコマンドでサンドボックスのデスクトップを使う様子。Chromiumを開いてkumoba.devに移動し、ドキュメントからライブビューのガイドを見つけて、ライブビューを開くコマンドを答えます。その間のクリックはすべてライブビューのウィンドウに映ります。",
     heroAlt: "小さな立方体が並び、サンドボックスの起動のように1つずつ持ち上がって光り、元に戻る図",
     sections: [
       {
