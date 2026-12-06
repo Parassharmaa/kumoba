@@ -16,12 +16,13 @@ const BUCKETS: [f64; 14] = [
     0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0,
 ];
 
-const STOP_REASONS: [StopReason; 5] = [
+const STOP_REASONS: [StopReason; 6] = [
     StopReason::Api,
     StopReason::AutoStop,
     StopReason::GuestExit,
     StopReason::Crash,
     StopReason::Shutdown,
+    StopReason::Hibernated,
 ];
 
 fn reason_name(reason: StopReason) -> &'static str {
@@ -31,6 +32,7 @@ fn reason_name(reason: StopReason) -> &'static str {
         StopReason::GuestExit => "guest_exit",
         StopReason::Crash => "crash",
         StopReason::Shutdown => "shutdown",
+        StopReason::Hibernated => "hibernated",
     }
 }
 
@@ -142,7 +144,14 @@ impl Metrics {
                     .expect("every stop reason is listed")]
             }
             (EventKind::Stopped, None)
-            | (EventKind::Dropped | EventKind::SecretsDropped | EventKind::NetworkChanged, _) => {
+            | (
+                EventKind::Dropped
+                | EventKind::SecretsDropped
+                | EventKind::NetworkChanged
+                | EventKind::Paused
+                | EventKind::Resumed,
+                _,
+            ) => {
                 return;
             }
         };

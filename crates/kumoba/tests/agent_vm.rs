@@ -293,11 +293,9 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     let state = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    let runtime = Runtime::open(RuntimeConfig::for_host(
-        required("KUMOBA_TEST_WORKER"),
-        state.path(),
-    )?)
-    .await?;
+    let mut runtime_config = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), state.path())?;
+    runtime_config.max_running = 3;
+    let runtime = Runtime::open(runtime_config).await?;
     let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
     config.vcpus = 2;
     config.memory_mib = 512;

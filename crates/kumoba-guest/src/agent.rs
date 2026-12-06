@@ -302,8 +302,8 @@ async fn write_file(path: &str, encoded: &str) -> io::Result<()> {
 fn new_identity(entropy: &str) -> io::Result<()> {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
-    const RNDADDENTROPY: u32 = 0x4008_5203;
-    const RNDRESEEDCRNG: u32 = 0x5207;
+    const ADD_ENTROPY: libc::Ioctl = 0x4008_5203;
+    const RESEED: libc::Ioctl = 0x5207;
     let bytes = STANDARD.decode(entropy).map_err(io::Error::other)?;
     if bytes.len() < 32 {
         return Err(io::Error::other("too little entropy"));
@@ -324,10 +324,10 @@ fn new_identity(entropy: &str) -> io::Result<()> {
         .read(true)
         .write(true)
         .open("/dev/urandom")?;
-    if unsafe { libc::ioctl(random.as_raw_fd(), RNDADDENTROPY as _, info.as_ptr()) } < 0 {
+    if unsafe { libc::ioctl(random.as_raw_fd(), ADD_ENTROPY, info.as_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    if unsafe { libc::ioctl(random.as_raw_fd(), RNDRESEEDCRNG as _) } < 0 {
+    if unsafe { libc::ioctl(random.as_raw_fd(), RESEED) } < 0 {
         return Err(io::Error::last_os_error());
     }
     let machine_id = std::path::Path::new("/etc/machine-id");

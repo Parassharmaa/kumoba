@@ -241,7 +241,12 @@ pub struct Entry {
     deleted: AtomicBool,
     stop_intent: std::sync::Mutex<Option<(StopReason, SystemTime)>>,
     stopped_disk_bytes: AtomicU64,
+    memory: std::sync::atomic::AtomicU8,
 }
+
+const MEMORY_LIVE: u8 = 0;
+const MEMORY_PAUSED: u8 = 1;
+const MEMORY_HIBERNATED: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntrySnapshot {
@@ -331,6 +336,7 @@ impl Entry {
             deleted: AtomicBool::new(false),
             stop_intent: std::sync::Mutex::new(None),
             stopped_disk_bytes,
+            memory: std::sync::atomic::AtomicU8::new(MEMORY_LIVE),
         })
     }
 
@@ -708,6 +714,14 @@ impl Service {
             entry.note_stopped_disk(sandbox);
         }
         *entry.last_state.lock().expect("state lock") = state;
+        let memory = if sandbox.is_paused() {
+            MEMORY_PAUSED
+        } else if sandbox.is_hibernated() {
+            MEMORY_HIBERNATED
+        } else {
+            MEMORY_LIVE
+        };
+        entry.memory.store(memory, Ordering::SeqCst);
         Ok(state)
     }
 
@@ -1153,9 +1167,12 @@ impl Service {
             Some(state) => state,
             None => entry.last_state(),
         };
+        let memory = entry.memory.load(Ordering::SeqCst);
         Ok(Summary {
             meta: entry.meta(),
             state: state_name(state),
+            paused: state == State::Running && memory == MEMORY_PAUSED,
+            hibernated: state == State::Stopped && memory == MEMORY_HIBERNATED,
             last_activity_at_ms: entry.activity_ms.load(Ordering::SeqCst),
             active_operations: entry.operations.load(Ordering::SeqCst),
             open_previews: entry.previews.load(Ordering::SeqCst),
@@ -1235,6 +1252,7 @@ impl Service {
             moved_from: None,
             imported_at_ms: None,
             network_changed_at_ms: None,
+            forked_from: None,
         };
         if let Err(error) = self.persist(&meta) {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -1338,6 +1356,7 @@ impl Service {
             moved_from,
             imported_at_ms: Some(now),
             network_changed_at_ms: None,
+            forked_from: None,
         };
         if let Err(error) = self.persist(&meta) {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -1582,6 +1601,148 @@ impl Service {
 
     pub async fn stop(&self, id: &str) -> ApiResult<Summary> {
         self.stop_when(id, None).await
+    }
+
+    fn record_memory(&self, entry: &Entry, kind: EventKind) {
+        let meta = entry.meta();
+        self.record(Event::new(kind, &meta.id, meta.labels, now_ms()));
+    }
+
+    pub async fn pause(&self, id: &str) -> ApiResult<Summary> {
+        let entry = self.entry(id).await?;
+        {
+            let mut sandbox = entry.sandbox.lock().await;
+            if self.observe(&entry, &mut sandbox)? != State::Running {
+                return Err(ApiError::not_started(id));
+            }
+            if !sandbox.is_paused() {
+                sandbox.pause().await?;
+                self.observe(&entry, &mut sandbox)?;
+                self.record_memory(&entry, EventKind::Paused);
+            }
+        }
+        self.summary(&entry)
+    }
+
+    pub async fn resume(&self, id: &str) -> ApiResult<Summary> {
+        let entry = self.entry(id).await?;
+        {
+            let mut sandbox = entry.sandbox.lock().await;
+            let state = self.observe(&entry, &mut sandbox)?;
+            if state == State::Stopped && sandbox.is_hibernated() {
+                drop(sandbox);
+                let summary = self.boot(id, None).await?;
+                let mut sandbox = entry.sandbox.lock().await;
+                if let Some(error) = sandbox.take_restore_error() {
+                    log("restore_failed", id, Some(ApiError::Status(500, error)));
+                }
+                self.observe(&entry, &mut sandbox)?;
+                return Ok(summary);
+            }
+            if state != State::Running {
+                return Err(ApiError::not_started(id));
+            }
+            if sandbox.is_paused() {
+                sandbox.resume().await?;
+                self.observe(&entry, &mut sandbox)?;
+                self.record_memory(&entry, EventKind::Resumed);
+            }
+            entry.touch();
+        }
+        self.summary(&entry)
+    }
+
+    pub async fn hibernate(&self, id: &str) -> ApiResult<Summary> {
+        let entry = self.entry(id).await?;
+        {
+            let mut sandbox = entry.sandbox.lock().await;
+            if self.observe(&entry, &mut sandbox)? != State::Running {
+                return Err(ApiError::not_started(id));
+            }
+            entry.intend(Some(StopReason::Hibernated));
+            if let Err(error) = sandbox.hibernate().await {
+                if matches!(self.observe(&entry, &mut sandbox), Ok(State::Running)) {
+                    entry.intend(None);
+                }
+                return Err(error.into());
+            }
+            self.stopped(&entry, &mut sandbox, StopReason::Hibernated)?;
+        }
+        self.summary(&entry)
+    }
+
+    pub async fn fork(
+        &self,
+        id: &str,
+        request: crate::model::ForkRequest,
+    ) -> ApiResult<Vec<Summary>> {
+        self.admit_lifecycle()?;
+        self.admit_new()?;
+        check_label_keys(&request.labels).map_err(ApiError::bad_request)?;
+        let entry = self.entry(id).await?;
+        let parent = entry.meta();
+        let children = {
+            let mut sandbox = entry.sandbox.lock().await;
+            if self.observe(&entry, &mut sandbox)? != State::Running {
+                return Err(ApiError::not_started(id));
+            }
+            if sandbox.is_paused() {
+                sandbox.resume().await?;
+                self.record_memory(&entry, EventKind::Resumed);
+            }
+            entry.touch();
+            let children = self
+                .runtime
+                .fork(&mut sandbox, request.count.into())
+                .await?;
+            self.observe(&entry, &mut sandbox)?;
+            children
+        };
+        let mut labels = parent.labels.clone();
+        labels.extend(request.labels);
+        check_label_keys(&labels).map_err(ApiError::bad_request)?;
+        let mut summaries = Vec::with_capacity(children.len());
+        for child in children {
+            let meta = Meta {
+                id: child.id().to_string(),
+                image: parent.image.clone(),
+                labels: labels.clone(),
+                cpu: child.config().vcpus,
+                memory_mib: child.config().memory_mib,
+                auto_stop_minutes: parent.auto_stop_minutes,
+                auto_delete_minutes: parent.auto_delete_minutes,
+                network: parent.network.clone(),
+                created_at_ms: now_ms(),
+                started_at_ms: None,
+                stopped_at_ms: None,
+                ephemeral: false,
+                moved_from: None,
+                imported_at_ms: None,
+                network_changed_at_ms: None,
+                forked_from: Some(id.to_string()),
+            };
+            if let Err(error) = self.persist(&meta) {
+                return Err(self.abandon(child, &meta.id, error).await);
+            }
+            let child_entry = Entry::new(meta.clone(), child, 0);
+            self.entries
+                .write()
+                .await
+                .insert(meta.id.clone(), child_entry.clone());
+            self.record(Event::new(
+                EventKind::Created,
+                &meta.id,
+                meta.labels.clone(),
+                meta.created_at_ms,
+            ));
+            self.record_start(&child_entry);
+            {
+                let mut child = child_entry.sandbox.lock().await;
+                self.observe(&child_entry, &mut child)?;
+            }
+            summaries.push(self.summary(&child_entry)?);
+        }
+        Ok(summaries)
     }
 
     pub async fn stop_if_idle(&self, id: &str, idle_ms: u64) -> ApiResult<Summary> {
@@ -1894,6 +2055,11 @@ impl Service {
     ) -> ApiResult<(OperationGuard, kumoba::Agent, Option<kumoba::Command>)> {
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
+        if sandbox.is_paused() {
+            sandbox.resume().await?;
+            self.observe(&entry, &mut sandbox)?;
+            self.record_memory(&entry, EventKind::Resumed);
+        }
         entry.admit(sandbox.state()?)?;
         let prepared = command
             .map(|command| sandbox.prepare_command(command))
@@ -3330,6 +3496,7 @@ mod tests {
             moved_from: None,
             imported_at_ms: None,
             network_changed_at_ms: None,
+            forked_from: None,
         }
     }
 
@@ -3734,6 +3901,8 @@ mod tests {
                 ..meta(15, None)
             },
             state: "running",
+            paused: false,
+            hibernated: false,
             last_activity_at_ms: 0,
             active_operations: 0,
             open_previews: 0,
@@ -3754,6 +3923,8 @@ mod tests {
     fn the_idle_filter_judges_the_summary_it_returns() {
         let started = |active_operations, last_activity_at_ms| Summary {
             state: state_name(State::Running),
+            paused: false,
+            hibernated: false,
             active_operations,
             last_activity_at_ms,
             ..listed("sbx", 0)
@@ -3763,6 +3934,8 @@ mod tests {
         assert!(!listed_idle(&started(1, 0), u64::MAX, 0));
         let stopped = Summary {
             state: state_name(State::Stopped),
+            paused: false,
+            hibernated: false,
             ..started(0, 0)
         };
         assert!(!listed_idle(&stopped, u64::MAX, 0));
