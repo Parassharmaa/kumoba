@@ -3,6 +3,7 @@
   "pages": [
     "---入門---",
     "getting-started",
+    "install",
     "architecture",
     "faq",
     "compare",
@@ -18,7 +19,6 @@
     "guide/upgrade",
     "troubleshooting",
     "---英語のドキュメント---",
-    "[インストール方法](/install)",
     "[サンドボックスで作業する](/guide/sandboxes)",
     "[Webアプリを開く](/guide/expose)",
     "[ネットワークを制御する](/guide/network)",
