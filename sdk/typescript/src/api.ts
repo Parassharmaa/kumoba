@@ -35,11 +35,15 @@ const summarySchema = z.object({
   lastActivityAtMs: z.number(),
   activeOperations: z.number().optional(),
   openPreviews: z.number().optional(),
+  paused: z.boolean().optional(),
+  hibernated: z.boolean().optional(),
+  forkedFrom: z.string().optional(),
   state: z.enum(["started", "stopped", "destroyed"]),
 });
 
 const updatedSchema = summarySchema.extend({ droppedSecrets: z.array(z.string()).optional() });
 const listSchema = z.object({ sandboxes: z.array(summarySchema), truncated: z.boolean() });
+const forkedSchema = z.object({ sandboxes: z.array(summarySchema) });
 const imagesSchema = z.object({ images: z.array(z.string()) });
 const maxRunningSourceSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("fixed") }),
@@ -254,12 +258,18 @@ export function toInfo(summary: Summary): SandboxInfo {
     lastActivityAtMs,
     activeOperations,
     openPreviews,
+    paused,
+    hibernated,
+    forkedFrom,
     ...rest
   } = summary;
   return {
     ...rest,
     ...(activeOperations === undefined ? {} : { activeOperations }),
     ...(openPreviews === undefined ? {} : { openPreviews }),
+    ...(paused === undefined ? {} : { paused }),
+    ...(hibernated === undefined ? {} : { hibernated }),
+    ...(forkedFrom === undefined ? {} : { forkedFrom }),
     createdAt: new Date(createdAtMs),
     ...(startedAtMs === undefined ? {} : { startedAt: new Date(startedAtMs) }),
     ...(stoppedAtMs === undefined ? {} : { stoppedAt: new Date(stoppedAtMs) }),
@@ -425,6 +435,47 @@ export class Api {
       path: sandboxPath(id, "/stop", query),
       signal,
     });
+  }
+
+  async pause(id: string, signal?: AbortSignal): Promise<Summary> {
+    return this.http.json(summarySchema, {
+      method: "POST",
+      path: sandboxPath(id, "/pause"),
+      signal,
+    });
+  }
+
+  async resume(id: string, signal?: AbortSignal): Promise<Summary> {
+    return this.http.json(summarySchema, {
+      method: "POST",
+      path: sandboxPath(id, "/resume"),
+      signal,
+    });
+  }
+
+  async hibernate(id: string, signal?: AbortSignal): Promise<Summary> {
+    return this.http.json(summarySchema, {
+      method: "POST",
+      path: sandboxPath(id, "/hibernate"),
+      signal,
+    });
+  }
+
+  async fork(
+    id: string,
+    request: { count?: number | undefined; labels?: Record<string, string> | undefined },
+    signal?: AbortSignal
+  ): Promise<Summary[]> {
+    const { sandboxes } = await this.http.json(forkedSchema, {
+      method: "POST",
+      path: sandboxPath(id, "/fork"),
+      json: {
+        ...(request.count === undefined ? {} : { count: request.count }),
+        ...(request.labels === undefined ? {} : { labels: request.labels }),
+      },
+      signal,
+    });
+    return sandboxes;
   }
 
   async exportSandbox(id: string, signal?: AbortSignal): Promise<Readable> {

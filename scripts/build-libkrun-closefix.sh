@@ -29,12 +29,16 @@ imago=$(awk '/^name = "imago"$/ { getline; gsub(/"/, "", $3); print $3 }' "$sour
 patch -d "$source_dir" -p1 < "$patches/0001-close-regressions.patch"
 if [[ "$mode" == patched ]]; then
   patch -d "$source_dir" -p1 < "$patches/0002-drain-before-reset.patch"
+  patch -d "$source_dir" -p1 < "$patches/0003-snapshot.patch"
 fi
 libc=$(getconf GNU_LIBC_VERSION | tr ' ' -)
 export CARGO_TARGET_DIR="$cache/target-$mode-$libc"
 cd "$source_dir"
 cargo +1.99.0 test -p krun-devices --locked --features blk close_regressions -- --nocapture --test-threads=1
 cargo +1.99.0 test -p krun-devices --locked --features blk
+if [[ "$mode" == patched ]]; then
+  cargo +1.99.0 test -p krun-vmm --locked --features blk snapshot
+fi
 cargo +1.99.0 build -p libkrun --release --locked --features blk
 output="$cache/$mode"
 mkdir -p "$output"
@@ -44,7 +48,7 @@ mv "$output/libkrun.so.1.next" "$output/libkrun.so.1"
   printf 'Upstream commit: c4d283c233bc0ae1993c289ec2a1b4da2242f1f8\nMode: %s\nFeatures: default init-blob, blk\nSource: %s\n' "$mode" "$source_dir"
   rustc +1.99.0 -Vv
   "$CC_LINUX" --version | head -1
-  sha256sum "$archive" "$patches/0001-close-regressions.patch" "$patches/0002-drain-before-reset.patch" Cargo.lock "$output/libkrun.so.1"
+  sha256sum "$archive" "$patches"/*.patch Cargo.lock "$output/libkrun.so.1"
   readelf -d "$output/libkrun.so.1" | grep SONAME
 } > "$output/build-manifest.txt"
 printf 'Built trusted override: %s\nManifest: %s\n' "$output/libkrun.so.1" "$output/build-manifest.txt"

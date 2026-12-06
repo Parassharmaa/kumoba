@@ -10,6 +10,7 @@ import type {
   CallOptions,
   Exposed,
   ExposeOptions,
+  ForkOptions,
   RunOptions,
   RunResult,
   SandboxInfo,
@@ -117,6 +118,47 @@ export class Sandbox implements AsyncDisposable {
         this.context.api.stop(this.id, { signal, ifIdleForMs: options.ifIdleForMs })
       )
     );
+  }
+
+  /**
+   * Freeze the VM's vCPUs. Its processes and memory stay in RAM, and `resume()`, or any
+   * command or file call, picks up where it left off. Needs an x86_64 Linux host.
+   */
+  async pause(options: CallOptions = {}): Promise<void> {
+    this.current = toInfo(
+      await withDeadline(options, (signal) => this.context.api.pause(this.id, signal))
+    );
+  }
+
+  /** Resume a paused sandbox, or restore a hibernated one with its processes and memory. */
+  async resume(options: CallOptions = {}): Promise<void> {
+    this.current = toInfo(
+      await withDeadline(options, (signal) => this.context.api.resume(this.id, signal))
+    );
+  }
+
+  /**
+   * Save the VM's memory next to its disk and stop it, freeing its RAM. `resume()` or
+   * `start()` restores it with every process where it was; `stop()` discards the saved memory.
+   * Needs an x86_64 Linux host.
+   */
+  async hibernate(options: CallOptions = {}): Promise<void> {
+    this.current = toInfo(
+      await withDeadline(options, (signal) => this.context.api.hibernate(this.id, signal))
+    );
+  }
+
+  /**
+   * Copy this started sandbox, memory and disk, into `count` new started sandboxes (1 by
+   * default, up to 16) that carry on from the same moment, each with its own disk, random
+   * seed and machine id. They keep its network policy and labels, not its secrets.
+   * Needs an x86_64 Linux host.
+   */
+  async fork(options: ForkOptions = {}): Promise<Sandbox[]> {
+    const summaries = await withDeadline(options, (signal) =>
+      this.context.api.fork(this.id, { count: options.count, labels: options.labels }, signal)
+    );
+    return summaries.map((summary) => new Sandbox(this.context, toInfo(summary)));
   }
 
   /** Destroy the VM and its disk. */

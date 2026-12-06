@@ -488,6 +488,90 @@
       "annotations": {
         "readOnlyHint": false
       },
+      "description": "Freeze a started sandbox's vCPUs, keeping its memory in RAM; exec and other calls resume it.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "pause"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Resume a paused sandbox, or restore a hibernated one with its processes and memory.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "resume"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Save a started sandbox's memory next to its disk and stop it; resume or start brings it back where it was.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "hibernate"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Copy a started sandbox, memory and disk, into new started sandboxes that carry on from the same moment.",
+      "inputSchema": {
+        "properties": {
+          "count": {
+            "default": 1,
+            "description": "How many sandboxes to make, 1 to 16",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Labels to add to the new sandboxes, on top of the ones they copy",
+            "type": "object"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "fork"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
       "description": "Run a command in a started sandbox and stream its output. Returns the exit code, stdout and stderr as JSON.",
       "inputSchema": {
         "properties": {
@@ -1576,6 +1660,90 @@
         "type": "object"
       },
       "name": "stop"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Freeze a started sandbox's vCPUs, keeping its memory in RAM; exec and other calls resume it.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "pause"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Resume a paused sandbox, or restore a hibernated one with its processes and memory.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "resume"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Save a started sandbox's memory next to its disk and stop it; resume or start brings it back where it was.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "hibernate"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Copy a started sandbox, memory and disk, into new started sandboxes that carry on from the same moment.",
+      "inputSchema": {
+        "properties": {
+          "count": {
+            "default": 1,
+            "description": "How many sandboxes to make, 1 to 16",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Labels to add to the new sandboxes, on top of the ones they copy",
+            "type": "object"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "fork"
     },
     {
       "annotations": {

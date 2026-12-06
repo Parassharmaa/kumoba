@@ -659,6 +659,37 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             .await?;
             Ok(json_response(200, serde_json::to_value(summary).unwrap()))
         }
+        Operation::Pause => {
+            let summary = detached(
+                service,
+                move |service| async move { service.pause(&id).await },
+            )
+            .await?;
+            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+        }
+        Operation::Resume => {
+            let summary = detached(
+                service,
+                move |service| async move { service.resume(&id).await },
+            )
+            .await?;
+            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+        }
+        Operation::Hibernate => {
+            let summary = detached(service, move |service| async move {
+                service.hibernate(&id).await
+            })
+            .await?;
+            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+        }
+        Operation::Fork => {
+            let body: crate::model::ForkRequest = read_json(request.into_body()).await?;
+            let sandboxes = detached(service, move |service| async move {
+                service.fork(&id, body).await
+            })
+            .await?;
+            Ok(json_response(200, json!({"sandboxes": sandboxes})))
+        }
         Operation::SetSecrets => {
             let body: SecretsRequest = read_json(request.into_body()).await?;
             let mounted = service.put_secrets(&id, body.secrets).await?;
