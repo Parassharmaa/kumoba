@@ -157,6 +157,7 @@ The `default` image has an xfce desktop (1024x768) with Chromium. You can see it
    kumoba screenshot --settle
    kumoba ui-tree
    kumoba click 536 744
+   kumoba scroll 512 400 down --amount 5
    kumoba type "hello world"
    kumoba key Return
    ```
