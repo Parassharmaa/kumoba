@@ -44,6 +44,12 @@ export type SandboxInfo = {
   activeOperations?: number;
   /** How many of `activeOperations` are preview or live view connections. */
   openPreviews?: number;
+  /** True while a started sandbox is paused: its vCPUs are frozen and its memory stays in RAM. */
+  paused?: boolean;
+  /** True while a stopped sandbox is hibernated: its memory is saved and `resume()` brings it back. */
+  hibernated?: boolean;
+  /** The sandbox this one was forked from. */
+  forkedFrom?: string;
 };
 
 /**
@@ -178,6 +184,13 @@ export type PruneResult = {
   freedBytes: number;
   hosts?: PrunedHost[];
   failedHosts?: PruneFailedHost[];
+};
+
+export type ForkOptions = CallOptions & {
+  /** How many sandboxes to make, 1 to 16. Defaults to 1. */
+  count?: number;
+  /** Labels to add to the new sandboxes, on top of the ones they copy. */
+  labels?: Record<string, string>;
 };
 
 export type StopOptions = CallOptions & {
@@ -366,7 +379,14 @@ export type AccessEntry = {
  * Why a sandbox stopped. Newer daemons may report values this SDK does not know yet;
  * those come through as plain strings.
  */
-export type StopReason = "api" | "auto_stop" | "guest_exit" | "crash" | "shutdown" | (string & {});
+export type StopReason =
+  | "api"
+  | "auto_stop"
+  | "guest_exit"
+  | "crash"
+  | "shutdown"
+  | "hibernated"
+  | (string & {});
 
 /**
  * Why kumobad deleted a sandbox by itself. Newer daemons may report values this SDK does
@@ -386,6 +406,8 @@ export type SandboxEventType =
   | "dropped"
   | "secrets_dropped"
   | "network_changed"
+  | "paused"
+  | "resumed"
   | (string & {});
 
 /** One change in a sandbox's life, as kumobad recorded it. */

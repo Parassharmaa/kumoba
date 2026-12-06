@@ -611,6 +611,116 @@
       "summary": "Shut a sandbox down, keeping its disk"
     },
     {
+      "in": {
+        "id": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "pause",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/pause",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Freeze a started sandbox's vCPUs, keeping its memory in RAM; exec and other calls resume it"
+    },
+    {
+      "in": {
+        "id": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "resume",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/resume",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Resume a paused sandbox, or restore a hibernated one with its processes and memory"
+    },
+    {
+      "in": {
+        "id": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "hibernate",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/hibernate",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Save a started sandbox's memory next to its disk and stop it; resume or start brings it back where it was"
+    },
+    {
+      "in": {
+        "count": "body",
+        "id": "path",
+        "labels": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "count": {
+            "default": 1,
+            "description": "How many sandboxes to make, 1 to 16",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Labels to add to the new sandboxes, on top of the ones they copy",
+            "type": "object"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "fork",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/fork",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Copy a started sandbox, memory and disk, into new started sandboxes that carry on from the same moment"
+    },
+    {
       "defaultSandbox": true,
       "in": {
         "argv": "body",
