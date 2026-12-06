@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- A [Japanese guide](https://kumoba.dev/ja/guide/upgrade) for upgrading and uninstalling kumoba.
+
 ## [0.18.0] - 2026-12-05
 
 ### Added
