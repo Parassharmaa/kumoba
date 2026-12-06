@@ -313,20 +313,40 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     assert!(!pid.is_empty());
     let alive = format!("kill -0 {pid} && cat /mnt/ram/count");
 
+    let timer = std::time::Instant::now();
     sandbox.pause().await?;
+    eprintln!("pause took {:?}", timer.elapsed());
     assert!(sandbox.is_paused());
     tokio::time::sleep(Duration::from_secs(1)).await;
+    let timer = std::time::Instant::now();
     sandbox.resume().await?;
+    eprintln!("resume took {:?}", timer.elapsed());
     assert!(!sandbox.is_paused());
     let counted = number(&read(&mut sandbox, &alive).await?);
     assert!(counted > 0.0);
 
     let uptime = number(&read(&mut sandbox, "cat /proc/uptime").await?);
+    let timer = std::time::Instant::now();
     sandbox.hibernate().await?;
+    eprintln!("hibernate took {:?}", timer.elapsed());
+    let saved = std::fs::read_dir(
+        state
+            .path()
+            .join("sandboxes")
+            .join(sandbox.id().to_string())
+            .join("memory"),
+    )?
+    .map(|entry| {
+        entry.map(|entry| std::os::unix::fs::MetadataExt::blocks(&entry.metadata().unwrap()) * 512)
+    })
+    .sum::<Result<u64, _>>()?;
+    eprintln!("saved memory uses {} MiB on disk", saved >> 20);
     assert_eq!(sandbox.state()?, kumoba::State::Stopped);
     assert!(sandbox.is_hibernated());
     tokio::time::sleep(Duration::from_secs(2)).await;
+    let timer = std::time::Instant::now();
     sandbox.resume().await?;
+    eprintln!("restore from hibernation took {:?}", timer.elapsed());
     assert!(!sandbox.is_hibernated());
     assert_eq!(sandbox.take_restore_error(), None);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
@@ -358,7 +378,9 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         "written"
     );
 
+    let timer = std::time::Instant::now();
     let mut children = runtime.fork(&mut sandbox, 2).await?;
+    eprintln!("fork into 2 took {:?}", timer.elapsed());
     assert_eq!(children.len(), 2);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
     let parent_id = read(&mut sandbox, "cat /etc/machine-id").await?;

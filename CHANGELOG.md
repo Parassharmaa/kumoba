@@ -6,6 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- Pause, hibernate and fork a sandbox with its memory on an x86_64 Linux host. `kumoba pause` freezes the VM with its memory in RAM, and `kumoba resume` or any command carries on. `kumoba hibernate` saves its memory next to its disk and stops it, and `kumoba resume` or `kumoba start` restores every process where it was. `kumoba fork` starts up to 16 new sandboxes that carry on from the same moment, each with its own disk, random seed and machine id. The same calls are in the HTTP API, the TypeScript SDK (`pause()`, `resume()`, `hibernate()`, `fork()`) and the MCP tools. Summaries have `paused`, `hibernated` and `forkedFrom`, and the event feed has `paused`, `resumed` and the stop reason `hibernated`. kumoba's libkrun carries a new patch for this. See [Pause, hibernate and fork](https://kumoba.dev/http-api#pause-hibernate-and-fork).
 - A [Japanese guide](https://kumoba.dev/ja/guide/upgrade) for upgrading and uninstalling kumoba.
 
 ## [0.18.0] - 2026-12-05

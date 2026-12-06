@@ -38,6 +38,16 @@ The [builder](../../scripts/build-libkrun-closefix.sh) checks archive and patch 
 
 The local build enables default `init-blob` plus `blk`, the features needed for Kumoba's block-disk/vsock workloads. It does not enable optional GPU, sound, input or guest NIC devices. It is not a full-feature replacement for the distribution package.
 
+## Snapshot and restore
+
+`0003-snapshot.patch` adds pause, snapshot and restore of a running VM on Linux, with these C calls:
+
+- `krun_vm_pause(ctx_id)` and `krun_vm_resume(ctx_id)` stop and restart the vCPUs of a running VM. The guest's kvmclock is held while it is paused.
+- `krun_vm_snapshot(ctx_id, dir)` pauses the VM, quiesces its devices and writes `manifest.json`, `vmstate.json` and a sparse `memory.img` to `dir`, which must not hold a `memory.img` yet. The VM stays paused until `krun_vm_resume`.
+- `krun_set_restore(ctx_id, dir)` makes `krun_start_enter` rebuild the VM from that snapshot instead of booting it. The configuration must match: libkrun version, architecture, host CPU, vCPU count, memory layout and devices. Guest RAM is mapped from `memory.img` copy-on-write, so restores load pages as the guest touches them and several VMs can share one snapshot.
+
+Saving the vCPUs and interrupt controller is supported on x86_64 only, with KVM's in-kernel irqchip; the calls fail elsewhere. The device side follows the upstream proposal ([libkrun#748](https://github.com/libkrun/libkrun/issues/748), [libkrun#762](https://github.com/libkrun/libkrun/pull/762)): each virtio-mmio transport saves its negotiated features, interrupt status and queue indices after its device stopped its workers. The block device also flushes its image, virtio-fs may pause with its DAX window (whose pages are part of the memory image), and vsock freezes its receive queue and, on restore, sends the guest a transport reset so stale connections close. The state is written with serde instead of the proposal's bincode. The patch adds `serde` and `serde_json`, already in libkrun's lockfile, as dependencies of the devices and VMM crates.
+
 ## Use the trusted override
 
 ```sh
