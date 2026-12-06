@@ -343,6 +343,10 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     eprintln!("saved memory uses {} MiB on disk", saved >> 20);
     assert_eq!(sandbox.state()?, kumoba::State::Stopped);
     assert!(sandbox.is_hibernated());
+    assert!(matches!(
+        sandbox.snapshot().await,
+        Err(kumoba::Error::InvalidInput(_))
+    ));
     tokio::time::sleep(Duration::from_secs(2)).await;
     let timer = std::time::Instant::now();
     sandbox.resume().await?;
@@ -415,6 +419,24 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         )
         .await?,
         "parent\nnone"
+    );
+
+    sandbox.hibernate().await?;
+    let image = state
+        .path()
+        .join("sandboxes")
+        .join(sandbox.id().to_string())
+        .join("memory/memory.img");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&image)?
+        .set_len(4096)?;
+    sandbox.resume().await?;
+    assert!(sandbox.take_restore_error().is_some());
+    assert!(!sandbox.is_hibernated());
+    assert_eq!(
+        read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
+        "gone"
     );
 
     sandbox.hibernate().await?;

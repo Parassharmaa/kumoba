@@ -1583,6 +1583,9 @@ impl Service {
                     None => sandbox.start().await,
                 };
                 boot.ended(&booted);
+                if let Some(error) = sandbox.take_restore_error() {
+                    log("restore_failed", id, Some(ApiError::Status(500, error)));
+                }
                 booted?;
             }
             if !entry.meta.lock().expect("meta lock").running() {
@@ -1631,13 +1634,7 @@ impl Service {
             let state = self.observe(&entry, &mut sandbox)?;
             if state == State::Stopped && sandbox.is_hibernated() {
                 drop(sandbox);
-                let summary = self.boot(id, None).await?;
-                let mut sandbox = entry.sandbox.lock().await;
-                if let Some(error) = sandbox.take_restore_error() {
-                    log("restore_failed", id, Some(ApiError::Status(500, error)));
-                }
-                self.observe(&entry, &mut sandbox)?;
-                return Ok(summary);
+                return self.boot(id, None).await;
             }
             if state != State::Running {
                 return Err(ApiError::not_started(id));
@@ -1702,7 +1699,8 @@ impl Service {
         labels.extend(request.labels);
         check_label_keys(&labels).map_err(ApiError::bad_request)?;
         let mut summaries = Vec::with_capacity(children.len());
-        for child in children {
+        let mut children = children.into_iter();
+        while let Some(child) = children.next() {
             let meta = Meta {
                 id: child.id().to_string(),
                 image: parent.image.clone(),
@@ -1722,6 +1720,9 @@ impl Service {
                 forked_from: Some(id.to_string()),
             };
             if let Err(error) = self.persist(&meta) {
+                for mut rest in children {
+                    let _ = rest.delete().await;
+                }
                 return Err(self.abandon(child, &meta.id, error).await);
             }
             let child_entry = Entry::new(meta.clone(), child, 0);

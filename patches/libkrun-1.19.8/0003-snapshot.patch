@@ -1859,7 +1859,7 @@ index 221cc87..6ceaf6c 100644
              self.add_device_to_cmdline(_cmdline, mmio_base, _irq)?;
              Ok(mmio_base)
 diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
-index c73b9e2..b0de804 100644
+index c73b9e2..3dad69c 100644
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
 @@ -21,6 +21,10 @@ pub mod resources;
@@ -1888,7 +1888,7 @@ index c73b9e2..b0de804 100644
  }
  
  impl Vmm {
-@@ -251,23 +263,174 @@ impl Vmm {
+@@ -251,23 +263,189 @@ impl Vmm {
      /// Sends a resume command to the vcpus.
      #[cfg(target_os = "linux")]
      pub fn resume_vcpus(&mut self) -> Result<()> {
@@ -1912,14 +1912,7 @@ index c73b9e2..b0de804 100644
 +                .send_event(event(reply))
 +                .map_err(|e| format!("cannot signal a vCPU: {e}"))?;
 +            responses.push(response);
-         }
--        for handle in self.vcpus_handles.iter() {
--            match handle
--                .response_receiver()
--                .recv_timeout(Duration::from_millis(1000))
--            {
--                Ok(VcpuResponse::Resumed) => (),
--                _ => return Err(Error::VcpuResume),
++        }
 +        responses
 +            .into_iter()
 +            .map(|response| {
@@ -1940,7 +1933,10 @@ index c73b9e2..b0de804 100644
 +        if self.paused {
 +            return Ok(());
 +        }
-+        self.request_vcpus(VcpuEvent::Pause)?;
++        if let Err(error) = self.request_vcpus(VcpuEvent::Pause) {
++            let _ = self.request_vcpus(VcpuEvent::Resume);
++            return Err(error);
++        }
 +        #[cfg(target_arch = "x86_64")]
 +        {
 +            let mut clock = self
@@ -1950,7 +1946,14 @@ index c73b9e2..b0de804 100644
 +                .map_err(|e| format!("cannot read the guest clock: {e}"))?;
 +            clock.flags = 0;
 +            self.paused_clock = Some(clock);
-+        }
+         }
+-        for handle in self.vcpus_handles.iter() {
+-            match handle
+-                .response_receiver()
+-                .recv_timeout(Duration::from_millis(1000))
+-            {
+-                Ok(VcpuResponse::Resumed) => (),
+-                _ => return Err(Error::VcpuResume),
 +        self.paused = true;
 +        Ok(())
 +    }
@@ -2003,11 +2006,23 @@ index c73b9e2..b0de804 100644
 +    pub fn snapshot(&mut self, dir: &std::path::Path) -> std::result::Result<(), String> {
 +        self.pause()?;
 +        if !self.devices_paused {
-+            for device in self.mmio_device_manager.snapshottables() {
-+                let mut device = device.lock().unwrap();
-+                device
-+                    .pause()
-+                    .map_err(|e| format!("cannot pause device {}: {e:?}", device.id()))?;
++            let devices = self.mmio_device_manager.snapshottables().to_vec();
++            for (index, device) in devices.iter().enumerate() {
++                let paused = {
++                    let mut device = device.lock().unwrap();
++                    device
++                        .pause()
++                        .map_err(|e| format!("cannot pause device {}: {e:?}", device.id()))
++                };
++                if let Err(error) = paused {
++                    for earlier in &devices[..index] {
++                        let mut earlier = earlier.lock().unwrap();
++                        if let Err(e) = earlier.resume() {
++                            error!("cannot resume device {}: {e:?}", earlier.id());
++                        }
++                    }
++                    return Err(error);
++                }
 +            }
 +            self.devices_paused = true;
 +        }
@@ -2073,7 +2088,7 @@ index c73b9e2..b0de804 100644
      #[cfg(target_os = "macos")]
      pub fn resume_vcpus(&mut self) -> Result<()> {
          Ok(())
-@@ -442,6 +605,12 @@ impl Subscriber for Vmm {
+@@ -442,6 +620,12 @@ impl Subscriber for Vmm {
          let source = event.fd();
          let event_set = event.event_set();
  
@@ -2086,7 +2101,7 @@ index c73b9e2..b0de804 100644
          #[cfg(target_arch = "x86_64")]
          if source == self.reset_evt.as_raw_fd() && event_set == EventSet::IN {
              let _ = self.reset_evt.read();
-@@ -481,6 +650,11 @@ impl Subscriber for Vmm {
+@@ -481,6 +665,11 @@ impl Subscriber for Vmm {
              EventSet::IN,
              self.reset_evt.as_raw_fd() as u64,
          ));
@@ -2099,7 +2114,7 @@ index c73b9e2..b0de804 100644
      }
  }
 diff --git a/src/vmm/src/linux/vstate.rs b/src/vmm/src/linux/vstate.rs
-index dd10ac3..a60e77e 100644
+index dd10ac3..8be9f21 100644
 --- a/src/vmm/src/linux/vstate.rs
 +++ b/src/vmm/src/linux/vstate.rs
 @@ -219,6 +219,8 @@ pub enum Error {
@@ -2151,7 +2166,20 @@ index dd10ac3..a60e77e 100644
      #[cfg(target_arch = "x86_64")]
      fn save_state(&self) -> Result<VcpuState> {
          /*
-@@ -1389,7 +1388,6 @@ impl Vcpu {
+@@ -1370,7 +1369,11 @@ impl Vcpu {
+         let debug_regs = self.fd.get_debug_regs().map_err(Error::VcpuGetDebugRegs)?;
+         let lapic = self.fd.get_lapic().map_err(Error::VcpuGetLapic)?;
+         let nmsrs = self.fd.get_msrs(&mut msrs).map_err(Error::VcpuGetMsrs)?;
+-        assert_eq!(nmsrs, num_msrs);
++        if nmsrs != num_msrs {
++            return Err(Error::SnapshotState(format!(
++                "KVM returned {nmsrs} of {num_msrs} MSRs"
++            )));
++        }
+         let vcpu_events = self
+             .fd
+             .get_vcpu_events()
+@@ -1389,7 +1392,6 @@ impl Vcpu {
          })
      }
  
@@ -2159,7 +2187,7 @@ index dd10ac3..a60e77e 100644
      #[cfg(target_arch = "x86_64")]
      fn restore_state(&self, state: VcpuState) -> Result<()> {
          /*
-@@ -1626,63 +1624,62 @@ impl Vcpu {
+@@ -1626,63 +1628,62 @@ impl Vcpu {
              }
          }
  
@@ -2265,7 +2293,7 @@ index dd10ac3..a60e77e 100644
      #[cfg(not(test))]
      // Transition to the exited state.
      fn exit(&mut self, response: VcpuResponse) -> StateMachine<Self> {
-@@ -1731,6 +1728,142 @@ impl Drop for Vcpu {
+@@ -1731,6 +1732,142 @@ impl Drop for Vcpu {
      }
  }
  
@@ -2408,7 +2436,7 @@ index dd10ac3..a60e77e 100644
  #[cfg(target_arch = "x86_64")]
  /// Structure holding VCPU kvm state.
  pub struct VcpuState {
-@@ -1746,25 +1879,21 @@ pub struct VcpuState {
+@@ -1746,25 +1883,21 @@ pub struct VcpuState {
      xsave: kvm_xsave,
  }
  
@@ -2439,7 +2467,7 @@ index dd10ac3..a60e77e 100644
      /// Vcpu is stopped.
      Exited(u8),
      /// The guest asked for a reset.
-@@ -1842,7 +1971,7 @@ mod tests {
+@@ -1842,7 +1975,7 @@ mod tests {
      impl Drop for VcpuHandle {
          fn drop(&mut self) {
              // Make sure the Vcpu is out of KVM_RUN.
@@ -2450,10 +2478,10 @@ index dd10ac3..a60e77e 100644
              self.event_sender = event_sender;
 diff --git a/src/vmm/src/snapshot/mod.rs b/src/vmm/src/snapshot/mod.rs
 new file mode 100644
-index 0000000..eeab2f8
+index 0000000..40cd739
 --- /dev/null
 +++ b/src/vmm/src/snapshot/mod.rs
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,379 @@
 +use std::fmt::{Display, Formatter};
 +use std::fs::{self, File};
 +use std::io;
@@ -2645,8 +2673,15 @@ index 0000000..eeab2f8
 +    regions: &[MemoryRegion],
 +) -> Result<(), SnapErr> {
 +    let file = File::open(path)?;
++    let length = file.metadata()?.len();
 +    let page = page_size();
 +    for (region, saved) in mem.iter().zip(regions) {
++        if saved.offset.checked_add(saved.size).is_none_or(|end| end > length) {
++            return Err(SnapErr::State(format!(
++                "memory.img is too short for the region at {:#x}",
++                saved.guest_addr
++            )));
++        }
 +        if region.start_addr().raw_value() != saved.guest_addr || region.len() != saved.size {
 +            return Err(SnapErr::State(format!(
 +                "memory region at {:#x} does not match the snapshot",
@@ -2798,6 +2833,9 @@ index 0000000..eeab2f8
 +        let mut wrong = layout.clone();
 +        wrong[0].size = page as u64;
 +        assert!(map_memory(&again, &path, &wrong).is_err());
++        let mut beyond = layout.clone();
++        beyond[1].offset = (page * 8) as u64;
++        assert!(map_memory(&again, &path, &beyond).is_err());
 +        fs::remove_dir_all(&dir).unwrap();
 +    }
 +

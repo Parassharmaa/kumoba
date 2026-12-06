@@ -471,6 +471,13 @@ impl Runtime {
         for kind in ["sandboxes", "snapshots"] {
             sweep_staging(&config.state_dir.join(kind));
         }
+        if let Ok(checkpoints) = std::fs::read_dir(config.state_dir.join("checkpoints")) {
+            for entry in checkpoints.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("fork-") {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
         let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
             &config.state_dir.join("sandboxes"),
         ));
@@ -808,6 +815,7 @@ impl Runtime {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(&checkpoints)?;
         let memory = checkpoint.path().join(crate::session::MEMORY_DIR);
+        let was_paused = parent.is_paused();
         parent.checkpoint(&memory).await?;
         let (disk, directory) = parent.disk_files();
         let inner = self.inner.clone();
@@ -817,7 +825,10 @@ impl Runtime {
                 .await
                 .map_err(|e| Error::Memory(e.to_string()))
                 .and_then(|result| result);
-        let resumed = parent.resume().await;
+        let mut resumed = parent.resume().await;
+        if was_paused && resumed.is_ok() {
+            resumed = parent.pause().await;
+        }
         copied?;
         resumed?;
         let mut config = parent.config().clone();

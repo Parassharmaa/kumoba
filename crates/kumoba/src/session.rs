@@ -31,7 +31,7 @@ const OUTDATED_MACOS_AGENT: &str = "this macOS sandbox's guest agent is from ano
 const MACOS_STOP_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_LIMIT_EXIT: i32 = 75;
 const NO_PROXY: &str = "localhost,127.0.0.1,::1,0.0.0.0,sandbox";
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(600);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(900);
 pub(crate) const MEMORY_DIR: &str = "memory";
 
 pub type Tunnel = UnixStream;
@@ -260,19 +260,20 @@ impl Sandbox {
         let restored = self
             .boot_with(reservation, Some(memory.directory.clone()))
             .await;
+        if self.manifest.memory.is_some() {
+            return restored;
+        }
+        if memory.directory.starts_with(&self.directory) {
+            let _ = std::fs::remove_dir_all(&memory.directory);
+        }
         if let Err(error) = restored {
-            if matches!(error, Error::Capacity | Error::Busy | Error::Deleted) {
-                return Err(error);
-            }
             self.restore_error = Some(error.to_string());
-            self.discard_memory()?;
             return self.boot_with(None, None).await;
         }
         let refreshed = match self.set_guest_clock().await {
             Ok(()) if memory.fork => self.new_identity().await,
             result => result,
         };
-        self.discard_memory()?;
         if let Err(error) = refreshed {
             self.force_stop().await?;
             return Err(error);
@@ -424,9 +425,10 @@ impl Sandbox {
             .to_str()
             .filter(|path| !path.contains('\n'))
             .ok_or_else(|| Error::InvalidInput("unusable memory snapshot path".into()))?;
+        let was_paused = self.is_paused();
         if let Err(error) = self.control(&format!("snapshot {command}")).await {
             let _ = std::fs::remove_dir_all(directory);
-            if matches!(error, Error::Memory(_)) {
+            if matches!(error, Error::Memory(_)) && !was_paused {
                 let _ = self.control("resume").await;
             }
             return Err(error);
@@ -524,6 +526,9 @@ impl Sandbox {
             disk_format,
             restore,
         };
+        if worker.restore.is_some() {
+            self.manifest.memory = None;
+        }
         self.manifest.clean = false;
         save_manifest(&self.directory, &self.manifest)?;
         let log = std::fs::OpenOptions::new()
@@ -1234,6 +1239,11 @@ impl Sandbox {
         if self.state()? != State::Stopped || !self.manifest.clean {
             return Err(Error::NotClean);
         }
+        if self.manifest.memory.is_some() {
+            return Err(Error::InvalidInput(
+                "the sandbox is hibernated; resume or stop it first".into(),
+            ));
+        }
         self.copying.store(true, Ordering::Release);
         let guard = CopyGuard(self.copying.clone());
         let lock = self.lock.try_clone()?;
@@ -1261,6 +1271,11 @@ impl Sandbox {
         if self.state()? != State::Stopped {
             return Err(Error::InvalidInput(
                 "stop the sandbox before exporting it".into(),
+            ));
+        }
+        if self.manifest.memory.is_some() {
+            return Err(Error::InvalidInput(
+                "the sandbox is hibernated; resume or stop it before exporting it".into(),
             ));
         }
         self.copying.store(true, Ordering::Release);
