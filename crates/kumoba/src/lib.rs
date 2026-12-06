@@ -88,6 +88,8 @@ pub enum Error {
     NotClean,
     #[error("snapshot integrity check failed")]
     Integrity,
+    #[error("memory snapshot failed: {0}")]
+    Memory(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

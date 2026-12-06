@@ -123,6 +123,13 @@ pub(crate) async fn serve(
             Request::Shutdown => {
                 return Ok(true);
             }
+            Request::NewIdentity { entropy } => {
+                let response = match new_identity(&entropy) {
+                    Ok(()) => Response::Ok,
+                    Err(e) => Response::Error(e.to_string()),
+                };
+                reply(stream, &response).await?;
+            }
             Request::SetClock { unix_micros } => {
                 let response = match set_clock(unix_micros) {
                     Ok(()) => Response::Ok,
@@ -289,6 +296,57 @@ async fn write_file(path: &str, encoded: &str) -> io::Result<()> {
     )?;
     tokio::fs::rename(tmp.path(), path).await?;
     std::fs::File::open(parent)?.sync_all()
+}
+
+#[cfg(target_os = "linux")]
+fn new_identity(entropy: &str) -> io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    const RNDADDENTROPY: u32 = 0x4008_5203;
+    const RNDRESEEDCRNG: u32 = 0x5207;
+    let bytes = STANDARD.decode(entropy).map_err(io::Error::other)?;
+    if bytes.len() < 32 {
+        return Err(io::Error::other("too little entropy"));
+    }
+    let mut info = Vec::with_capacity(8 + bytes.len());
+    info.extend_from_slice(
+        &i32::try_from(bytes.len() * 8)
+            .map_err(io::Error::other)?
+            .to_ne_bytes(),
+    );
+    info.extend_from_slice(
+        &i32::try_from(bytes.len())
+            .map_err(io::Error::other)?
+            .to_ne_bytes(),
+    );
+    info.extend_from_slice(&bytes);
+    let random = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/urandom")?;
+    if unsafe { libc::ioctl(random.as_raw_fd(), RNDADDENTROPY as _, info.as_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::ioctl(random.as_raw_fd(), RNDRESEEDCRNG as _) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let machine_id = std::path::Path::new("/etc/machine-id");
+    if std::fs::read_to_string(machine_id).is_ok_and(|id| !id.trim().is_empty()) {
+        let mut id = [0u8; 16];
+        (&random).read_exact(&mut id)?;
+        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let staged = machine_id.with_extension("new");
+        let mut file = std::fs::File::create(&staged)?;
+        file.write_all(format!("{hex}\n").as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&staged, machine_id)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn new_identity(_entropy: &str) -> io::Result<()> {
+    Err(io::Error::other("forking is not supported in this guest"))
 }
 
 fn set_clock(unix_micros: u64) -> io::Result<()> {

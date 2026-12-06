@@ -268,3 +268,148 @@ async fn a_sandbox_started_blocked_opens_its_network_while_started()
     sandbox.delete().await?;
     Ok(())
 }
+
+async fn read(
+    sandbox: &mut kumoba::Sandbox,
+    script: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let output = sandbox.exec(shell(script)).await?;
+    assert_eq!(
+        output.termination,
+        Termination::Exited(0),
+        "{script}: {output:?}"
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+}
+
+fn number(text: &str) -> f64 {
+    text.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a host worker, libkrun and a test image; run scripts/test-vm.sh"]
+async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let state = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let runtime = Runtime::open(RuntimeConfig::for_host(
+        required("KUMOBA_TEST_WORKER"),
+        state.path(),
+    )?)
+    .await?;
+    let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
+    config.vcpus = 2;
+    config.memory_mib = 512;
+    let mut sandbox = runtime.create(config).await?;
+    sandbox.start().await?;
+    read(
+        &mut sandbox,
+        "mkdir -p /mnt/ram && mount -t tmpfs ram /mnt/ram && echo parent > /mnt/ram/marker \
+         && echo 0123456789abcdef0123456789abcdef > /etc/machine-id \
+         && setsid sh -c 'echo $$ > /mnt/ram/pid; i=0; while true; do i=$((i+1)); echo $i > /mnt/ram/count; sleep 0.1; done' \
+            </dev/null >/dev/null 2>&1 & sleep 1; cat /mnt/ram/pid",
+    )
+    .await?;
+    let pid = read(&mut sandbox, "cat /mnt/ram/pid").await?;
+    assert!(!pid.is_empty());
+    let alive = format!("kill -0 {pid} && cat /mnt/ram/count");
+
+    sandbox.pause().await?;
+    assert!(sandbox.is_paused());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    sandbox.resume().await?;
+    assert!(!sandbox.is_paused());
+    let counted = number(&read(&mut sandbox, &alive).await?);
+    assert!(counted > 0.0);
+
+    let uptime = number(&read(&mut sandbox, "cat /proc/uptime").await?);
+    sandbox.hibernate().await?;
+    assert_eq!(sandbox.state()?, kumoba::State::Stopped);
+    assert!(sandbox.is_hibernated());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    sandbox.resume().await?;
+    assert!(!sandbox.is_hibernated());
+    assert_eq!(sandbox.take_restore_error(), None);
+    assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = number(&read(&mut sandbox, &alive).await?);
+    assert!(
+        after > counted,
+        "the counter did not continue: {counted} then {after}"
+    );
+    let restored_uptime = number(&read(&mut sandbox, "cat /proc/uptime").await?);
+    assert!(
+        restored_uptime >= uptime,
+        "the guest booted again: uptime {uptime} then {restored_uptime}"
+    );
+    let guest_clock = number(&read(&mut sandbox, "date +%s").await?);
+    let host_clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs_f64();
+    assert!(
+        (guest_clock - host_clock).abs() < 5.0,
+        "guest clock {guest_clock}, host {host_clock}"
+    );
+    assert_eq!(
+        read(
+            &mut sandbox,
+            "echo written > /root/after && cat /root/after"
+        )
+        .await?,
+        "written"
+    );
+
+    let mut children = runtime.fork(&mut sandbox, 2).await?;
+    assert_eq!(children.len(), 2);
+    assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+    let parent_id = read(&mut sandbox, "cat /etc/machine-id").await?;
+    let mut identities = std::collections::BTreeSet::new();
+    for (index, child) in children.iter_mut().enumerate() {
+        assert_eq!(read(child, "cat /mnt/ram/marker").await?, "parent");
+        assert_eq!(read(child, "cat /root/after").await?, "written");
+        let child_count = number(&read(child, &alive).await?);
+        assert!(child_count >= counted);
+        let id = read(child, "cat /etc/machine-id").await?;
+        assert_ne!(id, parent_id);
+        identities.insert(id);
+        read(
+            child,
+            &format!("echo child{index} > /mnt/ram/marker && echo child{index} > /root/own"),
+        )
+        .await?;
+    }
+    assert_eq!(identities.len(), 2);
+    assert_eq!(
+        read(&mut children[0], "cat /mnt/ram/marker").await?,
+        "child0"
+    );
+    assert_eq!(
+        read(&mut children[1], "cat /mnt/ram/marker").await?,
+        "child1"
+    );
+    assert_eq!(
+        read(
+            &mut sandbox,
+            "cat /mnt/ram/marker; test -e /root/own || echo none"
+        )
+        .await?,
+        "parent\nnone"
+    );
+
+    sandbox.hibernate().await?;
+    sandbox.stop().await?;
+    assert!(!sandbox.is_hibernated());
+    sandbox.start().await?;
+    assert!(number(&read(&mut sandbox, "cat /proc/uptime").await?) < restored_uptime);
+    assert_eq!(
+        read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
+        "gone"
+    );
+
+    for mut child in children {
+        child.delete().await?;
+    }
+    sandbox.delete().await?;
+    Ok(())
+}
