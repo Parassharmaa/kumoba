@@ -95,7 +95,7 @@ kumoba 0.2.2より前のイメージです。アップグレードすると、`p
 
 macOS サンドボックスで `kumoba desktop` を実行すると、`the live view did not start` と、かっこの中に理由が表示されます。
 
-- **`kumoba-view-host is missing`**: macOS サンドボックスの画面を表示するエンジンが `kumobad` の隣にありません。インストールスクリプトはそこに置きますが、`cargo install` でビルドした `kumobad` にはありません。[リポジトリからビルドする](/install#build-the-live-view-engine-for-macos-sandboxes)か、`KUMOBAD_VIEW` に場所を設定してください。
+- **`kumoba-view-host is missing`**: macOS サンドボックスの画面を表示するエンジンが `kumobad` の隣にありません。インストールスクリプトはそこに置きますが、`cargo install` でビルドした `kumobad` にはありません。[リポジトリからビルドする](/ja/install#macosサンドボックスのライブビューエンジンをビルドする)か、`KUMOBAD_VIEW` に場所を設定してください。
 - **`the live view needs kumobad to run inside a logged-in desktop session`**: `kumobad` を SSH から起動したか、起動時のデーモンとして動かしています。ログイン中のデスクトップセッションのターミナルから起動してください。
 - **`too many live views are open on this sandbox`**: 1 つの macOS サンドボックスを同時に見られるページは 8 つまでです。いくつか閉じてください。
 
