@@ -3,6 +3,9 @@
 # image, checks its size, boots it under kumobad and drives the desktop through the TypeScript
 # SDK, leaving a screenshot at .local/ci-image/desktop.png.
 set -euo pipefail
+if [[ -r /proc/cpuinfo ]]; then
+  printf 'host cpu: %s; %s\n' "$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)" "$(grep -o -w -E 'amx_tile|avx512f' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+fi
 cd "$(dirname "$0")/.."
 source scripts/host-env.sh
 [[ "$host_os" == linux && -e /dev/kvm ]] || { echo 'needs Linux with /dev/kvm' >&2; exit 2; }
