@@ -15,7 +15,7 @@ import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type Io, main, screenshotPath, writeImage } from "../src/cli.js";
 import { type CommandSpec, parseArgs } from "../src/cli-args.js";
-import { elementLine, owedNote, pngSize } from "../src/cli-run.js";
+import { elementLine, imageSize, owedNote } from "../src/cli-run.js";
 import { Kumoba } from "../src/index.js";
 import { encodeFrame, FrameParser } from "../src/terminal.js";
 import { type FakeKumobad, fakePng, startFakeKumobad } from "./fake-kumobad.js";
@@ -328,6 +328,7 @@ describe("kumoba CLI", () => {
       expect(await main(["screenshot", id, "-o", file, "--json"], io())).toBe(0);
       expect(JSON.parse(text())).toEqual({
         path: file,
+        format: "png",
         width: 1024,
         height: 768,
         bytes: fakePng(1024, 768).length,
@@ -487,12 +488,40 @@ describe("kumoba CLI", () => {
 });
 
 describe("desktop output", () => {
-  it("reads the PNG size and names screenshots safely", () => {
-    expect(pngSize(fakePng(800, 600))).toEqual({ width: 800, height: 600 });
-    expect(pngSize(Buffer.from("GIF89a"))).toBeUndefined();
+  it("reads the image size and names screenshots safely", () => {
+    const jpeg = (frame: number) =>
+      Buffer.from([
+        0xff,
+        0xd8,
+        0xff,
+        0xe0,
+        0x00,
+        0x04,
+        0x4a,
+        0x46,
+        0xff,
+        frame,
+        0x00,
+        0x11,
+        0x08,
+        0x06,
+        0x40,
+        0x0a,
+        0x00,
+        0x03,
+        0x03,
+        0x03,
+      ]);
+    expect(imageSize(fakePng(800, 600))).toEqual({ format: "png", width: 800, height: 600 });
+    expect(imageSize(jpeg(0xc0))).toEqual({ format: "jpeg", width: 2560, height: 1600 });
+    expect(imageSize(jpeg(0xc2))).toEqual({ format: "jpeg", width: 2560, height: 1600 });
+    expect(imageSize(jpeg(0xc0).subarray(0, 14))).toBeUndefined();
+    expect(imageSize(Buffer.from([0xff, 0xd8, 0x00, 0x00, 0x00, 0x00]))).toBeUndefined();
+    expect(imageSize(Buffer.from("GIF89a"))).toBeUndefined();
     expect(screenshotPath("/k", "host-a.sbx/1", 42)).toBe(
       join("/k", "screenshots", "host-a.sbx_1-42.png")
     );
+    expect(screenshotPath("/k", "s1", 42, "jpeg")).toBe(join("/k", "screenshots", "s1-42.jpg"));
   });
 
   it("never writes a default screenshot through a planted file or link", () => {

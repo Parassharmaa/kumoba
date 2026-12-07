@@ -98,6 +98,40 @@ check size-png "$(png "$scratch/wide.png")" 1920x1080
 check size-click "$("${cli[@]}" click 1900 1060 --json)" '"x":1900'
 check size-pointer "$("${cli[@]}" exec "$id" --user kumoba env=DISPLAY=:0 -- xdotool getmouselocation)" "x:1900 y:1060"
 check size-same-again "$("${cli[@]}" desktop --user kumoba --width 1920 --height 1080 --json)" '"height":1080'
+"${cli[@]}" stop "$id" > /dev/null
+"${cli[@]}" start "$id" > /dev/null
+check large-start "$("${cli[@]}" desktop --user kumoba --width 2560 --height 1600 --json)" '"width":2560'
+cat > "$scratch/grain.html" <<'HTML'
+<title>grain</title><style>html,body{margin:0;overflow:hidden}canvas{display:block}</style><canvas id="c"></canvas>
+<script>
+function paint() {
+  const c = document.getElementById("c");
+  c.width = innerWidth;
+  c.height = innerHeight;
+  const context = c.getContext("2d");
+  const image = context.createImageData(c.width, c.height);
+  for (let i = 0; i < image.data.length; i += 4) {
+    const p = i / 4;
+    image.data[i] = (200 * (p % c.width)) / c.width + Math.random() * 50;
+    image.data[i + 1] = (200 * Math.floor(p / c.width)) / c.height + Math.random() * 50;
+    image.data[i + 2] = 120 + Math.random() * 50;
+    image.data[i + 3] = 255;
+  }
+  context.putImageData(image, 0, 0);
+}
+paint();
+addEventListener("resize", paint);
+</script>
+HTML
+"${cli[@]}" write-file "$id" --path /tmp/grain.html < "$scratch/grain.html" > /dev/null
+exact large-browse "$(status "${cli[@]}" exec "$id" --user kumoba -- kumoba-browse --kiosk file:///tmp/grain.html)" 0
+grainy() { "${cli[@]}" screenshot --settle -o "$scratch/large.png" > /dev/null && (( $(wc -c < "$scratch/large.png") > 3145728 )); }
+until_ok large-png-over-limit grainy
+check large-png "$(png "$scratch/large.png")" 2560x1600
+printf 'large png is %s bytes\n' "$(wc -c < "$scratch/large.png")"
+check large-cli-jpeg "$("${cli[@]}" screenshot --format jpeg --quality 60 -o "$scratch/large.jpg" --json)" '"format":"jpeg"'
+check large-cli-jpeg-size "$("${cli[@]}" screenshot --format jpeg -o "$scratch/large.jpg")" "2560x1600"
+python3 -I "$(dirname "$0")/mcp-smoke.py" --large "${cli[@]}"
 "${cli[@]}" delete "$id" > /dev/null
 id=""
 echo DESKTOP_SMOKE_PASS

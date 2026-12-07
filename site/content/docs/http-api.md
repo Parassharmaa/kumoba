@@ -348,7 +348,7 @@ These routes see and drive the desktop of a started Linux sandbox whose desktop 
 
 | Route | Body or query | Reply |
 | --- | --- | --- |
-| `GET /v1/sandboxes/{id}/desktop/screenshot` | `?settle=true` waits up to 3 s until two captures 300 ms apart match and are not all one colour | The screen as a PNG, `content-type: image/png` |
+| `GET /v1/sandboxes/{id}/desktop/screenshot` | `?settle=true` waits up to 3 s until two captures 300 ms apart match and are not all one colour; `?format=jpeg` returns a JPEG, with `quality` from 1 to 100 (80 by default) | The screen as a PNG, `content-type: image/png`, or a JPEG, `content-type: image/jpeg`. A settled JPEG settles on PNG captures, then takes one JPEG |
 | `POST /v1/sandboxes/{id}/desktop/click` | `{"x": 300, "y": 200, "button": "left", "double": false}`; `button` is `left`, `middle` or `right` | The click it made, as `{"x", "y", "button", "double"}` |
 | `POST /v1/sandboxes/{id}/desktop/hover` | `{"x": 300, "y": 200}` | `{"x", "y"}` |
 | `POST /v1/sandboxes/{id}/desktop/drag` | `{"fromX": 10, "fromY": 20, "toX": 300, "toY": 200, "button": "left"}` | The drag it made |

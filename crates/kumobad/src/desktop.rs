@@ -409,9 +409,48 @@ pub async fn perform(guest: &impl Guest, id: &str, action: &Action) -> ApiResult
     Ok(action.reply())
 }
 
-fn screenshot_invocation(user: String) -> Invocation {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shot {
+    Png,
+    Jpeg { quality: u8 },
+}
+
+impl Shot {
+    pub fn from_params(params: &[(String, String)]) -> ApiResult<Self> {
+        let quality = optional_param(params, "quality");
+        match optional_param(params, "format").as_deref() {
+            None | Some("png") if quality.is_none() => Ok(Self::Png),
+            None | Some("png") => Err(ApiError::bad_request("quality applies to format=jpeg only")),
+            Some("jpeg") => Ok(Self::Jpeg {
+                quality: u8::try_from(bounded(params, "quality", 80, 100)?)
+                    .expect("quality is at most 100"),
+            }),
+            Some(other) => Err(ApiError::bad_request(format!(
+                "invalid format {other:?}: expected png or jpeg"
+            ))),
+        }
+    }
+
+    fn format(self) -> kumoba_protocol::image::ImageFormat {
+        match self {
+            Self::Png => kumoba_protocol::image::ImageFormat::Png,
+            Self::Jpeg { .. } => kumoba_protocol::image::ImageFormat::Jpeg,
+        }
+    }
+
+    fn helper_args(self) -> String {
+        match self {
+            Self::Png => "full png 75".into(),
+            Self::Jpeg { quality } => format!("compressed jpeg {quality}"),
+        }
+    }
+}
+
+fn screenshot_invocation(user: String, shot: Shot) -> Invocation {
+    let file = format!("$d/screen.{}", shot.format().extension());
+    let args = shot.helper_args();
     let script = format!(
-        "d=$(mktemp -d) && {HELPER} screenshot \"$d/screen.png\" full png 75 1 0 >/dev/null && cat \"$d/screen.png\"; status=$?; rm -rf \"$d\"; exit $status"
+        "d=$(mktemp -d) && {HELPER} screenshot \"{file}\" {args} 1 0 >/dev/null && cat \"{file}\"; status=$?; rm -rf \"$d\"; exit $status"
     );
     let mut invocation = Invocation::new(vec!["/bin/sh".into(), "-c".into(), script], Some(user));
     invocation.limit = SCREENSHOT_LIMIT;
@@ -419,7 +458,13 @@ fn screenshot_invocation(user: String) -> Invocation {
 }
 
 async fn capture(guest: &impl Guest, user: &str) -> ApiResult<Vec<u8>> {
-    let ran = guest.run(screenshot_invocation(user.to_string())).await?;
+    capture_as(guest, user, Shot::Png).await
+}
+
+async fn capture_as(guest: &impl Guest, user: &str, shot: Shot) -> ApiResult<Vec<u8>> {
+    let ran = guest
+        .run(screenshot_invocation(user.to_string(), shot))
+        .await?;
     if ran.truncated {
         return Err(ApiError::Status(
             502,
@@ -429,10 +474,15 @@ async fn capture(guest: &impl Guest, user: &str) -> ApiResult<Vec<u8>> {
     if ran.exit != Some(0) {
         return Err(failed("screenshot", &ran));
     }
-    if png_size(&ran.stdout).is_none() {
+    if !kumoba_protocol::image::image_size(&ran.stdout)
+        .is_some_and(|(format, ..)| format == shot.format())
+    {
         return Err(ApiError::Status(
             502,
-            "desktop screenshot did not produce a PNG".into(),
+            format!(
+                "desktop screenshot did not produce a {}",
+                shot.format().extension().to_uppercase()
+            ),
         ));
     }
     Ok(ran.stdout)
@@ -452,8 +502,12 @@ pub async fn screenshot(
     id: &str,
     settle: bool,
     user: Option<String>,
+    shot: Shot,
 ) -> ApiResult<Vec<u8>> {
     let user = as_user(guest, id, user).await?;
+    if !settle {
+        return capture_as(guest, &user, shot).await;
+    }
     let mut last = capture(guest, &user).await?;
     if settle {
         let deadline = tokio::time::Instant::now() + SETTLE_LIMIT;
@@ -467,7 +521,10 @@ pub async fn screenshot(
             }
         }
     }
-    Ok(last)
+    if shot == Shot::Png {
+        return Ok(last);
+    }
+    capture_as(guest, &user, shot).await
 }
 
 pub async fn wait_painted(guest: &impl Guest, id: &str, limit: Duration) -> bool {
@@ -851,16 +908,18 @@ pub async fn handle(
     let params = query(&request);
     let action = match operation {
         Operation::Screenshot => {
+            let shot = Shot::from_params(&params)?;
             let png = screenshot(
                 &guest,
                 id,
                 flag(&params, "settle")?,
                 optional_param(&params, "user"),
+                shot,
             )
             .await?;
             return Ok(Response::builder()
                 .status(200)
-                .header("content-type", "image/png")
+                .header("content-type", shot.format().mime())
                 .header("cache-control", "no-store")
                 .header("content-length", png.len())
                 .body(full(png))
@@ -1260,7 +1319,9 @@ mod tests {
             frames: Mutex::new(vec![png(4, 3, 1), png(4, 3, 2), png(4, 3, 2), png(4, 3, 9)]),
             ..Fake::default()
         };
-        let shot = screenshot(&fake, "s1", true, None).await.unwrap();
+        let shot = screenshot(&fake, "s1", true, None, Shot::Png)
+            .await
+            .unwrap();
         assert_eq!(shot, png(4, 3, 2));
         assert_eq!(fake.calls.lock().unwrap().len(), 4);
     }
@@ -1273,7 +1334,9 @@ mod tests {
             ..Fake::default()
         };
         let started = tokio::time::Instant::now();
-        let shot = screenshot(&fake, "s1", true, None).await.unwrap();
+        let shot = screenshot(&fake, "s1", true, None, Shot::Png)
+            .await
+            .unwrap();
         assert_eq!(shot, png(4, 3, 10));
         assert!(started.elapsed() <= SETTLE_LIMIT);
         let unsettled = Fake {
@@ -1281,10 +1344,91 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(
-            screenshot(&unsettled, "s1", false, None).await.unwrap(),
+            screenshot(&unsettled, "s1", false, None, Shot::Png)
+                .await
+                .unwrap(),
             png(4, 3, 1)
         );
         assert_eq!(unsettled.calls.lock().unwrap().len(), 2);
+    }
+
+    fn params(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect()
+    }
+
+    fn jpeg(tag: u8) -> Vec<u8> {
+        vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x03, 0x00, 0x04, tag, 0, 0, 0, 0, 0, 0,
+        ]
+    }
+
+    #[test]
+    fn a_screenshot_is_png_unless_jpeg_is_asked_for() {
+        assert_eq!(Shot::from_params(&params(&[])).unwrap(), Shot::Png);
+        assert_eq!(
+            Shot::from_params(&params(&[("format", "png")])).unwrap(),
+            Shot::Png
+        );
+        assert_eq!(
+            Shot::from_params(&params(&[("format", "jpeg")])).unwrap(),
+            Shot::Jpeg { quality: 80 }
+        );
+        assert_eq!(
+            Shot::from_params(&params(&[("format", "jpeg"), ("quality", "35")])).unwrap(),
+            Shot::Jpeg { quality: 35 }
+        );
+        for refused in [
+            vec![("format", "webp")],
+            vec![("quality", "50")],
+            vec![("format", "png"), ("quality", "50")],
+            vec![("format", "jpeg"), ("quality", "0")],
+            vec![("format", "jpeg"), ("quality", "101")],
+        ] {
+            let error = Shot::from_params(&params(&refused)).unwrap_err();
+            assert_eq!(error.status(), 400, "{refused:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_jpeg_screenshot_settles_on_lossless_frames_then_captures_once_as_jpeg() {
+        let fake = Fake {
+            frames: Mutex::new(vec![png(4, 3, 1), png(4, 3, 1), jpeg(7)]),
+            ..Fake::default()
+        };
+        let shot = screenshot(&fake, "s1", true, None, Shot::Jpeg { quality: 60 })
+            .await
+            .unwrap();
+        assert_eq!(shot, jpeg(7));
+        let calls = fake.calls.lock().unwrap();
+        let last = calls.last().unwrap().argv[2].clone();
+        assert!(
+            last.contains("screen.jpg\" compressed jpeg 60 1 0"),
+            "{last}"
+        );
+        assert!(calls[1].argv[2].contains("screen.png\" full png"));
+    }
+
+    #[tokio::test]
+    async fn a_screenshot_in_the_wrong_format_is_refused() {
+        let fake = Fake {
+            frames: Mutex::new(vec![png(4, 3, 1)]),
+            ..Fake::default()
+        };
+        let error = screenshot(&fake, "s1", false, None, Shot::Jpeg { quality: 80 })
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), 502);
+        let fake = Fake {
+            frames: Mutex::new(vec![jpeg(1)]),
+            ..Fake::default()
+        };
+        let error = screenshot(&fake, "s1", false, None, Shot::Png)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), 502);
     }
 
     #[tokio::test]
@@ -1293,7 +1437,9 @@ mod tests {
             frames: Mutex::new(vec![b"not a png".to_vec()]),
             ..Fake::default()
         };
-        let error = screenshot(&fake, "s1", false, None).await.unwrap_err();
+        let error = screenshot(&fake, "s1", false, None, Shot::Png)
+            .await
+            .unwrap_err();
         assert_eq!(error.status(), 502);
     }
 
@@ -1326,7 +1472,9 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(
-            screenshot(&fake, "s1", true, None).await.unwrap(),
+            screenshot(&fake, "s1", true, None, Shot::Png)
+                .await
+                .unwrap(),
             png(4, 3, 5)
         );
         let dark = Fake {
@@ -1335,7 +1483,9 @@ mod tests {
         };
         let started = tokio::time::Instant::now();
         assert_eq!(
-            screenshot(&dark, "s1", true, None).await.unwrap(),
+            screenshot(&dark, "s1", true, None, Shot::Png)
+                .await
+                .unwrap(),
             solid(4, 3)
         );
         assert_eq!(started.elapsed(), SETTLE_LIMIT);
@@ -1427,7 +1577,9 @@ mod tests {
         };
         let error = ui_tree(&fake, "s1", 30, 200, None).await.unwrap_err();
         assert!(error.to_string().contains("lower maxDepth"), "{error}");
-        let error = screenshot(&fake, "s1", false, None).await.unwrap_err();
+        let error = screenshot(&fake, "s1", false, None, Shot::Png)
+            .await
+            .unwrap_err();
         assert!(
             error.to_string().contains("the screenshot is over"),
             "{error}"
@@ -1518,12 +1670,6 @@ mod tests {
 
     #[test]
     fn query_values_are_checked() {
-        let params = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
-            pairs
-                .iter()
-                .map(|(key, value)| ((*key).into(), (*value).into()))
-                .collect()
-        };
         assert_eq!(bounded(&params(&[]), "limit", 200, 2000).unwrap(), 200);
         assert_eq!(
             bounded(&params(&[("limit", "5")]), "limit", 200, 2000).unwrap(),

@@ -194,24 +194,65 @@ export async function readJson(
   }
 }
 
-export function pngSize(png: Buffer): { width: number; height: number } | undefined {
-  if (
-    png.length < 24 ||
-    !png.subarray(0, 8).equals(PNG_SIGNATURE) ||
-    png.toString("latin1", 12, 16) !== "IHDR"
-  ) {
-    return undefined;
-  }
-  return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+export type ImageFormat = "png" | "jpeg";
+
+export interface Screenshot {
+  bytes: Buffer;
+  format: ImageFormat;
+  width: number;
+  height: number;
 }
 
-export async function readPng(
-  response: IncomingMessage
-): Promise<{ png: Buffer; width: number; height: number }> {
-  const png = await readAll(response, IMAGE_LIMIT);
-  const size = pngSize(png);
-  if (!size) throw new Exit(1, "protocol", "kumobad answered with a screenshot that is not a PNG");
-  return { png, ...size };
+export const imageExtension = (format: ImageFormat): string => (format === "png" ? "png" : "jpg");
+
+const JPEG_FRAMES = new Set([
+  0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
+]);
+
+function jpegSize(bytes: Buffer): Omit<Screenshot, "bytes"> | undefined {
+  let at = 2;
+  while (at + 4 <= bytes.length) {
+    if (bytes[at] !== 0xff) return undefined;
+    const marker = bytes[at + 1] ?? 0;
+    if (marker === 0xff) {
+      at += 1;
+      continue;
+    }
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      at += 2;
+      continue;
+    }
+    const length = bytes.readUInt16BE(at + 2);
+    if (length < 2) return undefined;
+    if (JPEG_FRAMES.has(marker)) {
+      if (at + 9 > bytes.length) return undefined;
+      return {
+        format: "jpeg",
+        height: bytes.readUInt16BE(at + 5),
+        width: bytes.readUInt16BE(at + 7),
+      };
+    }
+    at += 2 + length;
+  }
+  return undefined;
+}
+
+export function imageSize(bytes: Buffer): Omit<Screenshot, "bytes"> | undefined {
+  if (bytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    if (bytes.length < 24 || bytes.toString("latin1", 12, 16) !== "IHDR") return undefined;
+    return { format: "png", width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  }
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
+  return jpegSize(bytes);
+}
+
+export async function readImage(response: IncomingMessage): Promise<Screenshot> {
+  const bytes = await readAll(response, IMAGE_LIMIT);
+  const size = imageSize(bytes);
+  if (!size) {
+    throw new Exit(1, "protocol", "kumobad answered with a screenshot that is not a PNG or a JPEG");
+  }
+  return { bytes, ...size };
 }
 
 export type Ended = { exitCode: number } | { timedOut: true } | { cutOff: true };

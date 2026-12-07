@@ -1,4 +1,5 @@
 pub mod desktop;
+pub mod image;
 pub mod screen;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, io, path::PathBuf};

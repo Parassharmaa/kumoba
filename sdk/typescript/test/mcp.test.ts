@@ -18,9 +18,11 @@ import {
   mcpMain,
   outputNote,
   replyNote,
+  screenshotContent,
   serve,
   TEXT_LIMIT,
   tools,
+  withQuery,
 } from "../src/mcp.js";
 
 type Json = Record<string, unknown>;
@@ -223,12 +225,49 @@ describe("kumoba mcp", () => {
     expect(jsonContent({ id: "a" })).toEqual([{ type: "text", text: '{"id":"a"}' }]);
   });
 
+  const shot = (size: number, format: "png" | "jpeg" = "png") => ({
+    bytes: Buffer.alloc(size),
+    format,
+    width: 2560,
+    height: 1600,
+  });
+
   it("refuses a screenshot over the reply limit", () => {
-    const shot = (size: number) => ({ png: Buffer.alloc(size), width: 1024, height: 768 });
     expect(imageContent(shot(10)).length).toBe(2);
-    expect(() => imageContent(shot(IMAGE_LIMIT + 1))).toThrow(
-      "the screenshot is 3145729 bytes, more than the 3 MiB a tool result carries; save it from a shell with `kumoba screenshot -o FILE`"
-    );
+    expect(() => imageContent(shot(IMAGE_LIMIT + 1))).toThrow(/^the screenshot is 3145729 bytes/);
+    expect(withQuery("/v1/x", "a=1")).toBe("/v1/x?a=1");
+    expect(withQuery("/v1/x?settle=true", "a=1")).toBe("/v1/x?settle=true&a=1");
+  });
+
+  it("falls back to a smaller JPEG when a PNG is over the reply limit", async () => {
+    const asked: string[] = [];
+    const sizes = [IMAGE_LIMIT + 5, IMAGE_LIMIT - 5];
+    const content = await screenshotContent(shot(IMAGE_LIMIT + 1), false, async (query) => {
+      asked.push(query);
+      return shot(sizes.shift() ?? 0, "jpeg");
+    });
+    expect(asked).toEqual(["format=jpeg&quality=80", "format=jpeg&quality=55"]);
+    expect(content[0]).toMatchObject({ mimeType: "image/jpeg" });
+    const details = JSON.parse((content[1] as { text: string }).text) as Record<string, unknown>;
+    expect(details).toMatchObject({ format: "jpeg", bytes: IMAGE_LIMIT - 5 });
+    expect(details.note).toContain("JPEG at quality 55");
+    const small = await screenshotContent(shot(10), false, async () => {
+      throw new Error("no retry for a small PNG");
+    });
+    expect(small[0]).toMatchObject({ mimeType: "image/png" });
+    await expect(
+      screenshotContent(shot(IMAGE_LIMIT + 1), true, async () => {
+        throw new Error("no retry when the format was chosen");
+      })
+    ).rejects.toThrow(/more than the 3 MiB/);
+    let older = 0;
+    await expect(
+      screenshotContent(shot(IMAGE_LIMIT + 1), false, async () => {
+        older += 1;
+        return shot(IMAGE_LIMIT + 1);
+      })
+    ).rejects.toThrow(/more than the 3 MiB/);
+    expect(older).toBe(1);
   });
 
   describe("the stdin loop", () => {
