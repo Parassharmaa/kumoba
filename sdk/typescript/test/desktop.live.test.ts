@@ -1,4 +1,5 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { Kumoba } from "../src/index.js";
 import { createDecoder } from "../src/view/decoder.js";
@@ -18,7 +19,9 @@ async function firstFrame(base: string, search = "") {
         let size = { width: 0, height: 0 };
         let watch = false;
         socket.onerror = () => reject(new Error("the stream did not open"));
+        let done = false;
         socket.onmessage = (event) => {
+          if (done) return;
           const view = new DataView(event.data as ArrayBuffer);
           if (view.getUint8(0) === 1) {
             size = { width: view.getUint16(1, true), height: view.getUint16(3, true) };
@@ -28,14 +31,13 @@ async function firstFrame(base: string, search = "") {
           }
           if (view.getUint8(0) !== 2) return;
           clearTimeout(timer);
+          done = true;
           const data = new Uint8Array(event.data as ArrayBuffer, 13);
-          new Uint8Array(codec.memory.buffer, codec.kv_input(data.byteLength)).set(data);
+          const input = codec.kv_input(data.byteLength);
+          new Uint8Array(codec.memory.buffer, input, data.byteLength).set(data);
           if (!codec.kv_decode()) return reject(new Error("the first frame did not decode"));
-          const pixels = new Uint32Array(
-            codec.memory.buffer,
-            codec.kv_pixels(),
-            size.width * size.height
-          );
+          const start = codec.kv_pixels();
+          const pixels = new Uint32Array(codec.memory.buffer, start, size.width * size.height);
           resolve({ ...size, colours: new Set(pixels).size, watch });
         };
       }
@@ -149,5 +151,49 @@ describe.skipIf(!live)("default image desktop", () => {
     );
     expect(browser.ok, "the dock's web browser launcher did not start Chromium").toBe(true);
     await sandbox.run("pkill -u kumoba -x chromium || true");
+  }, 600_000);
+
+  it("starts the desktop at a chosen size and refuses another one while it runs", async () => {
+    const kumoba = Kumoba.fromEnv();
+    await using sandbox = await kumoba.create({
+      image: "default",
+      cpu: 2,
+      memoryMib: 2048,
+      user: "kumoba",
+    });
+    const started = await sandbox.desktop.start({ width: 1920, height: 1080 });
+    expect(started).toMatchObject({ xvfb: true, painted: true, width: 1920, height: 1080 });
+    const png = await sandbox.desktop.screenshot();
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1920, 1080]);
+    const saved = process.env.KUMOBA_SCREENSHOT;
+    if (saved) {
+      writeFileSync(saved.replace(/\.png$/, "-1920x1080.png"), png);
+      const frames = saved.replace(/\.png$/, "-frames");
+      mkdirSync(frames, { recursive: true });
+      await sandbox.run(
+        "setsid exo-open --launch WebBrowser https://kumoba.dev >/dev/null 2>&1 &",
+        {
+          env: { DISPLAY: ":0" },
+        }
+      );
+      for (let frame = 0; frame < 24; frame += 1) {
+        const shot = await sandbox.desktop.screenshot();
+        writeFileSync(`${frames}/${String(frame).padStart(3, "0")}.png`, shot);
+        await sleep(400);
+      }
+    }
+    const view = await sandbox.desktop.liveView({ ttlSeconds: 60 });
+    expect(await firstFrame(view.url ?? "")).toMatchObject({ width: 1920, height: 1080 });
+    await expect(sandbox.desktop.start({ width: 1280, height: 720 })).rejects.toMatchObject({
+      status: 409,
+      reason: "desktop_size",
+      message: expect.stringContaining("running at 1920x1080"),
+    });
+    await expect(sandbox.desktop.start({ width: 1280 })).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+    expect(await sandbox.desktop.start({ width: 1920, height: 1080 })).toMatchObject({
+      width: 1920,
+    });
   }, 600_000);
 });

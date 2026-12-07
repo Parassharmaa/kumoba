@@ -492,6 +492,38 @@ pub async fn painted(service: &Service, id: &str) -> bool {
     wait_painted(&Sandbox { service, id }, id, PAINT_LIMIT).await
 }
 
+fn display_size(stdout: &[u8]) -> Option<(u32, u32)> {
+    let value: Value = serde_json::from_slice(stdout).ok()?;
+    let displays = value["displays"].as_array()?;
+    let display = displays
+        .iter()
+        .find(|display| display["isActive"] == true)
+        .or_else(|| displays.first())?;
+    Some((
+        u32::try_from(display["width"].as_u64()?).ok()?,
+        u32::try_from(display["height"].as_u64()?).ok()?,
+    ))
+}
+
+pub async fn screen_size(guest: &impl Guest, id: &str) -> Option<(u32, u32)> {
+    let user = as_user(guest, id, None).await.ok()?;
+    let ran = guest
+        .run(Invocation::new(
+            vec![HELPER.into(), "display".into()],
+            Some(user),
+        ))
+        .await
+        .ok()?;
+    if ran.exit != Some(0) {
+        return None;
+    }
+    display_size(&ran.stdout)
+}
+
+pub async fn size(service: &Service, id: &str) -> Option<(u32, u32)> {
+    screen_size(&Sandbox { service, id }, id).await
+}
+
 pub fn blank(png: &[u8]) -> bool {
     uniform(png, RAW_LIMIT).unwrap_or(false)
 }
@@ -1503,5 +1535,19 @@ mod tests {
         assert!(flag(&params(&[("settle", "true")]), "settle").unwrap());
         assert!(!flag(&params(&[]), "settle").unwrap());
         assert!(flag(&params(&[("settle", "yes")]), "settle").is_err());
+    }
+    #[test]
+    fn the_display_size_comes_from_the_active_display() {
+        use super::display_size;
+        assert_eq!(
+            display_size(br#"{"displays": [{"isActive": true, "width": 1920, "height": 1080}]}"#),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            display_size(br#"{"displays": [{"isActive": false, "width": 800, "height": 600}, {"isActive": true, "width": 1024, "height": 768}]}"#),
+            Some((1024, 768))
+        );
+        assert_eq!(display_size(br#"{"displays": []}"#), None);
+        assert_eq!(display_size(b"Xvfb is not running"), None);
     }
 }

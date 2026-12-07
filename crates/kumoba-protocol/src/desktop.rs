@@ -43,10 +43,17 @@ pub enum Action {
         chord: String,
     },
 }
+pub const MIN_WIDTH: u16 = 640;
+pub const MAX_WIDTH: u16 = 2560;
+pub const MIN_HEIGHT: u16 = 480;
+pub const MAX_HEIGHT: u16 = 1600;
 pub fn valid_size(width: u16, height: u16) -> bool {
-    (640..=1920).contains(&width)
-        && (480..=1080).contains(&height)
-        && u32::from(width) * u32::from(height) <= 1_048_576
+    (MIN_WIDTH..=MAX_WIDTH).contains(&width) && (MIN_HEIGHT..=MAX_HEIGHT).contains(&height)
+}
+pub fn size_rule() -> String {
+    format!(
+        "the desktop must be {MIN_WIDTH} to {MAX_WIDTH} pixels wide and {MIN_HEIGHT} to {MAX_HEIGHT} pixels high"
+    )
 }
 pub fn valid_action(action: &Action, width: u16, height: u16) -> bool {
     match action {
@@ -103,8 +110,24 @@ mod tests {
     use super::*;
     #[test]
     fn bounded_display_and_actions() {
-        assert!(valid_size(1280, 720));
-        assert!(!valid_size(1920, 1080));
+        for (width, height) in [
+            (640, 480),
+            (1280, 720),
+            (1366, 768),
+            (1920, 1080),
+            (2560, 1600),
+        ] {
+            assert!(valid_size(width, height), "{width}x{height}");
+        }
+        for (width, height) in [
+            (639, 480),
+            (640, 479),
+            (2561, 1080),
+            (1920, 1601),
+            (3840, 2160),
+        ] {
+            assert!(!valid_size(width, height), "{width}x{height}");
+        }
         assert!(valid_key("ctrl+shift+a"));
         assert!(!valid_key("--window"));
         assert!(!valid_key("ctrl+"));

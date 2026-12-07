@@ -84,6 +84,20 @@ for _ in $(seq 90); do browser_link && break; sleep 1; done
 check browser-page-link "$("${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
 check browser-control "$("${cli[@]}" ui-tree --limit 500)" 'entry "Address and search bar"'
 python3 -I "$(dirname "$0")/mcp-smoke.py" --desktop "${cli[@]}"
+exact size-conflict-exit "$(status "${cli[@]}" desktop --user kumoba --width 1920 --height 1080)" 1
+check size-conflict "$(cat "$scratch/err")" "running at 1024x768"
+exact size-half-exit "$(status "${cli[@]}" desktop --user kumoba --width 1920)" 1
+check size-half "$(cat "$scratch/err")" "together"
+exact size-range-exit "$(status "${cli[@]}" desktop --user kumoba --width 4096 --height 2160)" 1
+check size-range "$(cat "$scratch/err")" "640 to 2560"
+"${cli[@]}" stop "$id" > /dev/null
+"${cli[@]}" start "$id" > /dev/null
+check size-start "$("${cli[@]}" desktop --user kumoba --width 1920 --height 1080 --json)" '"width":1920'
+check size-screenshot "$("${cli[@]}" screenshot --settle -o "$scratch/wide.png")" "$scratch/wide.png 1920x1080"
+check size-png "$(png "$scratch/wide.png")" 1920x1080
+check size-click "$("${cli[@]}" click 1900 1060 --json)" '"x":1900'
+check size-pointer "$("${cli[@]}" exec "$id" --user kumoba env=DISPLAY=:0 -- xdotool getmouselocation)" "x:1900 y:1060"
+check size-same-again "$("${cli[@]}" desktop --user kumoba --width 1920 --height 1080 --json)" '"height":1080'
 "${cli[@]}" delete "$id" > /dev/null
 id=""
 echo DESKTOP_SMOKE_PASS
