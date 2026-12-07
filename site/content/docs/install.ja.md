@@ -12,9 +12,12 @@ description: インストーラー、バージョン指定、リリースのtarb
 | 小さなテスト用イメージ | `KUMOBA_IMAGE=test`を指定します（5 MBのAlpine） |
 | ファイルを手動で取得 | [最新リリース](https://github.com/Parassharmaa/kumoba/releases/latest)からtarballとイメージを取得し、`SHA256SUMS`で検証します |
 | デーモンとCLIをソースから導入 | `cargo install kumobad` |
+| NixでデーモンとCLIを導入 | `nix profile install github:Parassharmaa/kumoba`、または`nix run github:Parassharmaa/kumoba#kumobad` |
 | npmでCLIを利用 | `npm install -g kumoba`、または`npx kumoba <command>` |
 | TypeScript SDK | `npm install kumoba` |
 | Rustライブラリ | `cargo add kumoba` |
+
+Nix flakeはLinux向けにパッチ済みlibkrunとlibkrunfwを同梱し、macOS向けに署名済み`kumoba-worker`と`kumoba-view-host`を含みます（macOSでは引き続きHomebrewのlibkrunとlibkrunfwが必要です）。
 
 ## 動作要件
 

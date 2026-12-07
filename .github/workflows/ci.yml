@@ -127,6 +127,8 @@ jobs:
           test -x ./result/bin/kumoba-worker
           test -f ./result/lib/libkrun.so.1
           test -f ./result/lib/libkrunfw.so.5
+          nix run --no-update-lock-file . -- --version
+          nix run --no-update-lock-file .#kumobad -- --version
           nix develop --no-update-lock-file --command rustc --version
           libkrun=$(nix develop --no-update-lock-file --command printenv KUMOBAD_LIBKRUN)
           libkrunfw=$(nix develop --no-update-lock-file --command printenv KUMOBAD_LIBKRUNFW)
