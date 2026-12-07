@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-07
+
 ### Added
 
 - Choose the desktop's screen size: `kumoba desktop --width 1920 --height 1080`, `width` and `height` in `POST /v1/sandboxes/{id}/desktop`, and `desktop.start({ width, height })` in the TypeScript SDK, from 320x240 to 4096x4096. The default stays 1024x768, the response and `start()` report the size, and a desktop already running at another size answers 409 `desktop_size` instead of silently keeping its own. Through kumobad it works with images built for earlier releases. The Rust crate's `desktop_start` takes up to 4096x4096 too, where it stopped at about one megapixel, so 1366x768 and 1920x1080 were refused; it needs an image built for this release, whose guest agent accepts the larger sizes, and its screenshots stay under 5 MiB, which a busy screen past 1920x1080 can exceed. kumobad's screenshot route now answers with up to 64 MiB, where it stopped at 32 MiB, so a busy 4096x4096 screen still fits. See [Choose the screen size](https://kumoba.dev/guide/desktop#choose-the-screen-size).
@@ -488,7 +490,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/Parassharmaa/kumoba/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/Parassharmaa/kumoba/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/Parassharmaa/kumoba/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/Parassharmaa/kumoba/compare/v0.16.0...v0.16.1
