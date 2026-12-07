@@ -2120,7 +2120,7 @@ index c73b9e2..3dad69c 100644
      }
  }
 diff --git a/src/vmm/src/linux/vstate.rs b/src/vmm/src/linux/vstate.rs
-index dd10ac3..cd80701 100644
+index dd10ac3..3450816 100644
 --- a/src/vmm/src/linux/vstate.rs
 +++ b/src/vmm/src/linux/vstate.rs
 @@ -219,6 +219,8 @@ pub enum Error {
@@ -2281,7 +2281,7 @@ index dd10ac3..cd80701 100644
                          Ok(VcpuEmulation::Reset)
                      }
                      _ => {
-@@ -1626,63 +1671,110 @@ impl Vcpu {
+@@ -1626,63 +1671,125 @@ impl Vcpu {
              }
          }
  
@@ -2397,22 +2397,37 @@ index dd10ac3..cd80701 100644
 +    }
 +
 +    #[cfg(target_arch = "x86_64")]
-+    pub fn tsc_offset(&self) -> Option<u64> {
++    fn device_attr(&self, request: libc::c_ulong, attr: &kvm_bindings::kvm_device_attr) -> bool {
 +        use std::os::fd::AsRawFd;
++        unsafe { libc::ioctl(self.fd.as_raw_fd(), request as _, attr) == 0 }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    pub fn tsc_offset(&self) -> Option<u64> {
++        const KVM_HAS_DEVICE_ATTR: libc::c_ulong = 0x4018_aee3;
 +        const KVM_GET_DEVICE_ATTR: libc::c_ulong = 0x4018_aee2;
 +        let mut offset = 0u64;
 +        let attr = Self::tsc_attr(&mut offset);
-+        self.fd.has_device_attr(&attr).ok()?;
-+        let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), KVM_GET_DEVICE_ATTR as _, &attr) };
-+        (ret == 0).then_some(offset)
++        if !self.device_attr(KVM_HAS_DEVICE_ATTR, &attr)
++            || !self.device_attr(KVM_GET_DEVICE_ATTR, &attr)
++        {
++            return None;
++        }
++        Some(offset)
 +    }
 +
 +    #[cfg(target_arch = "x86_64")]
 +    pub fn set_tsc_offset(&self, mut offset: u64) -> Result<()> {
++        const KVM_SET_DEVICE_ATTR: libc::c_ulong = 0x4018_aee1;
 +        let attr = Self::tsc_attr(&mut offset);
-+        self.fd
-+            .set_device_attr(&attr)
-+            .map_err(|e| Error::SnapshotState(format!("tsc offset: {e}")))
++        if self.device_attr(KVM_SET_DEVICE_ATTR, &attr) {
++            Ok(())
++        } else {
++            Err(Error::SnapshotState(format!(
++                "tsc offset: {}",
++                io::Error::last_os_error()
++            )))
++        }
 +    }
 +
 +    #[cfg(target_arch = "x86_64")]
@@ -2435,7 +2450,7 @@ index dd10ac3..cd80701 100644
      #[cfg(not(test))]
      // Transition to the exited state.
      fn exit(&mut self, response: VcpuResponse) -> StateMachine<Self> {
-@@ -1731,6 +1823,142 @@ impl Drop for Vcpu {
+@@ -1731,6 +1838,142 @@ impl Drop for Vcpu {
      }
  }
  
@@ -2578,7 +2593,7 @@ index dd10ac3..cd80701 100644
  #[cfg(target_arch = "x86_64")]
  /// Structure holding VCPU kvm state.
  pub struct VcpuState {
-@@ -1746,25 +1974,21 @@ pub struct VcpuState {
+@@ -1746,25 +1989,21 @@ pub struct VcpuState {
      xsave: kvm_xsave,
  }
  
@@ -2609,7 +2624,7 @@ index dd10ac3..cd80701 100644
      /// Vcpu is stopped.
      Exited(u8),
      /// The guest asked for a reset.
-@@ -1842,7 +2066,7 @@ mod tests {
+@@ -1842,7 +2081,7 @@ mod tests {
      impl Drop for VcpuHandle {
          fn drop(&mut self) {
              // Make sure the Vcpu is out of KVM_RUN.
