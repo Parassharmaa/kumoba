@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-07
+
 ### Added
 
 - A VM performance benchmark suite (`scripts/bench.sh` and `scripts/bench.py`) measuring one-shot `kumoba run`, sandbox lifecycle steps, 1 MiB file I/O throughput, concurrent runs, memory pause/hibernate/fork (where supported), and desktop startup/screenshot latency. Releases now run it during the Linux KVM smoke check and attach `kumoba-bench-linux-x86_64.json` and `kumoba-bench-linux-x86_64.md` to each GitHub release.
@@ -497,7 +499,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/Parassharmaa/kumoba/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/Parassharmaa/kumoba/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/Parassharmaa/kumoba/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/Parassharmaa/kumoba/compare/v0.16.1...v0.17.0
