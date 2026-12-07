@@ -20,9 +20,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     net::UnixStream,
-    process::ChildStdin,
+    process::{ChildStdin, ChildStdout},
     sync::{oneshot, watch},
 };
 
@@ -31,6 +31,8 @@ const OUTDATED_MACOS_AGENT: &str = "this macOS sandbox's guest agent is from ano
 const MACOS_STOP_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_LIMIT_EXIT: i32 = 75;
 const NO_PROXY: &str = "localhost,127.0.0.1,::1,0.0.0.0,sandbox";
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(900);
+pub(crate) const MEMORY_DIR: &str = "memory";
 
 pub type Tunnel = UnixStream;
 
@@ -64,6 +66,7 @@ pub struct Sandbox {
     copying: Arc<AtomicBool>,
     bindings: crate::secrets::LiveBindings,
     last_exit: Option<crate::VmExit>,
+    restore_error: Option<String>,
 }
 enum Phase {
     Stopped,
@@ -72,6 +75,8 @@ enum Phase {
 }
 struct Running {
     owner: Option<ChildStdin>,
+    control: Option<Lines<BufReader<ChildStdout>>>,
+    paused: bool,
     socket: PathBuf,
     agent: Option<UnixStream>,
     kill: Option<oneshot::Sender<()>>,
@@ -181,6 +186,7 @@ impl Sandbox {
             phase: Phase::Stopped,
             copying: Arc::new(AtomicBool::new(false)),
             last_exit: None,
+            restore_error: None,
         }
     }
     pub fn id(&self) -> SandboxId {
@@ -238,7 +244,208 @@ impl Sandbox {
     pub async fn start_reserved(&mut self, reservation: Reservation) -> Result<()> {
         self.boot(Some(reservation)).await
     }
+    pub fn is_paused(&self) -> bool {
+        matches!(&self.phase, Phase::Running(vm) if vm.paused && !vm.tainted)
+    }
+    pub fn is_hibernated(&self) -> bool {
+        matches!(self.phase, Phase::Stopped) && self.manifest.memory.is_some()
+    }
+    pub fn take_restore_error(&mut self) -> Option<String> {
+        self.restore_error.take()
+    }
     async fn boot(&mut self, reservation: Option<Reservation>) -> Result<()> {
+        let Some(memory) = self.manifest.memory.clone() else {
+            return self.boot_with(reservation, None).await;
+        };
+        let restored = self
+            .boot_with(reservation, Some(memory.directory.clone()))
+            .await;
+        if self.manifest.memory.is_some() {
+            return restored;
+        }
+        if memory.directory.starts_with(&self.directory) {
+            let _ = std::fs::remove_dir_all(&memory.directory);
+        }
+        if let Err(error) = restored {
+            self.restore_error = Some(error.to_string());
+            return self.boot_with(None, None).await;
+        }
+        let refreshed = match self.set_guest_clock().await {
+            Ok(()) if memory.fork => self.new_identity().await,
+            result => result,
+        };
+        if let Err(error) = refreshed {
+            self.force_stop().await?;
+            return Err(error);
+        }
+        Ok(())
+    }
+    fn discard_memory(&mut self) -> Result<()> {
+        let Some(memory) = self.manifest.memory.take() else {
+            return Ok(());
+        };
+        save_manifest(&self.directory, &self.manifest)?;
+        if memory.directory.starts_with(&self.directory) {
+            let _ = std::fs::remove_dir_all(&memory.directory);
+        }
+        Ok(())
+    }
+    async fn new_identity(&mut self) -> Result<()> {
+        let mut entropy = [0u8; 64];
+        std::io::Read::read_exact(&mut File::open("/dev/urandom")?, &mut entropy)?;
+        match self
+            .rpc(
+                Request::NewIdentity {
+                    entropy: STANDARD.encode(entropy),
+                },
+                Duration::from_secs(10),
+            )
+            .await?
+        {
+            Response::Ok => Ok(()),
+            Response::Error(e) => Err(Error::Boot(format!(
+                "could not give the forked sandbox its own identity: {e}"
+            ))),
+            _ => Err(Error::Protocol("unexpected identity response".into())),
+        }
+    }
+    pub(crate) fn memory_supported(&self, operation: &str) -> Result<()> {
+        if crate::runtime::is_machine(&self.directory) {
+            return Err(Error::InvalidInput(format!(
+                "{operation} macOS sandboxes is not supported yet"
+            )));
+        }
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(Error::InvalidInput(format!(
+                "{operation} a sandbox needs an x86_64 Linux host"
+            )));
+        }
+        Ok(())
+    }
+    async fn control(&mut self, command: &str) -> Result<()> {
+        self.available()?;
+        self.state()?;
+        let Phase::Running(vm) = &mut self.phase else {
+            return Err(Error::NotRunning);
+        };
+        if vm.tainted {
+            return Err(Error::NotRunning);
+        }
+        let mut guard = CancelGuard { vm, armed: true };
+        let reply = tokio::time::timeout(CONTROL_TIMEOUT, async {
+            let owner = guard
+                .vm
+                .owner
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other("worker pipe closed"))?;
+            owner.write_all(format!("{command}\n").as_bytes()).await?;
+            owner.flush().await?;
+            let control = guard
+                .vm
+                .control
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other("worker pipe closed"))?;
+            control
+                .next_line()
+                .await?
+                .ok_or_else(|| std::io::Error::other("the worker exited"))
+        })
+        .await
+        .map_err(|_| Error::OutcomeUnknown("the worker did not answer; VM terminated".into()))?
+        .map_err(|e| Error::OutcomeUnknown(e.to_string()))?;
+        guard.armed = false;
+        match reply.strip_prefix("error ") {
+            None if reply == "ok" => Ok(()),
+            Some(message) => Err(Error::Memory(message.to_string())),
+            None => Err(Error::Protocol(format!(
+                "unexpected worker reply {reply:?}"
+            ))),
+        }
+    }
+    pub async fn pause(&mut self) -> Result<()> {
+        self.memory_supported("pausing")?;
+        if self.state()? != State::Running {
+            return Err(Error::NotRunning);
+        }
+        if self.is_paused() {
+            return Ok(());
+        }
+        self.control("pause").await?;
+        if let Phase::Running(vm) = &mut self.phase {
+            vm.paused = true;
+        }
+        Ok(())
+    }
+    pub async fn resume(&mut self) -> Result<()> {
+        if self.is_hibernated() {
+            return self.boot(None).await;
+        }
+        if self.state()? != State::Running {
+            return Err(Error::NotRunning);
+        }
+        if !self.is_paused() {
+            return Ok(());
+        }
+        self.control("resume").await?;
+        if let Phase::Running(vm) = &mut self.phase {
+            vm.paused = false;
+        }
+        self.set_guest_clock().await
+    }
+    pub async fn hibernate(&mut self) -> Result<()> {
+        self.memory_supported("hibernating")?;
+        if !self.manifest.config.mounts.is_empty() {
+            return Err(Error::InvalidInput(
+                "hibernating a sandbox with host mounts is not supported yet".into(),
+            ));
+        }
+        if self.state()? != State::Running {
+            return Err(Error::NotRunning);
+        }
+        let directory = self.directory.join(MEMORY_DIR);
+        if directory.exists() {
+            std::fs::remove_dir_all(&directory)?;
+        }
+        self.checkpoint(&directory).await?;
+        if let Phase::Running(vm) = &mut self.phase {
+            vm.request_kill();
+            let _ = vm.wait().await;
+        }
+        self.end_run();
+        self.manifest.clean = true;
+        self.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory,
+            fork: false,
+        });
+        save_manifest(&self.directory, &self.manifest)?;
+        Ok(())
+    }
+    pub(crate) async fn checkpoint(&mut self, directory: &std::path::Path) -> Result<()> {
+        let command = directory
+            .to_str()
+            .filter(|path| !path.contains('\n'))
+            .ok_or_else(|| Error::InvalidInput("unusable memory snapshot path".into()))?;
+        let was_paused = self.is_paused();
+        if let Err(error) = self.control(&format!("snapshot {command}")).await {
+            let _ = std::fs::remove_dir_all(directory);
+            if matches!(error, Error::Memory(_)) && !was_paused {
+                let _ = self.control("resume").await;
+            }
+            return Err(error);
+        }
+        if let Phase::Running(vm) = &mut self.phase {
+            vm.paused = true;
+        }
+        Ok(())
+    }
+    pub(crate) fn disk_files(&self) -> (crate::runtime::Disk, PathBuf) {
+        (self.manifest.disk, self.directory.clone())
+    }
+    async fn boot_with(
+        &mut self,
+        reservation: Option<Reservation>,
+        restore: Option<PathBuf>,
+    ) -> Result<()> {
         self.available()?;
         self.manifest.config.validate()?;
         self.inner.validate_secrets(&self.manifest.config)?;
@@ -317,7 +524,11 @@ impl Sandbox {
             mounts: self.manifest.config.mounts.clone(),
             machine,
             disk_format,
+            restore,
         };
+        if worker.restore.is_some() {
+            self.manifest.memory = None;
+        }
         self.manifest.clean = false;
         save_manifest(&self.directory, &self.manifest)?;
         let log = std::fs::OpenOptions::new()
@@ -330,7 +541,7 @@ impl Sandbox {
         process
             .env_clear()
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(log)
             .process_group(0)
             .kill_on_drop(true);
@@ -355,6 +566,10 @@ impl Sandbox {
         }
         let mut child = process.spawn()?;
         let owner = child.stdin.take().unwrap();
+        let control = child
+            .stdout
+            .take()
+            .map(|output| BufReader::new(output).lines());
         let (kill, mut kill_rx) = oneshot::channel();
         let (exit_tx, exit) = watch::channel(None);
         let inner = self.inner.clone();
@@ -386,6 +601,8 @@ impl Sandbox {
         });
         self.phase = Phase::Running(Box::new(Running {
             owner: Some(owner),
+            control,
+            paused: false,
             socket,
             agent: None,
             kill: Some(kill),
@@ -970,7 +1187,11 @@ impl Sandbox {
     pub async fn stop(&mut self) -> Result<StopOutcome> {
         self.available()?;
         if self.state()? == State::Stopped {
+            self.discard_memory()?;
             return Ok(StopOutcome::AlreadyStopped);
+        }
+        if self.is_paused() {
+            self.resume().await?;
         }
         let grace = if crate::runtime::is_machine(&self.directory) {
             self.inner.config.stop_timeout.max(MACOS_STOP_TIMEOUT)
@@ -1018,6 +1239,11 @@ impl Sandbox {
         if self.state()? != State::Stopped || !self.manifest.clean {
             return Err(Error::NotClean);
         }
+        if self.manifest.memory.is_some() {
+            return Err(Error::InvalidInput(
+                "the sandbox is hibernated; resume or stop it first".into(),
+            ));
+        }
         self.copying.store(true, Ordering::Release);
         let guard = CopyGuard(self.copying.clone());
         let lock = self.lock.try_clone()?;
@@ -1045,6 +1271,11 @@ impl Sandbox {
         if self.state()? != State::Stopped {
             return Err(Error::InvalidInput(
                 "stop the sandbox before exporting it".into(),
+            ));
+        }
+        if self.manifest.memory.is_some() {
+            return Err(Error::InvalidInput(
+                "the sandbox is hibernated; resume or stop it before exporting it".into(),
             ));
         }
         self.copying.store(true, Ordering::Release);
@@ -1160,6 +1391,8 @@ mod tests {
         let (exit_tx, exit) = watch::channel(None);
         Fake {
             vm: Running {
+                control: None,
+                paused: false,
                 owner: None,
                 socket: PathBuf::new(),
                 agent: Some(agent),

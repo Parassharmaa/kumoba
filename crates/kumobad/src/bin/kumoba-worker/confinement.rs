@@ -102,6 +102,7 @@ mod tests {
             disk_format: kumoba_protocol::DiskFormat::Qcow2 {
                 backing: root.join("base.raw"),
             },
+            restore: None,
         }
     }
     #[test]
