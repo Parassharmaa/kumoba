@@ -4,6 +4,14 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- A VM performance benchmark suite (`scripts/bench.sh` and `scripts/bench.py`) measuring one-shot `kumoba run`, sandbox lifecycle steps, 1 MiB file I/O throughput, concurrent runs, memory pause/hibernate/fork (where supported), and desktop startup/screenshot latency. Releases now run it during the Linux KVM smoke check and attach `kumoba-bench-linux-x86_64.json` and `kumoba-bench-linux-x86_64.md` to each GitHub release.
+
+### Security
+
+- Updated `serde_json` to `1.0.157` to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 ## [0.19.0] - 2026-12-07
 
 ### Added
