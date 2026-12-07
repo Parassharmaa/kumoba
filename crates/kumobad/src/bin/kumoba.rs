@@ -52,38 +52,7 @@ const SKILL_REFERENCES: [(&str, &str); 4] = [
     ("network", include_str!("../../skill/references/network.md")),
 ];
 
-const LOCAL_HELP: &str = "\
-Local commands:
-  help [command]       this page, or one command's arguments
-  help errors          every error code, what it means and what to do next
-  commands [--json]    every command the daemon serves; --json prints the full schemas
-  skill [reference]    the agent skill for this CLI version, or one of its references
-  mcp                  serve the daemon's commands to an MCP client as tools, over stdio
-  version              this CLI's version and the daemon's
-
-Arguments are positional values, key=value pairs or --kebab-case flags, coerced through
-each command's schema. key=@file reads a value from a file, key=@- from stdin, and @@
-escapes a literal @. Lists take a,b or repeated flags; maps take repeated key=value.
-Everything after -- goes to the command's trailing list, such as the program to run.
---args '{...}' passes the arguments as one JSON object, -q prints only ids, --json prints
-compact JSON, -o FILE writes binary output to a file, --open opens a returned url in the
-browser (desktop live views and exposed ports). These four also work before the command.
-
-Commands that work inside one sandbox, such as exec, read-file and click, take its id from
-KUMOBA_SANDBOX when you leave it out, so `kumoba click 300 200` clicks in that sandbox; `kumoba <command> --help` says which.
-
-Connection: KUMOBA_URL (default unix://$KUMOBA_HOME/kumobad.sock, or https://host:port for a
-daemon on another machine), KUMOBA_TOKEN or KUMOBA_TOKEN_FILE (default $KUMOBA_HOME/token),
-KUMOBA_HOME (default ~/.kumoba). Over https, KUMOBA_CA_FILE trusts a private CA instead of
-the public ones, and KUMOBA_CERT_FILE with KUMOBA_KEY_FILE presents a client certificate.
-
-Errors print `kumoba: <message> [<code>]` on stderr and a `hint:` line naming the next
-command to run. With --json, an error is one JSON object on stderr instead: {\"error\":
-{\"code\", \"reason\", \"message\", \"hint\", \"status\"}}. `kumoba help errors` lists every code.
-
-Exit status: the guest command's own for exec and run, 1 when kumobad rejects a request,
-2 for a usage error, a bad connection setting or an -o FILE that cannot be written, 3 when
-kumobad cannot be reached, has no token yet, or is too old to describe its commands.";
+const LOCAL_HELP: &str = include_str!("../../cli-spec/local-help.txt").trim_ascii_end();
 
 fn main() {
     let tokens: Vec<String> = std::env::args().skip(1).collect();
@@ -1495,9 +1464,9 @@ mod tests {
         let catalog: Value = serde_json::from_str(&read_fixture("commands.json")).unwrap();
         let refused_by_a_fleet = ["info", "drain", "undrain"];
         let mut texts = vec![errors::help()];
-        for entry in errors::TABLE {
-            let mut failure = super::Failure::failed(entry.code, "x");
-            failure.reason = entry.reason.map(str::to_string);
+        for entry in errors::table() {
+            let mut failure = super::Failure::failed(&entry.code, "x");
+            failure.reason = entry.reason.clone();
             for id in [Some("sbx-1".to_string()), None] {
                 let context = Context {
                     command: Some("events".into()),
@@ -1574,9 +1543,9 @@ mod tests {
             id_from_env: false,
             token_source: Some("KUMOBA_TOKEN".into()),
         };
-        for entry in errors::TABLE {
-            let mut failure = super::Failure::failed(entry.code, "x");
-            failure.reason = entry.reason.map(str::to_string);
+        for entry in errors::table() {
+            let mut failure = super::Failure::failed(&entry.code, "x");
+            failure.reason = entry.reason.clone();
             let hint = errors::hint(&failure, &context).unwrap();
             assert!(
                 !hint.contains('<'),

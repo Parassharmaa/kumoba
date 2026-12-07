@@ -1,0 +1,415 @@
+{
+  "parseCases": [
+    {
+      "name": "positionals, flags, key=value pairs and trailing list",
+      "command": "exec",
+      "tokens": [
+        "sbx-1",
+        "--timeout-ms",
+        "5000",
+        "env=A=1",
+        "--env",
+        "B=2",
+        "--",
+        "python3",
+        "-c",
+        "print(1)"
+      ],
+      "values": {
+        "id": "sbx-1",
+        "timeoutMs": 5000,
+        "env": { "A": "1", "B": "2" },
+        "argv": ["python3", "-c", "print(1)"]
+      }
+    },
+    {
+      "name": "nested dotted keys, comma lists, and inline flag values",
+      "command": "create",
+      "tokens": [
+        "--image",
+        "test",
+        "--network.mode",
+        "allowlist",
+        "network.hosts=a.com,b.com",
+        "--memory-mib=512"
+      ],
+      "values": {
+        "image": "test",
+        "network": { "mode": "allowlist", "hosts": ["a.com", "b.com"] },
+        "memoryMib": 512
+      }
+    },
+    {
+      "name": "repeated list flags append in order",
+      "command": "create",
+      "tokens": ["--image", "test", "--network.hosts", "a.com", "--network.hosts", "b.com,c.com"],
+      "values": {
+        "image": "test",
+        "network": { "hosts": ["a.com", "b.com", "c.com"] }
+      }
+    },
+    {
+      "name": "JSON array list replaces prior items",
+      "command": "create",
+      "tokens": ["--image", "test", "--network.hosts", "[\"a.com\",\"b.com\"]"],
+      "values": {
+        "image": "test",
+        "network": { "hosts": ["a.com", "b.com"] }
+      }
+    },
+    {
+      "name": "bare boolean flag sets true and leaves following positional intact",
+      "command": "create",
+      "tokens": ["--image", "test", "--start"],
+      "values": {
+        "image": "test",
+        "start": true
+      }
+    },
+    {
+      "name": "explicit boolean words false, 0, no, 1, yes",
+      "command": "create",
+      "tokens": ["--image", "test", "--start", "false"],
+      "values": {
+        "image": "test",
+        "start": false
+      }
+    },
+    {
+      "name": "nullable integer accepts null",
+      "command": "update",
+      "tokens": ["sbx-1", "--auto-stop-minutes", "null", "--auto-delete-minutes", "null"],
+      "values": {
+        "id": "sbx-1",
+        "autoStopMinutes": null,
+        "autoDeleteMinutes": null
+      }
+    },
+    {
+      "name": "JSON object map via labels={...}",
+      "command": "create",
+      "tokens": ["--image", "test", "labels={\"team\":\"qa\",\"env\":\"ci\"}"],
+      "values": {
+        "image": "test",
+        "labels": { "team": "qa", "env": "ci" }
+      }
+    },
+    {
+      "name": "--args merges JSON object with subsequent flags",
+      "command": "create",
+      "tokens": ["--args", "{\"image\":\"test\",\"memoryMib\":512}", "--start"],
+      "values": {
+        "image": "test",
+        "memoryMib": 512,
+        "start": true
+      }
+    },
+    {
+      "name": "global output flags -q, --json, --open, -o, --output=",
+      "command": "read-file",
+      "tokens": ["sbx-1", "--path", "/tmp/a", "-q", "--json", "--open", "--output=out.bin"],
+      "values": {
+        "id": "sbx-1",
+        "path": "/tmp/a"
+      },
+      "flags": {
+        "quiet": true,
+        "json": true,
+        "open": true,
+        "output": "out.bin"
+      }
+    },
+    {
+      "name": "write-file literal bytes and @@ escape",
+      "command": "write-file",
+      "tokens": ["sbx-1", "--path", "/tmp/a", "content=@@literal"],
+      "values": {
+        "id": "sbx-1",
+        "path": "/tmp/a"
+      },
+      "bytes": "@literal"
+    },
+    {
+      "name": "missing required arguments are reported",
+      "command": "write-file",
+      "tokens": ["sbx-1"],
+      "values": {
+        "id": "sbx-1"
+      },
+      "missing": ["path", "content"]
+    },
+    {
+      "name": "KUMOBA_SANDBOX fills omitted id for exec",
+      "command": "exec",
+      "sandbox": "sbx-env",
+      "tokens": ["--", "ls", "-la"],
+      "values": {
+        "id": "sbx-env",
+        "argv": ["ls", "-la"]
+      },
+      "flags": {
+        "defaultedId": true
+      }
+    },
+    {
+      "name": "KUMOBA_SANDBOX fills omitted id for multi-positional click",
+      "command": "click",
+      "sandbox": "sbx-env",
+      "tokens": ["300", "200", "--double"],
+      "values": {
+        "id": "sbx-env",
+        "x": 300,
+        "y": 200,
+        "double": true
+      },
+      "flags": {
+        "defaultedId": true
+      }
+    },
+    {
+      "name": "explicit id overrides KUMOBA_SANDBOX for multi-positional click",
+      "command": "click",
+      "sandbox": "sbx-env",
+      "tokens": ["sbx-explicit", "300", "200"],
+      "values": {
+        "id": "sbx-explicit",
+        "x": 300,
+        "y": 200
+      },
+      "flags": {
+        "defaultedId": false
+      }
+    },
+    {
+      "name": "explicit --id overrides KUMOBA_SANDBOX",
+      "command": "get",
+      "sandbox": "sbx-env",
+      "tokens": ["--id", "sbx-explicit"],
+      "values": {
+        "id": "sbx-explicit"
+      },
+      "flags": {
+        "defaultedId": false
+      }
+    },
+    {
+      "name": "KUMOBA_SANDBOX does not apply to delete",
+      "command": "delete",
+      "sandbox": "sbx-env",
+      "tokens": [],
+      "values": {},
+      "missing": ["id"]
+    },
+    {
+      "name": "duplicate scalar flag is rejected",
+      "command": "create",
+      "tokens": ["--image", "a", "--image", "b"],
+      "error": "image given twice"
+    },
+    {
+      "name": "duplicate positional and flag is rejected",
+      "command": "type",
+      "tokens": ["sbx-1", "hello", "--text", "bye"],
+      "error": "text given twice"
+    },
+    {
+      "name": "duplicate positional and flag with KUMOBA_SANDBOX reports left-out-id error",
+      "command": "type",
+      "sandbox": "sbx-env",
+      "tokens": ["sbx-1", "hello", "--text", "bye"],
+      "error": "unexpected argument hello: type takes only <text>"
+    },
+    {
+      "name": "minItems rejects empty comma list",
+      "command": "list",
+      "tokens": ["--label", ",,,"],
+      "error": "label needs at least 1 value"
+    },
+    {
+      "name": "minItems rejects empty JSON array",
+      "command": "list",
+      "tokens": ["--label", "[]"],
+      "error": "label needs at least 1 value"
+    },
+    {
+      "name": "minItems is skipped when --help is passed",
+      "command": "list",
+      "tokens": ["--label", "[]", "--help"],
+      "values": {
+        "label": []
+      },
+      "flags": {
+        "help": true
+      }
+    },
+    {
+      "name": "invalid integer reports type and value",
+      "command": "create",
+      "tokens": ["--image", "test", "--memory-mib", "big"],
+      "error": "memory-mib must be an integer, got big"
+    },
+    {
+      "name": "invalid enum lists allowed values",
+      "command": "create",
+      "tokens": ["--image", "test", "--network.mode", "weird"],
+      "error": "network.mode must be one of open, allowlist, blocked"
+    },
+    {
+      "name": "invalid boolean reports true or false",
+      "command": "create",
+      "tokens": ["--image", "test", "--start=maybe"],
+      "error": "start must be true or false, got maybe"
+    },
+    {
+      "name": "unknown option suggests closest flag",
+      "command": "create",
+      "tokens": ["--imag", "test"],
+      "error": "unknown option --imag",
+      "suggestion": "did you mean `--image`?"
+    },
+    {
+      "name": "unknown non-plain option is redacted",
+      "command": "create",
+      "tokens": ["--bad$opt", "test"],
+      "error": "unknown option"
+    },
+    {
+      "name": "unknown key=value argument suggests closest argument",
+      "command": "create",
+      "tokens": ["imag=test"],
+      "error": "unknown argument imag",
+      "suggestion": "did you mean `image=test`?"
+    },
+    {
+      "name": "unknown key=value with secret-like name does not echo value",
+      "command": "create",
+      "tokens": ["env=TOP_SECRET"],
+      "error": "unknown argument env"
+    },
+    {
+      "name": "extra positional on exec suggests -- without echoing values",
+      "command": "exec",
+      "tokens": ["sbx-1", "--env", "SECRET=1", "echo", "hi"],
+      "error": "unexpected argument echo: exec takes only <id>",
+      "suggestion": "did you mean `kumoba exec sbx-1 --env ... -- echo ...`?"
+    },
+    {
+      "name": "extra positional on create suggests required argument",
+      "command": "create",
+      "tokens": ["default"],
+      "error": "create takes no positional value, got default",
+      "suggestion": "did you mean `image=default`?"
+    },
+    {
+      "name": "trailing -- on command without rest is rejected",
+      "command": "list",
+      "tokens": ["--", "foo"],
+      "error": "this command takes no arguments after --"
+    },
+    {
+      "name": "missing value for option is rejected",
+      "command": "create",
+      "tokens": ["--image"],
+      "error": "--image needs a value"
+    },
+    {
+      "name": "missing value for --output is rejected",
+      "command": "read-file",
+      "tokens": ["-o"],
+      "error": "--output needs a file path"
+    },
+    {
+      "name": "non-object --args is rejected",
+      "command": "create",
+      "tokens": ["--args", "[]"],
+      "error": "--args must be a JSON object"
+    },
+    {
+      "name": "malformed --args JSON is rejected without echoing input",
+      "command": "create",
+      "tokens": ["--args", "{secret"],
+      "error": "--args: not valid JSON"
+    },
+    {
+      "name": "object parameter without = or { is rejected",
+      "command": "create",
+      "tokens": ["--labels", "notapair"],
+      "error": "labels takes JSON or key=value pairs, got notapair"
+    }
+  ],
+  "objectCases": [
+    {
+      "name": "validates and passes through structured create arguments",
+      "command": "create",
+      "input": {
+        "image": "default",
+        "memoryMib": 1024,
+        "network": { "mode": "allowlist", "hosts": ["example.com"] }
+      },
+      "values": {
+        "image": "default",
+        "memoryMib": 1024,
+        "network": { "mode": "allowlist", "hosts": ["example.com"] }
+      }
+    },
+    {
+      "name": "strips null for non-nullable fields and preserves null for nullable fields",
+      "command": "update",
+      "input": {
+        "id": "sbx-1",
+        "autoStopMinutes": null,
+        "dropUnreachableSecrets": null
+      },
+      "values": {
+        "id": "sbx-1",
+        "autoStopMinutes": null
+      }
+    },
+    {
+      "name": "extracts bytes field for write-file",
+      "command": "write-file",
+      "sandbox": "sbx-env",
+      "input": {
+        "path": "/workspace/a.txt",
+        "content": "hello world"
+      },
+      "values": {
+        "id": "sbx-env",
+        "path": "/workspace/a.txt"
+      },
+      "bytes": "hello world",
+      "defaultedId": true
+    },
+    {
+      "name": "rejects unknown argument with typo suggestion",
+      "command": "create",
+      "input": { "imag": "default" },
+      "error": "unknown argument imag",
+      "suggestion": "did you mean `image`?"
+    },
+    {
+      "name": "redacts non-plain unknown argument name",
+      "command": "create",
+      "input": { "bad name!": "x" },
+      "error": "unknown argument"
+    },
+    {
+      "name": "rejects wrong scalar type",
+      "command": "create",
+      "input": { "image": "default", "memoryMib": "512" },
+      "error": "memoryMib must be an integer"
+    },
+    {
+      "name": "rejects invalid nested enum",
+      "command": "create",
+      "input": { "image": "default", "network": { "mode": "invalid" } },
+      "error": "network.mode must be one of open, allowlist, blocked"
+    },
+    {
+      "name": "rejects empty array when minItems is set",
+      "command": "list",
+      "input": { "label": [] },
+      "error": "label needs at least 1 value"
+    }
+  ]
+}

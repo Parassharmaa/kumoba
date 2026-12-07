@@ -56,7 +56,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && cp -RL src/skill dist/",
+    "build": "tsc -p tsconfig.build.json && cp -RL src/skill src/cli-spec dist/",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:live": "KUMOBA_LIVE=1 vitest run test/live.test.ts",

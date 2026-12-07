@@ -1163,4 +1163,156 @@ mod tests {
         assert_eq!(camel("memory-mib"), "memoryMib");
         assert_eq!(kebab("autoStopMinutes"), "auto-stop-minutes");
     }
+
+    #[test]
+    fn argument_parsing_matches_the_shared_fixture() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sdk/typescript/test/fixtures");
+        let catalog: Value =
+            serde_json::from_str(&std::fs::read_to_string(fixtures.join("commands.json")).unwrap())
+                .unwrap();
+        let fixture: Value =
+            serde_json::from_str(&std::fs::read_to_string(fixtures.join("cli-args.json")).unwrap())
+                .unwrap();
+        let find = |name: &str| {
+            catalog["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|spec| spec["name"] == name)
+                .unwrap_or_else(|| panic!("unknown command {name}"))
+        };
+
+        for case in fixture["parseCases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let command = Command::new(find(case["command"].as_str().unwrap()));
+            let tokens: Vec<String> = case["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect();
+            let sandbox = case.get("sandbox").and_then(Value::as_str);
+            let result = command.parse_defaulted(&tokens, sandbox);
+
+            if let Some(error) = case.get("error").and_then(Value::as_str) {
+                let mistake = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{name}: expected error"));
+                assert_eq!(mistake.message, error, "{name}");
+                assert_eq!(
+                    mistake.suggestion.as_deref(),
+                    case.get("suggestion").and_then(Value::as_str),
+                    "{name}"
+                );
+                continue;
+            }
+
+            let parsed = result.unwrap_or_else(|mistake| panic!("{name}: {}", mistake.message));
+            assert_eq!(
+                Value::Object(parsed.values.clone()),
+                case["values"],
+                "{name}"
+            );
+            let expected_bytes = case
+                .get("bytes")
+                .and_then(Value::as_str)
+                .map(|text| Payload::Bytes(text.as_bytes().to_vec()));
+            assert_eq!(parsed.bytes, expected_bytes, "{name}");
+            let flags = case.get("flags").and_then(Value::as_object);
+            let flag_bool = |key: &str| {
+                flags
+                    .and_then(|map| map.get(key))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
+            assert_eq!(parsed.help, flag_bool("help"), "{name}: help");
+            assert_eq!(parsed.quiet, flag_bool("quiet"), "{name}: quiet");
+            assert_eq!(parsed.json, flag_bool("json"), "{name}: json");
+            assert_eq!(parsed.open, flag_bool("open"), "{name}: open");
+            assert_eq!(
+                parsed.defaulted_id,
+                flag_bool("defaultedId"),
+                "{name}: defaultedId"
+            );
+            assert_eq!(
+                parsed.output.as_deref(),
+                flags
+                    .and_then(|map| map.get("output"))
+                    .and_then(Value::as_str),
+                "{name}: output"
+            );
+            let expected_missing: Vec<String> = case
+                .get("missing")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|value| value.as_str().unwrap().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(
+                command.missing(&parsed),
+                expected_missing,
+                "{name}: missing"
+            );
+        }
+
+        for case in fixture["objectCases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let command = Command::new(find(case["command"].as_str().unwrap()));
+            let input = case["input"].as_object().unwrap().clone();
+            let sandbox = case.get("sandbox").and_then(Value::as_str);
+            let result = command.parse_object(input, sandbox);
+
+            if let Some(error) = case.get("error").and_then(Value::as_str) {
+                let mistake = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{name}: expected error"));
+                assert_eq!(mistake.message, error, "{name}");
+                assert_eq!(
+                    mistake.suggestion.as_deref(),
+                    case.get("suggestion").and_then(Value::as_str),
+                    "{name}"
+                );
+                continue;
+            }
+
+            let parsed = result.unwrap_or_else(|mistake| panic!("{name}: {}", mistake.message));
+            assert_eq!(
+                Value::Object(parsed.values.clone()),
+                case["values"],
+                "{name}"
+            );
+            let expected_bytes = case
+                .get("bytes")
+                .and_then(Value::as_str)
+                .map(|text| Payload::Bytes(text.as_bytes().to_vec()));
+            assert_eq!(parsed.bytes, expected_bytes, "{name}");
+            let expected_defaulted = case
+                .get("defaultedId")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            assert_eq!(
+                parsed.defaulted_id, expected_defaulted,
+                "{name}: defaultedId"
+            );
+            let expected_missing: Vec<String> = case
+                .get("missing")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|value| value.as_str().unwrap().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(
+                command.missing(&parsed),
+                expected_missing,
+                "{name}: missing"
+            );
+        }
+    }
 }

@@ -14,7 +14,14 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type Io, main, screenshotPath, writeImage } from "../src/cli.js";
-import { type CommandSpec, parseArgs } from "../src/cli-args.js";
+import {
+  type CommandSpec,
+  missing,
+  parseArgs,
+  parseDefaulted,
+  parseObject,
+  UsageError,
+} from "../src/cli-args.js";
 import { elementLine, imageSize, owedNote } from "../src/cli-run.js";
 import { Kumoba } from "../src/index.js";
 import { encodeFrame, FrameParser } from "../src/terminal.js";
@@ -577,4 +584,97 @@ describe("pages hosts still owe", () => {
     );
     expect(owedNote({ entries: [], nextCursor: "c" })).toBeUndefined();
   });
+});
+
+describe("shared argument-parsing fixture", () => {
+  type ParseCase = {
+    name: string;
+    command: string;
+    tokens: string[];
+    sandbox?: string;
+    values?: Record<string, unknown>;
+    bytes?: string;
+    flags?: {
+      help?: boolean;
+      quiet?: boolean;
+      json?: boolean;
+      open?: boolean;
+      output?: string;
+      defaultedId?: boolean;
+    };
+    missing?: string[];
+    error?: string;
+    suggestion?: string;
+  };
+  type ObjectCase = {
+    name: string;
+    command: string;
+    input: Record<string, unknown>;
+    sandbox?: string;
+    values?: Record<string, unknown>;
+    bytes?: string;
+    defaultedId?: boolean;
+    missing?: string[];
+    error?: string;
+    suggestion?: string;
+  };
+  const sharedArgs = JSON.parse(
+    readFileSync(new URL("./fixtures/cli-args.json", import.meta.url), "utf8")
+  ) as { parseCases: ParseCase[]; objectCases: ObjectCase[] };
+
+  for (const testCase of sharedArgs.parseCases) {
+    it(`parseDefaulted: ${testCase.name}`, () => {
+      const command = spec(testCase.command);
+      if (testCase.error !== undefined) {
+        let caught: unknown;
+        try {
+          parseDefaulted(command, testCase.tokens, () => Buffer.alloc(0), testCase.sandbox);
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(UsageError);
+        expect((caught as UsageError).message).toBe(testCase.error);
+        expect((caught as UsageError).suggestion).toBe(testCase.suggestion);
+        return;
+      }
+      const parsed = parseDefaulted(
+        command,
+        testCase.tokens,
+        () => Buffer.alloc(0),
+        testCase.sandbox
+      );
+      expect(parsed.values).toEqual(testCase.values);
+      expect(parsed.bytes?.toString("utf8")).toBe(testCase.bytes);
+      expect(parsed.help).toBe(testCase.flags?.help ?? false);
+      expect(parsed.quiet).toBe(testCase.flags?.quiet ?? false);
+      expect(parsed.json).toBe(testCase.flags?.json ?? false);
+      expect(parsed.open).toBe(testCase.flags?.open ?? false);
+      expect(parsed.output).toBe(testCase.flags?.output);
+      expect(parsed.defaultedId ?? false).toBe(testCase.flags?.defaultedId ?? false);
+      expect(missing(command, parsed)).toEqual(testCase.missing ?? []);
+    });
+  }
+
+  for (const testCase of sharedArgs.objectCases) {
+    it(`parseObject: ${testCase.name}`, () => {
+      const command = spec(testCase.command);
+      if (testCase.error !== undefined) {
+        let caught: unknown;
+        try {
+          parseObject(command, testCase.input, testCase.sandbox);
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(UsageError);
+        expect((caught as UsageError).message).toBe(testCase.error);
+        expect((caught as UsageError).suggestion).toBe(testCase.suggestion);
+        return;
+      }
+      const parsed = parseObject(command, testCase.input, testCase.sandbox);
+      expect(parsed.values).toEqual(testCase.values);
+      expect(parsed.bytes?.toString("utf8")).toBe(testCase.bytes);
+      expect(parsed.defaultedId ?? false).toBe(testCase.defaultedId ?? false);
+      expect(missing(command, parsed)).toEqual(testCase.missing ?? []);
+    });
+  }
 });

@@ -27,22 +27,10 @@ const GRACE: Duration = Duration::from_secs(2);
 const CONTENT_DESCRIPTION: &str = "File content, as UTF-8 text";
 const MORE_ELEMENTS: &str = "more elements than were listed; raise limit or maxDepth";
 
-pub const INSTRUCTIONS: &str = "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step.";
+pub const INSTRUCTIONS: &str =
+    include_str!("../../../cli-spec/mcp-instructions.txt").trim_ascii_end();
 
-pub const HELP: &str = "\
-kumoba mcp: serve the daemon's commands to an MCP client as tools, over stdio
-
-Usage
-  kumoba mcp
-
-Each command kumobad serves becomes a tool with the same name and arguments, except the
-interactive shell and the commands that move whole archives. exec and run return the exit
-code, stdout and stderr as JSON, and screenshot returns the screen as an image. The
-server finds kumobad as the CLI does, through KUMOBA_URL, KUMOBA_TOKEN or KUMOBA_TOKEN_FILE
-and KUMOBA_HOME, and tools that act inside one sandbox use KUMOBA_SANDBOX when the id is
-left out. It reads JSON-RPC from stdin, writes only protocol messages to stdout, and stops
-when stdin closes. Set it up in a client with `claude mcp add kumoba -- kumoba mcp` or see
-https://kumoba.dev/guide/mcp.";
+pub const HELP: &str = include_str!("../../../cli-spec/mcp-help.txt").trim_ascii_end();
 
 pub type Lookup = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
 
