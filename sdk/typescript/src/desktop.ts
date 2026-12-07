@@ -60,13 +60,13 @@ export type DesktopStarted = Partial<Record<DesktopProcess, boolean>> & {
 
 export type DesktopStartOptions = CallOptions & {
   /**
-   * Screen width in pixels, 640 to 2560, given together with `height`. Without them the
+   * Screen width in pixels, 320 to 4096, given together with `height`. Without them the
    * desktop starts at 1024x768. A desktop already running at another size throws status 409
    * with reason `desktop_size`; stop and start the sandbox to change it. kumobad 0.18 and
    * earlier throw code `upgrade_required`.
    */
   width?: number;
-  /** Screen height in pixels, 480 to 1600. */
+  /** Screen height in pixels, 240 to 4096. */
   height?: number;
 };
 

@@ -43,10 +43,10 @@ pub enum Action {
         chord: String,
     },
 }
-pub const MIN_WIDTH: u16 = 640;
-pub const MAX_WIDTH: u16 = 2560;
-pub const MIN_HEIGHT: u16 = 480;
-pub const MAX_HEIGHT: u16 = 1600;
+pub const MIN_WIDTH: u16 = 320;
+pub const MAX_WIDTH: u16 = 4096;
+pub const MIN_HEIGHT: u16 = 240;
+pub const MAX_HEIGHT: u16 = 4096;
 pub fn valid_size(width: u16, height: u16) -> bool {
     (MIN_WIDTH..=MAX_WIDTH).contains(&width) && (MIN_HEIGHT..=MAX_HEIGHT).contains(&height)
 }
@@ -111,21 +111,15 @@ mod tests {
     #[test]
     fn bounded_display_and_actions() {
         for (width, height) in [
-            (640, 480),
-            (1280, 720),
-            (1366, 768),
-            (1920, 1080),
-            (2560, 1600),
+            (320, 240),
+            (390, 844),
+            (1280, 1024),
+            (3840, 2160),
+            (4096, 4096),
         ] {
             assert!(valid_size(width, height), "{width}x{height}");
         }
-        for (width, height) in [
-            (639, 480),
-            (640, 479),
-            (2561, 1080),
-            (1920, 1601),
-            (3840, 2160),
-        ] {
+        for (width, height) in [(319, 480), (640, 239), (4097, 1080), (1920, 4097)] {
             assert!(!valid_size(width, height), "{width}x{height}");
         }
         assert!(valid_key("ctrl+shift+a"));

@@ -5494,16 +5494,16 @@ mod tests {
     fn a_desktop_size_comes_whole_and_within_the_allowed_range() {
         use super::requested_size;
         assert_eq!(requested_size(None, None).unwrap(), None);
-        for (width, height) in [(1920, 1080), (1366, 768), (2560, 1600), (640, 480)] {
+        for (width, height) in [(1920, 1080), (1366, 768), (4096, 4096), (320, 240)] {
             assert_eq!(
                 requested_size(Some(width), Some(height)).unwrap(),
                 Some((width, height))
             );
         }
-        for (width, height) in [(639, 480), (2561, 1600), (1920, 479), (1920, 1601)] {
+        for (width, height) in [(319, 480), (4097, 1600), (1920, 239), (1920, 4097)] {
             let error = requested_size(Some(width), Some(height)).unwrap_err();
             assert_eq!(error.status(), 400);
-            assert!(error.to_string().contains("640 to 2560"));
+            assert!(error.to_string().contains("320 to 4096"));
         }
         for (width, height) in [(Some(1920), None), (None, Some(1080))] {
             assert!(
