@@ -12,7 +12,7 @@ import {
 } from "./http.js";
 import type { Network, SandboxInfo, Secret } from "./types.js";
 
-const MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024;
+const MAX_SCREENSHOT_BYTES = 64 * 1024 * 1024;
 
 const networkSchema = z.object({
   mode: z.enum(["open", "allowlist", "blocked"]),
