@@ -84,6 +84,33 @@ for _ in $(seq 90); do browser_link && break; sleep 1; done
 check browser-page-link "$("${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
 check browser-control "$("${cli[@]}" ui-tree --limit 500)" 'entry "Address and search bar"'
 python3 -I "$(dirname "$0")/mcp-smoke.py" --desktop "${cli[@]}"
+if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then
+  memory_marker="memory-$$"
+  "${cli[@]}" exec "$id" --user kumoba -- sh -c "echo $memory_marker > /dev/shm/desktop-memory"
+  timed() { local started; started=$(date +%s%N); "$@"; echo "$(( ($(date +%s%N) - started) / 1000000 ))" > "$scratch/ms"; }
+  timed "${cli[@]}" hibernate "$id" > "$scratch/hibernated"
+  check hibernate "$(cat "$scratch/hibernated")" '"hibernated":true'
+  saved=""
+  [[ -n "${KUMOBA_SMOKE_STATE:-}" ]] && saved=", saved $(du -sm "$KUMOBA_SMOKE_STATE/sandboxes/$id/memory" | cut -f1) MiB"
+  echo "desktop hibernate took $(cat "$scratch/ms") ms$saved"
+  timed "${cli[@]}" resume "$id" > "$scratch/resumed"
+  check resume "$(cat "$scratch/resumed")" '"state":"started"'
+  echo "desktop restore took $(cat "$scratch/ms") ms"
+  exact resume-memory "$("${cli[@]}" exec "$id" -- cat /dev/shm/desktop-memory)" "$memory_marker"
+  check resume-browser "$("${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
+  check resume-screenshot "$("${cli[@]}" screenshot --settle -o "$scratch/resumed.png")" "1024x768"
+  check resume-click "$("${cli[@]}" click "$x" "$y" --json)" "\"x\":$x"
+  check resume-live-view "$("${cli[@]}" desktop --user kumoba --json)" '"painted":true'
+  timed "${cli[@]}" fork "$id" > "$scratch/forked"
+  check fork "$(cat "$scratch/forked")" "\"forkedFrom\":\"$id\""
+  echo "desktop fork took $(cat "$scratch/ms") ms"
+  child=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sandboxes"][0]["id"])' "$scratch/forked")
+  exact fork-memory "$("${cli[@]}" exec "$child" -- cat /dev/shm/desktop-memory)" "$memory_marker"
+  check fork-browser "$(KUMOBA_SANDBOX=$child "${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
+  check fork-screenshot "$(KUMOBA_SANDBOX=$child "${cli[@]}" screenshot --settle -o "$scratch/child.png")" "1024x768"
+  check fork-live-view "$(KUMOBA_SANDBOX=$child "${cli[@]}" desktop --user kumoba --json)" '"painted":true'
+  "${cli[@]}" delete "$child" > /dev/null
+fi
 "${cli[@]}" delete "$id" > /dev/null
 id=""
 echo DESKTOP_SMOKE_PASS
