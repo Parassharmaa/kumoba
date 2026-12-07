@@ -88,15 +88,22 @@ if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then
   memory_marker="memory-$$"
   "${cli[@]}" exec "$id" --user kumoba -- sh -c "echo $memory_marker > /dev/shm/desktop-memory"
   timed() { local started; started=$(date +%s%N); "$@"; echo "$(( ($(date +%s%N) - started) / 1000000 ))" > "$scratch/ms"; }
-  timed "${cli[@]}" hibernate "$id" > "$scratch/hibernated"
-  check hibernate "$(cat "$scratch/hibernated")" '"hibernated":true'
-  saved=""
-  [[ -n "${KUMOBA_SMOKE_STATE:-}" ]] && saved=", saved $(du -sm "$KUMOBA_SMOKE_STATE/runtime/sandboxes/$id/memory" | cut -f1) MiB"
-  echo "desktop hibernate took $(cat "$scratch/ms") ms$saved"
-  timed "${cli[@]}" resume "$id" > "$scratch/resumed"
-  check resume "$(cat "$scratch/resumed")" '"state":"started"'
-  echo "desktop restore took $(cat "$scratch/ms") ms"
-  exact resume-memory "$("${cli[@]}" exec "$id" -- cat /dev/shm/desktop-memory)" "$memory_marker"
+  restore_cycle() {
+    timed "${cli[@]}" hibernate "$id" > "$scratch/hibernated"
+    check "hibernate-$1" "$(cat "$scratch/hibernated")" '"hibernated":true'
+    saved=""
+    [[ -n "${KUMOBA_SMOKE_STATE:-}" ]] && saved=", saved $(du -sm "$KUMOBA_SMOKE_STATE/runtime/sandboxes/$id/memory" | cut -f1) MiB"
+    echo "desktop hibernate $1 took $(cat "$scratch/ms") ms$saved"
+    timed "${cli[@]}" resume "$id" > "$scratch/resumed"
+    check "resume-$1" "$(cat "$scratch/resumed")" '"state":"started"'
+    echo "desktop restore $1 took $(cat "$scratch/ms") ms"
+    if [[ "$("${cli[@]}" exec "$id" -- cat /dev/shm/desktop-memory)" != "$memory_marker" && -n "${KUMOBA_SMOKE_STATE:-}" ]]; then
+      grep -h restore_failed "$KUMOBA_SMOKE_STATE/../kumobad.log" >&2 || true
+      tail -n 60 "$KUMOBA_SMOKE_STATE/runtime/sandboxes/$id/worker-restore.log" >&2 || true
+    fi
+    exact "resume-memory-$1" "$("${cli[@]}" exec "$id" -- cat /dev/shm/desktop-memory)" "$memory_marker"
+  }
+  for cycle in 1 2 3 4; do restore_cycle "$cycle"; done
   check resume-browser "$("${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
   check resume-screenshot "$("${cli[@]}" screenshot --settle -o "$scratch/resumed.png")" "1024x768"
   check resume-click "$("${cli[@]}" click "$x" "$y" --json)" "\"x\":$x"

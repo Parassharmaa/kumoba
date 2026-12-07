@@ -385,7 +385,15 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         sandbox.hibernate().await?;
         sandbox.resume().await?;
         if let Some(error) = sandbox.take_restore_error() {
-            panic!("restore {cycle} fell back to a cold boot: {error}");
+            let log = std::fs::read_to_string(
+                state
+                    .path()
+                    .join("sandboxes")
+                    .join(sandbox.id().to_string())
+                    .join("worker-restore.log"),
+            )
+            .unwrap_or_default();
+            panic!("restore {cycle} fell back to a cold boot: {error}\n{log}");
         }
         assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
         let again = number(&read(&mut sandbox, &alive).await?);
