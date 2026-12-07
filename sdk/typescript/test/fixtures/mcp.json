@@ -989,7 +989,51 @@
             },
             {
               "type": "text",
-              "text": "{\"bytes\": 29, \"height\": 1, \"width\": 2}"
+              "text": "{\"bytes\": 29, \"format\": \"png\", \"height\": 1, \"width\": 2}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "screenshot returns a JPEG when asked for one",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "tools/call",
+        "params": {
+          "name": "screenshot",
+          "arguments": {
+            "id": "sbx-1",
+            "format": "jpeg",
+            "quality": 60
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "image/jpeg"
+        },
+        "bodyBase64": "/9j/wAARCAABAAIDASIAAhEBAxEB/9k="
+      },
+      "sent": {
+        "method": "GET",
+        "path": "/v1/sandboxes/sbx-1/desktop/screenshot?format=jpeg&quality=60"
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "result": {
+          "content": [
+            {
+              "type": "image",
+              "data": "/9j/wAARCAABAAIDASIAAhEBAxEB/9k=",
+              "mimeType": "image/jpeg"
+            },
+            {
+              "type": "text",
+              "text": "{\"bytes\": 23, \"format\": \"jpeg\", \"height\": 1, \"width\": 2}"
             }
           ]
         }
@@ -1019,7 +1063,7 @@
           "content": [
             {
               "type": "text",
-              "text": "kumoba: kumobad answered with a screenshot that is not a PNG [protocol]\nhint: retry; `kumoba version` shows whether this CLI and the daemon differ"
+              "text": "kumoba: kumobad answered with a screenshot that is not a PNG or a JPEG [protocol]\nhint: retry; `kumoba version` shows whether this CLI and the daemon differ"
             }
           ],
           "isError": true

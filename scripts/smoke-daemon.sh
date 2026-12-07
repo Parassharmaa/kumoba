@@ -79,6 +79,25 @@ sleep 0.5
 check network-live-logged "$(api "http://d/v1/access-log?sinceMs=0&untilMs=9999999999999" | python3 -c 'import json,sys; print(any(e["host"] == "example.com" and e["port"] == 443 and e["decision"] == "denied" for e in json.load(sys.stdin)["entries"]))')" True
 api -X DELETE "http://d/v1/sandboxes/$open_id" >/dev/null
 
+mem_id=$(api -X POST http://d/v1/sandboxes -H 'content-type: application/json' \
+  -d '{"image":"test","labels":{"memory":"yes"},"cpu":1,"memoryMib":512,"autoStopMinutes":0,"network":{"mode":"blocked"}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+api -X POST "http://d/v1/sandboxes/$mem_id/start" >/dev/null
+api -X POST "http://d/v1/sandboxes/$mem_id/exec" -H 'content-type: application/json' \
+  -d '{"argv":["/bin/sh","-c","mkdir -p /mnt/ram && mount -t tmpfs ram /mnt/ram && echo kept > /mnt/ram/marker"],"timeoutMs":10000}' >/dev/null
+check pause "$(api -X POST "http://d/v1/sandboxes/$mem_id/pause")" '"paused":true'
+check pause-exec-resumes "$(api -X POST "http://d/v1/sandboxes/$mem_id/exec" -H 'content-type: application/json' \
+  -d '{"argv":["/bin/cat","/mnt/ram/marker"],"timeoutMs":10000}')" "$(printf 'kept\n' | base64)"
+check pause-resumed "$(api "http://d/v1/sandboxes/$mem_id" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("paused", False))')" False
+forked=$(api -X POST "http://d/v1/sandboxes/$mem_id/fork" -H 'content-type: application/json' -d '{"labels":{"child":"yes"}}')
+check fork "$forked" "\"forkedFrom\":\"$mem_id\""
+child_id=$(printf '%s' "$forked" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sandboxes"][0]["id"])')
+check fork-memory "$(api -X POST "http://d/v1/sandboxes/$child_id/exec" -H 'content-type: application/json' \
+  -d '{"argv":["/bin/cat","/mnt/ram/marker"],"timeoutMs":10000}')" "$(printf 'kept\n' | base64)"
+api -X DELETE "http://d/v1/sandboxes/$child_id" >/dev/null
+hibernated=$(api -X POST "http://d/v1/sandboxes/$mem_id/hibernate")
+check hibernate "$hibernated" '"hibernated":true'
+check hibernate-stopped "$hibernated" '"state":"stopped"'
+
 keep_id=$(api -X POST http://d/v1/sandboxes -H 'content-type: application/json' \
   -d '{"image":"test","labels":{"keep":"yes"},"cpu":1,"memoryMib":512,"autoStopMinutes":0,"network":{"mode":"blocked"}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 api -X POST "http://d/v1/sandboxes/$keep_id/start" >/dev/null
@@ -108,4 +127,10 @@ check network-enforced "$(api -X POST "http://d/v1/sandboxes/$keep_id/exec" -H '
 check restart-disk "$(api -X POST "http://d/v1/sandboxes/$keep_id/exec" -H 'content-type: application/json' \
   -d '{"argv":["/bin/cat","/workspace/restart.txt"],"timeoutMs":10000}')" "$(printf 'survived\n' | base64)"
 api -X DELETE "http://d/v1/sandboxes/$keep_id" >/dev/null
+check restart-hibernated "$(api "http://d/v1/sandboxes/$mem_id")" '"hibernated":true'
+check restart-resume "$(api -X POST "http://d/v1/sandboxes/$mem_id/resume")" '"state":"started"'
+check restart-memory "$(api -X POST "http://d/v1/sandboxes/$mem_id/exec" -H 'content-type: application/json' \
+  -d '{"argv":["/bin/cat","/mnt/ram/marker"],"timeoutMs":10000}')" "$(printf 'kept\n' | base64)"
+check memory-events "$(api "http://d/v1/events" | python3 -c 'import json,sys; events=json.load(sys.stdin)["events"]; print(sorted({e["type"] for e in events if e["type"] in ("paused", "resumed")}), any(e.get("reason") == "hibernated" for e in events))')" "['paused', 'resumed'] True"
+api -X DELETE "http://d/v1/sandboxes/$mem_id" >/dev/null
 echo SMOKE_PASS

@@ -253,6 +253,17 @@ listing what it deleted, with `bytes` as `stoppedSandboxBytes` counts them; on a
 
 Every exec, file or preview call counts as activity for auto-stop.
 
+### Pause, hibernate and fork
+
+These keep a sandbox's memory, so its processes, open files and anything in `tmpfs` carry on. They need an x86_64 Linux host and kumoba's patched libkrun, which the installer and the release tarballs ship; elsewhere, and for macOS sandboxes, they answer 400 `invalid_request`.
+
+- `POST /v1/sandboxes/{id}/pause` → summary with `"paused": true`. The VM's vCPUs stop and its memory stays in RAM, so it keeps its running slot. A command, shell, file call or live view on a paused sandbox resumes it first, and a stop resumes it before it shuts down. A sandbox that is not started answers 409 `not_started`.
+- `POST /v1/sandboxes/{id}/resume` → summary. A paused sandbox carries on from where it paused, and kumobad sets its clock to the host's. A hibernated sandbox is restored, as by `start`.
+- `POST /v1/sandboxes/{id}/hibernate` → summary with `"state": "stopped"` and `"hibernated": true`. kumobad saves the VM's memory and device state to `memory/` in the sandbox's directory, next to its disk, and stops it, which frees its RAM and its slot. `resume` or `start` restores it with every process where it was and sets its clock; `stop` discards the saved memory, so the next start boots afresh. The saved memory is about as large as what the guest has written to its RAM, up to `memoryMib`. A sandbox with host mounts answers 400. If a restore fails, for example after kumobad or libkrun was upgraded, the sandbox boots afresh from its disk and kumobad logs `restore_failed`.
+- `POST /v1/sandboxes/{id}/fork` with `{"count": 2, "labels": {"try": "b"}}` → `{"sandboxes": [summary, ...]}`. kumobad pauses the sandbox for a moment while it saves its memory and copies its disk layer, then resumes it, and starts `count` new sandboxes (1 by default, up to 16) from that copy. Each child carries on from the same moment with its own disk, and the guest agent reseeds its random number generator and writes a new `/etc/machine-id`. Children copy the sandbox's image, labels plus the ones you pass, network policy, auto-stop and auto-delete settings, but not its secrets, and their summaries have `forkedFrom`. Each needs a running slot; with too few, the fork answers 429 `capacity` and deletes the children it made.
+
+A restored or forked guest's network connections, and connections from the host into it, are closed, so programs see a reset and reconnect. Its listening sockets stay open.
+
 ## Running commands
 
 `POST /v1/sandboxes/{id}/exec`
@@ -348,7 +359,7 @@ These routes see and drive the desktop of a started Linux sandbox whose desktop 
 
 | Route | Body or query | Reply |
 | --- | --- | --- |
-| `GET /v1/sandboxes/{id}/desktop/screenshot` | `?settle=true` waits up to 3 s until two captures 300 ms apart match and are not all one colour | The screen as a PNG, `content-type: image/png` |
+| `GET /v1/sandboxes/{id}/desktop/screenshot` | `?settle=true` waits up to 3 s until two captures 300 ms apart match and are not all one colour; `?format=jpeg` returns a JPEG, with `quality` from 1 to 100 (80 by default) | The screen as a PNG, `content-type: image/png`, or a JPEG, `content-type: image/jpeg`. A settled JPEG settles on PNG captures, then takes one JPEG |
 | `POST /v1/sandboxes/{id}/desktop/click` | `{"x": 300, "y": 200, "button": "left", "double": false}`; `button` is `left`, `middle` or `right` | The click it made, as `{"x", "y", "button", "double"}` |
 | `POST /v1/sandboxes/{id}/desktop/hover` | `{"x": 300, "y": 200}` | `{"x", "y"}` |
 | `POST /v1/sandboxes/{id}/desktop/drag` | `{"fromX": 10, "fromY": 20, "toX": 300, "toY": 200, "button": "left"}` | The drag it made |
@@ -387,7 +398,7 @@ Every connection the egress proxy handled, in the order it was recorded (close t
 
 `GET /v1/events[?cursor=<token>][&limit=<n>]` → `{"events": [...], "truncated": false, "nextCursor": "9f3c2a1b7d4e6f80:1760000000000:12", "reset": false, "gap": false}`
 
-Every sandbox being created, started, stopped or deleted, every change of a sandbox's network policy (`"type": "network_changed"`), and every update that removed secrets with `dropUnreachableSecrets` (`"type": "secrets_dropped"` with their names in `secrets`), in the order kumobad recorded it:
+Every sandbox being created, started, stopped, deleted, paused or resumed, every change of a sandbox's network policy (`"type": "network_changed"`), and every update that removed secrets with `dropUnreachableSecrets` (`"type": "secrets_dropped"` with their names in `secrets`), in the order kumobad recorded it:
 
 ```json
 {
@@ -399,7 +410,7 @@ Every sandbox being created, started, stopped or deleted, every change of a sand
 }
 ```
 
-- `started` is when the boot finished. `stopped` carries a `reason`: `api` (a stop call, or a delete of a running sandbox), `auto_stop`, `guest_exit` (the guest shut down cleanly and its VM process exited with status 0), `crash` (the VM process ended any other way, with another exit status or a signal, for example when it was killed on the host) or `shutdown` (kumobad stopped it while shutting down on SIGTERM or Ctrl-C). A stop call keeps its `api` reason, and finishes, when the client disconnects or gives up first. A sandbox that was running when kumobad itself died gets `crash` at kumobad's next start, stamped with the latest sign that it was still running: its start, the last time its VM process wrote to its `worker.log` (on Linux it writes there when it outlives kumobad), or kumobad's own heartbeat, a file under `<state>` it touches every 30 seconds. So a power loss is placed within 30 seconds of the moment it happened.
+- `started` is when the boot finished. `stopped` carries a `reason`: `api` (a stop call, or a delete of a running sandbox), `auto_stop`, `guest_exit` (the guest shut down cleanly and its VM process exited with status 0), `crash` (the VM process ended any other way, with another exit status or a signal, for example when it was killed on the host) `shutdown` (kumobad stopped it while shutting down on SIGTERM or Ctrl-C) or `hibernated` (a hibernate call saved its memory). A hibernated sandbox that is restored records `started` as usual. `paused` and `resumed` mark a pause and the end of one, including a resume that a command started. A stop call keeps its `api` reason, and finishes, when the client disconnects or gives up first. A sandbox that was running when kumobad itself died gets `crash` at kumobad's next start, stamped with the latest sign that it was still running: its start, the last time its VM process wrote to its `worker.log` (on Linux it writes there when it outlives kumobad), or kumobad's own heartbeat, a file under `<state>` it touches every 30 seconds. So a power loss is placed within 30 seconds of the moment it happened.
 - `deleted` carries `"reason": "disk_pressure"` when kumobad deleted the sandbox itself to make room for a create (`KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS`), and no `reason` for a delete, a prune or `autoDeleteMinutes`.
 - `network_changed` carries `previousMode` and `mode`, the sandbox's `network.mode` before and after, which can be the same, as for an allowlist that lost a host, and `revoked`, true when the change closed at least one established connection the new policy no longer allows, each of which then has a `revoked` [access log](#access-log) entry; a connection still being set up at that moment may be refused or closed without making it true, and a stopped sandbox has none, so it is always false there. Its `atMs` is the summary's `networkChangedAtMs`: the moment just before the new policy took effect, so a connection the change closed ends at or after it. A `PATCH` whose policy is the same as the current one records none. When kumobad starts and applies a saved policy the sandbox never took, it records one then, with `revoked` false; see [Change the network of a started sandbox](#change-the-network-of-a-started-sandbox) for when that happens. A kumobad from 0.12 or earlier records none, and skips these lines if it is started on a newer state directory.
 - `atMs` is when it happened. For a stop it is when the VM process exited, taken the moment kumobad sees the exit rather than at its next check. `labels` are the sandbox's labels at that time.

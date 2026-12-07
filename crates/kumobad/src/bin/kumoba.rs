@@ -19,6 +19,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use client::{Connection, CopyError, Failure};
 use errors::Context;
 use http_body_util::BodyExt;
+use kumoba_protocol::image::{ImageFormat, image_size};
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
 
@@ -480,7 +481,7 @@ fn print_command(spec: &Value) {
     }
     let output = match (spec["output"].as_str(), spec["render"].as_str()) {
         (Some("bytes"), Some("image")) => {
-            "the path and size of the PNG it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the PNG to stdout"
+            "the path and size of the image it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the image to stdout"
         }
         (_, Some("elements")) => {
             "one line per element: its role, its name and the point to click; --json prints JSON"
@@ -725,16 +726,12 @@ async fn save_bytes(
 
 const IMAGE_LIMIT: usize = 64 << 20;
 
-fn png_size(png: &[u8]) -> Option<(u32, u32)> {
-    if png.len() < 24 || !png.starts_with(b"\x89PNG\r\n\x1a\n") || &png[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes(png[16..20].try_into().ok()?);
-    let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
-    Some((width, height))
-}
-
-fn screenshot_path(home: &std::path::Path, id: Option<&str>, now_ms: u128) -> std::path::PathBuf {
+fn screenshot_path(
+    home: &std::path::Path,
+    id: Option<&str>,
+    now_ms: u128,
+    format: ImageFormat,
+) -> std::path::PathBuf {
     let id: String = id
         .unwrap_or("sandbox")
         .chars()
@@ -746,7 +743,8 @@ fn screenshot_path(home: &std::path::Path, id: Option<&str>, now_ms: u128) -> st
             }
         })
         .collect();
-    home.join("screenshots").join(format!("{id}-{now_ms}.png"))
+    home.join("screenshots")
+        .join(format!("{id}-{now_ms}.{}", format.extension()))
 }
 
 fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
@@ -766,7 +764,7 @@ fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_image(path: &std::path::Path, png: &[u8], fresh: bool) -> std::io::Result<()> {
+fn write_image(path: &std::path::Path, image: &[u8], fresh: bool) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
@@ -778,24 +776,32 @@ fn write_image(path: &std::path::Path, png: &[u8], fresh: bool) -> std::io::Resu
     } else {
         options.create(true).truncate(true);
     }
-    options.open(path)?.write_all(png)
+    options.open(path)?.write_all(image)
 }
 
 struct Screenshot {
-    png: bytes::Bytes,
+    bytes: bytes::Bytes,
+    format: ImageFormat,
     width: u32,
     height: u32,
 }
 
-async fn read_png(response: hyper::Response<hyper::body::Incoming>) -> Result<Screenshot, Failure> {
-    let png = client::read_all(response, IMAGE_LIMIT).await?;
-    let Some((width, height)) = png_size(&png) else {
+async fn read_image(
+    response: hyper::Response<hyper::body::Incoming>,
+) -> Result<Screenshot, Failure> {
+    let bytes = client::read_all(response, IMAGE_LIMIT).await?;
+    let Some((format, width, height)) = image_size(&bytes) else {
         return Err(Failure::failed(
             "protocol",
-            "kumobad answered with a screenshot that is not a PNG",
+            "kumobad answered with a screenshot that is not a PNG or a JPEG",
         ));
     };
-    Ok(Screenshot { png, width, height })
+    Ok(Screenshot {
+        bytes,
+        format,
+        width,
+        height,
+    })
 }
 
 async fn save_image(
@@ -804,14 +810,19 @@ async fn save_image(
     id: Option<&str>,
     home: &std::path::Path,
 ) -> Result<i32, Failure> {
-    let Screenshot { png, width, height } = read_png(response).await?;
+    let Screenshot {
+        bytes: png,
+        format,
+        width,
+        height,
+    } = read_image(response).await?;
     let path = match &parsed.output {
         Some(file) => std::path::PathBuf::from(file),
         None => {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_millis());
-            screenshot_path(home, id, now_ms)
+            screenshot_path(home, id, now_ms, format)
         }
     };
     let shown = path.display().to_string();
@@ -825,7 +836,7 @@ async fn save_image(
     if parsed.json {
         say!(
             "{}",
-            serde_json::json!({"path": shown, "width": width, "height": height, "bytes": png.len()})
+            serde_json::json!({"path": shown, "format": format.name(), "width": width, "height": height, "bytes": png.len()})
         );
     } else if parsed.quiet {
         say!("{shown}");
@@ -1636,21 +1647,20 @@ mod tests {
     fn a_screenshot_lands_in_the_kumoba_home_under_a_safe_name() {
         let home = std::path::Path::new("/k");
         assert_eq!(
-            super::screenshot_path(home, Some("host-a.sbx/1"), 42),
+            super::screenshot_path(home, Some("host-a.sbx/1"), 42, super::ImageFormat::Png),
             home.join("screenshots").join("host-a.sbx_1-42.png")
         );
-        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        png.extend_from_slice(&1024u32.to_be_bytes());
-        png.extend_from_slice(&768u32.to_be_bytes());
-        assert_eq!(super::png_size(&png), Some((1024, 768)));
-        assert_eq!(super::png_size(b"GIF89a"), None);
+        assert_eq!(
+            super::screenshot_path(home, Some("s1"), 42, super::ImageFormat::Jpeg),
+            home.join("screenshots").join("s1-42.jpg")
+        );
     }
 
     #[test]
     fn a_default_screenshot_never_writes_through_a_planted_file_or_link() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        let path = super::screenshot_path(home.path(), Some("s1"), 7);
+        let path = super::screenshot_path(home.path(), Some("s1"), 7, super::ImageFormat::Png);
         super::write_image(&path, b"png", true).unwrap();
         let mode =
             |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;

@@ -152,7 +152,7 @@ Claude CodeやCodexのようにシェルを使えるコーディングエージ�
 
 | コマンド | 例 | 動作 |
 | --- | --- | --- |
-| `screenshot` | `kumoba screenshot --settle` | 画面のPNGを`~/.kumoba/screenshots`に保存し、パスとサイズを表示します。`--settle`は画面の変化が止まるまで最大3秒待ち、全体が1色の画面では止まりません。`-o FILE`で保存先を指定でき、`--json`は`{"path", "width", "height", "bytes"}`を表示します |
+| `screenshot` | `kumoba screenshot --settle` | 画面のPNGを`~/.kumoba/screenshots`に保存し、パスとサイズを表示します。`--settle`は画面の変化が止まるまで最大3秒待ち、全体が1色の画面では止まりません。`-o FILE`で保存先を指定でき、`--format jpeg`(`--quality 1`から`100`)を付けると大きな画面や情報の多い画面をずっと小さなJPEGで保存します。`--json`は`{"path", "format", "width", "height", "bytes"}`を表示します |
 | `ui-tree` | `kumoba ui-tree` | 画面に見えている名前付きの要素を1行に1つ表示します: `push button "Send" at 812,440`。`--limit`と`--max-depth`で範囲を絞れ、`--json`は各要素の矩形も表示します |
 | `click` | `kumoba click 812 440` | 指定した位置をクリックします。`--button right`または`middle`、ダブルクリックは`--double`です |
 | `hover` | `kumoba hover 812 440` | クリックせずにポインタを移動します |

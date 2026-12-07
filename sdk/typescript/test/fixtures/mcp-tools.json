@@ -488,6 +488,90 @@
       "annotations": {
         "readOnlyHint": false
       },
+      "description": "Freeze a started sandbox's vCPUs, keeping its memory in RAM; exec and other calls resume it.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "pause"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Resume a paused sandbox, or restore a hibernated one with its processes and memory.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "resume"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Save a started sandbox's memory next to its disk and stop it; resume or start brings it back where it was.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "hibernate"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Copy a started sandbox, memory and disk, into new started sandboxes that carry on from the same moment.",
+      "inputSchema": {
+        "properties": {
+          "count": {
+            "default": 1,
+            "description": "How many sandboxes to make, 1 to 16",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Labels to add to the new sandboxes, on top of the ones they copy",
+            "type": "object"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "fork"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
       "description": "Run a command in a started sandbox and stream its output. Returns the exit code, stdout and stderr as JSON.",
       "inputSchema": {
         "properties": {
@@ -697,12 +781,20 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Capture the desktop as a PNG; settle waits for the screen to stop changing. Returns the screen as a PNG image, with its width and height.",
+      "description": "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing. Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width and height.",
       "inputSchema": {
         "properties": {
+          "format": {
+            "description": "png (the default, lossless) or jpeg (much smaller for large or busy screens)",
+            "type": "string"
+          },
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "quality": {
+            "description": "JPEG quality from 1 to 100, 80 by default; only with format jpeg",
+            "type": "integer"
           },
           "settle": {
             "description": "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",
@@ -1597,6 +1689,90 @@
       "annotations": {
         "readOnlyHint": false
       },
+      "description": "Freeze a started sandbox's vCPUs, keeping its memory in RAM; exec and other calls resume it.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "pause"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Resume a paused sandbox, or restore a hibernated one with its processes and memory.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "resume"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Save a started sandbox's memory next to its disk and stop it; resume or start brings it back where it was.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "hibernate"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Copy a started sandbox, memory and disk, into new started sandboxes that carry on from the same moment.",
+      "inputSchema": {
+        "properties": {
+          "count": {
+            "default": 1,
+            "description": "How many sandboxes to make, 1 to 16",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Labels to add to the new sandboxes, on top of the ones they copy",
+            "type": "object"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "fork"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
       "description": "Run a command in a started sandbox and stream its output. Returns the exit code, stdout and stderr as JSON. Leave out id to act on sandbox sbx-1.",
       "inputSchema": {
         "properties": {
@@ -1806,12 +1982,20 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Capture the desktop as a PNG; settle waits for the screen to stop changing. Returns the screen as a PNG image, with its width and height. Leave out id to act on sandbox sbx-1.",
+      "description": "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing. Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width and height. Leave out id to act on sandbox sbx-1.",
       "inputSchema": {
         "properties": {
+          "format": {
+            "description": "png (the default, lossless) or jpeg (much smaller for large or busy screens)",
+            "type": "string"
+          },
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "quality": {
+            "description": "JPEG quality from 1 to 100, 80 by default; only with format jpeg",
+            "type": "integer"
           },
           "settle": {
             "description": "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",

@@ -1,4 +1,5 @@
 pub mod desktop;
+pub mod image;
 pub mod screen;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, io, path::PathBuf};
@@ -41,6 +42,8 @@ pub struct WorkerConfig {
     pub machine: Option<PathBuf>,
     #[serde(default)]
     pub disk_format: DiskFormat,
+    #[serde(default)]
+    pub restore: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +100,9 @@ pub enum Request {
     Shell(ShellRequest),
     SetClock {
         unix_micros: u64,
+    },
+    NewIdentity {
+        entropy: String,
     },
     Upload {
         path: String,

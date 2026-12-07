@@ -94,6 +94,10 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         | Operation::Delete
         | Operation::Start
         | Operation::Stop
+        | Operation::Pause
+        | Operation::Resume
+        | Operation::Hibernate
+        | Operation::Fork
         | Operation::SetSecrets
         | Operation::Expose
         | Operation::Desktop
@@ -167,8 +171,25 @@ async fn forward(
         return Ok(upstream::splice(response, client));
     }
     let rewritten = match operation {
-        Operation::Get | Operation::Update | Operation::Start | Operation::Stop => {
+        Operation::Get
+        | Operation::Update
+        | Operation::Start
+        | Operation::Stop
+        | Operation::Pause
+        | Operation::Resume
+        | Operation::Hibernate => {
             rewrite_json(&host, after, response, |value| tag(host_id, value, "id")).await
+        }
+        Operation::Fork => {
+            rewrite_json(&host, after, response, |value| {
+                if let Some(sandboxes) = value["sandboxes"].as_array_mut() {
+                    for sandbox in sandboxes {
+                        tag(host_id, sandbox, "id");
+                        tag(host_id, sandbox, "forkedFrom");
+                    }
+                }
+            })
+            .await
         }
         Operation::Expose | Operation::Desktop => {
             rewrite_json(&host, after, response, |value| fleet.relink(host_id, value)).await

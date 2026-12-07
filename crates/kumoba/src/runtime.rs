@@ -48,6 +48,70 @@ impl Inner {
         self.copy_into(&claim, copy, source, target, clones)
     }
 
+    fn copy_disk_files(&self, disk: Disk, from: &Path, to: &Path) -> Result<()> {
+        match disk {
+            Disk::Raw => {
+                self.copy_claimed(
+                    crate::disk_copy::copy_disk,
+                    &from.join("root.raw"),
+                    &to.join("root.raw"),
+                    0,
+                )?;
+            }
+            Disk::Layer => {
+                self.link_or_copy(
+                    |from, to| std::fs::hard_link(from, to),
+                    &from.join(crate::layer::BASE_FILE),
+                    &to.join(crate::layer::BASE_FILE),
+                )?;
+                self.copy_claimed(
+                    crate::disk_copy::copy_disk,
+                    &from.join(crate::layer::LAYER_FILE),
+                    &to.join(crate::layer::LAYER_FILE),
+                    0,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn create_fork(
+        self: Arc<Self>,
+        config: SandboxConfig,
+        disk: Disk,
+        source: &Path,
+        memory: PathBuf,
+    ) -> Result<Sandbox> {
+        self.admission.check(config.memory_mib.into())?;
+        let id = SandboxId(uuid::Uuid::new_v4());
+        let parent = self.config.state_dir.join("sandboxes");
+        let staging = tempfile::Builder::new()
+            .prefix(".creating-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&parent)?;
+        self.copy_disk_files(disk, source, staging.path())?;
+        let (written, _) = disk.worker(staging.path());
+        std::fs::set_permissions(&written, std::fs::Permissions::from_mode(0o600))?;
+        File::open(&written)?.sync_all()?;
+        let manifest = Manifest {
+            version: disk.manifest_version(),
+            id,
+            config,
+            clean: true,
+            disk,
+            memory: Some(SavedMemory {
+                directory: memory,
+                fork: true,
+            }),
+        };
+        save_manifest(staging.path(), &manifest)?;
+        let directory = parent.join(id.to_string());
+        std::fs::rename(staging.path(), &directory)?;
+        File::open(&parent)?.sync_all()?;
+        let lock = locked(&directory.join("disk.lock"))?;
+        Ok(Sandbox::new(self, directory, manifest, lock))
+    }
+
     fn link_or_copy(
         &self,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
@@ -259,6 +323,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Importing<R> {
                 config,
                 clean: true,
                 disk: Disk::Raw,
+                memory: None,
             };
             save_manifest(staging.path(), &manifest)?;
             std::fs::rename(staging.path(), &directory)?;
@@ -310,7 +375,18 @@ pub(crate) struct Manifest {
     pub clean: bool,
     #[serde(default)]
     pub disk: Disk,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<SavedMemory>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SavedMemory {
+    pub directory: PathBuf,
+    #[serde(default)]
+    pub fork: bool,
+}
+
+pub const MAX_FORKS: usize = 16;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -394,6 +470,13 @@ impl Runtime {
         private_dir(&config.state_dir.join("snapshots"))?;
         for kind in ["sandboxes", "snapshots"] {
             sweep_staging(&config.state_dir.join(kind));
+        }
+        if let Ok(checkpoints) = std::fs::read_dir(config.state_dir.join("checkpoints")) {
+            for entry in checkpoints.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("fork-") {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
         }
         let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
             &config.state_dir.join("sandboxes"),
@@ -633,6 +716,7 @@ impl Runtime {
                 config,
                 clean: true,
                 disk,
+                memory: None,
             };
             save_manifest(staging.path(), &manifest)?;
             let directory = parent.join(id.to_string());
@@ -707,6 +791,80 @@ impl Runtime {
         })
         .await??;
         self.create_verified(config, Some(digest)).await
+    }
+
+    pub async fn fork(&self, parent: &mut Sandbox, count: usize) -> Result<Vec<Sandbox>> {
+        if count == 0 || count > MAX_FORKS {
+            return Err(Error::InvalidInput(format!(
+                "a fork makes 1 to {MAX_FORKS} sandboxes"
+            )));
+        }
+        parent.memory_supported("forking")?;
+        if !parent.config().mounts.is_empty() {
+            return Err(Error::InvalidInput(
+                "forking a sandbox with host mounts is not supported yet".into(),
+            ));
+        }
+        if parent.state()? != crate::State::Running {
+            return Err(Error::NotRunning);
+        }
+        let checkpoints = self.inner.config.state_dir.join("checkpoints");
+        std::fs::create_dir_all(&checkpoints)?;
+        let checkpoint = tempfile::Builder::new()
+            .prefix("fork-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&checkpoints)?;
+        let memory = checkpoint.path().join(crate::session::MEMORY_DIR);
+        let was_paused = parent.is_paused();
+        parent.checkpoint(&memory).await?;
+        let (disk, directory) = parent.disk_files();
+        let inner = self.inner.clone();
+        let target = checkpoint.path().to_path_buf();
+        let copied =
+            tokio::task::spawn_blocking(move || inner.copy_disk_files(disk, &directory, &target))
+                .await
+                .map_err(|e| Error::Memory(e.to_string()))
+                .and_then(|result| result);
+        let mut resumed = parent.resume().await;
+        if was_paused && resumed.is_ok() {
+            resumed = parent.pause().await;
+        }
+        copied?;
+        resumed?;
+        let mut config = parent.config().clone();
+        config.secrets.clear();
+        config.mounts.clear();
+        let mut children = Vec::with_capacity(count);
+        for _ in 0..count {
+            let inner = self.inner.clone();
+            let config = config.clone();
+            let source = checkpoint.path().to_path_buf();
+            let memory = memory.clone();
+            let child = tokio::task::spawn_blocking(move || {
+                inner.create_fork(config, disk, &source, memory)
+            })
+            .await
+            .map_err(|e| Error::Memory(e.to_string()))??;
+            children.push(child);
+        }
+        let mut started = Vec::with_capacity(count);
+        let mut failure = None;
+        for mut child in children {
+            if failure.is_none()
+                && let Err(error) = child.start().await
+            {
+                failure = Some(error);
+            }
+            started.push(child);
+        }
+        drop(checkpoint);
+        if let Some(error) = failure {
+            for mut child in started {
+                let _ = child.delete().await;
+            }
+            return Err(error);
+        }
+        Ok(started)
     }
 
     pub fn open_snapshot(&self, path: impl AsRef<Path>) -> Result<Snapshot> {

@@ -79,6 +79,20 @@ kumoba events
 
 Pass the `nextCursor` it prints as `--cursor` to see only what happened since. A stopped sandbox's `kumoba get` shows `stoppedAtMs`, also after kumobad restarts.
 
+## Pause, hibernate and fork
+
+On an x86_64 Linux host a sandbox can keep its memory: its processes, open files and anything in `tmpfs` carry on where they were.
+
+```sh
+kumoba pause "$id"       # freeze the VM; its memory stays in RAM
+kumoba resume "$id"      # carry on; any command resumes it too
+kumoba hibernate "$id"   # save its memory next to the disk and stop it
+kumoba resume "$id"      # restore it, every process where it was
+kumoba fork "$id" --count 3   # three new sandboxes that carry on from this moment
+```
+
+A paused sandbox keeps its running slot and its RAM. A hibernated one frees both, and its saved memory takes about as much disk as the guest has written to its RAM; `kumoba stop` discards it. A fork pauses the sandbox for a moment, then starts each copy with its own disk, random seed and machine id, without the original's secrets. Restored and forked guests see their network connections reset and reconnect. [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork) has the details.
+
 To move a stopped sandbox to another host, export it there and import it:
 
 ```sh

@@ -1,0 +1,3020 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4a2703b..faff3d9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -701,6 +701,8 @@ dependencies = [
+  "nix 0.30.1",
+  "pipewire",
+  "rand",
++ "serde",
++ "serde_json",
+  "thiserror 2.0.18",
+  "virtio-bindings",
+  "vm-fdt",
+diff --git a/src/devices/Cargo.toml b/src/devices/Cargo.toml
+index ffa766c..e65b9d1 100644
+--- a/src/devices/Cargo.toml
++++ b/src/devices/Cargo.toml
+@@ -31,6 +31,8 @@ log = "0.4.0"
+ nix = { version = "0.30.1", features = ["ioctl", "net", "poll", "socket", "fs"] }
+ pw = { package = "pipewire", version = "0.9.2", optional = true }
+ rand = "0.9.2"
++serde = { version = "1.0.125", features = ["derive"] }
++serde_json = "1.0.64"
+ thiserror = { version = "2.0", optional = true }
+ virtio-bindings = "0.2.0"
+ vm-memory = { version = "=0.17.1", features = ["backend-mmap"] }
+diff --git a/src/devices/src/lib.rs b/src/devices/src/lib.rs
+index 5df65dc..89679ac 100644
+--- a/src/devices/src/lib.rs
++++ b/src/devices/src/lib.rs
+@@ -17,9 +17,11 @@ mod bus;
+ #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+ pub mod fdt;
+ pub mod legacy;
++pub mod snapshot;
+ pub mod virtio;
+ 
+ pub use self::bus::{Bus, BusDevice, Error as BusError};
++pub use self::snapshot::{DeviceState, Snapshottable};
+ 
+ #[derive(Debug)]
+ pub enum Error {
+@@ -33,6 +35,8 @@ pub enum Error {
+     IoError(io::Error),
+     NoAvailBuffers,
+     SpuriousEvent,
++    /// Snapshot save/restore failed, or is unsupported by this device.
++    Snapshot(String),
+ }
+ 
+ /// Types of devices that can get attached to this platform.
+diff --git a/src/devices/src/snapshot.rs b/src/devices/src/snapshot.rs
+new file mode 100644
+index 0000000..38cd421
+--- /dev/null
++++ b/src/devices/src/snapshot.rs
+@@ -0,0 +1,43 @@
++//! Device snapshot seam.
++//!
++//! Devices live in this crate, so the trait they implement lives here too (the
++//! VMM cannot be a dependency — it depends on us). The VMM orchestrates capture
++//! by iterating `dyn Snapshottable` and maps the returned bytes/errors into its
++//! snapshot format.
++
++use crate::Error;
++
++/// Opaque, independently-versioned per-device state. The device owns the byte
++/// layout; the orchestrator only frames it (id + length + version).
++pub struct DeviceState {
++    pub version: u8,
++    pub bytes: Vec<u8>,
++}
++
++/// A device that can serialize and restore its runtime state. Implemented by
++/// the virtio/legacy devices that must survive a snapshot; iterated as a trait
++/// object by the VMM, which is why it stays object-safe.
++pub trait Snapshottable: Send {
++    /// Stable identifier, used as the device's key in the snapshot.
++    fn id(&self) -> &str;
++
++    /// Quiesce the device so [`Snapshottable::save`] sees consistent state.
++    /// Stops the worker threads that own the live queue indices; must not drain
++    /// (a worker blocked on a stalled host fd would deadlock).
++    fn pause(&mut self) -> Result<(), Error> {
++        Ok(())
++    }
++
++    /// Capture runtime state. Must be called after [`Snapshottable::pause`].
++    fn save(&self) -> Result<DeviceState, Error>;
++
++    /// Load saved state, leaving the device quiesced (workers stopped).
++    fn restore(&mut self, state: &DeviceState) -> Result<(), Error>;
++
++    /// Start the workers on the state loaded by [`Snapshottable::restore`].
++    /// Separate from `restore`: a worker raises IRQs as soon as it runs, and the
++    /// GIC blob (written later, on the vCPU thread) would overwrite them.
++    fn resume(&mut self) -> Result<(), Error> {
++        Ok(())
++    }
++}
+diff --git a/src/devices/src/virtio/balloon/device.rs b/src/devices/src/virtio/balloon/device.rs
+index eb8fdd6..3b00ced 100644
+--- a/src/devices/src/virtio/balloon/device.rs
++++ b/src/devices/src/virtio/balloon/device.rs
+@@ -9,7 +9,7 @@ use super::super::{
+     VirtioDevice,
+ };
+ use super::{defs, defs::uapi, FreePageReclaim};
+-use crate::virtio::InterruptTransport;
++use crate::virtio::{InterruptTransport, PauseError};
+ 
+ // Inflate queue.
+ pub(crate) const IFQ_INDEX: usize = 0;
+@@ -247,6 +247,12 @@ impl VirtioDevice for Balloon {
+         Ok(())
+     }
+ 
++    /// Event-loop driven, and `Vmm::snapshot` runs on that loop, so nothing of
++    /// ours is running — just hand the queues over.
++    fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
++        Ok(self.queues.take().unwrap_or_default())
++    }
++
+     fn is_activated(&self) -> bool {
+         self.device_state.is_activated()
+     }
+diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
+index 9e83a77..2447382 100644
+--- a/src/devices/src/virtio/block/device.rs
++++ b/src/devices/src/virtio/block/device.rs
+@@ -37,7 +37,7 @@ use super::{
+ 
+ use crate::virtio::{
+     block::{ImageType, SyncMode},
+-    ActivateError, InterruptTransport,
++    ActivateError, InterruptTransport, PauseError,
+ };
+ 
+ /// Configuration options for disk caching.
+@@ -217,7 +217,7 @@ pub struct Block {
+     cache_type: CacheType,
+     disk_image: Arc<Mutex<SyncFormatAccess<Box<dyn DynStorage>>>>,
+     disk_image_id: Vec<u8>,
+-    worker_thread: Option<JoinHandle<()>>,
++    worker_thread: Option<JoinHandle<DeviceQueue>>,
+     worker_stopfd: EventFd,
+ 
+     // Virtio fields.
+@@ -441,6 +441,26 @@ impl VirtioDevice for Block {
+         Ok(())
+     }
+ 
++    /// Stop the worker and take its queue back; it parks in `epoll` at a
++    /// descriptor boundary, so nothing is in flight.
++    fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
++        let Some(worker) = self.worker_thread.take() else {
++            return Ok(Vec::new());
++        };
++        self.worker_stopfd
++            .write(1)
++            .map_err(|e| PauseError::Failed(format!("virtio_blk stop: {e}")))?;
++        let queue = worker
++            .join()
++            .map_err(|_| PauseError::Failed("virtio_blk worker panicked".into()))?;
++        let disk = self.disk_image.lock().unwrap();
++        disk.flush()
++            .map_err(|e| PauseError::Failed(format!("virtio_blk flush: {e}")))?;
++        disk.sync()
++            .map_err(|e| PauseError::Failed(format!("virtio_blk sync: {e}")))?;
++        Ok(vec![queue])
++    }
++
+     fn reset(&mut self) -> bool {
+         if let Some(worker) = self.worker_thread.take() {
+             let _ = self.worker_stopfd.write(1);
+diff --git a/src/devices/src/virtio/block/worker.rs b/src/devices/src/virtio/block/worker.rs
+index ad91fc9..7dc12f2 100644
+--- a/src/devices/src/virtio/block/worker.rs
++++ b/src/devices/src/virtio/block/worker.rs
+@@ -80,14 +80,15 @@ impl BlockWorker {
+         }
+     }
+ 
+-    pub fn run(self) -> thread::JoinHandle<()> {
++    /// Returns its queue on stop, so the transport can snapshot the live indices.
++    pub fn run(self) -> thread::JoinHandle<DeviceQueue> {
+         thread::Builder::new()
+             .name("block worker".into())
+             .spawn(|| self.work())
+             .unwrap()
+     }
+ 
+-    fn work(mut self) {
++    fn work(mut self) -> DeviceQueue {
+         let virtq_ev_fd = self.device_queue.event.as_raw_fd();
+         let stop_ev_fd = self.stop_fd.as_raw_fd();
+ 
+@@ -119,7 +120,7 @@ impl BlockWorker {
+                             EventSet::IN if source == stop_ev_fd => {
+                                 debug!("stopping worker thread");
+                                 let _ = self.stop_fd.read();
+-                                return;
++                                return self.device_queue;
+                             }
+                             _ => {
+                                 log::warn!(
+diff --git a/src/devices/src/virtio/console/device.rs b/src/devices/src/virtio/console/device.rs
+index b1022a3..b5e30f6 100644
+--- a/src/devices/src/virtio/console/device.rs
++++ b/src/devices/src/virtio/console/device.rs
+@@ -9,7 +9,7 @@ use utils::eventfd::EventFd;
+ use vm_memory::{ByteValued, Bytes, GuestMemoryMmap};
+ 
+ use super::super::{
+-    ActivateError, ActivateResult, DeviceQueue, DeviceState, QueueConfig, VirtioDevice,
++    ActivateError, ActivateResult, DeviceQueue, DeviceState, PauseError, QueueConfig, VirtioDevice,
+ };
+ use super::{defs, defs::control_event, defs::uapi};
+ use crate::virtio::console::console_control::{
+@@ -60,6 +60,9 @@ pub struct Console {
+     queue_config: Vec<QueueConfig>,
+     // Queues are stored as Option so individual queues can be taken when ports start.
+     pub(crate) queues: Vec<Option<DeviceQueue>>,
++    // Ports the guest had open at snapshot. A restored guest won't re-send
++    // PORT_OPEN, so this is the only record of which to restart.
++    open_ports: Vec<bool>,
+     // TODO: move the queue event handling to the correct threads!
+     pub(crate) queue_events: Vec<Arc<EventFd>>,
+ 
+@@ -96,6 +99,7 @@ impl Console {
+             ports,
+             queue_config,
+             queues: Vec::new(),
++            open_ports: Vec::new(),
+             queue_events: Vec::new(),
+             avail_features: AVAIL_FEATURES,
+             acked_features: 0,
+@@ -349,6 +353,91 @@ impl VirtioDevice for Console {
+         self.device_state.is_activated()
+     }
+ 
++    /// Stop the ports' I/O threads and take their queues back — the threads own
++    /// the live indices.
++    fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
++        if !self.device_state.is_activated() {
++            return Ok(Vec::new());
++        }
++        self.open_ports = self.ports.iter().map(|p| p.is_active()).collect();
++
++        for port_id in 0..self.ports.len() {
++            let recovered = self.ports[port_id].shutdown();
++            let rx_idx = port_id_to_queue_idx(QueueDirection::Rx, port_id);
++            let tx_idx = port_id_to_queue_idx(QueueDirection::Tx, port_id);
++            if let Some(queue) = recovered.rx {
++                self.queues[rx_idx] =
++                    Some(DeviceQueue::new(queue, self.queue_events[rx_idx].clone()));
++            }
++            if let Some(queue) = recovered.tx {
++                self.queues[tx_idx] =
++                    Some(DeviceQueue::new(queue, self.queue_events[tx_idx].clone()));
++            }
++        }
++
++        let mut queues = Vec::with_capacity(self.queues.len());
++        for (i, slot) in self.queues.iter_mut().enumerate() {
++            let queue = slot.take().ok_or_else(|| {
++                PauseError::Failed(format!("virtio_console queue {i} was not recovered"))
++            })?;
++            queues.push(queue);
++        }
++        Ok(queues)
++    }
++
++    /// One byte per port: whether the guest had it open. Always full width, even
++    /// if never activated (then `open_ports` is empty = nothing open).
++    fn save_state(&self) -> Vec<u8> {
++        (0..self.ports.len())
++            .map(|i| self.open_ports.get(i).copied().unwrap_or(false) as u8)
++            .collect()
++    }
++
++    fn restore_state(&mut self, state: &[u8]) -> std::result::Result<(), crate::Error> {
++        if state.len() != self.ports.len() {
++            return Err(crate::Error::Snapshot(format!(
++                "virtio_console: snapshot has {} ports, config has {}",
++                state.len(),
++                self.ports.len()
++            )));
++        }
++        self.open_ports = state.iter().map(|&b| b != 0).collect();
++        Ok(())
++    }
++
++    /// Bring the device back up, restarting only the ports the guest had open —
++    /// starting a closed port would consume the queue its later PORT_OPEN needs.
++    fn resume(
++        &mut self,
++        mem: GuestMemoryMmap,
++        interrupt: InterruptTransport,
++        queues: Vec<DeviceQueue>,
++    ) -> ActivateResult {
++        // activate signals `activate_evt`, which makes the event loop watch our
++        // queue eventfds; without it the guest's kick is never seen.
++        self.activate(mem.clone(), interrupt.clone(), queues)?;
++
++        for port_id in 0..self.ports.len() {
++            if !self.open_ports.get(port_id).copied().unwrap_or(false) {
++                continue;
++            }
++            let rx_idx = port_id_to_queue_idx(QueueDirection::Rx, port_id);
++            let tx_idx = port_id_to_queue_idx(QueueDirection::Tx, port_id);
++            let (Some(rx), Some(tx)) = (self.queues[rx_idx].take(), self.queues[tx_idx].take())
++            else {
++                continue;
++            };
++            self.ports[port_id].start(
++                mem.clone(),
++                rx.queue,
++                tx.queue,
++                interrupt.clone(),
++                self.control.clone(),
++            );
++        }
++        Ok(())
++    }
++
+     fn reset(&mut self) -> bool {
+         // Shutdown ports and clear queues.
+         for port in &mut self.ports {
+diff --git a/src/devices/src/virtio/console/port.rs b/src/devices/src/virtio/console/port.rs
+index caae5bc..3aea77f 100644
+--- a/src/devices/src/virtio/console/port.rs
++++ b/src/devices/src/virtio/console/port.rs
+@@ -64,8 +64,12 @@ enum PortState {
+     Active {
+         stopfd: utils::eventfd::EventFd,
+         stop: Arc<AtomicBool>,
+-        rx_thread: Option<JoinHandle<()>>,
+-        tx_thread: Option<JoinHandle<()>>,
++        rx_thread: Option<JoinHandle<Queue>>,
++        tx_thread: Option<JoinHandle<Queue>>,
++        // Queues for a direction with no backing fd (an output-only port has no
++        // rx thread). Kept, not dropped, so a snapshot recovers every queue.
++        idle_rx: Option<Queue>,
++        idle_tx: Option<Queue>,
+     },
+ }
+ 
+@@ -101,6 +105,11 @@ impl Port {
+         self.terminal.as_deref()
+     }
+ 
++    /// Whether the port's I/O threads are running (i.e. the guest opened it).
++    pub fn is_active(&self) -> bool {
++        matches!(self.state, PortState::Active { .. })
++    }
++
+     pub fn notify_rx(&self) {
+         if let PortState::Active {
+             rx_thread: Some(handle),
+@@ -130,7 +139,7 @@ impl Port {
+         control: Arc<ConsoleControl>,
+     ) {
+         if let PortState::Active { .. } = &mut self.state {
+-            self.shutdown();
++            let _ = self.shutdown();
+         };
+ 
+         let input = self.input.as_ref().cloned();
+@@ -140,63 +149,105 @@ impl Port {
+             .expect("Failed to create EventFd for interrupt_evt");
+         let stop = Arc::new(AtomicBool::new(false));
+ 
+-        let rx_thread = input.map(|input| {
+-            let mem = mem.clone();
+-            let interrupt = interrupt.clone();
+-            let port_id = self.port_id;
+-            let stopfd = stopfd.try_clone().unwrap();
+-            let stop = stop.clone();
+-            thread::Builder::new()
+-                .name("console port".into())
+-                .spawn(move || {
+-                    process_rx(
+-                        mem, rx_queue, interrupt, input, control, port_id, stopfd, stop,
+-                    )
+-                })
+-                .unwrap()
+-        });
+-
+-        let tx_thread = output.map(|output| {
+-            let stop = stop.clone();
+-            thread::spawn(move || process_tx(mem, tx_queue, interrupt, output, stop))
+-        });
++        let mut idle_rx = None;
++        let rx_thread = match input {
++            Some(input) => {
++                let mem = mem.clone();
++                let interrupt = interrupt.clone();
++                let port_id = self.port_id;
++                let stopfd = stopfd.try_clone().unwrap();
++                let stop = stop.clone();
++                Some(
++                    thread::Builder::new()
++                        .name("console port".into())
++                        .spawn(move || {
++                            process_rx(
++                                mem, rx_queue, interrupt, input, control, port_id, stopfd, stop,
++                            )
++                        })
++                        .unwrap(),
++                )
++            }
++            None => {
++                idle_rx = Some(rx_queue);
++                None
++            }
++        };
++
++        let mut idle_tx = None;
++        let tx_thread = match output {
++            Some(output) => {
++                let stop = stop.clone();
++                let stopfd = stopfd.try_clone().unwrap();
++                Some(thread::spawn(move || {
++                    process_tx(mem, tx_queue, interrupt, output, stopfd, stop)
++                }))
++            }
++            None => {
++                idle_tx = Some(tx_queue);
++                None
++            }
++        };
+ 
+         self.state = PortState::Active {
+             stopfd,
+             stop,
+             rx_thread,
+             tx_thread,
++            idle_rx,
++            idle_tx,
+         }
+     }
+ 
+-    pub fn shutdown(&mut self) {
++    /// Stops the port's I/O threads and returns the queues they owned (each
++    /// `Option` since a port may have only one direction).
++    pub fn shutdown(&mut self) -> PortQueues {
++        let mut queues = PortQueues::default();
+         if let PortState::Active {
+             stopfd,
+             stop,
+             tx_thread,
+             rx_thread,
++            idle_rx,
++            idle_tx,
+         } = &mut self.state
+         {
++            queues.rx = idle_rx.take();
++            queues.tx = idle_tx.take();
++            // Signal both wakeup paths before joining: the flag for the
++            // queue-pop park, and the stopfd for a tx thread blocked on a full
++            // output fd. Writing the stopfd after the tx join would deadlock.
+             stop.store(true, Ordering::Release);
++            stopfd.write(1).unwrap();
+             if let Some(tx_thread) = mem::take(tx_thread) {
+                 tx_thread.thread().unpark();
+-                if let Err(e) = tx_thread.join() {
+-                    log::error!(
++                match tx_thread.join() {
++                    Ok(queue) => queues.tx = Some(queue),
++                    Err(e) => log::error!(
+                         "Failed to flush tx for port {port_id}, thread panicked: {e:?}",
+                         port_id = self.port_id
+-                    )
++                    ),
+                 }
+             }
+-            stopfd.write(1).unwrap();
+             if let Some(rx_thread) = mem::take(rx_thread) {
+                 rx_thread.thread().unpark();
+-                if let Err(e) = rx_thread.join() {
+-                    log::error!(
+-                        "Failed to flush tx for port {port_id}, thread panicked: {e:?}",
++                match rx_thread.join() {
++                    Ok(queue) => queues.rx = Some(queue),
++                    Err(e) => log::error!(
++                        "Failed to flush rx for port {port_id}, thread panicked: {e:?}",
+                         port_id = self.port_id
+-                    )
++                    ),
+                 }
+             }
+         };
++        self.state = PortState::Inactive;
++        queues
+     }
+ }
++
++/// The queues an active port's I/O threads owned, handed back on shutdown.
++#[derive(Default)]
++pub(crate) struct PortQueues {
++    pub rx: Option<Queue>,
++    pub tx: Option<Queue>,
++}
+diff --git a/src/devices/src/virtio/console/port_io.rs b/src/devices/src/virtio/console/port_io.rs
+index be515ab..423c416 100644
+--- a/src/devices/src/virtio/console/port_io.rs
++++ b/src/devices/src/virtio/console/port_io.rs
+@@ -23,7 +23,7 @@ pub trait PortInput {
+ pub trait PortOutput {
+     fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error>;
+ 
+-    fn wait_until_writable(&self);
++    fn wait_until_writable(&self, stopfd: Option<&EventFd>) -> bool;
+ }
+ 
+ /// Terminal properties associated with this port
+@@ -153,9 +153,17 @@ impl PortOutput for PortOutputFd {
+         })
+     }
+ 
+-    fn wait_until_writable(&self) {
+-        let mut poll_fds = [PollFd::new(self.0.as_fd(), PollFlags::POLLOUT)];
++    fn wait_until_writable(&self, stopfd: Option<&EventFd>) -> bool {
++        let mut poll_fds = vec![PollFd::new(self.0.as_fd(), PollFlags::POLLOUT)];
++        if let Some(stopfd) = stopfd {
++            let borrowed_fd = unsafe { BorrowedFd::borrow_raw(stopfd.as_raw_fd()) };
++            poll_fds.push(PollFd::new(borrowed_fd, PollFlags::POLLIN));
++        }
+         poll(&mut poll_fds, PollTimeout::NONE).expect("Failed to poll");
++        poll_fds
++            .get(1)
++            .and_then(|pf| pf.revents())
++            .is_some_and(|r| r.intersects(PollFlags::POLLIN))
+     }
+ }
+ 
+@@ -221,7 +229,9 @@ impl PortOutput for PortOutputLog {
+         Ok(buf.len())
+     }
+ 
+-    fn wait_until_writable(&self) {}
++    fn wait_until_writable(&self, _stopfd: Option<&EventFd>) -> bool {
++        false
++    }
+ }
+ 
+ pub struct PortInputSigInt {
+diff --git a/src/devices/src/virtio/console/process_rx.rs b/src/devices/src/virtio/console/process_rx.rs
+index dd0498c..3108120 100644
+--- a/src/devices/src/virtio/console/process_rx.rs
++++ b/src/devices/src/virtio/console/process_rx.rs
+@@ -18,14 +18,14 @@ pub(crate) fn process_rx(
+     port_id: u32,
+     stopfd: utils::eventfd::EventFd,
+     stop: Arc<AtomicBool>,
+-) {
++) -> Queue {
+     let mem = &mem;
+     let mut eof = false;
+ 
+     let mut input = input.lock().unwrap();
+     loop {
+         let Some(head) = pop_head_blocking(&mut queue, mem, &interrupt, &stop) else {
+-            return;
++            return queue;
+         };
+ 
+         let head_index = head.index;
+@@ -56,7 +56,7 @@ pub(crate) fn process_rx(
+             interrupt.signal_used_queue();
+             log::trace!("signaling EOF on port {port_id}");
+             control.port_open(port_id, false);
+-            return;
++            return queue;
+         } else if bytes_read == 0 {
+             queue.undo_pop();
+             interrupt.signal_used_queue();
+@@ -64,7 +64,7 @@ pub(crate) fn process_rx(
+         }
+ 
+         if stop.load(Ordering::Acquire) {
+-            return;
++            return queue;
+         }
+     }
+ }
+diff --git a/src/devices/src/virtio/console/process_tx.rs b/src/devices/src/virtio/console/process_tx.rs
+index d1c7f69..ba34971 100644
+--- a/src/devices/src/virtio/console/process_tx.rs
++++ b/src/devices/src/virtio/console/process_tx.rs
+@@ -6,17 +6,19 @@ use vm_memory::{GuestMemory, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegio
+ 
+ use crate::virtio::console::port_io::PortOutput;
+ use crate::virtio::{DescriptorChain, InterruptTransport, Queue};
++use utils::eventfd::EventFd;
+ 
+ pub(crate) fn process_tx(
+     mem: GuestMemoryMmap,
+     mut queue: Queue,
+     interrupt: InterruptTransport,
+     output: Arc<Mutex<Box<dyn PortOutput + Send>>>,
++    stopfd: EventFd,
+     stop: Arc<AtomicBool>,
+-) {
++) -> Queue {
+     loop {
+         let Some(head) = pop_head_blocking(&mut queue, &mem, &interrupt, &stop) else {
+-            return;
++            return queue;
+         };
+ 
+         let head_index = head.index;
+@@ -24,7 +26,7 @@ pub(crate) fn process_tx(
+ 
+         for desc in head.into_iter().readable() {
+             let desc_len = desc.len as usize;
+-            match write_desc_to_output(desc, output.lock().unwrap().as_mut(), &interrupt) {
++            match write_desc_to_output(desc, output.lock().unwrap().as_mut(), &interrupt, &stopfd) {
+                 Ok(0) => {
+                     break;
+                 }
+@@ -39,12 +41,19 @@ pub(crate) fn process_tx(
+                         // Errors could conceivably be spurious. Broken
+                         // pipe is not and there is no point in attempting
+                         // to write more.
+-                        return;
++                        return queue;
+                     }
+                 }
+             }
+         }
+ 
++        // Stopped mid-write: put the unfinished descriptor back (guest re-drives
++        // it on resume) and hand the queue back for the snapshot.
++        if stop.load(Ordering::Acquire) {
++            queue.undo_pop();
++            return queue;
++        }
++
+         if bytes_written == 0 {
+             log::trace!("Tx Add used {bytes_written}");
+             queue.undo_pop();
+@@ -82,6 +91,7 @@ fn write_desc_to_output(
+     desc: DescriptorChain,
+     output: &mut (dyn PortOutput + Send),
+     interrupt: &InterruptTransport,
++    stopfd: &EventFd,
+ ) -> Result<usize, GuestMemoryError> {
+     // TODO: Switch to using `get_slices()` with the next vm-memory
+     //       bump.
+@@ -98,7 +108,11 @@ fn write_desc_to_output(
+                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                         log::trace!("Tx wait for output (would block)");
+                         interrupt.signal_used_queue();
+-                        output.wait_until_writable();
++                        // Abandon on stop, else a stalled host reader blocks the
++                        // snapshot forever.
++                        if output.wait_until_writable(Some(stopfd)) {
++                            break Ok(0);
++                        }
+                     }
+                     Err(e) => break Err(GuestMemoryError::IOError(e)),
+                 }
+diff --git a/src/devices/src/virtio/device.rs b/src/devices/src/virtio/device.rs
+index bb2c669..14168c5 100644
+--- a/src/devices/src/virtio/device.rs
++++ b/src/devices/src/virtio/device.rs
+@@ -164,6 +164,58 @@ pub trait VirtioDevice: AsAny + Send {
+     fn shm_region(&self) -> Option<&VirtioShmRegion> {
+         None
+     }
++
++    /// Stop this device's workers and hand its live queues back for snapshot.
++    /// The workers own the running queue indices, so the transport cannot read
++    /// them until they stop. Must not drain in-flight work — a worker blocked on
++    /// a stalled host fd would deadlock; stop at a descriptor boundary. The
++    /// default rejects the snapshot.
++    fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
++        Err(PauseError::Unsupported(self.device_name().to_string()))
++    }
++
++    /// Device state beyond the queues (e.g. the console's open ports, which a
++    /// restored guest won't re-announce). Captured after [`VirtioDevice::pause`].
++    fn save_state(&self) -> Vec<u8> {
++        Vec::new()
++    }
++
++    /// Load what [`VirtioDevice::save_state`] wrote, before [`VirtioDevice::resume`].
++    fn restore_state(&mut self, _state: &[u8]) -> std::result::Result<(), crate::Error> {
++        Ok(())
++    }
++
++    /// Restart this device with `queues`, in place of [`VirtioDevice::activate`].
++    /// The default re-activates; override when resume differs from a fresh
++    /// activation (the console restarts only the ports the guest had open).
++    fn resume(
++        &mut self,
++        mem: GuestMemoryMmap,
++        interrupt: InterruptTransport,
++        queues: Vec<DeviceQueue>,
++    ) -> ActivateResult {
++        self.activate(mem, interrupt, queues)
++    }
++}
++
++/// Why a device could not be quiesced for a snapshot.
++#[derive(Debug)]
++pub enum PauseError {
++    /// The device has no quiesce support, so it cannot be snapshotted.
++    Unsupported(String),
++    /// The device tried to stop its workers and failed.
++    Failed(String),
++}
++
++impl std::fmt::Display for PauseError {
++    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
++        match self {
++            PauseError::Unsupported(name) => {
++                write!(f, "device {name} does not support snapshot quiesce")
++            }
++            PauseError::Failed(e) => write!(f, "device quiesce failed: {e}"),
++        }
++    }
+ }
+ 
+ pub trait VmmExitObserver: Send {
+diff --git a/src/devices/src/virtio/fs/device.rs b/src/devices/src/virtio/fs/device.rs
+index ae504cd..4a9a9de 100644
+--- a/src/devices/src/virtio/fs/device.rs
++++ b/src/devices/src/virtio/fs/device.rs
+@@ -23,7 +23,7 @@ use super::worker::FsWorker;
+ use super::ExportTable;
+ use super::{defs, defs::uapi};
+ use crate::virtio::passthrough::PermissionSemantics;
+-use crate::virtio::InterruptTransport;
++use crate::virtio::{InterruptTransport, PauseError};
+ 
+ #[derive(Copy, Clone)]
+ #[repr(C, packed)]
+@@ -53,7 +53,7 @@ pub struct Fs {
+     passthrough_cfg: Option<passthrough::Config>,
+     read_only: bool,
+     virtual_entries: Vec<VirtualDirEntry>,
+-    worker_thread: Option<JoinHandle<()>>,
++    worker_thread: Option<JoinHandle<Vec<DeviceQueue>>>,
+     worker_stopfd: EventFd,
+     exit_code: Arc<AtomicI32>,
+     #[cfg(target_os = "macos")]
+@@ -249,4 +249,22 @@ impl VirtioDevice for Fs {
+         self.device_state = DeviceState::Inactive;
+         true
+     }
++
++    /// Stop the worker and take its queues back; it parks in `epoll` at a
++    /// descriptor boundary, so nothing is in flight.
++    fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
++        #[cfg(target_os = "macos")]
++        if self.shm_region.is_some() {
++            return Err(PauseError::Unsupported("virtio-fs with DAX".into()));
++        }
++        let Some(worker) = self.worker_thread.take() else {
++            return Ok(Vec::new());
++        };
++        self.worker_stopfd
++            .write(1)
++            .map_err(|e| PauseError::Failed(format!("virtio_fs stop: {e}")))?;
++        worker
++            .join()
++            .map_err(|_| PauseError::Failed("virtio_fs worker panicked".into()))
++    }
+ }
+diff --git a/src/devices/src/virtio/fs/worker.rs b/src/devices/src/virtio/fs/worker.rs
+index 9fc288f..5798beb 100644
+--- a/src/devices/src/virtio/fs/worker.rs
++++ b/src/devices/src/virtio/fs/worker.rs
+@@ -13,7 +13,7 @@ use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+ use utils::eventfd::EventFd;
+ use vm_memory::GuestMemoryMmap;
+ 
+-use super::super::{FsError, Queue};
++use super::super::{DeviceQueue, FsError, Queue};
+ use super::augment_fs::AugmentFs;
+ use super::defs::{HPQ_INDEX, REQ_INDEX};
+ use super::descriptor_utils::{Reader, Writer};
+@@ -142,14 +142,15 @@ impl FsWorker {
+         })
+     }
+ 
+-    pub fn run(self) -> thread::JoinHandle<()> {
++    /// Returns its queues on stop, so the transport can snapshot the live indices.
++    pub fn run(self) -> thread::JoinHandle<Vec<DeviceQueue>> {
+         thread::Builder::new()
+             .name("fs worker".into())
+             .spawn(|| self.work())
+             .unwrap()
+     }
+ 
+-    fn work(mut self) {
++    fn work(mut self) -> Vec<DeviceQueue> {
+         let virtq_hpq_ev_fd = self.queue_evts[HPQ_INDEX].as_raw_fd();
+         let virtq_req_ev_fd = self.queue_evts[REQ_INDEX].as_raw_fd();
+         let stop_ev_fd = self.stop_fd.as_raw_fd();
+@@ -189,7 +190,12 @@ impl FsWorker {
+                             EventSet::IN if source == stop_ev_fd => {
+                                 debug!("stopping worker thread");
+                                 let _ = self.stop_fd.read();
+-                                return;
++                                return self
++                                    .queues
++                                    .into_iter()
++                                    .zip(self.queue_evts)
++                                    .map(|(queue, event)| DeviceQueue { queue, event })
++                                    .collect();
+                             }
+                             _ => {
+                                 log::warn!(
+diff --git a/src/devices/src/virtio/mmio.rs b/src/devices/src/virtio/mmio.rs
+index 319af15..ee18f3c 100644
+--- a/src/devices/src/virtio/mmio.rs
++++ b/src/devices/src/virtio/mmio.rs
+@@ -17,6 +17,7 @@ use super::device_status;
+ use super::*;
+ use crate::bus::BusDevice;
+ use crate::legacy::IrqChip;
++use crate::snapshot::{DeviceState, Snapshottable};
+ use utils::{byte_order, eventfd::EventFd};
+ use vm_memory::{GuestAddress, GuestMemoryMmap};
+ 
+@@ -78,6 +79,12 @@ pub struct MmioTransport {
+     queue_config: Vec<QueueConfig>,
+     shm_region_select: u32,
+     interrupt: InterruptTransport,
++    // Per-instance registration id, used as the snapshot key (id()).
++    name: String,
++    // Queue config captured at activation; the live queues move into the device.
++    activated_queues: Vec<QueueSnapshot>,
++    // Live queues a paused device handed back — the authoritative snapshot state.
++    paused_queues: Option<Vec<DeviceQueue>>,
+ }
+ 
+ struct InterruptTransportInner {
+@@ -168,12 +175,17 @@ impl MmioTransport {
+         mem: GuestMemoryMmap,
+         intc: IrqChip,
+         device: Arc<Mutex<dyn VirtioDevice>>,
++        id: String,
+     ) -> Result<MmioTransport, CreateMmioTransportError> {
+         let locked = device
+             .try_lock()
+             .expect("Mutex of VirtioDevice should not be locked when calling MmioTransport::new");
+ 
+-        let debug_log_target = format!("{}[{}]", module_path!(), locked.device_name());
++        // The per-instance registration id (e.g. the block drive id, or "fs0"),
++        // not the device kind — snapshot keys device state by it, so it must be
++        // unique across devices of the same kind.
++        let name = id;
++        let debug_log_target = format!("{}[{}]", module_path!(), name);
+         let queue_config: Vec<QueueConfig> = locked.queue_config().to_vec();
+         drop(locked);
+ 
+@@ -193,6 +205,9 @@ impl MmioTransport {
+             queue_evts,
+             queue_config,
+             shm_region_select: 0,
++            name,
++            activated_queues: Vec::new(),
++            paused_queues: None,
+         })
+     }
+ 
+@@ -303,6 +318,10 @@ impl MmioTransport {
+             return;
+         };
+ 
++        // Record the negotiated queue config before ownership passes to the
++        // device's worker threads, so a later snapshot can recover it.
++        self.activated_queues = queues.iter().map(|q| q.snapshot()).collect();
++
+         let mut device_queues: Vec<DeviceQueue> = queues
+             .into_iter()
+             .zip(self.queue_evts.iter().cloned())
+@@ -527,6 +546,160 @@ impl BusDevice for MmioTransport {
+     }
+ }
+ 
++/// Version of the transport snapshot encoding.
++const TRANSPORT_SNAPSHOT_VERSION: u8 = 3;
++
++/// Resume-critical virtio-mmio negotiation state. The inner device's threads,
++/// fds, and per-port state are rebuilt by re-activation on restore.
++#[derive(serde::Serialize, serde::Deserialize)]
++struct TransportState {
++    device_status: u32,
++    acked_features: u64,
++    // virtio-mmio InterruptStatus: an unacked used-buffer IRQ must survive, or
++    // the restored handler reads 0 and never reaps the ring.
++    interrupt_status: u32,
++    queues: Vec<Option<QueueSnapshot>>,
++    // Opaque device-specific state (see `VirtioDevice::save_state`).
++    device: Vec<u8>,
++}
++
++impl Snapshottable for MmioTransport {
++    fn id(&self) -> &str {
++        &self.name
++    }
++
++    fn pause(&mut self) -> Result<(), crate::Error> {
++        if !self.locked_device().is_activated() {
++            return Ok(());
++        }
++        let queues = self
++            .locked_device()
++            .pause()
++            .map_err(|e| crate::Error::Snapshot(format!("{}: {e}", self.name)))?;
++        self.paused_queues = Some(queues);
++        Ok(())
++    }
++
++    fn save(&self) -> Result<DeviceState, crate::Error> {
++        // Snapshot the indices off the paused queues, not the running device.
++        let queues: Vec<Option<QueueSnapshot>> = if self.locked_device().is_activated() {
++            let Some(paused) = &self.paused_queues else {
++                return Err(crate::Error::Snapshot(format!(
++                    "{}: save before pause; the device's workers still own the queues",
++                    self.name
++                )));
++            };
++            paused.iter().map(|dq| Some(dq.queue.snapshot())).collect()
++        } else {
++            Vec::new()
++        };
++        // Separate lets: two `locked_device()` temporaries in one struct literal
++        // would both be live and self-deadlock on the device mutex.
++        let acked_features = self.locked_device().acked_features();
++        let device = self.locked_device().save_state();
++        let state = TransportState {
++            device_status: self.device_status,
++            acked_features,
++            interrupt_status: self.interrupt.status().load(Ordering::SeqCst) as u32,
++            queues,
++            device,
++        };
++        let bytes =
++            serde_json::to_vec(&state).map_err(|e| crate::Error::Snapshot(e.to_string()))?;
++        Ok(DeviceState {
++            version: TRANSPORT_SNAPSHOT_VERSION,
++            bytes,
++        })
++    }
++
++    fn restore(&mut self, state: &DeviceState) -> Result<(), crate::Error> {
++        if state.version != TRANSPORT_SNAPSHOT_VERSION {
++            return Err(crate::Error::Snapshot(format!(
++                "mmio transport: unsupported state version {}",
++                state.version
++            )));
++        }
++        let ts: TransportState = serde_json::from_slice(&state.bytes)
++            .map_err(|e| crate::Error::Snapshot(format!("mmio transport: {e}")))?;
++
++        self.locked_device().set_acked_features(ts.acked_features);
++        self.interrupt
++            .status()
++            .store(ts.interrupt_status as usize, Ordering::SeqCst);
++
++        // Reject a short queue list: the zip below would leave the missing queues
++        // zeroed (and not `ready`, so is_valid skips them) and the device would
++        // silently answer nothing.
++        if (ts.device_status & device_status::DRIVER_OK) != 0
++            && ts.queues.len() != self.queue_config.len()
++        {
++            return Err(crate::Error::Snapshot(format!(
++                "mmio transport: snapshot has {} queues, device has {}",
++                ts.queues.len(),
++                self.queue_config.len()
++            )));
++        }
++
++        let mut queues = Self::create_queues(&self.queue_config);
++        for (queue, snapshot) in queues.iter_mut().zip(&ts.queues) {
++            if let Some(snapshot) = snapshot {
++                queue.restore(snapshot);
++            }
++        }
++        // Ring addresses come from an untrusted snapshot; workers `unwrap()`
++        // guest-memory access, so validate before use, don't panic on first kick.
++        for queue in queues.iter().filter(|q| q.ready) {
++            if !queue.is_valid(&self.mem) {
++                return Err(crate::Error::Snapshot(
++                    "mmio transport: restored queue failed validation".into(),
++                ));
++            }
++        }
++        self.device_status = ts.device_status;
++        self.locked_device().restore_state(&ts.device)?;
++
++        if (ts.device_status & device_status::DRIVER_OK) != 0
++            && !self.locked_device().is_activated()
++        {
++            // Hold the queues for `resume`, which runs after the vCPUs restore
++            // the GIC — a worker started now would raise IRQs the GIC blob wipes.
++            self.activated_queues = queues.iter().map(|q| q.snapshot()).collect();
++            let event_idx_enabled = (ts.acked_features & (1 << VIRTIO_RING_F_EVENT_IDX)) != 0;
++            self.paused_queues = Some(
++                queues
++                    .into_iter()
++                    .zip(self.queue_evts.iter().cloned())
++                    .map(|(mut queue, event)| {
++                        queue.set_event_idx(event_idx_enabled);
++                        DeviceQueue::new(queue, event)
++                    })
++                    .collect(),
++            );
++        } else {
++            self.queues = Some(queues);
++        }
++        Ok(())
++    }
++
++    fn resume(&mut self) -> Result<(), crate::Error> {
++        let Some(queues) = self.paused_queues.take() else {
++            return Ok(());
++        };
++        let (mem, interrupt) = (self.mem.clone(), self.interrupt.clone());
++        self.locked_device()
++            .resume(mem, interrupt, queues)
++            .map_err(|e| crate::Error::Snapshot(format!("{}: device resume: {e:?}", self.name)))?;
++
++        // Kick every queue: the restored eventfds start at 0, and a descriptor
++        // the guest made available but the worker hadn't consumed left no
++        // notification behind (and won't be re-kicked under suppression).
++        for event in &self.queue_evts {
++            let _ = event.write(1);
++        }
++        Ok(())
++    }
++}
++
+ #[cfg(test)]
+ pub(crate) mod tests {
+     use utils::byte_order::{read_le_u32, write_le_u32};
+@@ -619,8 +792,13 @@ pub(crate) mod tests {
+     fn test_new() {
+         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+         let dummy = DummyDevice::new();
+-        let mut d =
+-            MmioTransport::new(m, DummyIrqChip::new().into(), Arc::new(Mutex::new(dummy))).unwrap();
++        let mut d = MmioTransport::new(
++            m,
++            DummyIrqChip::new().into(),
++            Arc::new(Mutex::new(dummy)),
++            "test".into(),
++        )
++        .unwrap();
+ 
+         // We just make sure here that the implementation of a mmio device behaves as we expect,
+         // given a known virtio device implementation (the dummy device).
+@@ -650,6 +828,7 @@ pub(crate) mod tests {
+             m,
+             DummyIrqChip::new().into(),
+             Arc::new(Mutex::new(DummyDevice::new())),
++            "test".into(),
+         )
+         .unwrap();
+ 
+@@ -730,7 +909,13 @@ pub(crate) mod tests {
+     fn test_bus_device_write() {
+         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+         let dummy_dev = Arc::new(Mutex::new(DummyDevice::new()));
+-        let mut d = MmioTransport::new(m, DummyIrqChip::new().into(), dummy_dev.clone()).unwrap();
++        let mut d = MmioTransport::new(
++            m,
++            DummyIrqChip::new().into(),
++            dummy_dev.clone(),
++            "test".into(),
++        )
++        .unwrap();
+         let mut buf = vec![0; 5];
+         write_le_u32(&mut buf[..4], 1);
+ 
+@@ -891,6 +1076,7 @@ pub(crate) mod tests {
+             m,
+             DummyIrqChip::new().into(),
+             Arc::new(Mutex::new(DummyDevice::new())),
++            "test".into(),
+         )
+         .unwrap();
+ 
+@@ -1004,6 +1190,7 @@ pub(crate) mod tests {
+             m,
+             DummyIrqChip::new().into(),
+             Arc::new(Mutex::new(DummyDevice::new())),
++            "test".into(),
+         )
+         .unwrap();
+         let mut buf = [0; 4];
+diff --git a/src/devices/src/virtio/mod.rs b/src/devices/src/virtio/mod.rs
+index 384aef5..57c8899 100644
+--- a/src/devices/src/virtio/mod.rs
++++ b/src/devices/src/virtio/mod.rs
+@@ -51,7 +51,7 @@ pub use self::gpu::*;
+ pub use self::mmio::*;
+ #[cfg(feature = "net")]
+ pub use self::net::Net;
+-pub use self::queue::{Descriptor, DescriptorChain, Queue};
++pub use self::queue::{Descriptor, DescriptorChain, Queue, QueueSnapshot};
+ #[cfg(not(feature = "tee"))]
+ pub use self::rng::*;
+ #[cfg(feature = "snd")]
+diff --git a/src/devices/src/virtio/queue.rs b/src/devices/src/virtio/queue.rs
+index 2fb7428..c525613 100644
+--- a/src/devices/src/virtio/queue.rs
++++ b/src/devices/src/virtio/queue.rs
+@@ -5,6 +5,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the THIRD-PARTY file.
+ 
++use serde::{Deserialize, Serialize};
+ use std::cmp::min;
+ use std::fmt::{self, Debug, Display};
+ use std::num::Wrapping;
+@@ -319,7 +320,7 @@ impl<'a> DescriptorChain<'a> {
+     }
+ }
+ 
+-#[derive(Debug, Eq, PartialEq)]
++#[derive(Clone, Debug, Eq, PartialEq)]
+ /// A virtio queue's parameters.
+ pub struct Queue {
+     /// The maximal size in elements offered by the device
+@@ -709,6 +710,50 @@ impl Queue {
+             .map(Wrapping)
+             .map_err(Error::GuestMemory)
+     }
++
++    /// Capture the queue's runtime state for snapshot. `max_size` is omitted —
++    /// it's fixed at construction from the device config.
++    pub fn snapshot(&self) -> QueueSnapshot {
++        QueueSnapshot {
++            size: self.size,
++            ready: self.ready,
++            desc_table: self.desc_table.raw_value(),
++            avail_ring: self.avail_ring.raw_value(),
++            used_ring: self.used_ring.raw_value(),
++            next_avail: self.next_avail.0,
++            next_used: self.next_used.0,
++            event_idx_enabled: self.event_idx_enabled,
++            num_added: self.num_added.0,
++        }
++    }
++
++    /// Restore runtime state captured by [`Queue::snapshot`].
++    pub fn restore(&mut self, s: &QueueSnapshot) {
++        self.size = s.size;
++        self.ready = s.ready;
++        self.desc_table = GuestAddress(s.desc_table);
++        self.avail_ring = GuestAddress(s.avail_ring);
++        self.used_ring = GuestAddress(s.used_ring);
++        self.next_avail = Wrapping(s.next_avail);
++        self.next_used = Wrapping(s.next_used);
++        self.event_idx_enabled = s.event_idx_enabled;
++        self.num_added = Wrapping(s.num_added);
++    }
++}
++
++/// Serializable virtqueue runtime state. Encoded with serde by the owning
++/// device; no hand-maintained offsets.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++pub struct QueueSnapshot {
++    pub size: u16,
++    pub ready: bool,
++    pub desc_table: u64,
++    pub avail_ring: u64,
++    pub used_ring: u64,
++    pub next_avail: u16,
++    pub next_used: u16,
++    pub event_idx_enabled: bool,
++    pub num_added: u16,
+ }
+ 
+ #[cfg(test)]
+@@ -719,6 +764,25 @@ pub(crate) mod tests {
+     pub use super::*;
+     use vm_memory::{GuestAddress, GuestMemoryMmap};
+ 
++    #[test]
++    fn queue_snapshot_round_trips() {
++        let s = QueueSnapshot {
++            size: 256,
++            ready: true,
++            desc_table: 0x1000,
++            avail_ring: 0x2000,
++            used_ring: 0x3000,
++            next_avail: 5,
++            next_used: 7,
++            event_idx_enabled: true,
++            num_added: 3,
++        };
++        let b = serde_json::to_vec(&s).unwrap();
++        let back: QueueSnapshot = serde_json::from_slice(&b).unwrap();
++        assert_eq!(back, s);
++        assert!(serde_json::from_slice::<QueueSnapshot>(&b[..b.len() - 1]).is_err());
++    }
++
+     // Represents a location in GuestMemoryMmap which holds a given type.
+     pub struct SomeplaceInMemory<'a, T> {
+         pub location: GuestAddress,
+diff --git a/src/devices/src/virtio/rng/device.rs b/src/devices/src/virtio/rng/device.rs
+index c008c61..3783861 100644
+--- a/src/devices/src/virtio/rng/device.rs
++++ b/src/devices/src/virtio/rng/device.rs
+@@ -6,7 +6,7 @@ use super::super::{
+     ActivateError, ActivateResult, DeviceQueue, DeviceState, QueueConfig, RngError, VirtioDevice,
+ };
+ use super::{defs, defs::uapi};
+-use crate::virtio::InterruptTransport;
++use crate::virtio::{InterruptTransport, PauseError};
+ 
+ // Request queue.
+ pub(crate) const REQ_INDEX: usize = 0;
+@@ -146,6 +146,12 @@ impl VirtioDevice for Rng {
+         Ok(())
+     }
+ 
++    /// Event-loop driven, and `Vmm::snapshot` runs on that loop, so nothing of
++    /// ours is running — just hand the queues over.
++    fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
++        Ok(self.queues.take().unwrap_or_default())
++    }
++
+     fn is_activated(&self) -> bool {
+         self.device_state.is_activated()
+     }
+diff --git a/src/devices/src/virtio/vsock/device.rs b/src/devices/src/virtio/vsock/device.rs
+index a61043b..f4f4f2a 100644
+--- a/src/devices/src/virtio/vsock/device.rs
++++ b/src/devices/src/virtio/vsock/device.rs
+@@ -8,14 +8,17 @@
+ use std::collections::HashMap;
+ use std::path::PathBuf;
+ use std::sync::{Arc, Mutex};
++use std::thread::{self, JoinHandle};
++
++use crossbeam_channel::{bounded, Sender};
+ 
+ use utils::byte_order;
+ use utils::eventfd::EventFd;
+-use vm_memory::GuestMemoryMmap;
++use vm_memory::{Bytes, GuestMemoryMmap};
+ 
+ use super::super::{
+-    ActivateError, ActivateResult, DeviceQueue, DeviceState, Queue as VirtQueue, QueueConfig,
+-    VirtioDevice,
++    ActivateError, ActivateResult, DeviceQueue, DeviceState, PauseError, Queue as VirtQueue,
++    QueueConfig, VirtioDevice,
+ };
+ use super::muxer::VsockMuxer;
+ use super::packet::VsockPacket;
+@@ -31,6 +34,13 @@ pub(crate) const EVQ_INDEX: usize = 2;
+ /// - VIRTIO_F_VERSION_1: the device conforms to at least version 1.0 of the VirtIO spec.
+ /// - VIRTIO_F_IN_ORDER: the device returns used buffers in the same order that the driver makes
+ ///   them available.
++const VIRTIO_VSOCK_EVENT_TRANSPORT_RESET: u32 = 0;
++
++struct Frozen {
++    release: Sender<()>,
++    holder: JoinHandle<()>,
++}
++
+ pub(crate) const AVAIL_FEATURES: u64 = (1 << uapi::VIRTIO_F_VERSION_1 as u64)
+     | (1 << uapi::VIRTIO_F_IN_ORDER as u64)
+     | (1 << uapi::VIRTIO_VSOCK_F_DGRAM);
+@@ -40,7 +50,8 @@ pub struct Vsock {
+     pub(crate) muxer: VsockMuxer,
+     pub(crate) queue_rx: Option<Arc<Mutex<VirtQueue>>>,
+     pub(crate) queue_tx: Option<Arc<Mutex<VirtQueue>>>,
+-    // Queue events are stored separately for event handling.
++    queue_ev: Option<VirtQueue>,
++    frozen: Option<Frozen>,
+     pub(crate) queue_events: Vec<Arc<EventFd>>,
+     pub(crate) avail_features: u64,
+     pub(crate) acked_features: u64,
+@@ -61,6 +72,8 @@ impl Vsock {
+             muxer: VsockMuxer::new(cid, host_port_map, unix_ipc_port_map, tsi_flags),
+             queue_rx: None,
+             queue_tx: None,
++            queue_ev: None,
++            frozen: None,
+             queue_events: Vec::new(),
+             avail_features: AVAIL_FEATURES,
+             acked_features: 0,
+@@ -78,6 +91,33 @@ impl Vsock {
+         self.cid
+     }
+ 
++    pub(crate) fn is_frozen(&self) -> bool {
++        self.frozen.is_some()
++    }
++
++    fn send_transport_reset(&mut self) -> bool {
++        let DeviceState::Activated(ref mem, _) = self.device_state else {
++            return false;
++        };
++        let Some(queue) = self.queue_ev.as_mut() else {
++            return false;
++        };
++        let Some(head) = queue.pop(mem) else {
++            warn!("vsock event queue has no buffer for a transport reset");
++            return false;
++        };
++        let event = VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes();
++        let written = head.is_write_only()
++            && head.len as usize >= event.len()
++            && mem.write_slice(&event, head.addr).is_ok();
++        let len = if written { event.len() as u32 } else { 0 };
++        if let Err(e) = queue.add_used(mem, head.index, len) {
++            error!("failed to add the vsock transport reset to the used ring: {e:?}");
++            return false;
++        }
++        written
++    }
++
+     /// Walk the driver-provided RX queue buffers and attempt to fill them up with any data that we
+     /// have pending. Return `true` if descriptors have been added to the used ring, and `false`
+     /// otherwise.
+@@ -255,8 +295,7 @@ impl VirtioDevice for Vsock {
+ 
+         // Extract queues from DeviceQueues and wrap in Arc<Mutex<>>.
+         let mut queues_vec: Vec<VirtQueue> = queues.into_iter().map(|dq| dq.queue).collect();
+-        // Note: EVQ (index 2) is currently unused, we just take it to maintain the vec.
+-        let _evq = queues_vec.pop().unwrap();
++        self.queue_ev = queues_vec.pop();
+         let tx_queue = queues_vec.pop().unwrap();
+         let rx_queue = queues_vec.pop().unwrap();
+ 
+@@ -276,4 +315,60 @@ impl VirtioDevice for Vsock {
+     fn is_activated(&self) -> bool {
+         self.device_state.is_activated()
+     }
++
++    fn pause(&mut self) -> std::result::Result<Vec<DeviceQueue>, PauseError> {
++        if !self.device_state.is_activated() {
++            return Ok(Vec::new());
++        }
++        if self.frozen.is_some() {
++            return Err(PauseError::Failed("vsock is already paused".into()));
++        }
++        let (Some(rx), Some(tx), Some(ev)) = (
++            self.queue_rx.clone(),
++            self.queue_tx.clone(),
++            self.queue_ev.clone(),
++        ) else {
++            return Err(PauseError::Failed("vsock queues are missing".into()));
++        };
++        let (locked, rx_copy) = bounded(1);
++        let (release, released) = bounded::<()>(1);
++        let holder = thread::Builder::new()
++            .name("vsock freeze".into())
++            .spawn(move || {
++                let queue = rx.lock().unwrap();
++                if locked.send(queue.clone()).is_ok() {
++                    let _ = released.recv();
++                }
++                drop(queue);
++            })
++            .map_err(|e| PauseError::Failed(format!("vsock freeze thread: {e}")))?;
++        let rx_queue = rx_copy
++            .recv()
++            .map_err(|_| PauseError::Failed("vsock freeze thread exited".into()))?;
++        let tx_queue = tx.lock().unwrap().clone();
++        self.frozen = Some(Frozen { release, holder });
++        Ok(vec![
++            DeviceQueue::new(rx_queue, self.queue_events[RXQ_INDEX].clone()),
++            DeviceQueue::new(tx_queue, self.queue_events[TXQ_INDEX].clone()),
++            DeviceQueue::new(ev, self.queue_events[EVQ_INDEX].clone()),
++        ])
++    }
++
++    fn resume(
++        &mut self,
++        mem: GuestMemoryMmap,
++        interrupt: InterruptTransport,
++        queues: Vec<DeviceQueue>,
++    ) -> ActivateResult {
++        if let Some(frozen) = self.frozen.take() {
++            let _ = frozen.release.send(());
++            let _ = frozen.holder.join();
++            return Ok(());
++        }
++        self.activate(mem, interrupt.clone(), queues)?;
++        if self.send_transport_reset() {
++            interrupt.signal_used_queue();
++        }
++        Ok(())
++    }
+ }
+diff --git a/src/devices/src/virtio/vsock/event_handler.rs b/src/devices/src/virtio/vsock/event_handler.rs
+index b7fb157..b879b94 100644
+--- a/src/devices/src/virtio/vsock/event_handler.rs
++++ b/src/devices/src/virtio/vsock/event_handler.rs
+@@ -126,6 +126,13 @@ impl Subscriber for Vsock {
+         //let backend = self.backend.as_raw_fd();
+         let activate_evt = self.activate_evt.as_raw_fd();
+ 
++        if self.is_activated() && self.is_frozen() && source != activate_evt {
++            if let Some(queue_event) = self.queue_events.iter().find(|e| e.as_raw_fd() == source) {
++                let _ = queue_event.read();
++            }
++            return;
++        }
++
+         if self.is_activated() {
+             let mut raise_irq = false;
+             match source {
+diff --git a/src/libkrun/src/lib.rs b/src/libkrun/src/lib.rs
+index cd98467..e996eab 100644
+--- a/src/libkrun/src/lib.rs
++++ b/src/libkrun/src/lib.rs
+@@ -191,6 +191,7 @@ struct ContextConfig {
+     render_server_fd: Option<RawFd>,
+     enable_snd: bool,
+     console_output: Option<PathBuf>,
++    restore_from: Option<PathBuf>,
+     vmm_uid: Option<libc::uid_t>,
+     vmm_gid: Option<libc::gid_t>,
+     #[cfg(all(
+@@ -462,6 +463,68 @@ fn with_cfg(ctx_id: u32, f: impl FnOnce(&mut ContextConfig) -> i32) -> i32 {
+ }
+ 
+ static CTX_MAP: Lazy<Mutex<HashMap<u32, ContextConfig>>> = Lazy::new(|| Mutex::new(HashMap::new()));
++
++#[cfg(target_os = "linux")]
++static RUNNING_VMS: Lazy<Mutex<HashMap<u32, std::sync::Arc<vmm::control::VmControl>>>> =
++    Lazy::new(|| Mutex::new(HashMap::new()));
++
++#[cfg(target_os = "linux")]
++fn control_vm(ctx_id: u32, request: vmm::control::VmCtl) -> i32 {
++    let Some(control) = RUNNING_VMS.lock().unwrap().get(&ctx_id).cloned() else {
++        return -libc::ENOENT;
++    };
++    match control.request(request, std::time::Duration::from_secs(600)) {
++        Ok(()) => KRUN_SUCCESS,
++        Err(e) => {
++            error!("{e}");
++            -libc::EIO
++        }
++    }
++}
++
++#[cfg(target_os = "linux")]
++#[no_mangle]
++pub extern "C" fn krun_vm_pause(ctx_id: u32) -> i32 {
++    control_vm(ctx_id, vmm::control::VmCtl::Pause)
++}
++
++#[cfg(target_os = "linux")]
++#[no_mangle]
++pub extern "C" fn krun_vm_resume(ctx_id: u32) -> i32 {
++    control_vm(ctx_id, vmm::control::VmCtl::Resume)
++}
++
++#[cfg(target_os = "linux")]
++#[allow(clippy::missing_safety_doc)]
++#[no_mangle]
++pub unsafe extern "C" fn krun_vm_snapshot(ctx_id: u32, c_dir: *const c_char) -> i32 {
++    if c_dir.is_null() {
++        return -libc::EINVAL;
++    }
++    let Ok(dir) = CStr::from_ptr(c_dir).to_str() else {
++        return -libc::EINVAL;
++    };
++    control_vm(ctx_id, vmm::control::VmCtl::Snapshot(PathBuf::from(dir)))
++}
++
++#[cfg(target_os = "linux")]
++#[allow(clippy::missing_safety_doc)]
++#[no_mangle]
++pub unsafe extern "C" fn krun_set_restore(ctx_id: u32, c_dir: *const c_char) -> i32 {
++    if c_dir.is_null() {
++        return -libc::EINVAL;
++    }
++    let Ok(dir) = CStr::from_ptr(c_dir).to_str() else {
++        return -libc::EINVAL;
++    };
++    match CTX_MAP.lock().unwrap().entry(ctx_id) {
++        Entry::Occupied(mut ctx_cfg) => {
++            ctx_cfg.get_mut().restore_from = Some(PathBuf::from(dir));
++            KRUN_SUCCESS
++        }
++        Entry::Vacant(_) => -libc::ENOENT,
++    }
++}
+ static CTX_IDS: AtomicI32 = AtomicI32::new(0);
+ 
+ fn log_level_to_filter_str(level: u32) -> &'static str {
+@@ -3093,6 +3156,7 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
+         &mut event_manager,
+         ctx_cfg.shutdown_efd,
+         sender,
++        ctx_cfg.restore_from.clone(),
+     ) {
+         Ok(vmm) => vmm,
+         Err(e) => {
+@@ -3102,6 +3166,12 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
+     };
+ 
+     // On macOS, devices change the guest's memory map through the worker.
++    #[cfg(target_os = "linux")]
++    RUNNING_VMS
++        .lock()
++        .unwrap()
++        .insert(ctx_id, _vmm.lock().unwrap().control());
++
+     #[cfg(target_os = "macos")]
+     vmm::worker::start_worker_thread(_vmm.clone(), _receiver).unwrap();
+ 
+diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
+index e3e07cb..22dcd84 100644
+--- a/src/vmm/Cargo.toml
++++ b/src/vmm/Cargo.toml
+@@ -56,6 +56,8 @@ zstd = "0.13"
+ tdx = { version = "0.1.0", optional = true }
+ kvm-bindings = { version = "0.12", features = ["fam-wrappers"] }
+ kvm-ioctls = "0.22"
++serde = { version = "1.0.125", features = ["derive"] }
++serde_json = "1.0.64"
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ hvf = { package = "krun-hvf", version = "=0.1.0-1.19.8", path = "../hvf" }
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 0281dd0..775831d 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -164,6 +164,8 @@ pub enum StartMicrovmError {
+     InitrdRead(io::Error),
+     /// Internal error encountered while starting a microVM.
+     Internal(Error),
++    /// Failed to restore the VM from a snapshot.
++    Restore(String),
+     /// Cannot inject the kernel into the guest memory due to a problem with the bundle.
+     InvalidKernelBundle(vm_memory::mmap::MmapRegionError),
+     /// The kernel command line is invalid.
+@@ -332,6 +334,7 @@ impl Display for StartMicrovmError {
+             ),
+             InitrdRead(ref err) => write!(f, "Cannot load initrd due to an invalid image: {err}"),
+             Internal(ref err) => write!(f, "Internal error while starting microVM: {err:?}"),
++            Restore(ref msg) => write!(f, "Failed to restore the VM from a snapshot: {msg}"),
+             InvalidKernelBundle(ref err) => {
+                 let mut err_msg = format!("{err}");
+                 err_msg = err_msg.replace('\"', "");
+@@ -578,6 +581,7 @@ pub fn build_microvm(
+     event_manager: &mut EventManager,
+     _shutdown_efd: Option<EventFd>,
+     _sender: Sender<WorkerMessage>,
++    restore_from: Option<std::path::PathBuf>,
+ ) -> std::result::Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
+     let payload = choose_payload(vm_resources)?;
+ 
+@@ -992,6 +996,18 @@ pub fn build_microvm(
+         pio_device_manager,
+         #[cfg(target_os = "macos")]
+         ram_in_blocks: payload_config.ram_in_blocks,
++        #[cfg(target_os = "linux")]
++        control: Arc::new(
++            crate::control::VmControl::new()
++                .map_err(Error::EventFd)
++                .map_err(StartMicrovmError::Internal)?,
++        ),
++        #[cfg(target_os = "linux")]
++        paused: false,
++        #[cfg(target_os = "linux")]
++        devices_paused: false,
++        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++        paused_clock: None,
+     };
+ 
+     // Set raw mode for FDs that are connected to legacy serial devices.
+@@ -1157,9 +1173,30 @@ pub fn build_microvm(
+         println!("Starting TEE/microVM.");
+     }
+ 
++    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++    if let Some(dir) = restore_from.as_ref() {
++        apply_restore(&vmm, &vcpus, dir)?;
++    }
++    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
++    if restore_from.is_some() {
++        return Err(StartMicrovmError::Restore(
++            "snapshot restore needs an x86_64 Linux host".into(),
++        ));
++    }
++
+     vmm.start_vcpus(vcpus)
+         .map_err(StartMicrovmError::Internal)?;
+ 
++    #[cfg(target_os = "linux")]
++    if restore_from.is_some() {
++        for device in vmm.mmio_device_manager.snapshottables() {
++            let mut device = device.lock().unwrap();
++            device.resume().map_err(|e| {
++                StartMicrovmError::Restore(format!("cannot resume device {}: {e:?}", device.id()))
++            })?;
++        }
++    }
++
+     // Clippy thinks we don't need Arc<Mutex<...
+     // but we don't want to change the event_manager interface
+     #[allow(clippy::arc_with_non_send_sync)]
+@@ -1933,6 +1970,63 @@ fn create_vcpus_riscv64(
+     Ok(vcpus)
+ }
+ 
++#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++fn apply_restore(
++    vmm: &Vmm,
++    vcpus: &[Vcpu],
++    dir: &std::path::Path,
++) -> std::result::Result<(), StartMicrovmError> {
++    use crate::snapshot::{map_memory, read_snapshot, DeviceState, MEMORY_NAME};
++    use crate::vstate::VmState;
++
++    let restore = |e: String| StartMicrovmError::Restore(e);
++    let (manifest, state) = read_snapshot(dir).map_err(|e| restore(e.to_string()))?;
++    manifest
++        .validate(&vmm.snapshot_manifest(vcpus.len() as u8))
++        .map_err(|e| restore(e.to_string()))?;
++    if state.vcpus.len() != vcpus.len() || state.devices.len() != manifest.devices.len() {
++        return Err(restore("the snapshot's state does not match its manifest".into()));
++    }
++    map_memory(vmm.guest_memory(), &dir.join(MEMORY_NAME), &manifest.regions)
++        .map_err(|e| restore(e.to_string()))?;
++    let vm_state = VmState::from_bytes(&state.vm).map_err(|e| restore(e.to_string()))?;
++    for (index, (vcpu, bytes)) in vcpus.iter().zip(&state.vcpus).enumerate() {
++        vcpu.restore_saved_state(bytes)
++            .map_err(|e| restore(format!("cannot restore vCPU {index}: {e}")))?;
++    }
++    if let Some(offset) = vcpus.first().and_then(|vcpu| vcpu.tsc_offset()) {
++        for (index, vcpu) in vcpus.iter().enumerate().skip(1) {
++            vcpu.set_tsc_offset(offset)
++                .map_err(|e| restore(format!("cannot align vCPU {index}'s TSC: {e}")))?;
++        }
++    }
++    vmm.kvm_vm()
++        .restore_state(&vm_state)
++        .map_err(|e| restore(format!("cannot restore the VM state: {e}")))?;
++    for (device, saved) in vmm
++        .mmio_device_manager
++        .snapshottables()
++        .iter()
++        .zip(&state.devices)
++    {
++        let mut device = device.lock().unwrap();
++        if device.id() != saved.id {
++            return Err(restore(format!(
++                "the snapshot's device {} does not match {}",
++                saved.id,
++                device.id()
++            )));
++        }
++        device
++            .restore(&DeviceState {
++                version: saved.version,
++                bytes: saved.bytes.clone(),
++            })
++            .map_err(|e| restore(format!("cannot restore device {}: {e:?}", saved.id)))?;
++    }
++    Ok(())
++}
++
+ /// Attaches an virtio mmio device to the device manager.
+ fn attach_mmio_device(
+     vmm: &mut Vmm,
+@@ -1940,15 +2034,19 @@ fn attach_mmio_device(
+     intc: IrqChip,
+     device: Arc<Mutex<dyn VirtioDevice>>,
+ ) -> std::result::Result<(), device_manager::mmio::Error> {
+-    let mmio_device = MmioTransport::new(vmm.guest_memory().clone(), intc, device)?;
++    let mmio_device = MmioTransport::new(vmm.guest_memory().clone(), intc, device, id.clone())?;
+ 
+     let type_id = mmio_device.locked_device().device_type();
+     let _cmdline = &mut vmm.kernel_cmdline;
+ 
+     #[cfg(target_os = "linux")]
+-    let (_mmio_base, _irq) =
++    let (_mmio_base, _irq) = {
++        let mmio_device = Arc::new(Mutex::new(mmio_device));
+         vmm.mmio_device_manager
+-            .register_mmio_device(vmm.vm.fd(), mmio_device, type_id, id)?;
++            .add_snapshottable(mmio_device.clone());
++        vmm.mmio_device_manager
++            .register_mmio_device(vmm.vm.fd(), mmio_device, type_id, id)?
++    };
+     #[cfg(target_os = "macos")]
+     let (_mmio_base, _irq) =
+         vmm.mmio_device_manager
+diff --git a/src/vmm/src/control.rs b/src/vmm/src/control.rs
+new file mode 100644
+index 0000000..c1448ff
+--- /dev/null
++++ b/src/vmm/src/control.rs
+@@ -0,0 +1,51 @@
++use std::collections::VecDeque;
++use std::os::unix::io::{AsRawFd, RawFd};
++use std::path::PathBuf;
++use std::sync::Mutex;
++use std::time::Duration;
++
++use crossbeam_channel::{bounded, Sender};
++use utils::eventfd::EventFd;
++
++#[derive(Debug, Clone)]
++pub enum VmCtl {
++    Pause,
++    Resume,
++    Snapshot(PathBuf),
++}
++
++pub struct VmControl {
++    requests: Mutex<VecDeque<(VmCtl, Sender<Result<(), String>>)>>,
++    event: EventFd,
++}
++
++impl VmControl {
++    pub fn new() -> std::io::Result<Self> {
++        Ok(VmControl {
++            requests: Mutex::new(VecDeque::new()),
++            event: EventFd::new(utils::eventfd::EFD_NONBLOCK)?,
++        })
++    }
++
++    pub fn request(&self, ctl: VmCtl, timeout: Duration) -> Result<(), String> {
++        let (reply, response) = bounded(1);
++        self.requests.lock().unwrap().push_back((ctl, reply));
++        self.event
++            .write(1)
++            .map_err(|e| format!("cannot signal the VMM: {e}"))?;
++        response
++            .recv_timeout(timeout)
++            .map_err(|e| format!("the VMM did not answer: {e}"))?
++    }
++
++    pub(crate) fn take(&self) -> Vec<(VmCtl, Sender<Result<(), String>>)> {
++        let _ = self.event.read();
++        self.requests.lock().unwrap().drain(..).collect()
++    }
++}
++
++impl AsRawFd for VmControl {
++    fn as_raw_fd(&self) -> RawFd {
++        self.event.as_raw_fd()
++    }
++}
+diff --git a/src/vmm/src/device_manager/kvm/mmio.rs b/src/vmm/src/device_manager/kvm/mmio.rs
+index 221cc87..6ceaf6c 100644
+--- a/src/vmm/src/device_manager/kvm/mmio.rs
++++ b/src/vmm/src/device_manager/kvm/mmio.rs
+@@ -84,6 +84,7 @@ pub struct MMIODeviceManager {
+     irq: u32,
+     last_irq: u32,
+     id_to_dev_info: HashMap<(DeviceType, String), MMIODeviceInfo>,
++    snapshottables: Vec<Arc<Mutex<dyn devices::Snapshottable>>>,
+ }
+ 
+ impl MMIODeviceManager {
+@@ -98,9 +99,18 @@ impl MMIODeviceManager {
+             last_irq: irq_interval.1,
+             bus: devices::Bus::new(),
+             id_to_dev_info: HashMap::new(),
++            snapshottables: Vec::new(),
+         }
+     }
+ 
++    pub fn snapshottables(&self) -> &[Arc<Mutex<dyn devices::Snapshottable>>] {
++        &self.snapshottables
++    }
++
++    pub fn add_snapshottable(&mut self, dev: Arc<Mutex<dyn devices::Snapshottable>>) {
++        self.snapshottables.push(dev);
++    }
++
+     /// Register a MMIO IOAPIC device.
+     #[cfg(target_arch = "x86_64")]
+     pub fn register_mmio_ioapic(
+@@ -122,7 +132,7 @@ impl MMIODeviceManager {
+     pub fn register_mmio_device(
+         &mut self,
+         vm: &VmFd,
+-        mut mmio_device: devices::virtio::MmioTransport,
++        mmio_device: Arc<Mutex<devices::virtio::MmioTransport>>,
+         type_id: u32,
+         device_id: String,
+     ) -> Result<(u64, u32)> {
+@@ -130,22 +140,25 @@ impl MMIODeviceManager {
+             return Err(Error::IrqsExhausted);
+         }
+ 
+-        for (i, queue_evt) in mmio_device.queue_evts().iter().enumerate() {
+-            let io_addr = IoEventAddress::Mmio(
+-                self.mmio_base + u64::from(devices::virtio::NOTIFY_REG_OFFSET),
+-            );
+-
+-            vm.register_ioevent(queue_evt, &io_addr, i as u32)
+-                .map_err(Error::RegisterIoEvent)?;
+-        }
++        {
++            let mut dev = mmio_device.lock().unwrap();
++            for (i, queue_evt) in dev.queue_evts().iter().enumerate() {
++                let io_addr = IoEventAddress::Mmio(
++                    self.mmio_base + u64::from(devices::virtio::NOTIFY_REG_OFFSET),
++                );
++
++                vm.register_ioevent(queue_evt, &io_addr, i as u32)
++                    .map_err(Error::RegisterIoEvent)?;
++            }
+ 
+-        vm.register_irqfd(mmio_device.interrupt_evt(), self.irq)
+-            .map_err(Error::RegisterIrqFd)?;
++            vm.register_irqfd(dev.interrupt_evt(), self.irq)
++                .map_err(Error::RegisterIrqFd)?;
+ 
+-        mmio_device.set_irq_line(self.irq);
++            dev.set_irq_line(self.irq);
++        }
+ 
+         self.bus
+-            .insert(Arc::new(Mutex::new(mmio_device)), self.mmio_base, MMIO_LEN)
++            .insert(mmio_device, self.mmio_base, MMIO_LEN)
+             .map_err(Error::BusError)?;
+         let ret = (self.mmio_base, self.irq);
+         self.id_to_dev_info.insert(
+@@ -326,7 +339,7 @@ mod tests {
+     use devices::virtio::{
+         ActivateResult, DeviceQueue, InterruptTransport, QueueConfig, VirtioDevice,
+     };
+-    use std::sync::Arc;
++    use std::sync::{Arc, Mutex};
+     use utils::errno;
+     use vm_memory::{GuestAddress, GuestMemoryMmap};
+ 
+@@ -342,11 +355,19 @@ mod tests {
+             type_id: u32,
+             device_id: &str,
+         ) -> Result<u64> {
+-            let mmio_device =
+-                devices::virtio::MmioTransport::new(guest_mem, DummyIrqChip::new().into(), device)
+-                    .unwrap();
+-            let (mmio_base, _irq) =
+-                self.register_mmio_device(vm, mmio_device, type_id, device_id.to_string())?;
++            let mmio_device = devices::virtio::MmioTransport::new(
++                guest_mem,
++                DummyIrqChip::new().into(),
++                device,
++                device_id.to_string(),
++            )
++            .unwrap();
++            let (mmio_base, _irq) = self.register_mmio_device(
++                vm,
++                Arc::new(Mutex::new(mmio_device)),
++                type_id,
++                device_id.to_string(),
++            )?;
+             #[cfg(target_arch = "x86_64")]
+             self.add_device_to_cmdline(_cmdline, mmio_base, _irq)?;
+             Ok(mmio_base)
+diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
+index c73b9e2..3dad69c 100644
+--- a/src/vmm/src/lib.rs
++++ b/src/vmm/src/lib.rs
+@@ -21,6 +21,10 @@ pub mod resources;
+ /// Signal handling utilities.
+ #[cfg(target_os = "linux")]
+ pub mod signal_handler;
++#[cfg(target_os = "linux")]
++pub mod control;
++#[cfg(target_os = "linux")]
++pub mod snapshot;
+ /// Wrappers over structures used to configure the VMM.
+ pub mod vmm_config;
+ 
+@@ -215,6 +219,14 @@ pub struct Vmm {
+     /// Whether guest RAM is mapped in blocks, see `map_guest_ram_in_blocks()`.
+     #[cfg(target_os = "macos")]
+     ram_in_blocks: bool,
++    #[cfg(target_os = "linux")]
++    control: Arc<control::VmControl>,
++    #[cfg(target_os = "linux")]
++    paused: bool,
++    #[cfg(target_os = "linux")]
++    devices_paused: bool,
++    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++    paused_clock: Option<kvm_bindings::kvm_clock_data>,
+ }
+ 
+ impl Vmm {
+@@ -251,23 +263,189 @@ impl Vmm {
+     /// Sends a resume command to the vcpus.
+     #[cfg(target_os = "linux")]
+     pub fn resume_vcpus(&mut self) -> Result<()> {
+-        for handle in self.vcpus_handles.iter() {
++        self.request_vcpus(VcpuEvent::Resume)
++            .map(|_| ())
++            .map_err(|_| Error::VcpuResume)
++    }
++
++    #[cfg(target_os = "linux")]
++    fn request_vcpus<T>(
++        &self,
++        event: impl Fn(crossbeam_channel::Sender<T>) -> VcpuEvent,
++    ) -> std::result::Result<Vec<T>, String> {
++        let mut responses = Vec::with_capacity(self.vcpus_handles.len());
++        for handle in &self.vcpus_handles {
++            let (reply, response) = crossbeam_channel::bounded(1);
+             handle
+-                .send_event(VcpuEvent::Resume)
+-                .map_err(Error::VcpuEvent)?;
++                .send_event(event(reply))
++                .map_err(|e| format!("cannot signal a vCPU: {e}"))?;
++            responses.push(response);
++        }
++        responses
++            .into_iter()
++            .map(|response| {
++                response
++                    .recv_timeout(Duration::from_secs(5))
++                    .map_err(|e| format!("a vCPU did not answer: {e}"))
++            })
++            .collect()
++    }
++
++    #[cfg(target_os = "linux")]
++    pub fn control(&self) -> Arc<control::VmControl> {
++        self.control.clone()
++    }
++
++    #[cfg(target_os = "linux")]
++    pub fn pause(&mut self) -> std::result::Result<(), String> {
++        if self.paused {
++            return Ok(());
++        }
++        if let Err(error) = self.request_vcpus(VcpuEvent::Pause) {
++            let _ = self.request_vcpus(VcpuEvent::Resume);
++            return Err(error);
++        }
++        #[cfg(target_arch = "x86_64")]
++        {
++            let mut clock = self
++                .vm
++                .fd()
++                .get_clock()
++                .map_err(|e| format!("cannot read the guest clock: {e}"))?;
++            clock.flags = 0;
++            self.paused_clock = Some(clock);
+         }
+-        for handle in self.vcpus_handles.iter() {
+-            match handle
+-                .response_receiver()
+-                .recv_timeout(Duration::from_millis(1000))
+-            {
+-                Ok(VcpuResponse::Resumed) => (),
+-                _ => return Err(Error::VcpuResume),
++        self.paused = true;
++        Ok(())
++    }
++
++    #[cfg(target_os = "linux")]
++    pub fn resume(&mut self) -> std::result::Result<(), String> {
++        if !self.paused {
++            return Ok(());
++        }
++        if self.devices_paused {
++            for device in self.mmio_device_manager.snapshottables() {
++                let mut device = device.lock().unwrap();
++                device
++                    .resume()
++                    .map_err(|e| format!("cannot resume device {}: {e:?}", device.id()))?;
+             }
++            self.devices_paused = false;
++        }
++        #[cfg(target_arch = "x86_64")]
++        if let Some(clock) = self.paused_clock.take() {
++            self.vm
++                .fd()
++                .set_clock(&clock)
++                .map_err(|e| format!("cannot restore the guest clock: {e}"))?;
+         }
++        self.request_vcpus(VcpuEvent::Resume)?;
++        self.paused = false;
+         Ok(())
+     }
+ 
++    #[cfg(target_os = "linux")]
++    pub fn snapshot_manifest(&self, vcpu_count: u8) -> snapshot::Manifest {
++        snapshot::Manifest {
++            manifest_version: snapshot::MANIFEST_VERSION,
++            libkrun_version: env!("CARGO_PKG_VERSION").to_string(),
++            arch: std::env::consts::ARCH.to_string(),
++            cpu: snapshot::host_cpu(),
++            vcpu_count,
++            regions: snapshot::memory_layout(&self.guest_memory),
++            devices: self
++                .mmio_device_manager
++                .snapshottables()
++                .iter()
++                .map(|device| device.lock().unwrap().id().to_string())
++                .collect(),
++        }
++    }
++
++    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++    pub fn snapshot(&mut self, dir: &std::path::Path) -> std::result::Result<(), String> {
++        self.pause()?;
++        if !self.devices_paused {
++            let devices = self.mmio_device_manager.snapshottables().to_vec();
++            for (index, device) in devices.iter().enumerate() {
++                let paused = {
++                    let mut device = device.lock().unwrap();
++                    device
++                        .pause()
++                        .map_err(|e| format!("cannot pause device {}: {e:?}", device.id()))
++                };
++                if let Err(error) = paused {
++                    for earlier in &devices[..index] {
++                        let mut earlier = earlier.lock().unwrap();
++                        if let Err(e) = earlier.resume() {
++                            error!("cannot resume device {}: {e:?}", earlier.id());
++                        }
++                    }
++                    return Err(error);
++                }
++            }
++            self.devices_paused = true;
++        }
++        let clock = self
++            .paused_clock
++            .ok_or_else(|| "the guest clock was not saved".to_string())?;
++        let vm = self
++            .vm
++            .save_state()
++            .map_err(|e| format!("cannot save the VM state: {e}"))?
++            .with_clock(clock)
++            .to_bytes();
++        let vcpus = self
++            .request_vcpus(VcpuEvent::SaveState)?
++            .into_iter()
++            .collect::<std::result::Result<Vec<_>, String>>()?;
++        let mut devices = Vec::new();
++        for device in self.mmio_device_manager.snapshottables() {
++            let device = device.lock().unwrap();
++            let state = device
++                .save()
++                .map_err(|e| format!("cannot save device {}: {e:?}", device.id()))?;
++            devices.push(snapshot::SavedDevice {
++                id: device.id().to_string(),
++                version: state.version,
++                bytes: state.bytes,
++            });
++        }
++        let vmstate = snapshot::Vmstate {
++            vm,
++            vcpus,
++            devices,
++        };
++        snapshot::write_snapshot(
++            dir,
++            &self.snapshot_manifest(self.vcpus_handles.len() as u8),
++            &vmstate,
++            &self.guest_memory,
++        )
++        .map_err(|e| e.to_string())
++    }
++
++    #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
++    pub fn snapshot(&mut self, _dir: &std::path::Path) -> std::result::Result<(), String> {
++        Err("snapshots need an x86_64 Linux host".into())
++    }
++
++    #[cfg(target_os = "linux")]
++    fn handle_control(&mut self) {
++        for (request, reply) in self.control.take() {
++            let result = match &request {
++                control::VmCtl::Pause => self.pause(),
++                control::VmCtl::Resume => self.resume(),
++                control::VmCtl::Snapshot(dir) => self.snapshot(dir),
++            };
++            if let Err(e) = &result {
++                error!("vm {request:?} failed: {e}");
++            }
++            let _ = reply.send(result);
++        }
++    }
++
+     #[cfg(target_os = "macos")]
+     pub fn resume_vcpus(&mut self) -> Result<()> {
+         Ok(())
+@@ -442,6 +620,12 @@ impl Subscriber for Vmm {
+         let source = event.fd();
+         let event_set = event.event_set();
+ 
++        #[cfg(target_os = "linux")]
++        if source == self.control.as_raw_fd() && event_set == EventSet::IN {
++            self.handle_control();
++            return;
++        }
++
+         #[cfg(target_arch = "x86_64")]
+         if source == self.reset_evt.as_raw_fd() && event_set == EventSet::IN {
+             let _ = self.reset_evt.read();
+@@ -481,6 +665,11 @@ impl Subscriber for Vmm {
+             EventSet::IN,
+             self.reset_evt.as_raw_fd() as u64,
+         ));
++        #[cfg(target_os = "linux")]
++        list.push(EpollEvent::new(
++            EventSet::IN,
++            self.control.as_raw_fd() as u64,
++        ));
+         list
+     }
+ }
+diff --git a/src/vmm/src/linux/vstate.rs b/src/vmm/src/linux/vstate.rs
+index dd10ac3..3450816 100644
+--- a/src/vmm/src/linux/vstate.rs
++++ b/src/vmm/src/linux/vstate.rs
+@@ -219,6 +219,8 @@ pub enum Error {
+     #[cfg(target_arch = "x86_64")]
+     /// Failed to set KVM vcpu event.
+     VcpuSetVcpuEvents(kvm_ioctls::Error),
++    /// Saved vCPU or VM state could not be decoded.
++    SnapshotState(String),
+     #[cfg(target_arch = "x86_64")]
+     /// Failed to set KVM vcpu xcrs.
+     VcpuSetXcrs(kvm_ioctls::Error),
+@@ -392,6 +394,7 @@ impl Display for Error {
+             VcpuSetSregs(e) => write!(f, "Failed to set KVM vcpu sregs: {e}"),
+             #[cfg(target_arch = "x86_64")]
+             VcpuSetVcpuEvents(e) => write!(f, "Failed to set KVM vcpu event: {e}"),
++            SnapshotState(e) => write!(f, "Invalid saved state: {e}"),
+             #[cfg(target_arch = "x86_64")]
+             VcpuSetXcrs(e) => write!(f, "Failed to set KVM vcpu xcrs: {e}"),
+             #[cfg(target_arch = "x86_64")]
+@@ -835,7 +838,6 @@ impl Vm {
+         &self.fd
+     }
+ 
+-    #[allow(unused)]
+     #[cfg(target_arch = "x86_64")]
+     /// Saves and returns the Kvm Vm state.
+     pub fn save_state(&self) -> Result<VmState> {
+@@ -878,7 +880,6 @@ impl Vm {
+         })
+     }
+ 
+-    #[allow(unused)]
+     #[cfg(target_arch = "x86_64")]
+     /// Restores the Kvm Vm state.
+     pub fn restore_state(&self, state: &VmState) -> Result<()> {
+@@ -899,7 +900,6 @@ impl Vm {
+     }
+ }
+ 
+-#[allow(unused)]
+ #[cfg(target_arch = "x86_64")]
+ /// Structure holding VM kvm state.
+ pub struct VmState {
+@@ -943,6 +943,8 @@ pub struct Vcpu {
+     msr_list: MsrList,
+     #[cfg(target_arch = "x86_64")]
+     kernel_enomem_workaround: bool,
++    #[cfg(target_arch = "x86_64")]
++    restored: std::cell::Cell<bool>,
+ 
+     #[cfg(target_arch = "aarch64")]
+     mpidr: u64,
+@@ -1084,6 +1086,7 @@ impl Vcpu {
+             cpuid,
+             msr_list,
+             kernel_enomem_workaround,
++            restored: std::cell::Cell::new(false),
+             event_receiver,
+             event_sender: Some(event_sender),
+             response_receiver: Some(response_receiver),
+@@ -1325,7 +1328,6 @@ impl Vcpu {
+         ))
+     }
+ 
+-    #[allow(unused)]
+     #[cfg(target_arch = "x86_64")]
+     fn save_state(&self) -> Result<VcpuState> {
+         /*
+@@ -1370,7 +1372,11 @@ impl Vcpu {
+         let debug_regs = self.fd.get_debug_regs().map_err(Error::VcpuGetDebugRegs)?;
+         let lapic = self.fd.get_lapic().map_err(Error::VcpuGetLapic)?;
+         let nmsrs = self.fd.get_msrs(&mut msrs).map_err(Error::VcpuGetMsrs)?;
+-        assert_eq!(nmsrs, num_msrs);
++        if nmsrs != num_msrs {
++            return Err(Error::SnapshotState(format!(
++                "KVM returned {nmsrs} of {num_msrs} MSRs"
++            )));
++        }
+         let vcpu_events = self
+             .fd
+             .get_vcpu_events()
+@@ -1389,7 +1395,6 @@ impl Vcpu {
+         })
+     }
+ 
+-    #[allow(unused)]
+     #[cfg(target_arch = "x86_64")]
+     fn restore_state(&self, state: VcpuState) -> Result<()> {
+         /*
+@@ -1436,7 +1441,43 @@ impl Vcpu {
+         self.fd
+             .set_lapic(&state.lapic)
+             .map_err(Error::VcpuSetLapic)?;
+-        self.fd.set_msrs(&state.msrs).map_err(Error::VcpuSetMsrs)?;
++        const MSR_IA32_TSC: u32 = 0x10;
++        const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
++        let entries = state.msrs.as_slice();
++        let tsc = entries
++            .iter()
++            .find(|entry| entry.index == MSR_IA32_TSC)
++            .map(|entry| entry.data);
++        let (deferred, first): (Vec<_>, Vec<_>) = entries
++            .iter()
++            .copied()
++            .partition(|entry| entry.index == MSR_IA32_TSC_DEADLINE);
++        let deferred: Vec<_> = deferred
++            .into_iter()
++            .map(|mut entry| {
++                if entry.data == 0 {
++                    if let Some(tsc) = tsc {
++                        entry.data = tsc;
++                    }
++                }
++                entry
++            })
++            .collect();
++        for batch in [first, deferred] {
++            if batch.is_empty() {
++                continue;
++            }
++            let msrs = Msrs::from_entries(&batch)
++                .map_err(|e| Error::SnapshotState(format!("msrs: {e:?}")))?;
++            let set = self.fd.set_msrs(&msrs).map_err(Error::VcpuSetMsrs)?;
++            if set != batch.len() {
++                return Err(Error::SnapshotState(format!(
++                    "KVM set {set} of {} MSRs; MSR {:#x} was refused",
++                    batch.len(),
++                    batch[set].index
++                )));
++            }
++        }
+         self.fd
+             .set_vcpu_events(&state.vcpu_events)
+             .map_err(Error::VcpuSetVcpuEvents)?;
+@@ -1534,10 +1575,12 @@ impl Vcpu {
+                 }
+                 VcpuExit::Hlt => {
+                     info!("Received KVM_EXIT_HLT signal");
++                    self.note_restored_exit("KVM_EXIT_HLT");
+                     Ok(VcpuEmulation::Stopped)
+                 }
+                 VcpuExit::Shutdown => {
+                     info!("Received KVM_EXIT_SHUTDOWN signal");
++                    self.note_restored_exit("KVM_EXIT_SHUTDOWN");
+                     Ok(VcpuEmulation::Stopped)
+                 }
+                 // Documentation specifies that below kvm exits are considered
+@@ -1553,10 +1596,12 @@ impl Vcpu {
+                 VcpuExit::SystemEvent(event, _reason) => match event {
+                     KVM_SYSTEM_EVENT_SHUTDOWN => {
+                         info!("Received KVM_SYSTEM_EVENT_SHUTDOWN");
++                        self.note_restored_exit("KVM_SYSTEM_EVENT_SHUTDOWN");
+                         Ok(VcpuEmulation::Stopped)
+                     }
+                     KVM_SYSTEM_EVENT_RESET => {
+                         info!("Received KVM_SYSTEM_EVENT_RESET");
++                        self.note_restored_exit("KVM_SYSTEM_EVENT_RESET");
+                         Ok(VcpuEmulation::Reset)
+                     }
+                     _ => {
+@@ -1626,63 +1671,125 @@ impl Vcpu {
+             }
+         }
+ 
+-        // By default don't change state.
+-        let mut state = StateMachine::next(Self::running);
+-
+-        // Break this emulation loop on any transition request/external event.
+         match self.event_receiver.try_recv() {
+-            // Running ---- Pause ----> Paused
+-            Ok(VcpuEvent::Pause) => {
+-                // Nothing special to do.
+-                self.response_sender
+-                    .send(VcpuResponse::Paused)
+-                    .expect("failed to send pause status");
+-
+-                // TODO: we should call `KVM_KVMCLOCK_CTRL` here to make sure
+-                // TODO continued: the guest soft lockup watchdog does not panic on Resume.
+-
+-                // Move to 'paused' state.
+-                state = StateMachine::next(Self::paused);
+-            }
+-            Ok(VcpuEvent::Resume) => {
+-                self.response_sender
+-                    .send(VcpuResponse::Resumed)
+-                    .expect("failed to send resume status");
+-            }
+-            // Unhandled exit of the other end.
++            Ok(event) => self.handle_event(event, true),
+             Err(TryRecvError::Disconnected) => {
+-                // Move to 'exited' state.
+-                state = self.exit(VcpuResponse::Exited(FC_EXIT_CODE_GENERIC_ERROR));
++                self.exit(VcpuResponse::Exited(FC_EXIT_CODE_GENERIC_ERROR))
+             }
+-            // All other events or lack thereof have no effect on current 'running' state.
+-            Err(TryRecvError::Empty) => (),
++            Err(TryRecvError::Empty) => StateMachine::next(Self::running),
+         }
+-
+-        state
+     }
+ 
+-    // This is the main loop of the `Paused` state.
+     fn paused(&mut self) -> StateMachine<Self> {
+         match self.event_receiver.recv() {
+-            // Paused ---- Resume ----> Running
+-            Ok(VcpuEvent::Resume) => {
+-                // Nothing special to do.
+-                self.response_sender
+-                    .send(VcpuResponse::Resumed)
+-                    .expect("failed to send resume status");
+-                // Move to 'running' state.
++            Ok(event) => self.handle_event(event, false),
++            Err(_) => self.exit(VcpuResponse::Exited(FC_EXIT_CODE_GENERIC_ERROR)),
++        }
++    }
++
++    fn handle_event(&mut self, event: VcpuEvent, running: bool) -> StateMachine<Self> {
++        match event {
++            VcpuEvent::Pause(reply) => {
++                #[cfg(target_arch = "x86_64")]
++                if running {
++                    if let Err(e) = self.fd.kvmclock_ctrl() {
++                        debug!("KVM_KVMCLOCK_CTRL: {e}");
++                    }
++                }
++                let _ = reply.send(());
++                StateMachine::next(Self::paused)
++            }
++            VcpuEvent::Resume(reply) => {
++                let _ = reply.send(());
+                 StateMachine::next(Self::running)
+             }
+-            // All other events have no effect on current 'paused' state.
+-            Ok(_) => StateMachine::next(Self::paused),
+-            // Unhandled exit of the other end.
+-            Err(_) => {
+-                // Move to 'exited' state.
+-                self.exit(VcpuResponse::Exited(FC_EXIT_CODE_GENERIC_ERROR))
++            #[cfg(target_arch = "x86_64")]
++            VcpuEvent::SaveState(reply) => {
++                let state = if running {
++                    Err("the vcpu must be paused before its state is saved".to_string())
++                } else {
++                    self.save_state()
++                        .map(|state| state.to_bytes())
++                        .map_err(|e| e.to_string())
++                };
++                let _ = reply.send(state);
++                if running {
++                    StateMachine::next(Self::running)
++                } else {
++                    StateMachine::next(Self::paused)
++                }
+             }
+         }
+     }
+ 
++    #[cfg(target_arch = "x86_64")]
++    pub fn restore_saved_state(&self, bytes: &[u8]) -> Result<()> {
++        self.restore_state(VcpuState::from_bytes(bytes)?)?;
++        self.restored.set(true);
++        Ok(())
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    fn tsc_attr(offset: &mut u64) -> kvm_bindings::kvm_device_attr {
++        kvm_bindings::kvm_device_attr {
++            flags: 0,
++            group: kvm_bindings::KVM_VCPU_TSC_CTRL,
++            attr: u64::from(kvm_bindings::KVM_VCPU_TSC_OFFSET),
++            addr: offset as *mut u64 as u64,
++        }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    fn device_attr(&self, request: libc::c_ulong, attr: &kvm_bindings::kvm_device_attr) -> bool {
++        use std::os::fd::AsRawFd;
++        unsafe { libc::ioctl(self.fd.as_raw_fd(), request as _, attr) == 0 }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    pub fn tsc_offset(&self) -> Option<u64> {
++        const KVM_HAS_DEVICE_ATTR: libc::c_ulong = 0x4018_aee3;
++        const KVM_GET_DEVICE_ATTR: libc::c_ulong = 0x4018_aee2;
++        let mut offset = 0u64;
++        let attr = Self::tsc_attr(&mut offset);
++        if !self.device_attr(KVM_HAS_DEVICE_ATTR, &attr)
++            || !self.device_attr(KVM_GET_DEVICE_ATTR, &attr)
++        {
++            return None;
++        }
++        Some(offset)
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    pub fn set_tsc_offset(&self, mut offset: u64) -> Result<()> {
++        const KVM_SET_DEVICE_ATTR: libc::c_ulong = 0x4018_aee1;
++        let attr = Self::tsc_attr(&mut offset);
++        if self.device_attr(KVM_SET_DEVICE_ATTR, &attr) {
++            Ok(())
++        } else {
++            Err(Error::SnapshotState(format!(
++                "tsc offset: {}",
++                io::Error::last_os_error()
++            )))
++        }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    fn note_restored_exit(&self, exit: &str) {
++        if !self.restored.get() {
++            return;
++        }
++        match (self.fd.get_regs(), self.fd.get_sregs()) {
++            (Ok(regs), Ok(sregs)) => error!(
++                "vcpu {} stopped with {exit} after a restore: rip={:#x} rsp={:#x} cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x}",
++                self.id, regs.rip, regs.rsp, sregs.cr0, sregs.cr3, sregs.cr4, sregs.efer
++            ),
++            _ => error!("vcpu {} stopped with {exit} after a restore", self.id),
++        }
++    }
++
++    #[cfg(not(target_arch = "x86_64"))]
++    fn note_restored_exit(&self, _exit: &str) {}
++
+     #[cfg(not(test))]
+     // Transition to the exited state.
+     fn exit(&mut self, response: VcpuResponse) -> StateMachine<Self> {
+@@ -1731,6 +1838,142 @@ impl Drop for Vcpu {
+     }
+ }
+ 
++#[cfg(target_arch = "x86_64")]
++fn pod_bytes<T>(value: &T) -> Vec<u8> {
++    unsafe {
++        std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>())
++    }
++    .to_vec()
++}
++
++#[cfg(target_arch = "x86_64")]
++fn pod_slice_bytes<T: Copy>(values: &[T]) -> Vec<u8> {
++    unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values)) }
++        .to_vec()
++}
++
++#[cfg(target_arch = "x86_64")]
++fn pod_from<T>(bytes: &[u8]) -> Result<T> {
++    if bytes.len() != std::mem::size_of::<T>() {
++        return Err(Error::SnapshotState(format!(
++            "{} has {} bytes, expected {}",
++            std::any::type_name::<T>(),
++            bytes.len(),
++            std::mem::size_of::<T>()
++        )));
++    }
++    Ok(unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const T) })
++}
++
++#[cfg(target_arch = "x86_64")]
++fn pod_vec_from<T: Copy>(bytes: &[u8]) -> Result<Vec<T>> {
++    let size = std::mem::size_of::<T>();
++    if size == 0 || !bytes.len().is_multiple_of(size) {
++        return Err(Error::SnapshotState(format!(
++            "{} list has {} bytes",
++            std::any::type_name::<T>(),
++            bytes.len()
++        )));
++    }
++    Ok(bytes
++        .chunks_exact(size)
++        .map(|chunk| unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const T) })
++        .collect())
++}
++
++#[cfg(target_arch = "x86_64")]
++fn push_section(out: &mut Vec<u8>, bytes: &[u8]) {
++    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
++    out.extend_from_slice(bytes);
++}
++
++#[cfg(target_arch = "x86_64")]
++fn split_sections(mut bytes: &[u8], count: usize) -> Result<Vec<&[u8]>> {
++    let mut sections = Vec::with_capacity(count);
++    for _ in 0..count {
++        let len = bytes
++            .get(..4)
++            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
++            .ok_or_else(|| Error::SnapshotState("truncated section length".into()))?;
++        let section = bytes
++            .get(4..4 + len)
++            .ok_or_else(|| Error::SnapshotState("truncated section".into()))?;
++        sections.push(section);
++        bytes = &bytes[4 + len..];
++    }
++    if !bytes.is_empty() {
++        return Err(Error::SnapshotState("trailing bytes after the last section".into()));
++    }
++    Ok(sections)
++}
++
++#[cfg(target_arch = "x86_64")]
++impl VmState {
++    pub fn with_clock(mut self, clock: kvm_clock_data) -> Self {
++        self.clock = clock;
++        self
++    }
++
++    pub fn to_bytes(&self) -> Vec<u8> {
++        let mut out = Vec::new();
++        push_section(&mut out, &pod_bytes(&self.pitstate));
++        push_section(&mut out, &pod_bytes(&self.clock));
++        push_section(&mut out, &pod_bytes(&self.pic_master));
++        push_section(&mut out, &pod_bytes(&self.pic_slave));
++        push_section(&mut out, &pod_bytes(&self.ioapic));
++        out
++    }
++
++    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
++        let s = split_sections(bytes, 5)?;
++        Ok(VmState {
++            pitstate: pod_from(s[0])?,
++            clock: pod_from(s[1])?,
++            pic_master: pod_from(s[2])?,
++            pic_slave: pod_from(s[3])?,
++            ioapic: pod_from(s[4])?,
++        })
++    }
++}
++
++#[cfg(target_arch = "x86_64")]
++impl VcpuState {
++    pub fn to_bytes(&self) -> Vec<u8> {
++        let mut out = Vec::new();
++        push_section(&mut out, &pod_slice_bytes(self.cpuid.as_slice()));
++        push_section(&mut out, &pod_slice_bytes(self.msrs.as_slice()));
++        push_section(&mut out, &pod_bytes(&self.debug_regs));
++        push_section(&mut out, &pod_bytes(&self.lapic));
++        push_section(&mut out, &pod_bytes(&self.mp_state));
++        push_section(&mut out, &pod_bytes(&self.regs));
++        push_section(&mut out, &pod_bytes(&self.sregs));
++        push_section(&mut out, &pod_bytes(&self.vcpu_events));
++        push_section(&mut out, &pod_bytes(&self.xcrs));
++        push_section(&mut out, &pod_bytes(&self.xsave));
++        out
++    }
++
++    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
++        let s = split_sections(bytes, 10)?;
++        let cpuid = CpuId::from_entries(&pod_vec_from::<kvm_bindings::kvm_cpuid_entry2>(s[0])?)
++            .map_err(|e| Error::SnapshotState(format!("cpuid: {e:?}")))?;
++        let msrs = Msrs::from_entries(&pod_vec_from::<kvm_bindings::kvm_msr_entry>(s[1])?)
++            .map_err(|e| Error::SnapshotState(format!("msrs: {e:?}")))?;
++        Ok(VcpuState {
++            cpuid,
++            msrs,
++            debug_regs: pod_from(s[2])?,
++            lapic: pod_from(s[3])?,
++            mp_state: pod_from(s[4])?,
++            regs: pod_from(s[5])?,
++            sregs: pod_from(s[6])?,
++            vcpu_events: pod_from(s[7])?,
++            xcrs: pod_from(s[8])?,
++            xsave: pod_from(s[9])?,
++        })
++    }
++}
++
+ #[cfg(target_arch = "x86_64")]
+ /// Structure holding VCPU kvm state.
+ pub struct VcpuState {
+@@ -1746,25 +1989,21 @@ pub struct VcpuState {
+     xsave: kvm_xsave,
+ }
+ 
+-// Allow currently unused Pause and Exit events. These will be used by the vmm later on.
+-#[allow(unused)]
+ #[derive(Debug)]
+ /// List of events that the Vcpu can receive.
+ pub enum VcpuEvent {
+     /// Pause the Vcpu.
+-    Pause,
++    Pause(Sender<()>),
+     /// Event that should resume the Vcpu.
+-    Resume,
+-    // Serialize and Deserialize to follow after we get the support from kvm-ioctls.
++    Resume(Sender<()>),
++    /// Save the paused Vcpu's state.
++    #[cfg(target_arch = "x86_64")]
++    SaveState(Sender<result::Result<Vec<u8>, String>>),
+ }
+ 
+ #[derive(Debug, Eq, PartialEq)]
+ /// List of responses that the Vcpu reports.
+ pub enum VcpuResponse {
+-    /// Vcpu is paused.
+-    Paused,
+-    /// Vcpu is resumed.
+-    Resumed,
+     /// Vcpu is stopped.
+     Exited(u8),
+     /// The guest asked for a reset.
+@@ -1842,7 +2081,7 @@ mod tests {
+     impl Drop for VcpuHandle {
+         fn drop(&mut self) {
+             // Make sure the Vcpu is out of KVM_RUN.
+-            self.send_event(VcpuEvent::Pause).unwrap();
++            self.send_event(VcpuEvent::Pause(unbounded().0)).unwrap();
+             // Close the original channel so that the Vcpu thread errors and goes to exit state.
+             let (event_sender, _event_receiver) = unbounded();
+             self.event_sender = event_sender;
+diff --git a/src/vmm/src/snapshot/mod.rs b/src/vmm/src/snapshot/mod.rs
+new file mode 100644
+index 0000000..40cd739
+--- /dev/null
++++ b/src/vmm/src/snapshot/mod.rs
+@@ -0,0 +1,379 @@
++use std::fmt::{Display, Formatter};
++use std::fs::{self, File};
++use std::io;
++use std::os::unix::fs::FileExt;
++use std::os::unix::io::AsRawFd;
++use std::path::Path;
++
++use serde::{Deserialize, Serialize};
++use vm_memory::{Address, GuestMemory, GuestMemoryMmap, GuestMemoryRegion};
++
++pub const MANIFEST_NAME: &str = "manifest.json";
++pub const VMSTATE_NAME: &str = "vmstate.json";
++pub const MEMORY_NAME: &str = "memory.img";
++pub const MANIFEST_VERSION: u32 = 1;
++
++#[derive(Debug)]
++pub enum SnapErr {
++    Io(io::Error),
++    Version { expected: u32, found: u32 },
++    State(String),
++}
++
++impl From<io::Error> for SnapErr {
++    fn from(e: io::Error) -> Self {
++        SnapErr::Io(e)
++    }
++}
++
++impl Display for SnapErr {
++    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
++        match self {
++            SnapErr::Io(e) => write!(f, "snapshot I/O: {e}"),
++            SnapErr::Version { expected, found } => {
++                write!(f, "snapshot version {found}, expected {expected}")
++            }
++            SnapErr::State(e) => write!(f, "{e}"),
++        }
++    }
++}
++
++pub use devices::snapshot::{DeviceState, Snapshottable};
++
++#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
++pub struct MemoryRegion {
++    pub guest_addr: u64,
++    pub size: u64,
++    pub offset: u64,
++}
++
++#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
++pub struct Manifest {
++    pub manifest_version: u32,
++    pub libkrun_version: String,
++    pub arch: String,
++    pub cpu: String,
++    pub vcpu_count: u8,
++    pub regions: Vec<MemoryRegion>,
++    pub devices: Vec<String>,
++}
++
++#[derive(Serialize, Deserialize)]
++pub struct SavedDevice {
++    pub id: String,
++    pub version: u8,
++    pub bytes: Vec<u8>,
++}
++
++#[derive(Serialize, Deserialize)]
++pub struct Vmstate {
++    pub vm: Vec<u8>,
++    pub vcpus: Vec<Vec<u8>>,
++    pub devices: Vec<SavedDevice>,
++}
++
++pub fn host_cpu() -> String {
++    let info = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
++    let mut fields = Vec::new();
++    for key in ["vendor_id", "cpu family", "model", "model name", "CPU implementer", "CPU part"] {
++        if let Some(value) = info.lines().find_map(|line| {
++            let (name, value) = line.split_once(':')?;
++            (name.trim() == key).then(|| value.trim().to_string())
++        }) {
++            fields.push(format!("{key}={value}"));
++        }
++    }
++    fields.join(";")
++}
++
++impl Manifest {
++    pub fn validate(&self, expected: &Manifest) -> Result<(), SnapErr> {
++        if self.manifest_version != MANIFEST_VERSION {
++            return Err(SnapErr::Version {
++                expected: MANIFEST_VERSION,
++                found: self.manifest_version,
++            });
++        }
++        let mismatch = |field: &str, saved: &dyn std::fmt::Debug, now: &dyn std::fmt::Debug| {
++            SnapErr::State(format!(
++                "the snapshot's {field} ({saved:?}) does not match this VM ({now:?})"
++            ))
++        };
++        if self.libkrun_version != expected.libkrun_version {
++            return Err(mismatch(
++                "libkrun version",
++                &self.libkrun_version,
++                &expected.libkrun_version,
++            ));
++        }
++        if self.arch != expected.arch {
++            return Err(mismatch("architecture", &self.arch, &expected.arch));
++        }
++        if self.cpu != expected.cpu {
++            return Err(mismatch("host CPU", &self.cpu, &expected.cpu));
++        }
++        if self.vcpu_count != expected.vcpu_count {
++            return Err(mismatch("vCPU count", &self.vcpu_count, &expected.vcpu_count));
++        }
++        let layout = |regions: &[MemoryRegion]| -> Vec<(u64, u64)> {
++            regions.iter().map(|r| (r.guest_addr, r.size)).collect()
++        };
++        if layout(&self.regions) != layout(&expected.regions) {
++            return Err(mismatch(
++                "memory layout",
++                &layout(&self.regions),
++                &layout(&expected.regions),
++            ));
++        }
++        if self.devices != expected.devices {
++            return Err(mismatch("devices", &self.devices, &expected.devices));
++        }
++        Ok(())
++    }
++}
++
++fn page_size() -> u64 {
++    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
++    if size > 0 {
++        size as u64
++    } else {
++        4096
++    }
++}
++
++pub fn memory_layout(mem: &GuestMemoryMmap) -> Vec<MemoryRegion> {
++    let page = page_size();
++    let mut offset = 0;
++    mem.iter()
++        .map(|region| {
++            let saved = MemoryRegion {
++                guest_addr: region.start_addr().raw_value(),
++                size: region.len(),
++                offset,
++            };
++            offset += region.len().div_ceil(page) * page;
++            saved
++        })
++        .collect()
++}
++
++pub fn write_memory(mem: &GuestMemoryMmap, path: &Path) -> Result<Vec<MemoryRegion>, SnapErr> {
++    let file = fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(path)?;
++    let page = page_size() as usize;
++    let layout = memory_layout(mem);
++    let mut end = 0;
++    for (region, saved) in mem.iter().zip(&layout) {
++        let host = mem
++            .get_host_address(region.start_addr())
++            .map_err(|e| SnapErr::State(format!("guest memory host address: {e:?}")))?;
++        let bytes = unsafe { std::slice::from_raw_parts(host, region.len() as usize) };
++        for (index, chunk) in bytes.chunks(page).enumerate() {
++            if chunk.iter().all(|&b| b == 0) {
++                continue;
++            }
++            file.write_all_at(chunk, saved.offset + (index * page) as u64)?;
++        }
++        end = saved.offset + saved.size.div_ceil(page as u64) * page as u64;
++    }
++    file.set_len(end)?;
++    file.sync_all()?;
++    Ok(layout)
++}
++
++pub fn map_memory(
++    mem: &GuestMemoryMmap,
++    path: &Path,
++    regions: &[MemoryRegion],
++) -> Result<(), SnapErr> {
++    let file = File::open(path)?;
++    let length = file.metadata()?.len();
++    let page = page_size();
++    for (region, saved) in mem.iter().zip(regions) {
++        if saved.offset.checked_add(saved.size).is_none_or(|end| end > length) {
++            return Err(SnapErr::State(format!(
++                "memory.img is too short for the region at {:#x}",
++                saved.guest_addr
++            )));
++        }
++        if region.start_addr().raw_value() != saved.guest_addr || region.len() != saved.size {
++            return Err(SnapErr::State(format!(
++                "memory region at {:#x} does not match the snapshot",
++                saved.guest_addr
++            )));
++        }
++        let host = mem
++            .get_host_address(region.start_addr())
++            .map_err(|e| SnapErr::State(format!("guest memory host address: {e:?}")))?;
++        let aligned = (host as u64).is_multiple_of(page)
++            && saved.size.is_multiple_of(page)
++            && saved.offset.is_multiple_of(page);
++        if aligned {
++            let mapped = unsafe {
++                libc::mmap(
++                    host as *mut libc::c_void,
++                    saved.size as usize,
++                    libc::PROT_READ | libc::PROT_WRITE,
++                    libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE,
++                    file.as_raw_fd(),
++                    saved.offset as libc::off_t,
++                )
++            };
++            if mapped != host as *mut libc::c_void {
++                return Err(SnapErr::Io(io::Error::last_os_error()));
++            }
++        } else {
++            let bytes = unsafe { std::slice::from_raw_parts_mut(host, saved.size as usize) };
++            file.read_exact_at(bytes, saved.offset)?;
++        }
++    }
++    Ok(())
++}
++
++pub fn write_snapshot(
++    dir: &Path,
++    manifest: &Manifest,
++    vmstate: &Vmstate,
++    mem: &GuestMemoryMmap,
++) -> Result<(), SnapErr> {
++    fs::create_dir_all(dir)?;
++    write_memory(mem, &dir.join(MEMORY_NAME))?;
++    let vmstate = serde_json::to_vec(vmstate).map_err(|e| SnapErr::State(e.to_string()))?;
++    write_synced(&dir.join(VMSTATE_NAME), &vmstate)?;
++    let manifest =
++        serde_json::to_vec_pretty(manifest).map_err(|e| SnapErr::State(e.to_string()))?;
++    write_synced(&dir.join(MANIFEST_NAME), &manifest)?;
++    File::open(dir)?.sync_all()?;
++    Ok(())
++}
++
++fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), SnapErr> {
++    let file = File::create(path)?;
++    file.write_all_at(bytes, 0)?;
++    file.sync_all()?;
++    Ok(())
++}
++
++pub fn read_snapshot(dir: &Path) -> Result<(Manifest, Vmstate), SnapErr> {
++    let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join(MANIFEST_NAME))?)
++        .map_err(|e| SnapErr::State(format!("manifest: {e}")))?;
++    let vmstate: Vmstate = serde_json::from_slice(&fs::read(dir.join(VMSTATE_NAME))?)
++        .map_err(|e| SnapErr::State(format!("vm state: {e}")))?;
++    Ok((manifest, vmstate))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use vm_memory::{Bytes, GuestAddress};
++
++    fn manifest() -> Manifest {
++        Manifest {
++            manifest_version: MANIFEST_VERSION,
++            libkrun_version: "1.19.8".into(),
++            arch: "x86_64".into(),
++            cpu: "vendor_id=GenuineIntel".into(),
++            vcpu_count: 2,
++            regions: vec![MemoryRegion {
++                guest_addr: 0,
++                size: 0x2000,
++                offset: 0,
++            }],
++            devices: vec!["root".into(), "vsock0".into()],
++        }
++    }
++
++    #[test]
++    fn validate_accepts_the_same_vm_and_rejects_any_difference() {
++        let saved = manifest();
++        assert!(saved.validate(&manifest()).is_ok());
++        for change in [
++            |m: &mut Manifest| m.vcpu_count = 1,
++            |m: &mut Manifest| m.arch = "aarch64".into(),
++            |m: &mut Manifest| m.cpu = "vendor_id=AuthenticAMD".into(),
++            |m: &mut Manifest| m.libkrun_version = "1.19.9".into(),
++            |m: &mut Manifest| m.regions[0].size = 0x1000,
++            |m: &mut Manifest| m.devices.reverse(),
++        ] {
++            let mut now = manifest();
++            change(&mut now);
++            assert!(saved.validate(&now).is_err());
++        }
++        let mut old = manifest();
++        old.manifest_version = 0;
++        assert!(matches!(
++            old.validate(&manifest()),
++            Err(SnapErr::Version { .. })
++        ));
++    }
++
++    #[test]
++    fn memory_round_trips_through_a_sparse_private_mapping() {
++        let dir = std::env::temp_dir().join(format!("krun-snap-mem-{}", std::process::id()));
++        fs::create_dir_all(&dir).unwrap();
++        let path = dir.join(MEMORY_NAME);
++        let page = page_size() as usize;
++        let ranges = [(GuestAddress(0), page * 4), (GuestAddress(0x10_0000), page * 2)];
++        let source = GuestMemoryMmap::<()>::from_ranges(&ranges).unwrap();
++        source.write_slice(&[0xaa; 16], GuestAddress(page as u64)).unwrap();
++        source
++            .write_slice(&[0xbb; 8], GuestAddress(0x10_0000 + page as u64 + 3))
++            .unwrap();
++        let layout = write_memory(&source, &path).unwrap();
++        assert_eq!(layout.len(), 2);
++        assert_eq!(layout[1].offset, (page * 4) as u64);
++        assert_eq!(fs::metadata(&path).unwrap().len(), (page * 6) as u64);
++
++        let target = GuestMemoryMmap::<()>::from_ranges(&ranges).unwrap();
++        target.write_slice(&[0x11; 16], GuestAddress(0)).unwrap();
++        map_memory(&target, &path, &layout).unwrap();
++        let mut buf = [0u8; 16];
++        target.read_slice(&mut buf, GuestAddress(page as u64)).unwrap();
++        assert_eq!(buf, [0xaa; 16]);
++        target.read_slice(&mut buf, GuestAddress(0)).unwrap();
++        assert_eq!(buf, [0; 16]);
++        let mut small = [0u8; 8];
++        target
++            .read_slice(&mut small, GuestAddress(0x10_0000 + page as u64 + 3))
++            .unwrap();
++        assert_eq!(small, [0xbb; 8]);
++
++        target.write_slice(&[0xcc; 16], GuestAddress(page as u64)).unwrap();
++        let again = GuestMemoryMmap::<()>::from_ranges(&ranges).unwrap();
++        map_memory(&again, &path, &layout).unwrap();
++        again.read_slice(&mut buf, GuestAddress(page as u64)).unwrap();
++        assert_eq!(buf, [0xaa; 16]);
++
++        let mut wrong = layout.clone();
++        wrong[0].size = page as u64;
++        assert!(map_memory(&again, &path, &wrong).is_err());
++        let mut beyond = layout.clone();
++        beyond[1].offset = (page * 8) as u64;
++        assert!(map_memory(&again, &path, &beyond).is_err());
++        fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn snapshot_directory_round_trips() {
++        let dir = std::env::temp_dir().join(format!("krun-snap-dir-{}", std::process::id()));
++        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x2000)]).unwrap();
++        let state = Vmstate {
++            vm: vec![1, 2, 3],
++            vcpus: vec![vec![4], vec![5, 6]],
++            devices: vec![SavedDevice {
++                id: "root".into(),
++                version: 3,
++                bytes: b"{}".to_vec(),
++            }],
++        };
++        write_snapshot(&dir, &manifest(), &state, &mem).unwrap();
++        let (read_manifest, read_state) = read_snapshot(&dir).unwrap();
++        assert_eq!(read_manifest, manifest());
++        assert_eq!(read_state.vm, vec![1, 2, 3]);
++        assert_eq!(read_state.vcpus.len(), 2);
++        assert_eq!(read_state.devices[0].id, "root");
++        fs::remove_dir_all(&dir).unwrap();
++    }
++}

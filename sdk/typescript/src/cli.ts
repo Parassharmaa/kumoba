@@ -46,13 +46,15 @@ import {
   elementLine,
   failureFor,
   fetchCatalog,
+  type ImageFormat,
+  imageExtension,
   MORE_ELEMENTS,
   NO_ELEMENTS,
   owedNote,
   prepare,
   readEvents,
+  readImage,
   readJson,
-  readPng,
 } from "./cli-run.js";
 import { KumobaError } from "./errors.js";
 import { checkedDownload, Http, shownUrl } from "./http.js";
@@ -275,7 +277,7 @@ function commandHelp(io: Io, spec: CommandSpec): void {
   }
   const output =
     spec.output === "bytes" && spec.render === "image"
-      ? "the path and size of the PNG it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the PNG to stdout"
+      ? "the path and size of the image it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the image to stdout"
       : spec.render === "elements"
         ? "one line per element: its role, its name and the point to click; --json prints JSON"
         : spec.output === "terminal"
@@ -416,9 +418,14 @@ async function saveBytes(
   return 0;
 }
 
-export function screenshotPath(root: string, id: string | undefined, nowMs: number): string {
+export function screenshotPath(
+  root: string,
+  id: string | undefined,
+  nowMs: number,
+  format: ImageFormat = "png"
+): string {
   const safe = (id ?? "sandbox").replace(/[^A-Za-z0-9._-]/g, "_");
-  return join(root, "screenshots", `${safe}-${String(nowMs)}.png`);
+  return join(root, "screenshots", `${safe}-${String(nowMs)}.${imageExtension(format)}`);
 }
 
 function privateDir(dir: string): void {
@@ -444,8 +451,8 @@ async function saveImage(
   parsed: Parsed,
   id: string | undefined
 ): Promise<number> {
-  const { png, width, height } = await readPng(response);
-  const path = parsed.output ?? screenshotPath(home(io.env, io.home), id, Date.now());
+  const { bytes: png, format, width, height } = await readImage(response);
+  const path = parsed.output ?? screenshotPath(home(io.env, io.home), id, Date.now(), format);
   try {
     writeImage(path, png, parsed.output === undefined);
   } catch (error) {
@@ -453,7 +460,7 @@ async function saveImage(
     throw new Exit(2, "cli_error", `cannot write ${saidPath(path)}: ${why}`);
   }
   if (parsed.json) {
-    io.stdout(`${JSON.stringify({ path, width, height, bytes: png.length })}\n`);
+    io.stdout(`${JSON.stringify({ path, format, width, height, bytes: png.length })}\n`);
   } else if (parsed.quiet) io.stdout(`${path}\n`);
   else io.stdout(`${path} ${String(width)}x${String(height)}\n`);
   return 0;
