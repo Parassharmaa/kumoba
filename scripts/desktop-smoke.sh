@@ -88,7 +88,7 @@ exact size-conflict-exit "$(status "${cli[@]}" desktop --user kumoba --width 192
 check size-conflict "$(cat "$scratch/err")" "running at 1024x768"
 exact size-half-exit "$(status "${cli[@]}" desktop --user kumoba --width 1920)" 1
 check size-half "$(cat "$scratch/err")" "together"
-exact size-range-exit "$(status "${cli[@]}" desktop --user kumoba --width 4096 --height 2160)" 1
+exact size-range-exit "$(status "${cli[@]}" desktop --user kumoba --width 8192 --height 2160)" 1
 check size-range "$(cat "$scratch/err")" "320 to 4096"
 "${cli[@]}" stop "$id" > /dev/null
 "${cli[@]}" start "$id" > /dev/null
