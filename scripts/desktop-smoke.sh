@@ -159,6 +159,17 @@ printf 'large png is %s bytes\n' "$(wc -c < "$scratch/large.png")"
 check large-cli-jpeg "$("${cli[@]}" screenshot --format jpeg --quality 60 -o "$scratch/large.jpg" --json)" '"format":"jpeg"'
 check large-cli-jpeg-size "$("${cli[@]}" screenshot --format jpeg -o "$scratch/large.jpg")" "2560x1600"
 python3 -I "$(dirname "$0")/mcp-smoke.py" --large "${cli[@]}"
+for extreme in 4096x4096 320x240; do
+  width=${extreme%x*}
+  height=${extreme#*x}
+  "${cli[@]}" stop "$id" > /dev/null
+  "${cli[@]}" start "$id" > /dev/null
+  check "extreme-$extreme-start" "$("${cli[@]}" desktop --user kumoba --width "$width" --height "$height" --json)" "\"width\":$width"
+  check "extreme-$extreme-screenshot" "$("${cli[@]}" screenshot --settle -o "$scratch/extreme.png")" "$scratch/extreme.png $extreme"
+  check "extreme-$extreme-png" "$(png "$scratch/extreme.png")" "$extreme"
+  "${cli[@]}" click $((width - 5)) $((height - 5)) > /dev/null
+  check "extreme-$extreme-pointer" "$("${cli[@]}" exec "$id" --user kumoba env=DISPLAY=:0 -- xdotool getmouselocation)" "x:$((width - 5)) y:$((height - 5))"
+done
 "${cli[@]}" delete "$id" > /dev/null
 id=""
 echo DESKTOP_SMOKE_PASS
