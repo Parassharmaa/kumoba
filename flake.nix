@@ -199,6 +199,16 @@
               lockFile = ./Cargo.lock;
             };
 
+            postPatch = ''
+              substituteInPlace crates/kumobad/src/testing.rs \
+                --replace-fail '/bin/sleep' '${pkgs.coreutils}/bin/sleep' \
+                --replace-fail '/bin/cat' '${pkgs.coreutils}/bin/cat'
+              substituteInPlace crates/kumobad/src/service/tests.rs \
+                --replace-fail '/bin/sleep' '${pkgs.coreutils}/bin/sleep'
+              substituteInPlace crates/kumobad/src/warm.rs \
+                --replace-fail '/usr/bin/false' '${pkgs.coreutils}/bin/false'
+            '';
+
             nativeBuildInputs = lib.optionals stdenv.isDarwin [
               pkgs.darwin.sigtool
             ];
