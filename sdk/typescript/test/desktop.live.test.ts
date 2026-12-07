@@ -1,4 +1,5 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { Kumoba } from "../src/index.js";
 import { createDecoder } from "../src/view/decoder.js";
@@ -163,6 +164,20 @@ describe.skipIf(!live)("default image desktop", () => {
     expect(started).toMatchObject({ xvfb: true, painted: true, width: 1920, height: 1080 });
     const png = await sandbox.desktop.screenshot();
     expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1920, 1080]);
+    const saved = process.env.KUMOBA_SCREENSHOT;
+    if (saved) {
+      writeFileSync(saved.replace(/\.png$/, "-1920x1080.png"), png);
+      const frames = saved.replace(/\.png$/, "-frames");
+      mkdirSync(frames, { recursive: true });
+      await sandbox.run("setsid exo-open --launch WebBrowser https://kumoba.dev >/dev/null 2>&1 &", {
+        env: { DISPLAY: ":0" },
+      });
+      for (let frame = 0; frame < 24; frame += 1) {
+        const shot = await sandbox.desktop.screenshot();
+        writeFileSync(`${frames}/${String(frame).padStart(3, "0")}.png`, shot);
+        await sleep(400);
+      }
+    }
     const view = await sandbox.desktop.liveView({ ttlSeconds: 60 });
     expect(await firstFrame(view.url ?? "")).toMatchObject({ width: 1920, height: 1080 });
     await expect(sandbox.desktop.start({ width: 1280, height: 720 })).rejects.toMatchObject({
