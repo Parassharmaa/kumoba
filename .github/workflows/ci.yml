@@ -120,8 +120,6 @@ jobs:
         with:
           determinate: false
       - run: |
-          nix flake lock
-          cat flake.lock
           nix flake check --no-update-lock-file
           nix build --no-update-lock-file .#default
           ./result/bin/kumoba --version
@@ -129,4 +127,8 @@ jobs:
           test -x ./result/bin/kumoba-worker
           test -f ./result/lib/libkrun.so.1
           test -f ./result/lib/libkrunfw.so.5
-          nix develop --no-update-lock-file --command sh -c 'rustc --version && test -f "$KUMOBAD_LIBKRUN" && test -f "$KUMOBAD_LIBKRUNFW"'
+          nix develop --no-update-lock-file --command rustc --version
+          libkrun=$(nix develop --no-update-lock-file --command printenv KUMOBAD_LIBKRUN)
+          libkrunfw=$(nix develop --no-update-lock-file --command printenv KUMOBAD_LIBKRUNFW)
+          test -f "$libkrun"
+          test -f "$libkrunfw"

@@ -95,8 +95,8 @@
                 ];
 
                 cargoDeps = rustPlatform.fetchCargoVendor {
-                  inherit (finalAttrs) src;
-                  hash = "sha256-FrHkBeTO1RL/hRT0H6okuGdbGiGNljwUOepBsQvrEug=";
+                  inherit (finalAttrs) src patches;
+                  hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
                 };
 
                 nativeBuildInputs = [
