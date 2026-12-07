@@ -35,15 +35,21 @@ export const translations = i18n
   });
 
 const copy = {
-  en: { docs: "Docs", cli: "CLI", sdk: "SDK", api: "HTTP API", changelog: "Changelog" },
-  ja: { docs: "ドキュメント", cli: "CLI(英語)", sdk: "SDK(英語)", api: "HTTP API(英語)", changelog: "変更履歴(英語)" },
+  en: { docs: "Docs", cli: "CLI", sdk: "SDK", api: "HTTP API", changelog: "Changelog", star: "Star on GitHub" },
+  ja: {
+    docs: "ドキュメント",
+    cli: "CLI(英語)",
+    sdk: "SDK(英語)",
+    api: "HTTP API(英語)",
+    changelog: "変更履歴(英語)",
+    star: "GitHubでスター",
+  },
 } satisfies Record<Lang, Record<string, string>>;
 
 export function baseOptions(lang: Lang): BaseLayoutProps {
   const t = copy[lang];
   return {
     i18n: true,
-    githubUrl: repoUrl,
     nav: {
       url: localePath(lang, "/"),
       title: (
@@ -63,6 +69,18 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
       { text: t.sdk, url: "/typescript" },
       { text: t.api, url: "/http-api" },
       { text: `${release} · ${t.changelog}`, url: "/changelog", on: "menu" },
+      {
+        type: "button",
+        text: t.star,
+        url: repoUrl,
+        external: true,
+        secondary: true,
+        icon: (
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12 2.5l2.9 6.1 6.6.8-4.9 4.6 1.3 6.5L12 17.3l-5.9 3.2 1.3-6.5L2.5 9.4l6.6-.8z" />
+          </svg>
+        ),
+      },
     ],
   };
 }
