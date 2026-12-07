@@ -1122,16 +1122,26 @@
     {
       "defaultSandbox": true,
       "in": {
+        "format": "query",
         "id": "path",
+        "quality": "query",
         "settle": "query",
         "user": "query"
       },
       "input": "none",
       "inputSchema": {
         "properties": {
+          "format": {
+            "description": "png (the default, lossless) or jpeg (much smaller for large or busy screens)",
+            "type": "string"
+          },
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "quality": {
+            "description": "JPEG quality from 1 to 100, 80 by default; only with format jpeg",
+            "type": "integer"
           },
           "settle": {
             "description": "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",
@@ -1152,7 +1162,7 @@
       "positional": ["id"],
       "render": "image",
       "rest": null,
-      "summary": "Capture the desktop as a PNG; settle waits for the screen to stop changing"
+      "summary": "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing"
     },
     {
       "defaultSandbox": true,

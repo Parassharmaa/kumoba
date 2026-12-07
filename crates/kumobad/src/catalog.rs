@@ -557,7 +557,7 @@ pub static SPECS: &[Spec] = &[
     Spec {
         operation: Operation::Screenshot,
         name: "screenshot",
-        summary: "Capture the desktop as a PNG; settle waits for the screen to stop changing",
+        summary: "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing",
         method: Method::GET,
         path: "/v1/sandboxes/{id}/desktop/screenshot",
         query: &[
@@ -565,6 +565,16 @@ pub static SPECS: &[Spec] = &[
                 "settle",
                 Kind::Boolean,
                 "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",
+            ),
+            param(
+                "format",
+                Kind::String,
+                "png (the default, lossless) or jpeg (much smaller for large or busy screens)",
+            ),
+            param(
+                "quality",
+                Kind::Integer,
+                "JPEG quality from 1 to 100, 80 by default; only with format jpeg",
             ),
             param("user", Kind::String, crate::model::DESKTOP_USER),
         ],

@@ -5,7 +5,7 @@ Usage
 
 Each command kumobad serves becomes a tool with the same name and arguments, except the
 interactive shell and the commands that move whole archives. exec and run return the exit
-code, stdout and stderr as JSON, and screenshot returns the screen as a PNG image. The
+code, stdout and stderr as JSON, and screenshot returns the screen as an image. The
 server finds kumobad as the CLI does, through KUMOBA_URL, KUMOBA_TOKEN or KUMOBA_TOKEN_FILE
 and KUMOBA_HOME, and tools that act inside one sandbox use KUMOBA_SANDBOX when the id is
 left out. It reads JSON-RPC from stdin, writes only protocol messages to stdout, and stops

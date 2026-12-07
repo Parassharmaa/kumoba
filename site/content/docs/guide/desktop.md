@@ -152,7 +152,7 @@ The [kumoba agent skill](/guide/coding-agents) teaches the same commands, along 
 
 | Command | Example | What it does |
 | --- | --- | --- |
-| `screenshot` | `kumoba screenshot --settle` | Saves a PNG of the screen into `~/.kumoba/screenshots` and prints its path and size. `--settle` waits up to 3 s for the screen to stop changing, and never stops on a screen of one colour, `-o FILE` picks the file, `--json` prints `{"path", "width", "height", "bytes"}` |
+| `screenshot` | `kumoba screenshot --settle` | Saves a PNG of the screen into `~/.kumoba/screenshots` and prints its path and size. `--settle` waits up to 3 s for the screen to stop changing, and never stops on a screen of one colour, `-o FILE` picks the file, `--format jpeg` (with `--quality 1` to `100`) saves a much smaller JPEG of a large or busy screen, `--json` prints `{"path", "format", "width", "height", "bytes"}` |
 | `ui-tree` | `kumoba ui-tree` | Lists the visible named elements, one per line: `push button "Send" at 812,440`. `--limit` and `--max-depth` bound it, `--json` adds each element's box |
 | `click` | `kumoba click 812 440` | Clicks at a point. `--button right` or `middle`, `--double` for a double-click |
 | `hover` | `kumoba hover 812 440` | Moves the pointer there without clicking |

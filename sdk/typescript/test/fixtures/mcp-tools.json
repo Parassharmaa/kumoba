@@ -781,12 +781,20 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Capture the desktop as a PNG; settle waits for the screen to stop changing. Returns the screen as a PNG image, with its width and height.",
+      "description": "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing. Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width and height.",
       "inputSchema": {
         "properties": {
+          "format": {
+            "description": "png (the default, lossless) or jpeg (much smaller for large or busy screens)",
+            "type": "string"
+          },
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "quality": {
+            "description": "JPEG quality from 1 to 100, 80 by default; only with format jpeg",
+            "type": "integer"
           },
           "settle": {
             "description": "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",
@@ -1974,12 +1982,20 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Capture the desktop as a PNG; settle waits for the screen to stop changing. Returns the screen as a PNG image, with its width and height. Leave out id to act on sandbox sbx-1.",
+      "description": "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing. Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width and height. Leave out id to act on sandbox sbx-1.",
       "inputSchema": {
         "properties": {
+          "format": {
+            "description": "png (the default, lossless) or jpeg (much smaller for large or busy screens)",
+            "type": "string"
+          },
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "quality": {
+            "description": "JPEG quality from 1 to 100, 80 by default; only with format jpeg",
+            "type": "integer"
           },
           "settle": {
             "description": "Wait up to 3 seconds for two captures 300 ms apart to match, then return the last one",

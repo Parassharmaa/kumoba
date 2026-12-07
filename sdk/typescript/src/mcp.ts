@@ -32,8 +32,9 @@ import {
   owedNote,
   prepare,
   readEvents,
+  readImage,
   readJson,
-  readPng,
+  type Screenshot,
 } from "./cli-run.js";
 import { checkedDownload, Http, shownUrl } from "./http.js";
 
@@ -61,7 +62,7 @@ Usage
 
 Each command kumobad serves becomes a tool with the same name and arguments, except the
 interactive shell and the commands that move whole archives. exec and run return the exit
-code, stdout and stderr as JSON, and screenshot returns the screen as a PNG image. The
+code, stdout and stderr as JSON, and screenshot returns the screen as an image. The
 server finds kumobad as the CLI does, through KUMOBA_URL, KUMOBA_TOKEN or KUMOBA_TOKEN_FILE
 and KUMOBA_HOME, and tools that act inside one sandbox use KUMOBA_SANDBOX when the id is
 left out. It reads JSON-RPC from stdin, writes only protocol messages to stdout, and stops
@@ -167,7 +168,7 @@ export const offered = (spec: CommandSpec): boolean =>
 function description(spec: CommandSpec, sandbox: string | undefined): string {
   const returns =
     spec.output === "bytes" && spec.render === "image"
-      ? " Returns the screen as a PNG image, with its width and height."
+      ? " Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width and height."
       : spec.render === "elements"
         ? " Returns one line per element: its role, its name and the point to click."
         : spec.output === "events"
@@ -357,18 +358,57 @@ async function file(response: IncomingMessage, signal?: AbortSignal): Promise<Co
   return fileContent(capture);
 }
 
-export function imageContent(shot: { png: Buffer; width: number; height: number }): Content[] {
-  if (shot.png.length > IMAGE_LIMIT) {
+export const JPEG_QUALITIES = [80, 55, 30] as const;
+
+export function jpegPath(path: string, quality: number): string {
+  const [route, query = ""] = path.split("?", 2) as [string, string?];
+  const pairs = query.split("&").filter((pair) => pair !== "" && !pair.startsWith("settle="));
+  pairs.push(`format=jpeg&quality=${String(quality)}`);
+  return `${route}?${pairs.join("&")}`;
+}
+
+export function imageContent(shot: Screenshot, note?: string): Content[] {
+  if (shot.bytes.length > IMAGE_LIMIT) {
     throw new Exit(
       1,
       "cli_error",
-      `the screenshot is ${String(shot.png.length)} bytes, more than the ${String(IMAGE_LIMIT / 2 ** 20)} MiB a tool result carries; save it from a shell with \`kumoba screenshot -o FILE\``
+      `the screenshot is ${String(shot.bytes.length)} bytes, more than the ${String(IMAGE_LIMIT / 2 ** 20)} MiB a tool result carries; ask for format jpeg with a lower quality, or save it from a shell with \`kumoba screenshot -o FILE\``
     );
   }
   return [
-    { type: "image", data: shot.png.toString("base64"), mimeType: "image/png" },
-    text(JSON.stringify({ bytes: shot.png.length, height: shot.height, width: shot.width })),
+    {
+      type: "image",
+      data: shot.bytes.toString("base64"),
+      mimeType: shot.format === "png" ? "image/png" : "image/jpeg",
+    },
+    text(
+      JSON.stringify({
+        bytes: shot.bytes.length,
+        format: shot.format,
+        height: shot.height,
+        width: shot.width,
+        ...(note === undefined ? {} : { note }),
+      })
+    ),
   ];
+}
+
+export async function screenshotContent(
+  first: Screenshot,
+  mayRetry: boolean,
+  again: (quality: number) => Promise<Screenshot>
+): Promise<Content[]> {
+  let shot = first;
+  let note: string | undefined;
+  if (mayRetry && shot.format === "png" && shot.bytes.length > IMAGE_LIMIT) {
+    const pngBytes = shot.bytes.length;
+    for (const quality of JPEG_QUALITIES) {
+      shot = await again(quality);
+      note = `the PNG was ${String(pngBytes)} bytes, more than the ${String(IMAGE_LIMIT / 2 ** 20)} MiB a tool result carries, so this is a JPEG at quality ${String(quality)}`;
+      if (shot.bytes.length <= IMAGE_LIMIT) break;
+    }
+  }
+  return imageContent(shot, note);
 }
 
 function elements(value: unknown): Content[] {
@@ -595,8 +635,14 @@ export class McpServer {
       ...(spec.input === "bytes" ? { body: [parsed.bytes ?? Buffer.alloc(0)] } : {}),
     });
     if (spec.output === "events") return events(response);
-    if (spec.output === "bytes" && spec.render === "image")
-      return imageContent(await readPng(response));
+    if (spec.output === "bytes" && spec.render === "image") {
+      return screenshotContent(
+        await readImage(response),
+        spec.in.format === "query" && parsed.values.format === undefined,
+        async (quality) =>
+          readImage(await http.open({ method: "GET", path: jpegPath(path, quality), signal }))
+      );
+    }
     if (spec.output === "bytes") return file(response, signal);
     const value = await readJson(response, spec.method, READ_LIMIT);
     return spec.render === "elements" ? elements(value) : jsonContent(value);

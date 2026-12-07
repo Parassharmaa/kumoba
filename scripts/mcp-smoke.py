@@ -8,8 +8,28 @@ import sys
 import threading
 import time
 
-desktop = sys.argv[1] == "--desktop"
-cli = sys.argv[2:] if desktop else sys.argv[1:]
+mode = sys.argv[1] if sys.argv[1] in ("--desktop", "--large") else ""
+desktop = mode == "--desktop"
+large = mode == "--large"
+cli = sys.argv[2:] if mode else sys.argv[1:]
+LIMIT = 3 << 20
+
+
+def jpeg_size(data):
+    at = 2
+    while data[:2] == b"\xff\xd8" and at + 9 <= len(data):
+        marker, length = data[at + 1], int.from_bytes(data[at + 2:at + 4], "big")
+        if marker in (0xC0, 0xC1, 0xC2):
+            height, width = struct.unpack(">HH", data[at + 5:at + 9])
+            return width, height
+        at += 2 + length
+    return None
+
+
+def picture_of(shot):
+    picture = next((item for item in shot.get("content", []) if item["type"] == "image"), None)
+    described = next((json.loads(item["text"]) for item in shot.get("content", []) if item["type"] == "text" and not shot.get("isError")), {})
+    return picture, described
 image = os.environ.get("KUMOBA_SMOKE_IMAGE", "test")
 server = subprocess.Popen(
     [*cli, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
@@ -101,7 +121,23 @@ check("tools-list", {"exec", "read-file", "write-file", "screenshot", "create", 
 check("tools-left-out", not names & {"shell", "export", "import", "commands"}, sorted(names))
 check("unknown-tool", rpc("tools/call", {"name": "nope", "arguments": {}})["error"]["code"] == -32602)
 
-if desktop:
+if large:
+    sandbox = os.environ["KUMOBA_SANDBOX"]
+    shot = call("screenshot", {"settle": True})
+    picture, described = picture_of(shot)
+    check("large-jpeg", picture is not None and picture["mimeType"] == "image/jpeg", str(shot)[:400])
+    data = base64.b64decode(picture["data"])
+    check("large-full-size", jpeg_size(data) == (2560, 1600), jpeg_size(data))
+    check("large-under-limit", len(data) <= LIMIT, len(data))
+    check("large-described", described.get("format") == "jpeg" and (described["width"], described["height"], described["bytes"]) == (2560, 1600, len(data)), described)
+    check("large-note", "JPEG at quality" in described.get("note", ""), described)
+    print(f"large screenshot: {described['note']}; the JPEG is {len(data)} bytes", flush=True)
+    chosen = call("screenshot", {"format": "png"})
+    check("large-png-chosen", chosen.get("isError") is True and "more than the 3 MiB" in chosen["content"][0]["text"], str(chosen)[:400])
+    asked = call("screenshot", {"format": "jpeg", "quality": 40})
+    picture, described = picture_of(asked)
+    check("large-jpeg-asked", picture is not None and picture["mimeType"] == "image/jpeg" and "note" not in described, described)
+elif desktop:
     sandbox = os.environ["KUMOBA_SANDBOX"]
     shot = call("screenshot", {"settle": True})
     picture = next((item for item in shot["content"] if item["type"] == "image"), None)
