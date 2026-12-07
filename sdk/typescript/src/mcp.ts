@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { createInterface } from "node:readline";
 import type { Io } from "./cli.js";
@@ -52,22 +53,15 @@ const GRACE_MS = 2000;
 const CONTENT_DESCRIPTION = "File content, as UTF-8 text";
 const MORE_ELEMENTS = "more elements than were listed; raise limit or maxDepth";
 
-export const INSTRUCTIONS =
-  "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step.";
+export const INSTRUCTIONS = readFileSync(
+  new URL("./cli-spec/mcp-instructions.txt", import.meta.url),
+  "utf8"
+).trimEnd();
 
-export const MCP_HELP = `kumoba mcp: serve the daemon's commands to an MCP client as tools, over stdio
-
-Usage
-  kumoba mcp
-
-Each command kumobad serves becomes a tool with the same name and arguments, except the
-interactive shell and the commands that move whole archives. exec and run return the exit
-code, stdout and stderr as JSON, and screenshot returns the screen as an image. The
-server finds kumobad as the CLI does, through KUMOBA_URL, KUMOBA_TOKEN or KUMOBA_TOKEN_FILE
-and KUMOBA_HOME, and tools that act inside one sandbox use KUMOBA_SANDBOX when the id is
-left out. It reads JSON-RPC from stdin, writes only protocol messages to stdout, and stops
-when stdin closes. Set it up in a client with \`claude mcp add kumoba -- kumoba mcp\` or see
-https://kumoba.dev/guide/mcp.`;
+export const MCP_HELP = readFileSync(
+  new URL("./cli-spec/mcp-help.txt", import.meta.url),
+  "utf8"
+).trimEnd();
 
 type JsonObject = Record<string, unknown>;
 type Content = JsonObject;
