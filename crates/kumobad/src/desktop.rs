@@ -481,7 +481,7 @@ async fn capture_as(guest: &impl Guest, user: &str, shot: Shot) -> ApiResult<Vec
             502,
             format!(
                 "desktop screenshot did not produce a {}",
-                shot.format().extension().to_uppercase()
+                shot.format().name().to_uppercase()
             ),
         ));
     }
@@ -509,16 +509,14 @@ pub async fn screenshot(
         return capture_as(guest, &user, shot).await;
     }
     let mut last = capture(guest, &user).await?;
-    if settle {
-        let deadline = tokio::time::Instant::now() + SETTLE_LIMIT;
-        while tokio::time::Instant::now() + SETTLE_INTERVAL <= deadline {
-            tokio::time::sleep(SETTLE_INTERVAL).await;
-            let next = capture(guest, &user).await?;
-            let settled = next == last && !blank_checked(&next).await;
-            last = next;
-            if settled {
-                break;
-            }
+    let deadline = tokio::time::Instant::now() + SETTLE_LIMIT;
+    while tokio::time::Instant::now() + SETTLE_INTERVAL <= deadline {
+        tokio::time::sleep(SETTLE_INTERVAL).await;
+        let next = capture(guest, &user).await?;
+        let settled = next == last && !blank_checked(&next).await;
+        last = next;
+        if settled {
+            break;
         }
     }
     if shot == Shot::Png {

@@ -277,7 +277,7 @@ function commandHelp(io: Io, spec: CommandSpec): void {
   }
   const output =
     spec.output === "bytes" && spec.render === "image"
-      ? "the path and size of the PNG it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the PNG to stdout"
+      ? "the path and size of the image it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the image to stdout"
       : spec.render === "elements"
         ? "one line per element: its role, its name and the point to click; --json prints JSON"
         : spec.output === "terminal"

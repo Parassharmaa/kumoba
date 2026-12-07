@@ -360,8 +360,12 @@ async function file(response: IncomingMessage, signal?: AbortSignal): Promise<Co
 
 export const JPEG_QUALITIES = [80, 55, 30] as const;
 
-export const withQuery = (path: string, extra: string): string =>
-  `${path}${path.includes("?") ? "&" : "?"}${extra}`;
+export function jpegPath(path: string, quality: number): string {
+  const [route, query = ""] = path.split("?", 2) as [string, string?];
+  const pairs = query.split("&").filter((pair) => pair !== "" && !pair.startsWith("settle="));
+  pairs.push(`format=jpeg&quality=${String(quality)}`);
+  return `${route}?${pairs.join("&")}`;
+}
 
 export function imageContent(shot: Screenshot, note?: string): Content[] {
   if (shot.bytes.length > IMAGE_LIMIT) {
@@ -391,16 +395,15 @@ export function imageContent(shot: Screenshot, note?: string): Content[] {
 
 export async function screenshotContent(
   first: Screenshot,
-  formatChosen: boolean,
-  again: (query: string) => Promise<Screenshot>
+  mayRetry: boolean,
+  again: (quality: number) => Promise<Screenshot>
 ): Promise<Content[]> {
   let shot = first;
   let note: string | undefined;
-  if (!formatChosen && shot.format === "png" && shot.bytes.length > IMAGE_LIMIT) {
+  if (mayRetry && shot.format === "png" && shot.bytes.length > IMAGE_LIMIT) {
     const pngBytes = shot.bytes.length;
     for (const quality of JPEG_QUALITIES) {
-      shot = await again(`format=jpeg&quality=${String(quality)}`);
-      if (shot.format !== "jpeg") break;
+      shot = await again(quality);
       note = `the PNG was ${String(pngBytes)} bytes, more than the ${String(IMAGE_LIMIT / 2 ** 20)} MiB a tool result carries, so this is a JPEG at quality ${String(quality)}`;
       if (shot.bytes.length <= IMAGE_LIMIT) break;
     }
@@ -635,9 +638,9 @@ export class McpServer {
     if (spec.output === "bytes" && spec.render === "image") {
       return screenshotContent(
         await readImage(response),
-        parsed.values.format !== undefined,
-        async (query) =>
-          readImage(await http.open({ method: "GET", path: withQuery(path, query), signal }))
+        spec.in.format === "query" && parsed.values.format === undefined,
+        async (quality) =>
+          readImage(await http.open({ method: "GET", path: jpegPath(path, quality), signal }))
       );
     }
     if (spec.output === "bytes") return file(response, signal);

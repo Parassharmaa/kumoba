@@ -412,27 +412,32 @@ async fn file(response: hyper::Response<hyper::body::Incoming>) -> Result<Vec<Va
 
 const JPEG_QUALITIES: [u8; 3] = [80, 55, 30];
 
-fn with_query(path: &str, extra: &str) -> String {
-    let separator = if path.contains('?') { '&' } else { '?' };
-    format!("{path}{separator}{extra}")
+fn jpeg_path(path: &str, quality: u8) -> String {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let mut pairs: Vec<String> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("settle="))
+        .map(str::to_string)
+        .collect();
+    pairs.push(format!("format=jpeg&quality={quality}"));
+    format!("{route}?{}", pairs.join("&"))
 }
 
-async fn screenshot_content(
-    connection: &Connection,
-    path: &str,
-    response: hyper::Response<hyper::body::Incoming>,
-    format_chosen: bool,
-) -> Result<Vec<Value>, Failure> {
-    let mut shot = crate::read_image(response).await?;
+async fn screenshot_content<F, Fut>(
+    first: Screenshot,
+    may_retry: bool,
+    mut again: F,
+) -> Result<Vec<Value>, Failure>
+where
+    F: FnMut(u8) -> Fut,
+    Fut: Future<Output = Result<Screenshot, Failure>>,
+{
+    let mut shot = first;
     let mut note = None;
-    if !format_chosen && shot.format == ImageFormat::Png && shot.bytes.len() > IMAGE_LIMIT {
+    if may_retry && shot.format == ImageFormat::Png && shot.bytes.len() > IMAGE_LIMIT {
         let png_bytes = shot.bytes.len();
         for quality in JPEG_QUALITIES {
-            let retry = with_query(path, &format!("format=jpeg&quality={quality}"));
-            shot = crate::read_image(connection.send("GET", &retry, None).await?).await?;
-            if shot.format != ImageFormat::Jpeg {
-                break;
-            }
+            shot = again(quality).await?;
             note = Some(format!(
                 "the PNG was {png_bytes} bytes, more than the {} MiB a tool result carries, so this is a JPEG at quality {quality}",
                 IMAGE_LIMIT >> 20
@@ -738,12 +743,14 @@ impl Server {
         let content = match (spec["output"].as_str(), spec["render"].as_str()) {
             (Some("events"), _) => events(response).await?,
             (Some("bytes"), Some("image")) => {
-                screenshot_content(
-                    &connection,
-                    &prepared.path,
-                    response,
-                    parsed.values.contains_key("format"),
-                )
+                let may_retry =
+                    spec["in"]["format"] == "query" && !parsed.values.contains_key("format");
+                let path = prepared.path.clone();
+                let connection = &connection;
+                screenshot_content(crate::read_image(response).await?, may_retry, |quality| {
+                    let retry = jpeg_path(&path, quality);
+                    async move { crate::read_image(connection.send("GET", &retry, None).await?).await }
+                })
                 .await?
             }
             (Some("bytes"), _) => file(response).await?,
@@ -1206,11 +1213,55 @@ mod tests {
                 .message
                 .starts_with("the screenshot is 3145729 bytes")
         );
-        assert_eq!(with_query("/v1/x", "a=1"), "/v1/x?a=1");
+        assert_eq!(jpeg_path("/v1/x", 80), "/v1/x?format=jpeg&quality=80");
         assert_eq!(
-            with_query("/v1/x?settle=true", "a=1"),
-            "/v1/x?settle=true&a=1"
+            jpeg_path("/v1/x?settle=true&user=kumoba", 55),
+            "/v1/x?user=kumoba&format=jpeg&quality=55"
         );
+    }
+
+    #[tokio::test]
+    async fn a_png_over_the_reply_limit_falls_back_to_a_smaller_jpeg() {
+        let shot = |size: usize, format| Screenshot {
+            bytes: vec![0u8; size].into(),
+            format,
+            width: 2560,
+            height: 1600,
+        };
+        let mut asked = Vec::new();
+        let mut sizes = vec![IMAGE_LIMIT + 5, IMAGE_LIMIT - 5].into_iter();
+        let content =
+            screenshot_content(shot(IMAGE_LIMIT + 1, ImageFormat::Png), true, |quality| {
+                asked.push(quality);
+                let next = shot(sizes.next().unwrap_or(0), ImageFormat::Jpeg);
+                async move { Ok(next) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(asked, [80, 55]);
+        assert_eq!(content[0]["mimeType"], "image/jpeg");
+        let details: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(details["bytes"], IMAGE_LIMIT - 5);
+        assert!(
+            details["note"]
+                .as_str()
+                .unwrap()
+                .contains("JPEG at quality 55")
+        );
+        for (size, may_retry) in [(10, true), (IMAGE_LIMIT + 1, false)] {
+            let result = screenshot_content(shot(size, ImageFormat::Png), may_retry, |_| async {
+                panic!("no retry expected")
+            })
+            .await;
+            assert_eq!(result.is_ok(), size == 10);
+        }
+        let failure =
+            screenshot_content(shot(IMAGE_LIMIT + 1, ImageFormat::Png), true, |_| async {
+                Ok(shot(IMAGE_LIMIT + 1, ImageFormat::Jpeg))
+            })
+            .await
+            .unwrap_err();
+        assert!(failure.message.contains("more than the 3 MiB"));
     }
 
     struct Sink(Arc<Mutex<Vec<u8>>>);
