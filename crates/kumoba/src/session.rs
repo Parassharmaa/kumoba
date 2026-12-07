@@ -268,6 +268,10 @@ impl Sandbox {
         }
         if let Err(error) = restored {
             self.restore_error = Some(error.to_string());
+            let _ = std::fs::copy(
+                self.directory.join("worker.log"),
+                self.directory.join("worker-restore.log"),
+            );
             return self.boot_with(None, None).await;
         }
         let refreshed = match self.set_guest_clock().await {

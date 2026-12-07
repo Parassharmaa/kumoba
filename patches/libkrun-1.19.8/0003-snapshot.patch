@@ -11,6 +11,21 @@ index 4a2703b..faff3d9 100644
   "thiserror 2.0.18",
   "virtio-bindings",
   "vm-fdt",
+diff --git a/src/arch/src/x86_64/msr.rs b/src/arch/src/x86_64/msr.rs
+index 8a3d0db..3af1fd9 100644
+--- a/src/arch/src/x86_64/msr.rs
++++ b/src/arch/src/x86_64/msr.rs
+@@ -249,7 +249,9 @@ pub fn supported_guest_msrs(kvm_fd: &Kvm) -> Result<MsrList> {
+         .get_msr_index_list()
+         .map_err(Error::GetSupportedModelSpecificRegisters)?;
+ 
+-    msr_list.retain(|msr_index| msr_should_serialize(*msr_index));
++    msr_list.retain(|msr_index| {
++        *msr_index != MSR_IA32_FEATURE_CONTROL && *msr_index != MSR_IA32_MCG_CTL
++    });
+ 
+     Ok(msr_list)
+ }
 diff --git a/src/devices/Cargo.toml b/src/devices/Cargo.toml
 index ffa766c..e65b9d1 100644
 --- a/src/devices/Cargo.toml
@@ -2120,7 +2135,7 @@ index c73b9e2..3dad69c 100644
      }
  }
 diff --git a/src/vmm/src/linux/vstate.rs b/src/vmm/src/linux/vstate.rs
-index dd10ac3..3450816 100644
+index dd10ac3..d4a0356 100644
 --- a/src/vmm/src/linux/vstate.rs
 +++ b/src/vmm/src/linux/vstate.rs
 @@ -219,6 +219,8 @@ pub enum Error {
@@ -2164,24 +2179,37 @@ index dd10ac3..3450816 100644
  #[cfg(target_arch = "x86_64")]
  /// Structure holding VM kvm state.
  pub struct VmState {
-@@ -943,6 +943,8 @@ pub struct Vcpu {
+@@ -943,6 +943,10 @@ pub struct Vcpu {
      msr_list: MsrList,
      #[cfg(target_arch = "x86_64")]
      kernel_enomem_workaround: bool,
 +    #[cfg(target_arch = "x86_64")]
 +    restored: std::cell::Cell<bool>,
++    #[cfg(target_arch = "x86_64")]
++    xsave_size: usize,
  
      #[cfg(target_arch = "aarch64")]
      mpidr: u64,
-@@ -1084,6 +1086,7 @@ impl Vcpu {
+@@ -1066,6 +1070,9 @@ impl Vcpu {
+         let kvm_vcpu = vm_fd.create_vcpu(id as u64).map_err(Error::VcpuFd)?;
+         let (event_sender, event_receiver) = unbounded();
+         let (response_sender, response_receiver) = unbounded();
++        let xsave_size = usize::try_from(vm_fd.check_extension_int(kvm_ioctls::Cap::Xsave2))
++            .unwrap_or(0)
++            .max(std::mem::size_of::<kvm_xsave>());
+ 
+         let kernel_enomem_workaround = if env::var_os("KRUN_ENOMEM_WORKAROUND").is_some() {
+             debug!("Enabling ENOMEM workaround");
+@@ -1084,6 +1091,8 @@ impl Vcpu {
              cpuid,
              msr_list,
              kernel_enomem_workaround,
 +            restored: std::cell::Cell::new(false),
++            xsave_size,
              event_receiver,
              event_sender: Some(event_sender),
              response_receiver: Some(response_receiver),
-@@ -1325,7 +1328,6 @@ impl Vcpu {
+@@ -1325,7 +1334,6 @@ impl Vcpu {
          ))
      }
  
@@ -2189,20 +2217,36 @@ index dd10ac3..3450816 100644
      #[cfg(target_arch = "x86_64")]
      fn save_state(&self) -> Result<VcpuState> {
          /*
-@@ -1370,7 +1372,11 @@ impl Vcpu {
+@@ -1351,26 +1359,14 @@ impl Vcpu {
+          * meaningful. For SET_MSRS it will then contain good data.
+          */
+ 
+-        // Build the list of MSRs we want to save.
+-        let num_msrs = self.msr_list.as_fam_struct_ref().nmsrs as usize;
+-        let mut msrs = Msrs::new(num_msrs).unwrap();
+-        {
+-            let indices = self.msr_list.as_slice();
+-            let msr_entries = msrs.as_mut_slice();
+-            assert_eq!(indices.len(), msr_entries.len());
+-            for (pos, index) in indices.iter().enumerate() {
+-                msr_entries[pos].index = *index;
+-            }
+-        }
++        let msrs = self.readable_msrs()?;
+         let mp_state = self.fd.get_mp_state().map_err(Error::VcpuGetMpState)?;
+         let regs = self.fd.get_regs().map_err(Error::VcpuGetRegs)?;
+         let sregs = self.fd.get_sregs().map_err(Error::VcpuGetSregs)?;
+-        let xsave = self.fd.get_xsave().map_err(Error::VcpuGetXsave)?;
++        let xsave = self.saved_xsave()?;
+         let xcrs = self.fd.get_xcrs().map_err(Error::VcpuGetXcrs)?;
          let debug_regs = self.fd.get_debug_regs().map_err(Error::VcpuGetDebugRegs)?;
          let lapic = self.fd.get_lapic().map_err(Error::VcpuGetLapic)?;
-         let nmsrs = self.fd.get_msrs(&mut msrs).map_err(Error::VcpuGetMsrs)?;
+-        let nmsrs = self.fd.get_msrs(&mut msrs).map_err(Error::VcpuGetMsrs)?;
 -        assert_eq!(nmsrs, num_msrs);
-+        if nmsrs != num_msrs {
-+            return Err(Error::SnapshotState(format!(
-+                "KVM returned {nmsrs} of {num_msrs} MSRs"
-+            )));
-+        }
          let vcpu_events = self
              .fd
              .get_vcpu_events()
-@@ -1389,7 +1395,6 @@ impl Vcpu {
+@@ -1389,7 +1385,6 @@ impl Vcpu {
          })
      }
  
@@ -2210,7 +2254,20 @@ index dd10ac3..3450816 100644
      #[cfg(target_arch = "x86_64")]
      fn restore_state(&self, state: VcpuState) -> Result<()> {
          /*
-@@ -1436,7 +1441,43 @@ impl Vcpu {
+@@ -1424,11 +1419,7 @@ impl Vcpu {
+         self.fd
+             .set_sregs(&state.sregs)
+             .map_err(Error::VcpuSetSregs)?;
+-        unsafe {
+-            self.fd
+-                .set_xsave(&state.xsave)
+-                .map_err(Error::VcpuSetXsave)?;
+-        }
++        self.load_xsave(&state.xsave)?;
+         self.fd.set_xcrs(&state.xcrs).map_err(Error::VcpuSetXcrs)?;
+         self.fd
+             .set_debug_regs(&state.debug_regs)
+@@ -1436,7 +1427,43 @@ impl Vcpu {
          self.fd
              .set_lapic(&state.lapic)
              .map_err(Error::VcpuSetLapic)?;
@@ -2255,7 +2312,7 @@ index dd10ac3..3450816 100644
          self.fd
              .set_vcpu_events(&state.vcpu_events)
              .map_err(Error::VcpuSetVcpuEvents)?;
-@@ -1534,10 +1575,12 @@ impl Vcpu {
+@@ -1534,10 +1561,12 @@ impl Vcpu {
                  }
                  VcpuExit::Hlt => {
                      info!("Received KVM_EXIT_HLT signal");
@@ -2268,7 +2325,7 @@ index dd10ac3..3450816 100644
                      Ok(VcpuEmulation::Stopped)
                  }
                  // Documentation specifies that below kvm exits are considered
-@@ -1553,10 +1596,12 @@ impl Vcpu {
+@@ -1553,10 +1582,12 @@ impl Vcpu {
                  VcpuExit::SystemEvent(event, _reason) => match event {
                      KVM_SYSTEM_EVENT_SHUTDOWN => {
                          info!("Received KVM_SYSTEM_EVENT_SHUTDOWN");
@@ -2281,7 +2338,7 @@ index dd10ac3..3450816 100644
                          Ok(VcpuEmulation::Reset)
                      }
                      _ => {
-@@ -1626,63 +1671,125 @@ impl Vcpu {
+@@ -1626,63 +1657,190 @@ impl Vcpu {
              }
          }
  
@@ -2375,10 +2432,10 @@ index dd10ac3..3450816 100644
 +                } else {
 +                    StateMachine::next(Self::paused)
 +                }
-             }
-         }
-     }
- 
++            }
++        }
++    }
++
 +    #[cfg(target_arch = "x86_64")]
 +    pub fn restore_saved_state(&self, bytes: &[u8]) -> Result<()> {
 +        self.restore_state(VcpuState::from_bytes(bytes)?)?;
@@ -2386,6 +2443,71 @@ index dd10ac3..3450816 100644
 +        Ok(())
 +    }
 +
++    #[cfg(target_arch = "x86_64")]
++    fn readable_msrs(&self) -> Result<Msrs> {
++        let mut entries: Vec<kvm_bindings::kvm_msr_entry> = self
++            .msr_list
++            .as_slice()
++            .iter()
++            .map(|index| kvm_bindings::kvm_msr_entry {
++                index: *index,
++                ..Default::default()
++            })
++            .collect();
++        loop {
++            if entries.is_empty() {
++                return Msrs::new(0).map_err(|e| Error::SnapshotState(format!("msrs: {e:?}")));
++            }
++            let mut msrs = Msrs::from_entries(&entries)
++                .map_err(|e| Error::SnapshotState(format!("msrs: {e:?}")))?;
++            let read = self.fd.get_msrs(&mut msrs).map_err(Error::VcpuGetMsrs)?;
++            if read == entries.len() {
++                return Ok(msrs);
+             }
++            entries.remove(read);
++        }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    fn xsave_wrapper(&self, size: usize) -> Result<kvm_bindings::Xsave> {
++        let extra = size.saturating_sub(std::mem::size_of::<kvm_xsave>()).div_ceil(4);
++        kvm_bindings::Xsave::new(extra).map_err(|e| Error::SnapshotState(format!("xsave: {e:?}")))
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    fn saved_xsave(&self) -> Result<Vec<u8>> {
++        if self.xsave_size <= std::mem::size_of::<kvm_xsave>() {
++            let xsave = self.fd.get_xsave().map_err(Error::VcpuGetXsave)?;
++            return Ok(pod_bytes(&xsave.region));
++        }
++        let mut xsave = self.xsave_wrapper(self.xsave_size)?;
++        unsafe { self.fd.get_xsave2(&mut xsave) }.map_err(Error::VcpuGetXsave)?;
++        let mut bytes = pod_bytes(&xsave.as_fam_struct_ref().xsave.region);
++        bytes.extend_from_slice(&pod_slice_bytes(xsave.as_slice()));
++        Ok(bytes)
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    fn load_xsave(&self, bytes: &[u8]) -> Result<()> {
++        let region = std::mem::size_of::<[u32; 1024]>();
++        if bytes.len() < region || !bytes.len().is_multiple_of(4) {
++            return Err(Error::SnapshotState(format!("xsave has {} bytes", bytes.len())));
++        }
++        if bytes.len() > self.xsave_size {
++            return Err(Error::SnapshotState(format!(
++                "the saved xsave area has {} bytes, more than this host's {}",
++                bytes.len(),
++                self.xsave_size
++            )));
+         }
++        let mut xsave = self.xsave_wrapper(self.xsave_size)?;
++        let saved_region = pod_from(&bytes[..region])?;
++        unsafe { xsave.as_mut_fam_struct() }.xsave.region = saved_region;
++        let extra = pod_vec_from::<u32>(&bytes[region..])?;
++        xsave.as_mut_slice()[..extra.len()].copy_from_slice(&extra);
++        unsafe { self.fd.set_xsave2(&xsave) }.map_err(Error::VcpuSetXsave)
+     }
+ 
 +    #[cfg(target_arch = "x86_64")]
 +    fn tsc_attr(offset: &mut u64) -> kvm_bindings::kvm_device_attr {
 +        kvm_bindings::kvm_device_attr {
@@ -2450,7 +2572,7 @@ index dd10ac3..3450816 100644
      #[cfg(not(test))]
      // Transition to the exited state.
      fn exit(&mut self, response: VcpuResponse) -> StateMachine<Self> {
-@@ -1731,6 +1838,142 @@ impl Drop for Vcpu {
+@@ -1731,6 +1889,142 @@ impl Drop for Vcpu {
      }
  }
  
@@ -2565,7 +2687,7 @@ index dd10ac3..3450816 100644
 +        push_section(&mut out, &pod_bytes(&self.sregs));
 +        push_section(&mut out, &pod_bytes(&self.vcpu_events));
 +        push_section(&mut out, &pod_bytes(&self.xcrs));
-+        push_section(&mut out, &pod_bytes(&self.xsave));
++        push_section(&mut out, &self.xsave);
 +        out
 +    }
 +
@@ -2585,7 +2707,7 @@ index dd10ac3..3450816 100644
 +            sregs: pod_from(s[6])?,
 +            vcpu_events: pod_from(s[7])?,
 +            xcrs: pod_from(s[8])?,
-+            xsave: pod_from(s[9])?,
++            xsave: s[9].to_vec(),
 +        })
 +    }
 +}
@@ -2593,8 +2715,12 @@ index dd10ac3..3450816 100644
  #[cfg(target_arch = "x86_64")]
  /// Structure holding VCPU kvm state.
  pub struct VcpuState {
-@@ -1746,25 +1989,21 @@ pub struct VcpuState {
-     xsave: kvm_xsave,
+@@ -1743,28 +2037,24 @@ pub struct VcpuState {
+     sregs: kvm_sregs,
+     vcpu_events: kvm_vcpu_events,
+     xcrs: kvm_xcrs,
+-    xsave: kvm_xsave,
++    xsave: Vec<u8>,
  }
  
 -// Allow currently unused Pause and Exit events. These will be used by the vmm later on.
@@ -2624,7 +2750,7 @@ index dd10ac3..3450816 100644
      /// Vcpu is stopped.
      Exited(u8),
      /// The guest asked for a reset.
-@@ -1842,7 +2081,7 @@ mod tests {
+@@ -1842,7 +2132,7 @@ mod tests {
      impl Drop for VcpuHandle {
          fn drop(&mut self) {
              // Make sure the Vcpu is out of KVM_RUN.
