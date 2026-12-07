@@ -1,0 +1,205 @@
+use super::{
+    ApiError, ApiResult, Entry, Pruned, PrunedSandbox, ReapAction, Service, Stale, log, now_ms,
+    reap_action, stopped_since,
+};
+use crate::{
+    events::{DeleteReason, StopReason},
+    model::Meta,
+};
+use kumoba::State;
+use std::sync::{Arc, atomic::Ordering};
+
+impl Service {
+    pub async fn reap(&self) {
+        self.beat();
+        self.flush_dropped_markers().await;
+        if let Err(error) = self
+            .access_log
+            .prune(now_ms(), crate::access_log::RETENTION)
+        {
+            log("access_log_prune_failed", "", Some(ApiError::Io(error)));
+        }
+        self.events.flush_dropped(now_ms());
+        if let Err(error) = self.events.prune(now_ms()) {
+            log("event_log_prune_failed", "", Some(ApiError::Io(error)));
+        }
+        let entries: Vec<(String, Arc<Entry>)> = self
+            .entries
+            .read()
+            .await
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        let now = now_ms();
+        for (id, entry) in entries {
+            let meta = entry.meta();
+            let Ok(Some(state)) = self.try_observe(&entry) else {
+                continue;
+            };
+            match reap_action(state, &meta, entry.snapshot(), now) {
+                Some(ReapAction::Stop) => {
+                    let Ok(mut sandbox) = entry.sandbox.try_lock() else {
+                        continue;
+                    };
+                    if matches!(self.observe(&entry, &mut sandbox), Ok(State::Running))
+                        && reap_action(State::Running, &meta, entry.snapshot(), now_ms())
+                            == Some(ReapAction::Stop)
+                    {
+                        let result = self.halt(&entry, &mut sandbox, StopReason::AutoStop).await;
+                        log("auto_stop", &id, result.err().map(ApiError::from));
+                    }
+                    continue;
+                }
+                Some(ReapAction::Delete) => {}
+                None => continue,
+            }
+            let stopped_at = entry.stopped_at_ms.load(Ordering::SeqCst);
+            if let Some(result) = self
+                .delete_if_stopped(&id, &entry, None, |entry| {
+                    entry.stopped_at_ms.load(Ordering::SeqCst) == stopped_at
+                })
+                .await
+            {
+                log("auto_delete", &id, result.err());
+            }
+        }
+    }
+
+    async fn delete_if_stopped(
+        &self,
+        id: &str,
+        entry: &Entry,
+        reason: Option<DeleteReason>,
+        unchanged: impl FnOnce(&Entry) -> bool,
+    ) -> Option<ApiResult<()>> {
+        let Ok(mut sandbox) = entry.sandbox.try_lock() else {
+            return None;
+        };
+        if !matches!(sandbox.state(), Ok(State::Stopped))
+            || !unchanged(entry)
+            || entry.operations.load(Ordering::SeqCst) > 0
+        {
+            return None;
+        }
+        let result = sandbox.delete().await;
+        drop(sandbox);
+        #[cfg(test)]
+        let _gate = self.delete_gate.read().await;
+        if result.is_ok() {
+            self.forget(id, entry, reason).await;
+        }
+        Some(result.map_err(ApiError::from))
+    }
+
+    pub async fn disk(&self) -> Option<crate::host::Disk> {
+        let space = match self.runtime.disk_space() {
+            Ok(space) => {
+                if self.disk_unreadable.swap(false, Ordering::SeqCst) {
+                    log("disk_space_readable", "", None);
+                }
+                space
+            }
+            Err(error) => {
+                if !self.disk_unreadable.swap(true, Ordering::SeqCst) {
+                    log("disk_space_unreadable", "", Some(error.into()));
+                }
+                return None;
+            }
+        };
+        let stopped_sandbox_bytes = self
+            .entries
+            .read()
+            .await
+            .values()
+            .map(|entry| entry.stopped_disk_bytes.load(Ordering::SeqCst))
+            .sum();
+        Some(crate::host::Disk {
+            free_bytes: space.free_bytes,
+            total_bytes: space.total_bytes,
+            stopped_sandbox_bytes,
+            min_free_bytes: self.runtime.min_free_disk_bytes(),
+        })
+    }
+
+    pub(super) async fn stale_stopped(
+        &self,
+        older_than_ms: u64,
+        since: fn(&Meta) -> u64,
+    ) -> Vec<Stale> {
+        let entries: Vec<(String, Arc<Entry>)> = self
+            .entries
+            .read()
+            .await
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        let now = now_ms();
+        let mut stale = Vec::new();
+        for (id, entry) in entries {
+            let meta = entry.meta();
+            let counted_from = since(&meta);
+            if meta.ephemeral
+                || meta.running()
+                || now.saturating_sub(counted_from) < older_than_ms
+                || !matches!(self.try_observe(&entry), Ok(Some(State::Stopped)))
+            {
+                continue;
+            }
+            stale.push(Stale {
+                since: counted_from,
+                stopped: stopped_since(&meta),
+                id,
+                entry,
+            });
+        }
+        stale.sort_by(|left, right| {
+            left.since
+                .cmp(&right.since)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        stale
+    }
+
+    pub(super) async fn delete_stale(
+        &self,
+        stale: &Stale,
+        reason: Option<DeleteReason>,
+    ) -> Option<ApiResult<()>> {
+        self.delete_if_stopped(&stale.id, &stale.entry, reason, |entry| {
+            let meta = entry.meta();
+            !meta.ephemeral && !meta.running() && stopped_since(&meta) == stale.stopped
+        })
+        .await
+    }
+
+    pub async fn prune_stopped(&self, older_than_ms: u64, dry_run: bool) -> ApiResult<Pruned> {
+        self.admit_lifecycle()?;
+        let mut pruned = Pruned {
+            dry_run,
+            sandboxes: Vec::new(),
+            freed_bytes: 0,
+        };
+        for stale in self.stale_stopped(older_than_ms, stopped_since).await {
+            let meta = stale.entry.meta();
+            let bytes = stale.entry.stopped_disk_bytes.load(Ordering::SeqCst);
+            if !dry_run {
+                match self.delete_stale(&stale, None).await {
+                    Some(Ok(())) => log("pruned", &stale.id, None),
+                    Some(Err(error)) => {
+                        log("prune_failed", &stale.id, Some(error));
+                        continue;
+                    }
+                    None => continue,
+                }
+            }
+            pruned.freed_bytes += bytes;
+            pruned.sandboxes.push(PrunedSandbox {
+                id: stale.id,
+                created_at_ms: meta.created_at_ms,
+                stopped_at_ms: meta.stopped_at_ms,
+                bytes,
+            });
+        }
+        Ok(pruned)
+    }
+}
