@@ -1530,7 +1530,7 @@ index e3e07cb..22dcd84 100644
  [target.'cfg(target_os = "macos")'.dependencies]
  hvf = { package = "krun-hvf", version = "=0.1.0-1.19.8", path = "../hvf" }
 diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
-index 0281dd0..37cdc99 100644
+index 0281dd0..775831d 100644
 --- a/src/vmm/src/builder.rs
 +++ b/src/vmm/src/builder.rs
 @@ -164,6 +164,8 @@ pub enum StartMicrovmError {
@@ -1608,7 +1608,7 @@ index 0281dd0..37cdc99 100644
      // Clippy thinks we don't need Arc<Mutex<...
      // but we don't want to change the event_manager interface
      #[allow(clippy::arc_with_non_send_sync)]
-@@ -1933,6 +1970,57 @@ fn create_vcpus_riscv64(
+@@ -1933,6 +1970,63 @@ fn create_vcpus_riscv64(
      Ok(vcpus)
  }
  
@@ -1632,13 +1632,19 @@ index 0281dd0..37cdc99 100644
 +    map_memory(vmm.guest_memory(), &dir.join(MEMORY_NAME), &manifest.regions)
 +        .map_err(|e| restore(e.to_string()))?;
 +    let vm_state = VmState::from_bytes(&state.vm).map_err(|e| restore(e.to_string()))?;
-+    vmm.kvm_vm()
-+        .restore_state(&vm_state)
-+        .map_err(|e| restore(format!("cannot restore the VM state: {e}")))?;
 +    for (index, (vcpu, bytes)) in vcpus.iter().zip(&state.vcpus).enumerate() {
 +        vcpu.restore_saved_state(bytes)
 +            .map_err(|e| restore(format!("cannot restore vCPU {index}: {e}")))?;
 +    }
++    if let Some(offset) = vcpus.first().and_then(|vcpu| vcpu.tsc_offset()) {
++        for (index, vcpu) in vcpus.iter().enumerate().skip(1) {
++            vcpu.set_tsc_offset(offset)
++                .map_err(|e| restore(format!("cannot align vCPU {index}'s TSC: {e}")))?;
++        }
++    }
++    vmm.kvm_vm()
++        .restore_state(&vm_state)
++        .map_err(|e| restore(format!("cannot restore the VM state: {e}")))?;
 +    for (device, saved) in vmm
 +        .mmio_device_manager
 +        .snapshottables()
@@ -1666,7 +1672,7 @@ index 0281dd0..37cdc99 100644
  /// Attaches an virtio mmio device to the device manager.
  fn attach_mmio_device(
      vmm: &mut Vmm,
-@@ -1940,15 +2028,19 @@ fn attach_mmio_device(
+@@ -1940,15 +2034,19 @@ fn attach_mmio_device(
      intc: IrqChip,
      device: Arc<Mutex<dyn VirtioDevice>>,
  ) -> std::result::Result<(), device_manager::mmio::Error> {
@@ -2114,7 +2120,7 @@ index c73b9e2..3dad69c 100644
      }
  }
 diff --git a/src/vmm/src/linux/vstate.rs b/src/vmm/src/linux/vstate.rs
-index dd10ac3..2489499 100644
+index dd10ac3..cd80701 100644
 --- a/src/vmm/src/linux/vstate.rs
 +++ b/src/vmm/src/linux/vstate.rs
 @@ -219,6 +219,8 @@ pub enum Error {
@@ -2204,7 +2210,52 @@ index dd10ac3..2489499 100644
      #[cfg(target_arch = "x86_64")]
      fn restore_state(&self, state: VcpuState) -> Result<()> {
          /*
-@@ -1534,10 +1539,12 @@ impl Vcpu {
+@@ -1436,7 +1441,43 @@ impl Vcpu {
+         self.fd
+             .set_lapic(&state.lapic)
+             .map_err(Error::VcpuSetLapic)?;
+-        self.fd.set_msrs(&state.msrs).map_err(Error::VcpuSetMsrs)?;
++        const MSR_IA32_TSC: u32 = 0x10;
++        const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
++        let entries = state.msrs.as_slice();
++        let tsc = entries
++            .iter()
++            .find(|entry| entry.index == MSR_IA32_TSC)
++            .map(|entry| entry.data);
++        let (deferred, first): (Vec<_>, Vec<_>) = entries
++            .iter()
++            .copied()
++            .partition(|entry| entry.index == MSR_IA32_TSC_DEADLINE);
++        let deferred: Vec<_> = deferred
++            .into_iter()
++            .map(|mut entry| {
++                if entry.data == 0 {
++                    if let Some(tsc) = tsc {
++                        entry.data = tsc;
++                    }
++                }
++                entry
++            })
++            .collect();
++        for batch in [first, deferred] {
++            if batch.is_empty() {
++                continue;
++            }
++            let msrs = Msrs::from_entries(&batch)
++                .map_err(|e| Error::SnapshotState(format!("msrs: {e:?}")))?;
++            let set = self.fd.set_msrs(&msrs).map_err(Error::VcpuSetMsrs)?;
++            if set != batch.len() {
++                return Err(Error::SnapshotState(format!(
++                    "KVM set {set} of {} MSRs; MSR {:#x} was refused",
++                    batch.len(),
++                    batch[set].index
++                )));
++            }
++        }
+         self.fd
+             .set_vcpu_events(&state.vcpu_events)
+             .map_err(Error::VcpuSetVcpuEvents)?;
+@@ -1534,10 +1575,12 @@ impl Vcpu {
                  }
                  VcpuExit::Hlt => {
                      info!("Received KVM_EXIT_HLT signal");
@@ -2217,7 +2268,7 @@ index dd10ac3..2489499 100644
                      Ok(VcpuEmulation::Stopped)
                  }
                  // Documentation specifies that below kvm exits are considered
-@@ -1553,10 +1560,12 @@ impl Vcpu {
+@@ -1553,10 +1596,12 @@ impl Vcpu {
                  VcpuExit::SystemEvent(event, _reason) => match event {
                      KVM_SYSTEM_EVENT_SHUTDOWN => {
                          info!("Received KVM_SYSTEM_EVENT_SHUTDOWN");
@@ -2230,7 +2281,7 @@ index dd10ac3..2489499 100644
                          Ok(VcpuEmulation::Reset)
                      }
                      _ => {
-@@ -1626,63 +1635,81 @@ impl Vcpu {
+@@ -1626,63 +1671,110 @@ impl Vcpu {
              }
          }
  
@@ -2336,6 +2387,35 @@ index dd10ac3..2489499 100644
 +    }
 +
 +    #[cfg(target_arch = "x86_64")]
++    fn tsc_attr(offset: &mut u64) -> kvm_bindings::kvm_device_attr {
++        kvm_bindings::kvm_device_attr {
++            flags: 0,
++            group: kvm_bindings::KVM_VCPU_TSC_CTRL,
++            attr: u64::from(kvm_bindings::KVM_VCPU_TSC_OFFSET),
++            addr: offset as *mut u64 as u64,
++        }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    pub fn tsc_offset(&self) -> Option<u64> {
++        use std::os::fd::AsRawFd;
++        const KVM_GET_DEVICE_ATTR: libc::c_ulong = 0x4018_aee2;
++        let mut offset = 0u64;
++        let attr = Self::tsc_attr(&mut offset);
++        self.fd.has_device_attr(&attr).ok()?;
++        let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), KVM_GET_DEVICE_ATTR as _, &attr) };
++        (ret == 0).then_some(offset)
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    pub fn set_tsc_offset(&self, mut offset: u64) -> Result<()> {
++        let attr = Self::tsc_attr(&mut offset);
++        self.fd
++            .set_device_attr(&attr)
++            .map_err(|e| Error::SnapshotState(format!("tsc offset: {e}")))
++    }
++
++    #[cfg(target_arch = "x86_64")]
 +    fn note_restored_exit(&self, exit: &str) {
 +        if !self.restored.get() {
 +            return;
@@ -2355,7 +2435,7 @@ index dd10ac3..2489499 100644
      #[cfg(not(test))]
      // Transition to the exited state.
      fn exit(&mut self, response: VcpuResponse) -> StateMachine<Self> {
-@@ -1731,6 +1758,142 @@ impl Drop for Vcpu {
+@@ -1731,6 +1823,142 @@ impl Drop for Vcpu {
      }
  }
  
@@ -2498,7 +2578,7 @@ index dd10ac3..2489499 100644
  #[cfg(target_arch = "x86_64")]
  /// Structure holding VCPU kvm state.
  pub struct VcpuState {
-@@ -1746,25 +1909,21 @@ pub struct VcpuState {
+@@ -1746,25 +1974,21 @@ pub struct VcpuState {
      xsave: kvm_xsave,
  }
  
@@ -2529,7 +2609,7 @@ index dd10ac3..2489499 100644
      /// Vcpu is stopped.
      Exited(u8),
      /// The guest asked for a reset.
-@@ -1842,7 +2001,7 @@ mod tests {
+@@ -1842,7 +2066,7 @@ mod tests {
      impl Drop for VcpuHandle {
          fn drop(&mut self) {
              // Make sure the Vcpu is out of KVM_RUN.

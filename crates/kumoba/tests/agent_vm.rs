@@ -381,7 +381,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .await?,
         "written"
     );
-    for cycle in 1..=5 {
+    for cycle in 1..=10 {
         sandbox.hibernate().await?;
         sandbox.resume().await?;
         if let Some(error) = sandbox.take_restore_error() {
