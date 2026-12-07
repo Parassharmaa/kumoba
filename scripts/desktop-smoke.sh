@@ -91,7 +91,7 @@ if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then
   timed "${cli[@]}" hibernate "$id" > "$scratch/hibernated"
   check hibernate "$(cat "$scratch/hibernated")" '"hibernated":true'
   saved=""
-  [[ -n "${KUMOBA_SMOKE_STATE:-}" ]] && saved=", saved $(du -sm "$KUMOBA_SMOKE_STATE/sandboxes/$id/memory" | cut -f1) MiB"
+  [[ -n "${KUMOBA_SMOKE_STATE:-}" ]] && saved=", saved $(du -sm "$KUMOBA_SMOKE_STATE/runtime/sandboxes/$id/memory" | cut -f1) MiB"
   echo "desktop hibernate took $(cat "$scratch/ms") ms$saved"
   timed "${cli[@]}" resume "$id" > "$scratch/resumed"
   check resume "$(cat "$scratch/resumed")" '"state":"started"'
