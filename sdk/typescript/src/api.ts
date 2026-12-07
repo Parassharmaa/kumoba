@@ -199,6 +199,8 @@ const desktopSchema = previewSchema.extend({
   processes: z.unknown().optional(),
   painted: z.boolean().optional(),
   warning: z.string().optional(),
+  width: z.number().optional(),
+  height: z.number().optional(),
 });
 const mountedSchema = z.object({ mountedEnvVars: z.array(z.string()) });
 const deletedSchema = z.object({ deletedNames: z.array(z.string()) });
@@ -520,7 +522,8 @@ export class Api {
     ttlSeconds: number,
     viewer?: "stream" | "vnc",
     signal?: AbortSignal,
-    user?: string
+    user?: string,
+    size?: { width: number; height: number }
   ): Promise<z.infer<typeof desktopSchema>> {
     return this.http.json(desktopSchema, {
       method: "POST",
@@ -529,6 +532,7 @@ export class Api {
         ttlSeconds,
         ...(viewer === undefined ? {} : { viewer }),
         ...(user === undefined ? {} : { user }),
+        ...(size === undefined ? {} : size),
       },
       signal,
     });

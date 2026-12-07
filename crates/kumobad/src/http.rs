@@ -975,6 +975,19 @@ async fn listening(agent: &kumoba::Agent, port: u16, limit: Duration) -> bool {
     }
 }
 
+fn requested_size(width: Option<u16>, height: Option<u16>) -> ApiResult<Option<(u16, u16)>> {
+    match (width, height) {
+        (None, None) => Ok(None),
+        (Some(width), Some(height)) if kumoba_protocol::desktop::valid_size(width, height) => {
+            Ok(Some((width, height)))
+        }
+        (Some(_), Some(_)) => Err(ApiError::bad_request(kumoba_protocol::desktop::size_rule())),
+        _ => Err(ApiError::bad_request(
+            "give the desktop's width and height together",
+        )),
+    }
+}
+
 struct DesktopLink<'a> {
     view: (u16, &'a str),
     host_view: bool,
@@ -982,6 +995,7 @@ struct DesktopLink<'a> {
     ttl_seconds: u32,
     processes: &'a Value,
     painted: Option<bool>,
+    size: Option<(u32, u32)>,
 }
 
 fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -> Response<Body> {
@@ -992,6 +1006,7 @@ fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -> Response<
         ttl_seconds,
         processes,
         painted,
+        size,
     } = link;
     let (port, name) = view;
     let exp_ms = crate::service::now_ms() + u64::from(ttl_seconds.clamp(1, 3600)) * 1000;
@@ -1032,6 +1047,10 @@ fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -> Response<
             ));
         }
     }
+    if let Some((width, height)) = size {
+        body["width"] = json!(width);
+        body["height"] = json!(height);
+    }
     if watch && view == STREAM_VIEW {
         let watch = path(crate::preview::Access::Watch);
         body["watchUrl"] = json!(service.public_link(&watch));
@@ -1045,7 +1064,13 @@ async fn desktop(
     id: String,
     body: crate::model::DesktopRequest,
 ) -> ApiResult<Response<Body>> {
+    let requested = requested_size(body.width, body.height)?;
     if let Some((_operation, live)) = service.live_view(&id).await? {
+        if requested.is_some() {
+            return Err(ApiError::bad_request(
+                "this sandbox runs macOS, whose screen size is fixed by its image; leave out width and height",
+            ));
+        }
         let tokens = service.preview_key.view_tokens(&id);
         let watch = match tokio::net::UnixStream::connect(&live).await {
             Ok(engine) => grants_watching(engine, &tokens.watch).await,
@@ -1061,6 +1086,7 @@ async fn desktop(
                 ttl_seconds: body.ttl_seconds,
                 processes: &json!({"view": true}),
                 painted: None,
+                size: None,
             },
         ));
     }
@@ -1071,6 +1097,11 @@ async fn desktop(
     if body.viewer == crate::model::DesktopViewer::Stream {
         let (name, value, input) = helper_tokens(&service.preview_key.view_tokens(&id));
         command = command.env(name, value).stdin(input);
+    }
+    if let Some((width, height)) = requested {
+        command = command
+            .env("KUMOBA_DESKTOP_WIDTH", width.to_string())
+            .env("KUMOBA_DESKTOP_HEIGHT", height.to_string());
     }
     if let Some(user) = body.user {
         command = command.user(user);
@@ -1108,6 +1139,18 @@ async fn desktop(
             "the {name} live view did not start listening"
         )));
     }
+    let size = crate::desktop::size(service, &id).await;
+    if let (Some((width, height)), Some((wanted_width, wanted_height))) = (size, requested)
+        && (width, height) != (u32::from(wanted_width), u32::from(wanted_height))
+    {
+        return Err(ApiError::Reasoned {
+            status: 409,
+            reason: "desktop_size",
+            message: format!(
+                "the desktop is already running at {width}x{height} and can't change size; stop and start the sandbox, then start the desktop at {wanted_width}x{wanted_height}"
+            ),
+        });
+    }
     let painted = crate::desktop::painted(service, &id).await;
     Ok(desktop_link(
         service,
@@ -1119,6 +1162,7 @@ async fn desktop(
             ttl_seconds: body.ttl_seconds,
             processes: &processes,
             painted: Some(painted),
+            size,
         },
     ))
 }
@@ -5393,6 +5437,7 @@ mod tests {
             ttl_seconds: 60,
             processes: &processes,
             painted,
+            size: None,
         };
         let (drawn, _) = link_body(link(Some(true))).await;
         assert_eq!(drawn["painted"], true);
@@ -5409,6 +5454,54 @@ mod tests {
         assert!(host.get("painted").is_none() && host.get("warning").is_none());
     }
 
+    #[test]
+    fn a_desktop_size_comes_whole_and_within_the_allowed_range() {
+        use super::requested_size;
+        assert_eq!(requested_size(None, None).unwrap(), None);
+        for (width, height) in [(1920, 1080), (1366, 768), (2560, 1600), (640, 480)] {
+            assert_eq!(
+                requested_size(Some(width), Some(height)).unwrap(),
+                Some((width, height))
+            );
+        }
+        for (width, height) in [(639, 480), (2561, 1600), (1920, 479), (1920, 1601)] {
+            let error = requested_size(Some(width), Some(height)).unwrap_err();
+            assert_eq!(error.status(), 400);
+            assert!(error.to_string().contains("640 to 2560"));
+        }
+        for (width, height) in [(Some(1920), None), (None, Some(1080))] {
+            assert!(
+                requested_size(width, height)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("together")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_desktop_link_reports_the_screen_size_it_found() {
+        use super::{DesktopLink, STREAM_VIEW};
+        use serde_json::json;
+        let processes = json!({"view": true});
+        let link = |size| DesktopLink {
+            view: STREAM_VIEW,
+            host_view: false,
+            watch: false,
+            ttl_seconds: 60,
+            processes: &processes,
+            painted: Some(true),
+            size,
+        };
+        let (sized, _) = link_body(link(Some((1920, 1080)))).await;
+        assert_eq!(
+            (sized["width"].clone(), sized["height"].clone()),
+            (json!(1920), json!(1080))
+        );
+        let (unknown, _) = link_body(link(None)).await;
+        assert!(unknown.get("width").is_none() && unknown.get("height").is_none());
+    }
+
     #[tokio::test]
     async fn the_desktop_link_carries_a_watch_link_only_when_one_was_offered() {
         use super::{DesktopLink, STREAM_VIEW, VNC_VIEW};
@@ -5422,6 +5515,7 @@ mod tests {
             ttl_seconds: 60,
             processes: &processes,
             painted: None,
+            size: None,
         };
         for host_view in [false, true] {
             let (body, service) = link_body(link(STREAM_VIEW, host_view, true)).await;

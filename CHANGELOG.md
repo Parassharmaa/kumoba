@@ -6,6 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- Choose the desktop's screen size: `kumoba desktop --width 1920 --height 1080`, `width` and `height` in `POST /v1/sandboxes/{id}/desktop`, and `desktop.start({ width, height })` in the TypeScript SDK, from 640x480 to 2560x1600. The default stays 1024x768, the response and `start()` report the size, and a desktop already running at another size answers 409 `desktop_size` instead of silently keeping its own. The Rust crate's `desktop_start` takes up to 2560x1600 too, where it stopped at about one megapixel, so 1366x768 and 1920x1080 were refused. It works with images built for earlier releases. See [Choose the screen size](https://kumoba.dev/guide/desktop#choose-the-screen-size).
 - A [Japanese guide](https://kumoba.dev/ja/guide/upgrade) for upgrading and uninstalling kumoba.
 
 ## [0.18.0] - 2026-12-05

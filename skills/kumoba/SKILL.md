@@ -138,7 +138,7 @@ kumoba exec "$id" -- sh -c 'curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" ht
 
 ## Drive the desktop
 
-The `default` image has an xfce desktop (1024x768) with Chromium. You can see it and use it with one CLI command per step, while the user watches live in their browser.
+The `default` image has an xfce desktop (1024x768 unless `kumoba desktop` gets `--width` and `--height`, up to 2560x1600) with Chromium. You can see it and use it with one CLI command per step, while the user watches live in their browser.
 
 1. Tell the CLI which sandbox to use, and start the desktop:
 
@@ -163,7 +163,7 @@ The `default` image has an xfce desktop (1024x768) with Chromium. You can see it
    ```
 
    - `screenshot` saves a PNG and prints its path and size. Open the path exactly as printed rather than constructing it; `~/.kumoba/screenshots` is only the default folder. `--settle` waits up to 3 s for the screen to stop changing.
-   - `ui-tree` lists visible buttons, fields and windows as `role "name" at X,Y`. Click those points rather than guessing from the image. It also lists elements below the fold; a point past 1024x768 needs a `scroll` first.
+   - `ui-tree` lists visible buttons, fields and windows as `role "name" at X,Y`. Click those points rather than guessing from the image. It also lists elements below the fold; a point past the screen's edge needs a `scroll` first.
    - Click a field before you type. Write text that starts with `-` or looks like `name=value` as `--text=...`, and a leading `@` as `@@`.
 
 3. To open a web page, start Chromium from a command instead of clicking through menus:

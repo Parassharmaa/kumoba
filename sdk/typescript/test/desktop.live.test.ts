@@ -150,4 +150,30 @@ describe.skipIf(!live)("default image desktop", () => {
     expect(browser.ok, "the dock's web browser launcher did not start Chromium").toBe(true);
     await sandbox.run("pkill -u kumoba -x chromium || true");
   }, 600_000);
+
+  it("starts the desktop at a chosen size and refuses another one while it runs", async () => {
+    const kumoba = Kumoba.fromEnv();
+    await using sandbox = await kumoba.create({
+      image: "default",
+      cpu: 2,
+      memoryMib: 2048,
+      user: "kumoba",
+    });
+    const started = await sandbox.desktop.start({ width: 1920, height: 1080 });
+    expect(started).toMatchObject({ xvfb: true, painted: true, width: 1920, height: 1080 });
+    const png = await sandbox.desktop.screenshot();
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1920, 1080]);
+    const view = await sandbox.desktop.liveView({ ttlSeconds: 60 });
+    expect(await firstFrame(view.url ?? "")).toMatchObject({ width: 1920, height: 1080 });
+    await expect(sandbox.desktop.start({ width: 1280, height: 720 })).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining("already running at 1920x1080"),
+    });
+    await expect(sandbox.desktop.start({ width: 1280 })).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+    expect(await sandbox.desktop.start({ width: 1920, height: 1080 })).toMatchObject({
+      width: 1920,
+    });
+  }, 600_000);
 });

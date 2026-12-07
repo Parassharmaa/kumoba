@@ -53,13 +53,32 @@ export type DesktopStarted = Partial<Record<DesktopProcess, boolean>> & {
   watch?: boolean;
   painted?: boolean;
   warning?: string;
+  /** The screen size in pixels, from kumobad 0.19. */
+  width?: number;
+  height?: number;
+};
+
+export type DesktopStartOptions = CallOptions & {
+  /**
+   * Screen width in pixels, 640 to 2560, given together with `height`. Without them the
+   * desktop starts at 1024x768. A desktop already running at another size throws status 409
+   * with code `desktop_size`; stop and start the sandbox to change it.
+   */
+  width?: number;
+  /** Screen height in pixels, 480 to 1600. */
+  height?: number;
 };
 
 type Daemon = {
-  start: (signal: Signal) => Promise<{
+  start: (
+    signal: Signal,
+    size: { width: number; height: number } | undefined
+  ) => Promise<{
     processes?: unknown;
     painted?: boolean | undefined;
     warning?: string | undefined;
+    width?: number | undefined;
+    height?: number | undefined;
   }>;
   settledScreenshot: (signal: Signal) => Promise<Buffer>;
   key: (key: string, signal: Signal) => Promise<void>;
@@ -181,14 +200,23 @@ export class Desktop {
   }
 
   /** Start Xvfb, the window manager and the live views if they are not running. */
-  async start(options: CallOptions = {}): Promise<DesktopStarted> {
-    const started = await withDeadline(options, (signal) => this.daemon.start(signal));
+  async start(options: DesktopStartOptions = {}): Promise<DesktopStarted> {
+    const { width, height } = options;
+    if ((width === undefined) !== (height === undefined)) {
+      throw new KumobaError("give the desktop's width and height together", {
+        code: "invalid_request",
+      });
+    }
+    const size = width === undefined || height === undefined ? undefined : { width, height };
+    const started = await withDeadline(options, (signal) => this.daemon.start(signal, size));
     const processes = processesSchema.safeParse(started.processes);
     if (!processes.success) throw unexpectedOutput(["start"], processes.error);
     return {
       ...processes.data,
       ...(started.painted === undefined ? {} : { painted: started.painted }),
       ...(started.warning === undefined ? {} : { warning: started.warning }),
+      ...(started.width === undefined ? {} : { width: started.width }),
+      ...(started.height === undefined ? {} : { height: started.height }),
     };
   }
 
