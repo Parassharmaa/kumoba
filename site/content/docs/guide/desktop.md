@@ -63,7 +63,7 @@ The live view's engine also runs on its own, in any Linux container or VM with a
 
 ## Choose the screen size
 
-The desktop starts at 1024x768. Pass `--width` and `--height` the first time you start it for another size, from 640x480 to 2560x1600:
+The desktop starts at 1024x768. Pass `--width` and `--height` the first time you start it for another size, from 320x240 to 4096x4096:
 
 ```sh
 kumoba desktop "$id" --user kumoba --width 1920 --height 1080 --open

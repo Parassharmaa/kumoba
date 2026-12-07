@@ -961,10 +961,10 @@
         "properties": {
           "height": {
             "default": null,
-            "description": "Screen height in pixels, 480 to 1600, given together with width; 768 by default",
+            "description": "Screen height in pixels, 240 to 4096, given together with width; 768 by default",
             "format": "uint16",
-            "maximum": 1600,
-            "minimum": 480,
+            "maximum": 4096,
+            "minimum": 240,
             "type": ["integer", "null"]
           },
           "id": {
@@ -991,10 +991,10 @@
           },
           "width": {
             "default": null,
-            "description": "Screen width in pixels, 640 to 2560, given together with height; 1024 when the desktop starts without one. A desktop already running at another size answers 409",
+            "description": "Screen width in pixels, 320 to 4096, given together with height; 1024 when the desktop starts without one. A desktop already running at another size answers 409",
             "format": "uint16",
-            "maximum": 2560,
-            "minimum": 640,
+            "maximum": 4096,
+            "minimum": 320,
             "type": ["integer", "null"]
           }
         },

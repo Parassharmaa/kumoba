@@ -387,14 +387,14 @@ pub struct DesktopRequest {
     pub viewer: DesktopViewer,
     #[serde(default)]
     #[schemars(
-        range(min = 640, max = 2560),
-        description = "Screen width in pixels, 640 to 2560, given together with height; 1024 when the desktop starts without one. A desktop already running at another size answers 409"
+        range(min = 320, max = 4096),
+        description = "Screen width in pixels, 320 to 4096, given together with height; 1024 when the desktop starts without one. A desktop already running at another size answers 409"
     )]
     pub width: Option<u16>,
     #[serde(default)]
     #[schemars(
-        range(min = 480, max = 1600),
-        description = "Screen height in pixels, 480 to 1600, given together with width; 768 by default"
+        range(min = 240, max = 4096),
+        description = "Screen height in pixels, 240 to 4096, given together with width; 768 by default"
     )]
     pub height: Option<u16>,
 }

@@ -138,7 +138,7 @@ kumoba exec "$id" -- sh -c 'curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" ht
 
 ## Drive the desktop
 
-The `default` image has an xfce desktop (1024x768 unless `kumoba desktop` gets `--width` and `--height`, up to 2560x1600) with Chromium. You can see it and use it with one CLI command per step, while the user watches live in their browser.
+The `default` image has an xfce desktop (1024x768 unless `kumoba desktop` gets `--width` and `--height`, up to 4096x4096) with Chromium. You can see it and use it with one CLI command per step, while the user watches live in their browser.
 
 1. Tell the CLI which sandbox to use, and start the desktop:
 
