@@ -101,12 +101,14 @@
 
                 nativeBuildInputs = [
                   rustPlatform.cargoSetupHook
+                  pkgs.pkg-config
                   rustToolchain
                 ];
 
                 buildInputs = [
                   pkgs.glibc
                   pkgs.glibc.static
+                  pkgs.zstd
                 ];
 
                 doCheck = true;
