@@ -6,6 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- A Nix flake (`flake.nix` and `flake.lock`) providing packages, `nix run` apps (`kumoba` and `kumobad`), and a `nix develop` shell for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`. On Linux it builds the patched libkrun 1.19.8 and bundles libkrunfw 5.6.4 beside `kumobad`.
 - A VM performance benchmark suite (`scripts/bench.sh` and `scripts/bench.py`) measuring one-shot `kumoba run`, sandbox lifecycle steps, 1 MiB file I/O throughput, concurrent runs, memory pause/hibernate/fork (where supported), and desktop startup/screenshot latency. Releases now run it during the Linux KVM smoke check and attach `kumoba-bench-linux-x86_64.json` and `kumoba-bench-linux-x86_64.md` to each GitHub release.
 
 ### Security

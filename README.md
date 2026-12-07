@@ -45,6 +45,13 @@ kumoba run -- python3 -c 'import platform; print(platform.platform())'
 
 <!-- #endregion getting-started -->
 
+With Nix flakes, you can also run or install `kumobad` and `kumoba` directly (on Linux, the flake bundles the patched libkrun and libkrunfw; on macOS, install them from Homebrew as above):
+
+```sh
+nix run github:Parassharmaa/kumoba#kumobad       # start the daemon
+nix run github:Parassharmaa/kumoba -- --version  # or: nix profile install github:Parassharmaa/kumoba
+```
+
 ## Give your agent a computer
 
 <!-- #region agent-skill -->

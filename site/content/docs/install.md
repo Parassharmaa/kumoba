@@ -12,9 +12,12 @@ The [getting started guide](/getting-started) uses the installer. These are all 
 | A small test image instead | Add `KUMOBA_IMAGE=test` (5 MB Alpine) |
 | The files by hand | A tarball and an image from the [latest release](https://github.com/Parassharmaa/kumoba/releases/latest), checked against `SHA256SUMS` |
 | Daemon and CLI from source | `cargo install kumobad` |
+| Daemon and CLI with Nix | `nix profile install github:Parassharmaa/kumoba`, or `nix run github:Parassharmaa/kumoba#kumobad` |
 | CLI through npm | `npm install -g kumoba`, or `npx kumoba <command>` |
 | TypeScript SDK | `npm install kumoba` |
 | Rust library | `cargo add kumoba` |
+
+The Nix flake bundles the patched libkrun and libkrunfw on Linux, and includes a signed `kumoba-worker` and `kumoba-view-host` on macOS (macOS still needs libkrun and libkrunfw from Homebrew).
 
 ## Requirements
 
