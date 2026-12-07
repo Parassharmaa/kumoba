@@ -62,7 +62,8 @@ export type DesktopStartOptions = CallOptions & {
   /**
    * Screen width in pixels, 640 to 2560, given together with `height`. Without them the
    * desktop starts at 1024x768. A desktop already running at another size throws status 409
-   * with code `desktop_size`; stop and start the sandbox to change it.
+   * with reason `desktop_size`; stop and start the sandbox to change it. kumobad 0.18 and
+   * earlier throw code `upgrade_required`.
    */
   width?: number;
   /** Screen height in pixels, 480 to 1600. */
@@ -208,7 +209,25 @@ export class Desktop {
       });
     }
     const size = width === undefined || height === undefined ? undefined : { width, height };
-    const started = await withDeadline(options, (signal) => this.daemon.start(signal, size));
+    const started = await withDeadline(options, async (signal) => {
+      try {
+        return await this.daemon.start(signal, size);
+      } catch (error) {
+        if (
+          size !== undefined &&
+          error instanceof KumobaError &&
+          error.status === 400 &&
+          /unknown field `(width|height)`/.test(error.message)
+        ) {
+          throw new KumobaError("desktop.start({ width, height }) needs kumobad 0.19 or later", {
+            status: 400,
+            code: "upgrade_required",
+            cause: error,
+          });
+        }
+        throw error;
+      }
+    });
     const processes = processesSchema.safeParse(started.processes);
     if (!processes.success) throw unexpectedOutput(["start"], processes.error);
     return {

@@ -182,7 +182,8 @@ describe.skipIf(!live)("default image desktop", () => {
     expect(await firstFrame(view.url ?? "")).toMatchObject({ width: 1920, height: 1080 });
     await expect(sandbox.desktop.start({ width: 1280, height: 720 })).rejects.toMatchObject({
       status: 409,
-      message: expect.stringContaining("already running at 1920x1080"),
+      reason: "desktop_size",
+      message: expect.stringContaining("running at 1920x1080"),
     });
     await expect(sandbox.desktop.start({ width: 1280 })).rejects.toMatchObject({
       code: "invalid_request",

@@ -1140,16 +1140,21 @@ async fn desktop(
         )));
     }
     let size = crate::desktop::size(service, &id).await;
-    if let (Some((width, height)), Some((wanted_width, wanted_height))) = (size, requested)
-        && (width, height) != (u32::from(wanted_width), u32::from(wanted_height))
-    {
-        return Err(ApiError::Reasoned {
-            status: 409,
-            reason: "desktop_size",
-            message: format!(
-                "the desktop is already running at {width}x{height} and can't change size; stop and start the sandbox, then start the desktop at {wanted_width}x{wanted_height}"
-            ),
-        });
+    if let Some((wanted_width, wanted_height)) = requested {
+        let Some((width, height)) = size else {
+            return Err(no_desktop(format!(
+                "its screen size could not be read to check that it is {wanted_width}x{wanted_height}"
+            )));
+        };
+        if (width, height) != (u32::from(wanted_width), u32::from(wanted_height)) {
+            return Err(ApiError::Reasoned {
+                status: 409,
+                reason: "desktop_size",
+                message: format!(
+                    "the desktop is running at {width}x{height}, not the {wanted_width}x{wanted_height} asked for; a running desktop keeps its size, so stop and start the sandbox, then start the desktop again"
+                ),
+            });
+        }
     }
     let painted = crate::desktop::painted(service, &id).await;
     Ok(desktop_link(
