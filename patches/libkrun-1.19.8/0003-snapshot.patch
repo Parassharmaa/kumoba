@@ -2120,7 +2120,7 @@ index c73b9e2..3dad69c 100644
      }
  }
 diff --git a/src/vmm/src/linux/vstate.rs b/src/vmm/src/linux/vstate.rs
-index dd10ac3..612bfe0 100644
+index dd10ac3..660c03c 100644
 --- a/src/vmm/src/linux/vstate.rs
 +++ b/src/vmm/src/linux/vstate.rs
 @@ -219,6 +219,8 @@ pub enum Error {
@@ -2313,7 +2313,7 @@ index dd10ac3..612bfe0 100644
                          Ok(VcpuEmulation::Reset)
                      }
                      _ => {
-@@ -1626,63 +1673,164 @@ impl Vcpu {
+@@ -1626,63 +1673,165 @@ impl Vcpu {
              }
          }
  
@@ -2451,7 +2451,8 @@ index dd10ac3..612bfe0 100644
 +            )));
 +        }
 +        let mut xsave = self.xsave_wrapper(self.xsave_size)?;
-+        xsave.as_mut_fam_struct().xsave.region = pod_from(&bytes[..region])?;
++        let saved_region = pod_from(&bytes[..region])?;
++        unsafe { xsave.as_mut_fam_struct() }.xsave.region = saved_region;
 +        let extra = pod_vec_from::<u32>(&bytes[region..])?;
 +        xsave.as_mut_slice()[..extra.len()].copy_from_slice(&extra);
 +        unsafe { self.fd.set_xsave2(&xsave) }.map_err(Error::VcpuSetXsave)
@@ -2521,7 +2522,7 @@ index dd10ac3..612bfe0 100644
      #[cfg(not(test))]
      // Transition to the exited state.
      fn exit(&mut self, response: VcpuResponse) -> StateMachine<Self> {
-@@ -1731,6 +1879,142 @@ impl Drop for Vcpu {
+@@ -1731,6 +1880,142 @@ impl Drop for Vcpu {
      }
  }
  
@@ -2664,7 +2665,7 @@ index dd10ac3..612bfe0 100644
  #[cfg(target_arch = "x86_64")]
  /// Structure holding VCPU kvm state.
  pub struct VcpuState {
-@@ -1743,28 +2027,24 @@ pub struct VcpuState {
+@@ -1743,28 +2028,24 @@ pub struct VcpuState {
      sregs: kvm_sregs,
      vcpu_events: kvm_vcpu_events,
      xcrs: kvm_xcrs,
@@ -2699,7 +2700,7 @@ index dd10ac3..612bfe0 100644
      /// Vcpu is stopped.
      Exited(u8),
      /// The guest asked for a reset.
-@@ -1842,7 +2122,7 @@ mod tests {
+@@ -1842,7 +2123,7 @@ mod tests {
      impl Drop for VcpuHandle {
          fn drop(&mut self) {
              // Make sure the Vcpu is out of KVM_RUN.
