@@ -19,7 +19,9 @@ async function firstFrame(base: string, search = "") {
         let size = { width: 0, height: 0 };
         let watch = false;
         socket.onerror = () => reject(new Error("the stream did not open"));
+        let done = false;
         socket.onmessage = (event) => {
+          if (done) return;
           const view = new DataView(event.data as ArrayBuffer);
           if (view.getUint8(0) === 1) {
             size = { width: view.getUint16(1, true), height: view.getUint16(3, true) };
@@ -29,14 +31,13 @@ async function firstFrame(base: string, search = "") {
           }
           if (view.getUint8(0) !== 2) return;
           clearTimeout(timer);
+          done = true;
           const data = new Uint8Array(event.data as ArrayBuffer, 13);
-          new Uint8Array(codec.memory.buffer, codec.kv_input(data.byteLength)).set(data);
+          const input = codec.kv_input(data.byteLength);
+          new Uint8Array(codec.memory.buffer, input, data.byteLength).set(data);
           if (!codec.kv_decode()) return reject(new Error("the first frame did not decode"));
-          const pixels = new Uint32Array(
-            codec.memory.buffer,
-            codec.kv_pixels(),
-            size.width * size.height
-          );
+          const start = codec.kv_pixels();
+          const pixels = new Uint32Array(codec.memory.buffer, start, size.width * size.height);
           resolve({ ...size, colours: new Set(pixels).size, watch });
         };
       }
@@ -169,9 +170,12 @@ describe.skipIf(!live)("default image desktop", () => {
       writeFileSync(saved.replace(/\.png$/, "-1920x1080.png"), png);
       const frames = saved.replace(/\.png$/, "-frames");
       mkdirSync(frames, { recursive: true });
-      await sandbox.run("setsid exo-open --launch WebBrowser https://kumoba.dev >/dev/null 2>&1 &", {
-        env: { DISPLAY: ":0" },
-      });
+      await sandbox.run(
+        "setsid exo-open --launch WebBrowser https://kumoba.dev >/dev/null 2>&1 &",
+        {
+          env: { DISPLAY: ":0" },
+        }
+      );
       for (let frame = 0; frame < 24; frame += 1) {
         const shot = await sandbox.desktop.screenshot();
         writeFileSync(`${frames}/${String(frame).padStart(3, "0")}.png`, shot);
