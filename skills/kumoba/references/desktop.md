@@ -1,6 +1,6 @@
 # Drive the desktop
 
-The `default` image runs an xfce desktop at 1024x768 with Chromium, a terminal and a file manager. You see it through `screenshot` and `ui-tree`, and act with `click`, `type`, `key` and the other input commands. Each is one shell command, and `kumoba <command> --help` shows its arguments.
+The `default` image runs an xfce desktop, at 1024x768 unless `kumoba desktop` got `--width` and `--height`, with Chromium, a terminal and a file manager. You see it through `screenshot` and `ui-tree`, and act with `click`, `type`, `key` and the other input commands. Each is one shell command, and `kumoba <command> --help` shows its arguments.
 
 ## Start
 
@@ -33,7 +33,7 @@ Coordinates are pixels from the top left of the screen, the same as in the scree
 ## Work reliably
 
 - **Look before and after each action.** Take a screenshot with `--settle`, act, then take another to check what changed. Read the PNG with your image tool.
-- **Click points from `ui-tree`.** Its `X,Y` is the center of the element, which beats estimating from pixels. It also lists elements outside the screen, such as a link below the fold: a point past 1024x768 needs a `scroll` first. An app shows up in it only when it talks to the session's accessibility bus; Chromium and the desktop's own apps do.
+- **Click points from `ui-tree`.** Its `X,Y` is the center of the element, which beats estimating from pixels. It also lists elements outside the screen, such as a link below the fold: a point past the screen's edge needs a `scroll` first. An app shows up in it only when it talks to the session's accessibility bus; Chromium and the desktop's own apps do.
 - **Focus, then type.** Click the field first. A browser's address bar takes `kumoba key ctrl+l`.
 - **Quote the text.** Text that starts with `-`, or looks like `name=value`, goes as `--text=...`, as in `kumoba type --text=user=alice`. A leading `@` is written `@@`, since `@file` reads a file.
 - **Give each value once.** Passing `--text` or any other single value twice is a usage error, and an extra positional value is read as the sandbox id.

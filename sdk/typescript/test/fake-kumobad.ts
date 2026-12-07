@@ -105,6 +105,8 @@ export type FakeKumobad = {
   desktop: "linux" | "linux-vnc-only" | "macos";
   desktopPainted: boolean | undefined;
   desktopGarbled: boolean;
+  desktopSize: { width: number; height: number } | undefined;
+  desktopWithoutSize: boolean;
   desktopRoutes: boolean;
   desktopRequests: unknown[];
   desktopActions: { id: string; action: string; query: string; body: unknown }[];
@@ -231,6 +233,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     desktop: "linux",
     desktopPainted: true,
     desktopGarbled: false,
+    desktopSize: undefined,
+    desktopWithoutSize: false,
     desktopRoutes: true,
     desktopRequests: [],
     stall: () => false,
@@ -694,8 +698,35 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         const asked = JSON.parse((await body(request)).toString()) as {
           ttlSeconds: number;
           viewer?: string;
+          width?: number;
+          height?: number;
         };
         fake.desktopRequests.push(asked);
+        if (asked.width !== undefined && fake.desktopWithoutSize) {
+          send(response, 400, {
+            error: "invalid_request",
+            message: "invalid request body: unknown field `width`",
+          });
+          return;
+        }
+        const wanted =
+          asked.width === undefined || asked.height === undefined
+            ? undefined
+            : { width: asked.width, height: asked.height };
+        const current = fake.desktopSize;
+        if (
+          current !== undefined &&
+          wanted !== undefined &&
+          (current.width !== wanted.width || current.height !== wanted.height)
+        ) {
+          send(response, 409, {
+            error: "conflict",
+            reason: "desktop_size",
+            message: `the desktop is running at ${current.width}x${current.height}, not ${wanted.width}x${wanted.height}`,
+          });
+          return;
+        }
+        const size = current ?? wanted;
         const vnc =
           fake.desktop === "linux-vnc-only" || (fake.desktop === "linux" && asked.viewer === "vnc");
         const started =
@@ -713,6 +744,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
                     watch: !vnc,
                   },
                   ...(fake.desktopPainted === undefined ? {} : { painted: fake.desktopPainted }),
+                  ...(size ?? {}),
                   ...(fake.desktopPainted === false
                     ? {
                         warning:

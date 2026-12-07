@@ -104,5 +104,8 @@ jobs:
         if: always()
         with:
           name: desktop-screenshot
-          path: .local/ci-image/desktop.png
+          path: |
+            .local/ci-image/desktop.png
+            .local/ci-image/desktop-1920x1080.png
+            .local/ci-image/desktop-frames/
           if-no-files-found: ignore

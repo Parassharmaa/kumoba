@@ -61,6 +61,16 @@ Only text is exchanged, up to 200,000 bytes.
 
 The live view's engine also runs on its own, in any Linux container or VM with an X display. See [Use the live view in any container](/guide/live-view-anywhere).
 
+## Choose the screen size
+
+The desktop starts at 1024x768. Pass `--width` and `--height` the first time you start it for another size, from 640x480 to 2560x1600:
+
+```sh
+kumoba desktop "$id" --user kumoba --width 1920 --height 1080 --open
+```
+
+`kumoba desktop --json` prints the size as `width` and `height`, and screenshots, clicks and the live view all use it. A running desktop keeps its size: asking for another one exits 1 and names the current size, so stop and start the sandbox to change it. A larger screen costs more memory in the guest and more bandwidth in the live view; 2048 MiB is enough for 1920x1080 with Chromium open.
+
 ## Share a link that only watches
 
 `kumoba desktop` also prints `watchUrl`, a link to the same desktop without keyboard, mouse or clipboard, for someone who should see what happens but not take part. The viewer page shows "Watching only" and no **Copy from desktop** button. It expires with `url`.

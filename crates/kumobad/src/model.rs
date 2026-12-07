@@ -406,6 +406,18 @@ pub struct DesktopRequest {
         description = "Live view to link to: stream is kumoba's own viewer, vnc is noVNC. An image without the stream viewer gets vnc"
     )]
     pub viewer: DesktopViewer,
+    #[serde(default)]
+    #[schemars(
+        range(min = 640, max = 2560),
+        description = "Screen width in pixels, 640 to 2560, given together with height; 1024 when the desktop starts without one. A desktop already running at another size answers 409"
+    )]
+    pub width: Option<u16>,
+    #[serde(default)]
+    #[schemars(
+        range(min = 480, max = 1600),
+        description = "Screen height in pixels, 480 to 1600, given together with width; 768 by default"
+    )]
+    pub height: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

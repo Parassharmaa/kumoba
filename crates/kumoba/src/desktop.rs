@@ -103,9 +103,7 @@ impl DesktopAction {
 impl Sandbox {
     pub async fn desktop_start(&mut self, config: DesktopConfig) -> Result<DesktopInfo> {
         if !desktop::valid_size(config.width, config.height) {
-            return Err(Error::InvalidInput(
-                "desktop must be 640..1920 by 480..1080 and at most 1,048,576 pixels".into(),
-            ));
+            return Err(Error::InvalidInput(desktop::size_rule()));
         }
         if self.config().memory_mib < 1024 {
             return Err(Error::InvalidInput(

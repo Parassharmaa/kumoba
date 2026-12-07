@@ -5,6 +5,7 @@ export {
   Desktop,
   type DesktopProcess,
   type DesktopStarted,
+  type DesktopStartOptions,
   type LiveView,
   type LiveViewOptions,
 } from "./desktop.js";

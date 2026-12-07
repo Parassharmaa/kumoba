@@ -50,13 +50,14 @@ export class Sandbox implements AsyncDisposable {
       this.run(command, options)
     );
     this.desktop = new Desktop(async (command, options) => this.run(command, options), this.files, {
-      start: async (signal) =>
+      start: async (signal, size) =>
         context.api.desktop(
           this.id,
           DESKTOP_START_LINK_SECONDS,
           undefined,
           signal,
-          this.defaultUser
+          this.defaultUser,
+          size
         ),
       settledScreenshot: async (signal) =>
         context.api.screenshot(this.id, true, this.defaultUser, signal),

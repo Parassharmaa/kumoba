@@ -1165,6 +1165,33 @@ describe("Sandbox extras", () => {
     expect(fake.execs).toEqual([]);
   });
 
+  it("asks for a screen size and reports the one kumobad started", async () => {
+    const sandbox = await kumoba.create({ user: "kumoba" });
+    expect(await sandbox.desktop.start({ width: 1920, height: 1080 })).toMatchObject({
+      xvfb: true,
+      width: 1920,
+      height: 1080,
+    });
+    expect(fake.desktopRequests).toEqual([
+      { ttlSeconds: 60, user: "kumoba", width: 1920, height: 1080 },
+    ]);
+    fake.desktopSize = { width: 1920, height: 1080 };
+    const conflict = await sandbox.desktop
+      .start({ width: 1280, height: 720 })
+      .catch((caught: unknown) => caught);
+    expect(conflict).toMatchObject({ status: 409, code: "conflict", reason: "desktop_size" });
+    const half = await sandbox.desktop.start({ width: 1280 }).catch((caught: unknown) => caught);
+    expect(half).toMatchObject({ code: "invalid_request" });
+    expect(fake.desktopRequests).toHaveLength(2);
+    fake.desktopSize = undefined;
+    fake.desktopWithoutSize = true;
+    const old = await sandbox.desktop
+      .start({ width: 1920, height: 1080 })
+      .catch((caught: unknown) => caught);
+    expect(old).toMatchObject({ code: "upgrade_required" });
+    expect(await sandbox.desktop.start()).toMatchObject({ xvfb: true });
+  });
+
   it("passes on the warning when the desktop has not drawn in time", async () => {
     fake.desktopPainted = false;
     const sandbox = await kumoba.create();

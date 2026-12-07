@@ -1059,14 +1059,24 @@
     {
       "defaultSandbox": true,
       "in": {
+        "height": "body",
         "id": "path",
         "ttlSeconds": "body",
         "user": "body",
-        "viewer": "body"
+        "viewer": "body",
+        "width": "body"
       },
       "input": "json",
       "inputSchema": {
         "properties": {
+          "height": {
+            "default": null,
+            "description": "Screen height in pixels, 480 to 1600, given together with width; 768 by default",
+            "format": "uint16",
+            "maximum": 1600,
+            "minimum": 480,
+            "type": ["integer", "null"]
+          },
           "id": {
             "description": "Sandbox id",
             "type": "string"
@@ -1088,6 +1098,14 @@
             "description": "Live view to link to: stream is kumoba's own viewer, vnc is noVNC. An image without the stream viewer gets vnc",
             "enum": ["stream", "vnc"],
             "type": "string"
+          },
+          "width": {
+            "default": null,
+            "description": "Screen width in pixels, 640 to 2560, given together with height; 1024 when the desktop starts without one. A desktop already running at another size answers 409",
+            "format": "uint16",
+            "maximum": 2560,
+            "minimum": 640,
+            "type": ["integer", "null"]
           }
         },
         "required": ["id"],
