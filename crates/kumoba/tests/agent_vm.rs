@@ -381,6 +381,19 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .await?,
         "written"
     );
+    for cycle in 1..=5 {
+        sandbox.hibernate().await?;
+        sandbox.resume().await?;
+        if let Some(error) = sandbox.take_restore_error() {
+            panic!("restore {cycle} fell back to a cold boot: {error}");
+        }
+        assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+        let again = number(&read(&mut sandbox, &alive).await?);
+        assert!(
+            again > counted,
+            "cycle {cycle}: the counter stopped at {again}"
+        );
+    }
 
     let timer = std::time::Instant::now();
     let mut children = runtime.fork(&mut sandbox, 2).await?;
