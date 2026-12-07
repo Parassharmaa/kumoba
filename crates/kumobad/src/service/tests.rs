@@ -1916,12 +1916,42 @@ async fn a_failed_boot_records_no_run() {
     assert_eq!(service.entry(&id).await.unwrap().meta().stopped_at_ms, None);
 }
 
-async fn shut(runtime: &Runtime, old: Arc<Service>) {
+async fn shut(daemon: &crate::testing::Daemon, runtime: &Runtime, old: Arc<Service>) {
+    use fs2::FileExt;
     let ids = runtime.list().await.unwrap();
+    let weak = Arc::downgrade(&old);
     drop(old);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while weak.strong_count() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "old service stayed alive"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     for id in ids {
-        while runtime.get(id).await.is_err() {
+        let lock = daemon
+            .state_dir()
+            .join("sandboxes")
+            .join(id.to_string())
+            .join("disk.lock");
+        loop {
+            let unlocked = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock)
+                .ok()
+                .is_some_and(|file| {
+                    if file.try_lock_exclusive().is_ok() {
+                        let _ = file.unlock();
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if unlocked {
+                break;
+            }
             assert!(tokio::time::Instant::now() < deadline, "{id} stayed locked");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1933,7 +1963,7 @@ async fn reopen(
     runtime: &Runtime,
     old: Arc<Service>,
 ) -> Arc<Service> {
-    shut(runtime, old).await;
+    shut(daemon, runtime, old).await;
     daemon.service(runtime.clone()).await
 }
 
@@ -1971,7 +2001,7 @@ async fn stop_times_survive_a_restart_and_a_lost_daemon_closes_its_runs() {
         .unwrap();
     service.start(&unsaved).await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
-    shut(&runtime, service).await;
+    shut(&daemon, &runtime, service).await;
     let died = started_at + (now_ms() - started_at) / 2;
     std::fs::File::options()
         .write(true)
@@ -2197,7 +2227,7 @@ async fn a_daemon_lost_with_its_vms_is_stamped_at_its_last_heartbeat() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     let before_beat = now_ms();
     service.reap().await;
-    shut(&runtime, service).await;
+    shut(&daemon, &runtime, service).await;
     let started = std::fs::metadata(
         daemon
             .state_dir()
