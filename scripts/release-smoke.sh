@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Called by .github/workflows/release.yml on a KVM runner before anything is published: installs
 # the release files with scripts/install.sh exactly as a user would, starts kumobad with no
-# configuration and boots both images through the TypeScript SDK with no options.
-#   scripts/release-smoke.sh <version> <assets-dir>
+# configuration and boots both images through the TypeScript SDK with no options. When given a
+# third argument, runs scripts/bench.py against the release daemon and writes JSON and Markdown
+# benchmark artifacts there.
+#   scripts/release-smoke.sh <version> <assets-dir> [bench-dir]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version=${1:?usage: release-smoke.sh <version> <assets-dir>}
-assets=$(cd "${2:?usage: release-smoke.sh <version> <assets-dir>}" && pwd)
+root=$PWD
+version=${1:?usage: release-smoke.sh <version> <assets-dir> [bench-dir]}
+assets=$(cd "${2:?usage: release-smoke.sh <version> <assets-dir> [bench-dir]}" && pwd)
+bench_dir=${3:-}
+if [[ -n "$bench_dir" ]]; then
+  mkdir -p "$bench_dir"
+  bench_dir=$(cd "$bench_dir" && pwd)
+fi
 [[ -e /dev/kvm ]] || { echo 'needs /dev/kvm' >&2; exit 2; }
 sudo chmod 0666 /dev/kvm
 (cd "$assets" && sha256sum kumoba-* > SHA256SUMS)
@@ -57,3 +65,11 @@ grep -qi novnc <<<"$page" || { echo "FAIL the vnc live view is not noVNC: $view"
 echo "ok   desktop live view (vnc)"
 KUMOBA_HOME="$home" "$cli" delete "$id" -q > /dev/null
 echo RELEASE_SMOKE_PASS
+if [[ -n "$bench_dir" ]]; then
+  source "$root/scripts/host-env.sh"
+  KUMOBA_HOME="$home" python3 -I "$root/scripts/bench.py" \
+    --cli "$cli" \
+    --image default \
+    --out-json "$bench_dir/kumoba-bench-linux-$image_arch.json" \
+    --out-md "$bench_dir/kumoba-bench-linux-$image_arch.md"
+fi

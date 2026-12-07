@@ -130,9 +130,16 @@ jobs:
           pattern: "*-ubuntu-24.04"
           path: dist
           merge-multiple: true
-      - run: bash scripts/release-smoke.sh "$VERSION" dist
+      - run: bash scripts/release-smoke.sh "$VERSION" dist dist-bench
         env:
           VERSION: ${{ needs.check.outputs.version }}
+      - if: always() && hashFiles('dist-bench/kumoba-bench-*.md') != ''
+        run: cat dist-bench/kumoba-bench-*.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-ubuntu-24.04
+          path: dist-bench/kumoba-bench-*
+          if-no-files-found: error
 
   publish-crates:
     name: publish to crates.io

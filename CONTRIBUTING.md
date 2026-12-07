@@ -43,6 +43,7 @@ scripts/build-test-image.sh      # Alpine test image (no Docker needed)
 cargo test --workspace --lib     # unit tests
 scripts/test-vm.sh               # agent tests against a real VM
 scripts/smoke-daemon.sh          # kumobad end to end with curl
+scripts/bench.sh                 # VM lifecycle, I/O, concurrency and desktop benchmarks
 cd sdk/typescript && npm install && npm test
 scripts/ci-lint.sh               # everything the lint CI job checks
 ```
