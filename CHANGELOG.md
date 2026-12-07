@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-07
+
 ### Added
 
 - A Nix flake (`flake.nix` and `flake.lock`) providing packages, `nix run` apps (`kumoba` and `kumobad`), and a `nix develop` shell for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`. On Linux it builds the patched libkrun 1.19.8 and bundles libkrunfw 5.6.4 beside `kumobad`.
@@ -498,7 +500,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/Parassharmaa/kumoba/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/Parassharmaa/kumoba/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/Parassharmaa/kumoba/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/Parassharmaa/kumoba/compare/v0.16.1...v0.17.0
