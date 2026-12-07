@@ -147,6 +147,8 @@ pub struct Meta {
     pub imported_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_changed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
 }
 
 impl Meta {
@@ -202,6 +204,10 @@ pub struct Summary {
     #[serde(flatten)]
     pub meta: Meta,
     pub state: &'static str,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hibernated: bool,
     pub last_activity_at_ms: u64,
     pub active_operations: usize,
     pub open_previews: usize,
@@ -329,6 +335,21 @@ pub struct SecretsRequest {
 pub struct DeleteSecretsRequest {
     #[schemars(description = "Secret names to remove from every sandbox")]
     pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkRequest {
+    #[serde(default = "one")]
+    #[schemars(description = "How many sandboxes to make, 1 to 16")]
+    pub count: u8,
+    #[serde(default)]
+    #[schemars(description = "Labels to add to the new sandboxes, on top of the ones they copy")]
+    pub labels: BTreeMap<String, String>,
+}
+
+fn one() -> u8 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

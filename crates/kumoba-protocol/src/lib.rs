@@ -42,6 +42,8 @@ pub struct WorkerConfig {
     pub machine: Option<PathBuf>,
     #[serde(default)]
     pub disk_format: DiskFormat,
+    #[serde(default)]
+    pub restore: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +100,9 @@ pub enum Request {
     Shell(ShellRequest),
     SetClock {
         unix_micros: u64,
+    },
+    NewIdentity {
+        entropy: String,
     },
     Upload {
         path: String,

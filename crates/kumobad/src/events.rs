@@ -23,6 +23,8 @@ pub enum EventKind {
     Dropped,
     SecretsDropped,
     NetworkChanged,
+    Paused,
+    Resumed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +35,7 @@ pub enum StopReason {
     GuestExit,
     Crash,
     Shutdown,
+    Hibernated,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
