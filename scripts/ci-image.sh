@@ -9,8 +9,8 @@ fi
 cd "$(dirname "$0")/.."
 source scripts/host-env.sh
 [[ "$host_os" == linux && -e /dev/kvm ]] || { echo 'needs Linux with /dev/kvm' >&2; exit 2; }
-sudo chmod 0666 /dev/kvm
 bash scripts/prepare-linux-host.sh
+sudo chmod 0666 /dev/kvm
 source .local/linux-host.env
 image=$(bash scripts/build-image.sh default | tail -1)
 bash scripts/check-image-size.sh "$image"
