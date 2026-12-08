@@ -46,6 +46,82 @@ def read_cpu_model() -> str:
     return platform.processor() or platform.machine()
 
 
+def read_memory_gib() -> float | None:
+    if sys.platform == "darwin":
+        res = subprocess.run(
+            ["sysctl", "-n", "hw.memsize"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip().isdigit():
+            return round(int(res.stdout.strip()) / (1024**3), 1)
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return round(int(parts[1]) / (1024**2), 1)
+    return None
+
+
+def is_virtualized() -> bool:
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return True
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("flags"):
+                _, _, value = line.partition(":")
+                if "hypervisor" in value.split():
+                    return True
+                break
+    return False
+
+
+def read_host_info(info: dict[str, Any]) -> dict[str, Any]:
+    host: dict[str, Any] = {
+        "os": info.get("platform", {}).get("os", sys.platform),
+        "arch": info.get("platform", {}).get("arch", platform.machine()),
+        "cpu": read_cpu_model(),
+        "diskMode": info.get("diskMode", "unknown"),
+    }
+    cpus = os.cpu_count()
+    if cpus is not None:
+        host["cpus"] = cpus
+    memory_gib = read_memory_gib()
+    if memory_gib is not None:
+        host["memoryGib"] = memory_gib
+    if is_virtualized():
+        host["virtualized"] = True
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        host["runner"] = "GitHub Actions runner"
+    return host
+
+
+def format_host_line(host: dict[str, Any]) -> str:
+    specs: list[str] = []
+    if isinstance(host.get("cpus"), int):
+        unit = "vCPUs" if host.get("virtualized") or host.get("runner") else "CPUs"
+        specs.append(f"{host['cpus']} {unit}")
+    if isinstance(host.get("memoryGib"), (int, float)):
+        specs.append(f"{host['memoryGib']:.1f} GiB RAM")
+    details: list[str] = []
+    if host.get("cpu"):
+        details.append(str(host["cpu"]))
+    if host.get("runner"):
+        details.append(str(host["runner"]))
+    summary = ", ".join(specs)
+    if summary and details:
+        return f"`{host['os']}/{host['arch']}` — {summary} ({'; '.join(details)})"
+    if summary:
+        return f"`{host['os']}/{host['arch']}` — {summary}"
+    if details:
+        return f"`{host['os']}/{host['arch']}` — {'; '.join(details)}"
+    return f"`{host['os']}/{host['arch']}`"
+
+
 def percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -148,7 +224,7 @@ def format_markdown(report: dict[str, Any]) -> str:
     lines = [
         f"## kumoba {report['version']} performance benchmarks",
         "",
-        f"- **Host**: `{host['os']}/{host['arch']}` — {host['cpu']}",
+        f"- **Host**: {format_host_line(host)}",
         f"- **Disk mode**: `{host.get('diskMode', 'unknown')}` | **Image**: `{report['image']}` | **Iterations**: {report['iterations']} | **Concurrency**: {report['concurrency']}",
         f"- **Recorded**: `{report['timestamp']}`",
         "",
@@ -390,12 +466,7 @@ def main() -> int:
         report = {
             "version": info.get("version", "unknown"),
             "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "host": {
-                "os": info.get("platform", {}).get("os", sys.platform),
-                "arch": info.get("platform", {}).get("arch", platform.machine()),
-                "cpu": read_cpu_model(),
-                "diskMode": info.get("diskMode", "unknown"),
-            },
+            "host": read_host_info(info),
             "image": image,
             "iterations": args.iterations,
             "concurrency": concurrency,
