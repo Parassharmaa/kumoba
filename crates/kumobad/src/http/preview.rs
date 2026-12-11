@@ -9,6 +9,7 @@ use hyper::{
 use std::{pin::Pin, sync::Arc, task::Poll, time::Duration};
 
 const PREVIEW_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+const PREVIEW_RESUME_TIMEOUT: Duration = Duration::from_secs(30);
 const PREVIEW_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PREVIEW_READ_CHUNK: usize = 64 * 1024;
 pub(super) const PREVIEW_REQUEST_LIMIT: usize = 10 * 1024 * 1024;
@@ -384,8 +385,8 @@ pub(super) async fn preview(
             "a watch link opens only a live view".into(),
         ));
     }
-    let (operation, agent, _) = service
-        .running_agent(&claims.sandbox_id, None, true)
+    let (operation, agent) = service
+        .preview_agent(&claims.sandbox_id, PREVIEW_RESUME_TIMEOUT)
         .await?;
     let guest_stream = claims.port == desktop::DESKTOP_STREAM_PORT
         && !claims.host_view

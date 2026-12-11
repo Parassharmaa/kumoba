@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- Preview link requests now resume a paused sandbox or restore a hibernated one on demand, holding the request until the guest answers (up to 30 seconds), returning 503 if restoring fails, times out, or has no free slot, and recording a `resumed` event with `"reason": "preview"`.
+
 ## [0.20.0] - 2026-12-07
 
 ### Added

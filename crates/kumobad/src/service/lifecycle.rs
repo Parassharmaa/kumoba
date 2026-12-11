@@ -3,7 +3,7 @@ use super::{
     SHUTDOWN_STOP, Service, Stale, idle_for, log, log_error, network_policy, now_ms, settled_since,
 };
 use crate::{
-    events::{DeleteReason, Event, EventKind, StopReason},
+    events::{DeleteReason, Event, EventKind, ResumeReason, StopReason},
     model::{Archived, CreateRequest, MAX_IMAGE_NAME, Meta, Summary, check_label_keys},
     stderr::Level,
 };
@@ -242,6 +242,11 @@ impl Service {
     pub(super) fn record_memory(&self, entry: &Entry, kind: EventKind) {
         let meta = entry.meta();
         self.record(Event::new(kind, &meta.id, meta.labels, now_ms()));
+    }
+
+    pub(super) fn record_resumed(&self, entry: &Entry, reason: Option<ResumeReason>) {
+        let meta = entry.meta();
+        self.record(Event::resumed(&meta.id, meta.labels, now_ms(), reason));
     }
 
     pub async fn pause(&self, id: &str) -> ApiResult<Summary> {

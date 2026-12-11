@@ -1,6 +1,7 @@
-use super::{ApiError, ApiResult, Entry, OperationGuard, Service};
-use crate::events::EventKind;
-use std::{path::PathBuf, time::Duration};
+use super::{ApiError, ApiResult, Entry, OperationGuard, Service, log};
+use crate::events::{EventKind, ResumeReason, StopReason};
+use kumoba::{Network, State};
+use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
 
 const LIVE_SOCKET: &str = "live.sock";
 const LIVE_START: Duration = Duration::from_secs(5);
@@ -119,5 +120,96 @@ impl Service {
         let operation = entry.begin(preview);
         drop(sandbox);
         Ok((operation, agent, prepared))
+    }
+
+    pub async fn preview_agent(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> ApiResult<(OperationGuard, kumoba::Agent)> {
+        let entry = self.entry(id).await?;
+        let acquired = tokio::time::timeout(timeout, async {
+            let mut sandbox = entry.sandbox.lock().await;
+            let state = self.observe(&entry, &mut sandbox)?;
+            if state == State::Stopped && sandbox.is_hibernated() {
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return Err(ApiError::Status(
+                        503,
+                        "kumobad is shutting down and cannot restore the sandbox".into(),
+                    ));
+                }
+                if self.drain().is_strict() {
+                    return Err(ApiError::Status(
+                        503,
+                        "kumobad is draining strictly and cannot restore the sandbox".into(),
+                    ));
+                }
+                let config = sandbox.config();
+                if matches!(config.network, Network::Disabled) && !config.secrets.is_empty() {
+                    return Err(ApiError::Status(
+                        503,
+                        "the sandbox's network is blocked and it has secrets, so it cannot restore"
+                            .into(),
+                    ));
+                }
+                let boot = self.metrics.boot();
+                let booted = sandbox.start().await;
+                boot.ended(&booted);
+                let restore_error = sandbox.take_restore_error();
+                if let Some(error) = &restore_error {
+                    log(
+                        "restore_failed",
+                        id,
+                        Some(ApiError::Status(500, error.clone())),
+                    );
+                }
+                if let Err(error) = booted {
+                    return Err(preview_resume_error(error));
+                }
+                if !entry.meta.lock().expect("meta lock").running() {
+                    self.record_start(&entry);
+                }
+                entry.stopped_at_ms.store(0, Ordering::SeqCst);
+                entry.touch();
+                self.observe(&entry, &mut sandbox)?;
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    let _ = self.halt(&entry, &mut sandbox, StopReason::Shutdown).await;
+                    return Err(ApiError::Status(
+                        503,
+                        "kumobad is shutting down and cannot restore the sandbox".into(),
+                    ));
+                }
+                if restore_error.is_none() {
+                    self.record_resumed(&entry, Some(ResumeReason::Preview));
+                }
+            } else if sandbox.is_paused() {
+                sandbox.resume().await.map_err(preview_resume_error)?;
+                self.observe(&entry, &mut sandbox)?;
+                self.record_resumed(&entry, Some(ResumeReason::Preview));
+            }
+            entry.admit(sandbox.state()?)?;
+            let agent = sandbox.agent()?;
+            let operation = entry.begin(true);
+            drop(sandbox);
+            Ok((operation, agent))
+        })
+        .await;
+        match acquired {
+            Ok(result) => result,
+            Err(_) => Err(ApiError::Status(
+                503,
+                "timed out waiting for the sandbox to resume".into(),
+            )),
+        }
+    }
+}
+
+fn preview_resume_error(error: kumoba::Error) -> ApiError {
+    match error {
+        kumoba::Error::Capacity => ApiError::Status(
+            503,
+            "no free sandbox slot is available to restore the sandbox; try again shortly".into(),
+        ),
+        other => ApiError::Status(503, format!("the sandbox could not be resumed: {other}")),
     }
 }
