@@ -91,9 +91,10 @@ async fn serve_guest(dir: PathBuf, bundle: PathBuf) {
                         desktop_startup_timeout: false,
                         shell: false,
                         os: "linux".into(),
-                        clock: false,
+                        clock: true,
                         upload: false,
                     },
+                    Request::SetClock { .. } => Response::Ok,
                     Request::Read { path, .. }
                         if path == "/etc/ssl/certs/ca-certificates.crt" && !bundle.exists() =>
                     {

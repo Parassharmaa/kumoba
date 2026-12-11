@@ -3947,3 +3947,239 @@ fn preview_redirects_stay_inside_their_preview() {
         assert_eq!(at(hostile), None, "{hostile}");
     }
 }
+
+fn mark_hibernated(state_dir: &std::path::Path, id: &str) {
+    let dir = state_dir.join("sandboxes").join(id);
+    let memory = dir.join("memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    let manifest_path = dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["memory"] = serde_json::json!({
+        "directory": memory,
+        "fork": false,
+    });
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+async fn create_hibernated(
+    daemon: &crate::testing::Daemon,
+    max_running: usize,
+) -> (Arc<crate::service::Service>, String) {
+    let runtime = daemon
+        .runtime_with(Duration::from_secs(60), max_running)
+        .await;
+    let service = daemon.service(runtime.clone()).await;
+    let id = service
+        .create(
+            serde_json::from_str(r#"{"image":"default","network":{"mode":"blocked"}}"#).unwrap(),
+            false,
+        )
+        .await
+        .unwrap()
+        .meta
+        .id;
+    let weak = Arc::downgrade(&service);
+    drop(service);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while weak.strong_count() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "old service stayed alive"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    mark_hibernated(&daemon.state_dir(), &id);
+    (daemon.service(runtime).await, id)
+}
+
+#[tokio::test]
+async fn a_preview_request_restores_a_hibernated_sandbox_and_records_the_reason() {
+    let daemon = crate::testing::Daemon::with_guest();
+    let (service, id) = create_hibernated(&daemon, 2).await;
+    let (mut sender, _connection) = connect(service.clone()).await;
+    let before = summary_of(&mut sender, &id).await;
+    assert_eq!(before["state"], "stopped");
+    assert_eq!(before["hibernated"], true);
+
+    let (status, _, link) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            &format!("/v1/sandboxes/{id}/preview"),
+            r#"{"port":8080,"ttlSeconds":600}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{link}");
+
+    let (mut viewer, _viewing) = connect(service.clone()).await;
+    let response = viewer
+        .send_request(
+            Request::get(link["path"].as_str().unwrap())
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut stream = response.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(5), next_data(&mut stream))
+        .await
+        .unwrap();
+    assert_eq!(first.as_deref(), Some(&b": open\n\n"[..]));
+    drop(stream);
+
+    let after = summary_of(&mut sender, &id).await;
+    assert_eq!(after["state"], "started");
+    assert!(after.get("hibernated").is_none(), "{after}");
+
+    let (status, _, events) = reply(&mut sender, json_request("GET", "/v1/events", "")).await;
+    assert_eq!(status, 200, "{events}");
+    let resumed: Vec<&serde_json::Value> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["sandboxId"] == id && event["type"] == "resumed")
+        .collect();
+    assert_eq!(resumed.len(), 1, "{events}");
+    assert_eq!(resumed[0]["reason"], "preview");
+}
+
+#[tokio::test]
+async fn a_preview_request_on_a_hibernated_sandbox_answers_503_when_no_slot_is_free() {
+    let daemon = crate::testing::Daemon::with_guest();
+    let (service, hibernated_id) = create_hibernated(&daemon, 1).await;
+    let (mut sender, _connection) = connect(service.clone()).await;
+    let (status, _, occupant) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{occupant}");
+
+    let (status, _, link) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            &format!("/v1/sandboxes/{hibernated_id}/preview"),
+            r#"{"port":8080,"ttlSeconds":600}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{link}");
+
+    let (status, _, body) = reply(
+        &mut sender,
+        Request::get(link["path"].as_str().unwrap())
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no free sandbox slot"),
+        "{body}"
+    );
+    let still = summary_of(&mut sender, &hibernated_id).await;
+    assert_eq!(still["state"], "stopped");
+    assert_eq!(still["hibernated"], true);
+}
+
+#[tokio::test]
+async fn a_preview_request_on_a_hibernated_sandbox_answers_503_when_restore_fails() {
+    let daemon = crate::testing::Daemon::with_failing_worker("restore boom", 1);
+    let (service, id) = create_hibernated(&daemon, 2).await;
+    let (mut sender, _connection) = connect(service.clone()).await;
+    let (status, _, link) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            &format!("/v1/sandboxes/{id}/preview"),
+            r#"{"port":8080,"ttlSeconds":600}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{link}");
+
+    let (status, _, body) = reply(
+        &mut sender,
+        Request::get(link["path"].as_str().unwrap())
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("could not be resumed"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_preview_request_on_a_plain_stopped_sandbox_stays_409() {
+    let daemon = crate::testing::Daemon::with_guest();
+    let service = daemon.service(daemon.runtime().await).await;
+    let (mut sender, _connection) = connect(service.clone()).await;
+    let (status, _, created) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"image":"default","network":{"mode":"blocked"}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let id = created["id"].as_str().unwrap();
+
+    let (status, _, link) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            &format!("/v1/sandboxes/{id}/preview"),
+            r#"{"port":8080,"ttlSeconds":600}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{link}");
+
+    let (status, _, body) = reply(
+        &mut sender,
+        Request::get(link["path"].as_str().unwrap())
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["reason"], "not_started");
+}
+
+#[tokio::test]
+async fn a_preview_request_bounds_the_resume_wait_with_503() {
+    let daemon = crate::testing::Daemon::with_guest();
+    let (service, id) = create_hibernated(&daemon, 2).await;
+    let entry = service.entry(&id).await.unwrap();
+    let _held = entry.sandbox.lock().await;
+    let error = service
+        .preview_agent(&id, Duration::from_millis(50))
+        .await
+        .err()
+        .expect("timed out");
+    assert_eq!(error.status(), 503);
+    assert!(error.to_string().contains("timed out waiting"), "{error}");
+}

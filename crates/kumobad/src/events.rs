@@ -45,10 +45,17 @@ pub enum DeleteReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeReason {
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Reason {
     Stop(StopReason),
     Delete(DeleteReason),
+    Resume(ResumeReason),
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -119,6 +126,18 @@ impl Event {
         Self {
             reason: reason.map(Reason::Delete),
             ..Self::new(EventKind::Deleted, sandbox_id, labels, at_ms)
+        }
+    }
+
+    pub fn resumed(
+        sandbox_id: &str,
+        labels: BTreeMap<String, String>,
+        at_ms: u64,
+        reason: Option<ResumeReason>,
+    ) -> Self {
+        Self {
+            reason: reason.map(Reason::Resume),
+            ..Self::new(EventKind::Resumed, sandbox_id, labels, at_ms)
         }
     }
 
@@ -619,6 +638,25 @@ mod tests {
         let stopped = Event::stopped("sbx", BTreeMap::new(), 7, StopReason::Crash);
         let read: Event = serde_json::from_value(serde_json::to_value(&stopped).unwrap()).unwrap();
         assert_eq!(read.stop_reason(), Some(StopReason::Crash));
+    }
+
+    #[test]
+    fn a_resumed_event_carries_the_preview_reason_when_a_preview_woke_it() {
+        let event = Event::resumed("sbx", BTreeMap::new(), 9, Some(ResumeReason::Preview));
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "type": "resumed",
+                "sandboxId": "sbx",
+                "labels": {},
+                "atMs": 9,
+                "reason": "preview",
+            })
+        );
+        assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), event);
+        let plain = serde_json::to_value(Event::resumed("sbx", BTreeMap::new(), 9, None)).unwrap();
+        assert!(plain.get("reason").is_none(), "{plain}");
     }
 
     #[test]

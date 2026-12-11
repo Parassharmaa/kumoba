@@ -394,6 +394,9 @@ export type StopReason =
  */
 export type DeleteReason = "disk_pressure" | (string & {});
 
+/** Why kumobad resumed a paused or hibernated sandbox. */
+export type ResumeReason = "preview" | (string & {});
+
 /**
  * What happened to a sandbox. Newer daemons may report values this SDK does not know
  * yet; those come through as plain strings.
@@ -431,9 +434,10 @@ export type SandboxEvent = {
    * down) or `shutdown` (kumobad was stopping). On `deleted`: `disk_pressure` when kumobad
    * deleted an old stopped sandbox to make room for a create
    * (`KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS`); absent for a delete call, a prune or
-   * `autoDeleteMinutes`.
+   * `autoDeleteMinutes`. On `resumed`: `preview` when a preview link request woke a paused
+   * or hibernated sandbox; absent for an explicit resume or command.
    */
-  reason?: StopReason | DeleteReason;
+  reason?: StopReason | DeleteReason | ResumeReason;
   /** Events not kept, only on `dropped` markers. */
   dropped?: number;
   /** Names of the secrets removed, only on `secrets_dropped`. */
