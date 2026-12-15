@@ -10,6 +10,8 @@ use tokio_rustls::TlsConnector;
 pub type ClientIdentity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
 pub fn provider() -> Arc<CryptoProvider> {
+    // Keep ring as the shared crypto provider across rustls, tokio-rustls, and rcgen.
+    #[allow(deprecated)]
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
