@@ -1,7 +1,7 @@
 {
   "name": "kumoba",
   "mcpName": "io.github.Parassharmaa/kumoba",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Fast VM sandboxes for AI agents: run code and drive a desktop in a real microVM on your Mac or Linux machine. TypeScript SDK, CLI and browser live view.",
   "license": "Apache-2.0",
   "homepage": "https://kumoba.dev/typescript",
