@@ -1,6 +1,6 @@
+use crate::dial::provider;
 use rustls::{
     RootCertStore, ServerConfig,
-    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier,
 };
@@ -53,10 +53,6 @@ pub struct Acceptors {
     pub mutual: bool,
     pub pairing: bool,
     pub client_ca: Arc<Vec<CertificateDer<'static>>>,
-}
-
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 fn certificates(path: &PathBuf, variable: &str) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -230,12 +226,10 @@ pub mod testing {
         pub fn client_config(&self, identity: Option<&Leaf>) -> Arc<ClientConfig> {
             let mut roots = RootCertStore::empty();
             roots.add(self.0.der().clone()).unwrap();
-            let builder = ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots);
+            let builder = ClientConfig::builder_with_provider(super::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots);
             let mut config = match identity {
                 Some(leaf) => builder
                     .with_client_auth_cert(

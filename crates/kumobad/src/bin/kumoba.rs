@@ -1100,14 +1100,12 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
             let key = PrivateKeyDer::from_pem_file(fixtures().join("tls/server-key.pem")).unwrap();
-            let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(crate::dial::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
             tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config))
         });
         let mut listener = Some(listener);

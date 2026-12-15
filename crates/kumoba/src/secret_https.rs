@@ -60,6 +60,12 @@ pub(crate) struct Authority {
     test_routes: std::collections::BTreeMap<EgressEndpoint, std::net::SocketAddr>,
 }
 
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Keep ring as the shared crypto provider across rustls, tokio-rustls, and rcgen.
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 impl Authority {
     pub(crate) fn new() -> Result<Self> {
         let mut params =
@@ -94,16 +100,15 @@ impl Authority {
         let cert = params
             .signed_by(&key, &self.issuer)
             .map_err(|_| failure())?;
-        let mut config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|_| failure())?
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![cert.der().clone()],
-                    PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-                )
-                .map_err(|_| failure())?;
+        let mut config = ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| failure())?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .map_err(|_| failure())?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(config))
     }
@@ -138,12 +143,11 @@ impl Authority {
 }
 
 fn client_config(roots: RootCertStore) -> ClientConfig {
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("ring supports TLS 1.2 and TLS 1.3")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports TLS 1.2 and TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
 }
