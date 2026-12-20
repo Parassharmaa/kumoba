@@ -1,8 +1,24 @@
 import { loader } from "fumadocs-core/source";
 import { llms } from "fumadocs-core/source/llms";
-import { docs } from "@/.source/server";
+import { metaSchema, pageSchema } from "fumadocs-core/source/schema";
+import { defineDocs } from "fumadocs-mdx/macro";
 import { i18n } from "./i18n";
 import { siteUrl } from "./repo";
+
+export const docs = defineDocs({
+  dir: "content/docs",
+  docs: {
+    schema: pageSchema,
+    async: false,
+    lastModified: true,
+    postprocess: {
+      includeProcessedMarkdown: true,
+    },
+  },
+  meta: {
+    schema: metaSchema,
+  },
+});
 
 export const source = loader({
   baseUrl: "/",
