@@ -34,6 +34,16 @@ afterEach(async () => {
 });
 
 describe("Kumoba", () => {
+  it("forks onto the requested fleet host and keeps the parent id", async () => {
+    const parent = await kumoba.create();
+    const [child] = await parent.fork({ host: "b", labels: { child: "yes" } });
+    expect(child?.info).toMatchObject({
+      id: "b.child",
+      forkedFrom: parent.id,
+      labels: { child: "yes" },
+    });
+  });
+
   it("creates a started sandbox with sensible defaults", async () => {
     const sandbox = await kumoba.create();
     expect(sandbox.state).toBe("started");

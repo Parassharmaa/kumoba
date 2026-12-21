@@ -682,6 +682,7 @@
     {
       "in": {
         "count": "body",
+        "host": "body",
         "id": "path",
         "labels": "body"
       },
@@ -695,6 +696,10 @@
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
+          },
+          "host": {
+            "description": "Fleet destination host ID, or auto for another compatible host. Defaults to the parent host",
+            "type": ["string", "null"]
           },
           "id": {
             "description": "Sandbox id",

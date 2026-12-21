@@ -6,6 +6,7 @@ mod prune;
 mod secrets;
 #[cfg(test)]
 mod tests;
+pub(crate) mod transfer;
 
 pub use entry::{
     DroppedRecords, Entry, OperationGuard, Pruned, PrunedSandbox, ReapAction, ServiceConfig,

@@ -4338,3 +4338,35 @@ async fn dashboard_lists_only_active_watchable_streams_with_scoped_links() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_public_client_cannot_upload_vmm_state_or_request_a_remote_fork() {
+    for endpoint in ["send", "receive", "commit", "probe"] {
+        let path = format!("/internal/memory/{endpoint}");
+        let request = json_request("POST", &path, "{}");
+        assert_eq!(api_error(request).await.0, 404);
+    }
+    let request = json_request("POST", "/v1/sandboxes/example/fork", r#"{"host":"beta"}"#);
+    let (status, body) = api_error(request).await;
+    assert_eq!(status, 400);
+    assert!(body["message"].as_str().unwrap().contains("fleet"));
+}
+
+#[tokio::test]
+async fn a_stale_memory_move_cannot_delete_a_hibernated_source() {
+    let daemon = crate::testing::Daemon::new();
+    let (service, id) = create_hibernated(&daemon, 1).await;
+    let result = service
+        .commit_move(crate::service::transfer::Commit {
+            id: id.clone(),
+            revision: "stale".to_string(),
+        })
+        .await;
+    assert_eq!(result.unwrap_err().status(), 409);
+    assert!(
+        service
+            .summary(&service.entry(&id).await.unwrap())
+            .unwrap()
+            .hibernated
+    );
+}

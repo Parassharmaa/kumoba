@@ -6,6 +6,7 @@ mod pair;
 mod preview;
 #[cfg(test)]
 mod tests;
+pub(crate) mod transfer;
 
 pub(crate) use desktop::DESKTOP_HELPER;
 pub(crate) use files::refuse_upload;
@@ -243,6 +244,7 @@ pub fn authorized(request: &Request<Incoming>, tokens: &crate::tokens::Tokens) -
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Listener {
+    SecureApi,
     Api,
     Browser,
     Pairing(Option<std::net::IpAddr>),
@@ -289,7 +291,7 @@ pub async fn handle(
     if pairing && listener != Listener::Browser {
         let peer = match listener {
             Listener::Pairing(peer) => peer,
-            Listener::Api | Listener::Browser => None,
+            Listener::Api | Listener::SecureApi | Listener::Browser => None,
         };
         return Ok(closing(pair::pair(request, service, tokens, peer).await));
     }
@@ -323,6 +325,11 @@ pub async fn handle(
     }
     if !authorized(&request, &tokens) {
         return Ok(closing(json_response(401, unauthorized_body())));
+    }
+    if listener == Listener::SecureApi && request.uri().path().starts_with(transfer::PREFIX) {
+        return Ok(transfer::handle(service, request, &tokens)
+            .await
+            .unwrap_or_else(|error| closing(error_response(error))));
     }
     if request.uri().path() == "/metrics" && request.method() == hyper::Method::GET {
         return Ok(crate::metrics::response(
@@ -613,6 +620,9 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
         }
         Operation::Fork => {
             let body: crate::model::ForkRequest = read_json(request.into_body()).await?;
+            if body.host.is_some() {
+                return Err(ApiError::bad_request("fork host requires a fleet"));
+            }
             let sandboxes = detached(service, move |service| async move {
                 service.fork(&id, body).await
             })

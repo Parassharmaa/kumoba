@@ -91,6 +91,13 @@ describe("terminal frames", () => {
 });
 
 describe("argument parsing", () => {
+  it("passes a fleet host to fork", () => {
+    expect(parseArgs(spec("fork"), ["a.parent", "--host", "b"]).values).toEqual({
+      id: "a.parent",
+      host: "b",
+    });
+  });
+
   it("maps positionals, flags, key=value pairs and the trailing list", () => {
     const parsed = parseArgs(spec("exec"), [
       "sbx-1",

@@ -11,7 +11,7 @@ import {
   readBody,
   type TlsOptions,
 } from "./http.js";
-import type { Network, SandboxInfo, Secret } from "./types.js";
+import type { ForkOptions, Network, SandboxInfo, Secret } from "./types.js";
 
 const MAX_SCREENSHOT_BYTES = 64 * 1024 * 1024;
 
@@ -479,15 +479,12 @@ export class Api {
     });
   }
 
-  async fork(
-    id: string,
-    request: { count?: number | undefined; labels?: Record<string, string> | undefined },
-    signal?: AbortSignal
-  ): Promise<Summary[]> {
+  async fork(id: string, request: ForkOptions, signal?: AbortSignal): Promise<Summary[]> {
     const { sandboxes } = await this.http.json(forkedSchema, {
       method: "POST",
       path: sandboxPath(id, "/fork"),
       json: {
+        ...(request.host === undefined ? {} : { host: request.host }),
         ...(request.count === undefined ? {} : { count: request.count }),
         ...(request.labels === undefined ? {} : { labels: request.labels }),
       },

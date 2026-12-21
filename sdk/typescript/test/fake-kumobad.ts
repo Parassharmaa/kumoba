@@ -592,6 +592,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       const action = parts[3];
       if (method === "GET" && action === undefined) {
         send(response, 200, summary(sandbox));
+      } else if (method === "POST" && action === "fork") {
+        const { host, labels } = JSON.parse((await body(request)).toString());
+        send(response, 200, {
+          sandboxes: [{ ...summary(sandbox), id: `${host}.child`, forkedFrom: sandbox.id, labels }],
+        });
       } else if (method === "PATCH" && action === undefined) {
         const patch = JSON.parse((await body(request)).toString()) as Partial<FakeSandbox> & {
           dropUnreachableSecrets?: boolean;

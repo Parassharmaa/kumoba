@@ -4349,3 +4349,65 @@ async fn a_network_change_through_the_fleet_is_in_its_events_and_the_summary() {
     assert_eq!(status, 200, "{listed}");
     assert_eq!(listed["sandboxes"][0]["networkChangedAtMs"], at);
 }
+
+#[tokio::test]
+async fn a_fleet_cannot_proxy_private_memory_requests_or_turn_a_failed_remote_fork_into_a_local_one()
+ {
+    let source = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[source.new_host(None)]).await;
+    for endpoint in ["probe", "send", "receive", "commit"] {
+        let path = format!("/internal/memory/{endpoint}");
+        assert_eq!(fleet.call("POST", &path, json!({})).await.0, 404);
+    }
+    let (_, _, parent) = fleet
+        .call("POST", "/v1/sandboxes", json!({"image":"default"}))
+        .await;
+    let path = format!("/v1/sandboxes/{}/fork", parent["id"].as_str().unwrap());
+    for body in [json!({}), json!({"host":"auto"}), json!({"host":"other"})] {
+        let (status, _, answer) = fleet.call("POST", &path, body).await;
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(answer["reason"], "not_started");
+    }
+    assert_eq!(
+        fleet
+            .call("POST", &path, json!({"count":0,"host":"auto"}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(source.sandboxes(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_placement_checks_the_whole_fork_and_a_move_can_wait_for_a_slot() {
+    let source = TestHost::new(1, &[]).await;
+    let destination = TestHost::within(2, &[], Some(768)).await;
+    let fleet = TestFleet::new(&[source.new_host(None), destination.new_host(None)]).await;
+    let registry = &fleet.fleet.registry;
+    let from = registry.host(&source.id).unwrap();
+    let to = registry.host(&destination.id).unwrap();
+    let mut plan = super::transfer::Plan {
+        registry,
+        after: 1,
+        source: &from,
+        sandbox: "id",
+        summary: &json!({"memoryMib":512}),
+        fork: Some(serde_json::from_value(json!({"count":2})).unwrap()),
+    };
+    assert_eq!(plan.check(&to).unwrap_err().status(), 429);
+    plan.fork.as_mut().unwrap().count = 1;
+    plan.check(&to).unwrap();
+    let _held = hold(&destination, 1);
+    fleet.poll().await;
+    assert_eq!(plan.check(&to).unwrap_err().status(), 429);
+    plan.fork = None;
+    plan.check(&to).unwrap();
+    let large = json!({"memoryMib":1024});
+    plan.summary = &large;
+    assert_eq!(plan.check(&to).unwrap_err().code(), "exceeds_host_memory");
+    destination
+        .service
+        .set_drain(crate::service::Drain::On { strict: false });
+    fleet.poll().await;
+    assert_eq!(plan.check(&to).unwrap_err().code(), "draining");
+}

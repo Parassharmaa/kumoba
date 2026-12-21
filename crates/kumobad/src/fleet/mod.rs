@@ -7,6 +7,7 @@ mod preview;
 mod route;
 #[cfg(test)]
 mod tests;
+mod transfer;
 mod upstream;
 
 use crate::{listen, stderr::Level, tokens::Tokens};
@@ -130,13 +131,14 @@ kumobad fleet: one kumobad API in front of many kumobad hosts
                          drain or undrain one host for every client; --move-stopped
                          then moves each of its stopped sandboxes to another host
   kumobad fleet move SANDBOX [HOST]
-                         move a stopped sandbox to HOST, or to the active host with the
-                         most free slots: export it, import it there, then delete the
-                         original. It gets a new id, which the command prints
+                         copy a stopped or hibernated sandbox to HOST or an eligible
+                         active host, then delete the unchanged original and print the
+                         new id. Hibernated moves require trusted memory transfers
   kumobad fleet remove HOST
 
 Environment, all optional:
   KUMOBA_FLEET_HOSTS     hosts file (default $KUMOBA_HOME/fleet/hosts.json)
+  KUMOBA_FLEET_TRANSFER_DIR  private memory transfer tokens named by host id (default off)
   KUMOBA_FLEET_KEY_FILE  key that encrypts the host credentials in the hosts file
                          (default $KUMOBA_HOME/fleet/key, created)
   KUMOBA_FLEET_TOKEN_FILE  bearer token of the fleet API (default
@@ -583,6 +585,19 @@ async fn relocate(
     }
     if summary["state"] != "stopped" {
         return Err(format!("{from} is not stopped; stop it and move it again"));
+    }
+    if summary["hibernated"] == true {
+        return transfer::Plan {
+            registry,
+            after: MOVE_UNHEALTHY_AFTER,
+            source: &source,
+            sandbox: sandbox_id,
+            summary: &summary,
+            fork: None,
+        }
+        .run(target, assigned)
+        .await
+        .map_err(|e| e.to_string());
     }
     let marker = summary["stoppedAtMs"].as_u64().unwrap_or(0);
     let key = format!("{from}@{marker}");
