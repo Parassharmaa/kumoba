@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { FieldLinks } from "@/components/field/links";
 import { landing } from "./landing";
 import { Code } from "@/components/home/code";
 import { InlineCode } from "@/components/home/inline-code";
@@ -160,6 +161,8 @@ export function HomePage({ lang }: { lang: Lang }) {
           </dl>
         </div>
       </section>
+
+      <FieldLinks lang={lang} />
 
       <footer className="border-t py-10 text-center text-sm text-fd-muted-foreground">
         <p>{copy.footer}</p>

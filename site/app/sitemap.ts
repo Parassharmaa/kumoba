@@ -1,5 +1,6 @@
 import type { MetadataRoute } from "next";
 import { i18n, localePath } from "@/lib/i18n";
+import { alternatives, solutions, topicPath } from "@/lib/field-pages";
 import { siteUrl } from "@/lib/repo";
 import { source } from "@/lib/source";
 
@@ -31,11 +32,12 @@ export default function sitemap(): MetadataRoute.Sitemap {
     lastModified: page.data.lastModified,
     alternates: { languages: languages(page.slugs) },
   }));
-  const enterprise = ["/enterprise", "/enterprise/aws"].flatMap((path) =>
+  const paths = ["/enterprise", "/enterprise/aws", ...[...alternatives, ...solutions].map((id) => topicPath(id))];
+  const landing = paths.flatMap((path) =>
     i18n.languages.map((lang) => ({
       url: siteUrl + localePath(lang, path),
       alternates: { languages: languages(path.slice(1).split("/"), true) },
     })),
   );
-  return [...home, ...enterprise, ...docs];
+  return [...home, ...landing, ...docs];
 }

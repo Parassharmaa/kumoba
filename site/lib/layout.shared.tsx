@@ -1,6 +1,7 @@
 import type { BaseLayoutProps } from "fumadocs-ui/layouts/shared";
 import { uiTranslations } from "fumadocs-ui/i18n";
 import { i18n, type Lang, localePath } from "./i18n";
+import { alternatives, solutions, pages, topicPath, translate } from "./field-pages";
 import { release, repoUrl } from "./repo";
 
 export const translations = i18n
@@ -68,6 +69,17 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
       { text: t.cli, url: "/cli" },
       { text: t.sdk, url: "/typescript" },
       { text: t.api, url: "/http-api" },
+      {
+        type: "menu",
+        text: lang === "ja" ? "活用例と比較" : "Explore",
+        items: [
+          ...[...solutions, ...alternatives].map((id) => ({
+            text: translate(lang)(pages[id].title),
+            url: topicPath(id, lang),
+          })),
+          { text: lang === "ja" ? "比較一覧" : "All comparisons", url: localePath(lang, "/compare") },
+        ],
+      },
       { text: lang === "ja" ? "法人向け" : "Enterprise", url: localePath(lang, "/enterprise") },
       { text: `${release} · ${t.changelog}`, url: "/changelog", on: "menu" },
       {
