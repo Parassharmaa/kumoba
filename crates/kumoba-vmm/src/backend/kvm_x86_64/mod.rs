@@ -631,6 +631,56 @@ mod runtime {
         Ok(())
     }
 
+    /// Boots and runs a single Linux `x86_64` sandbox VM from [`crate::VmmConfig`]
+    /// until the guest shuts down.
+    pub fn run_x86_64(config: &crate::VmmConfig) -> Result<()> {
+        if config.restore.is_some() {
+            return Err(VmmError::Unsupported(
+                "snapshot restore in kumoba-vmm lands in Phase 2a (#356)".into(),
+            ));
+        }
+        if !config.mounts.is_empty() {
+            return Err(VmmError::Unsupported(
+                "host folder mounts in kumoba-vmm land in Phase 2b (#357)".into(),
+            ));
+        }
+        let kernel = KernelPayload::from_libkrunfw(&config.kernel)?;
+        let console_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&config.console)?;
+        let console_sink: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(console_file)));
+
+        let blk = crate::virtio::blk::VirtioBlk::open(&config.disk, &config.disk_format)?;
+        let mut ports = vec![crate::virtio::vsock::VsockUnixPort {
+            port: kumoba_protocol::AGENT_PORT,
+            path: config.agent_socket.clone(),
+            listen: true,
+        }];
+        if let Some(egress) = &config.egress_socket {
+            ports.push(crate::virtio::vsock::VsockUnixPort {
+                port: kumoba_protocol::EGRESS_PORT,
+                path: egress.clone(),
+                listen: false,
+            });
+        }
+        let vsock = crate::virtio::vsock::VirtioVsock::new(crate::virtio::vsock::GUEST_CID, ports);
+        let extra_devices: Vec<Box<dyn VirtioDevice>> = vec![Box::new(blk), Box::new(vsock)];
+
+        let vm = X86MicroVm::build(
+            config.memory_mib,
+            config.vcpus,
+            &kernel,
+            config.egress_socket.is_some(),
+            b"",
+            console_sink,
+            extra_devices,
+        )?;
+        vm.run()
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -687,4 +737,6 @@ mod runtime {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use runtime::{KvmHypervisor, KvmIrqController, KvmX86Vcpu, KvmX86Vm, MmioBus, X86MicroVm};
+pub use runtime::{
+    KvmHypervisor, KvmIrqController, KvmX86Vcpu, KvmX86Vm, MmioBus, X86MicroVm, run_x86_64,
+};

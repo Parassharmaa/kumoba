@@ -668,6 +668,11 @@ impl Sandbox {
             "LD_LIBRARY_PATH",
             self.inner.config.firmware.parent().unwrap(),
         );
+        if let Some(vmm) = std::env::var_os("KUMOBAD_VMM")
+            && (vmm == "kumoba" || vmm == "libkrun")
+        {
+            process.env("KUMOBAD_VMM", vmm);
+        }
         unsafe {
             process.pre_exec(move || {
                 if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
