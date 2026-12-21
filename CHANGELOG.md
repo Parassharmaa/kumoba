@@ -13,6 +13,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- On x86_64 Linux, each restore from hibernation and each forked child gets a fresh VM generation ID so the guest kernel can reseed its random number generator. Running applications still need to refresh their own random state, keys and sessions.
 - The TypeScript SDK names missing fleet hosts on list, event and access-log pages. Use `kumoba.accessLogPage()` to resume a partial read or catch `AccessLogIncompleteError` from `kumoba.accessLog()`.
 - Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. The default image's `kumoba-browse` now uses a dedicated profile with loopback debugging enabled.
 - Live views reconnect after a transport reset. The CLI and TypeScript SDK retry interrupted reads once after a confirmed restore. The access log marks connections cut off by hibernation as `reset`.
