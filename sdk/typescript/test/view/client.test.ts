@@ -258,6 +258,28 @@ describe("viewer stream", () => {
     expect(fake.sockets).toHaveLength(2);
   });
 
+  it("retains a watch-only hello even when the first frame never arrives", async () => {
+    const client = connectViewer(document.createElement("canvas"), "wss://example.com/stream", {
+      reconnect: true,
+    });
+    const socket = fake.sockets[0] as FakeSocket;
+    socket.receive(hello(4, 2, 2));
+    expect(client.watchOnly()).toBe(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    socket.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    const next = fake.sockets[1] as FakeSocket;
+    next.receive(hello());
+    next.receive(frame(1));
+    paint();
+    client.setViewOnly(false);
+    client.typeText("discarded");
+    expect(client.viewOnly()).toBe(true);
+    expect(next.input()).toEqual([]);
+    expect(acked(next)).toEqual([1]);
+    client.close();
+  });
+
   it("bounds retries and stops on an engine refusal or the original deadline", async () => {
     vi.useFakeTimers();
     for (const stop of ["exhaust", "deadline", "refusal"]) {
@@ -326,7 +348,8 @@ describe("viewer input", () => {
     if (!socket) throw new Error("No socket");
     expect(client.watchOnly()).toBe(false);
     socket.receive(hello(4, 2, 2));
-    await vi.waitFor(() => expect(client.watchOnly()).toBe(true));
+    expect(client.watchOnly()).toBe(true);
+    await vi.waitFor(() => expect(socket.of(6)).toHaveLength(1));
     socket.receive(frame(1));
     paint();
     client.setViewOnly(false);

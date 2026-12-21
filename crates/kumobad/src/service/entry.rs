@@ -145,10 +145,16 @@ impl Entry {
             .store(sandbox.disk_bytes().unwrap_or(0), Ordering::SeqCst);
     }
 
+    #[cfg(test)]
+    pub fn has_guest_reader(&self) -> bool {
+        self.restored.receiver_count() != 0
+    }
+
     // Subscribe before the read so even a restore that finishes before the
     // old agent reports EOF counts. Never wake a stopped sandbox for a retry.
     pub async fn guest_read<T>(&self, read: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
         let mut restored = self.restored.subscribe();
+        let epoch = self.desktop_epoch.load(Ordering::SeqCst);
         let error = match read.await {
             Err(
                 error @ ApiError::Sandbox(
@@ -157,6 +163,13 @@ impl Entry {
                     | kumoba::Error::Io(_),
                 ),
             ) => error,
+            // A multi-step read can cross a stop between guest commands.
+            Err(error)
+                if (error.reason() == Some("not_started") || error.code() == "stale_state")
+                    && self.desktop_epoch.load(Ordering::SeqCst) != epoch =>
+            {
+                error
+            }
             other => return other,
         };
         let resumed = async {

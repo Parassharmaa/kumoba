@@ -7,6 +7,7 @@ import {
   MAX_WAITING_CHARACTERS,
   MODIFIER_KEYS,
   parseMessage,
+  type ServerMessage,
   splitText,
   typedLength,
 } from "./protocol.js";
@@ -132,7 +133,6 @@ export function connectViewer(
           connected = true;
           ready = true;
           attempts = 0;
-          watchOnly ||= stream.watchOnly();
           stream.setViewOnly(watchOnly || viewOnly);
           options.onConnect?.();
         },
@@ -154,6 +154,9 @@ export function connectViewer(
         );
         options.onReconnecting?.();
         return true;
+      },
+      () => {
+        watchOnly = true;
       }
     );
   }
@@ -188,7 +191,8 @@ function connectStream(
   canvas: HTMLCanvasElement,
   url: string | URL,
   options: ViewerOptions,
-  reconnect?: () => boolean
+  reconnect?: () => boolean,
+  onWatchOnly?: () => void
 ): Viewer {
   const context = canvas.getContext("2d", { alpha: false });
   const socket = new WebSocket(url);
@@ -214,7 +218,7 @@ function connectStream(
   let remoteCursor = "default";
   let animation = 0;
   let queue: QueuedFrame[] = [];
-  const early: ArrayBuffer[] = [];
+  const early: ServerMessage[] = [];
   const playout = { floor: null as number | null, late: 0, spread: 0, streak: 0 };
   const last = { captured: 0, arrived: 0 };
   const pressed = new Map<string, KeyEntry>();
@@ -355,8 +359,7 @@ function connectStream(
           if (!connected) end(new Error("The live view sent no frame in time"));
         }, options.firstFrameTimeoutMs);
 
-  const handle = (codec: Decoder, data: ArrayBuffer) => {
-    const message = parseMessage(data);
+  const handle = (codec: Decoder, message: ServerMessage) => {
     if (message.type === "hello") {
       if (!codec.kv_open(message.width, message.height))
         throw new Error("The desktop size is not supported");
@@ -364,18 +367,13 @@ function connectStream(
       canvas.height = message.height;
       image = null;
       chords = apple || message.chords;
-      if (message.watchOnly) {
-        watchOnly = true;
-        viewOnly = true;
-        applyCursor();
-      }
       transmit({ type: "pause", paused: document.hidden });
       return;
     }
     if (message.type === "frame") {
       const arrived = performance.now();
       stats.received++;
-      stats.bytes += data.byteLength;
+      stats.bytes += message.data.buffer.byteLength;
       queue.push({
         sequence: message.sequence,
         arrived,
@@ -406,12 +404,16 @@ function connectStream(
 
   socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
     if (closed || typeof event.data === "string") return;
-    if (!decoder) {
-      early.push(event.data);
-      return;
-    }
     try {
-      handle(decoder, event.data);
+      const message = parseMessage(event.data);
+      if (message.type === "hello" && message.watchOnly) {
+        watchOnly = true;
+        viewOnly = true;
+        onWatchOnly?.();
+        applyCursor();
+      }
+      if (!decoder) early.push(message);
+      else handle(decoder, message);
     } catch (error: unknown) {
       end(asError(error));
     }
@@ -426,7 +428,7 @@ function connectStream(
       if (closed) return;
       decoder = codec;
       try {
-        for (const data of early.splice(0)) handle(codec, data);
+        for (const message of early.splice(0)) handle(codec, message);
       } catch (error: unknown) {
         end(asError(error));
       }

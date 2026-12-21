@@ -270,7 +270,7 @@ These keep a sandbox's memory, so its processes, open files and anything in `tmp
 
 Reconnect database clients and other network clients in the guest. An interrupted `exec` or `shell` stream ends. Check what ran before you issue a command again. Check the destination before restarting a partial transfer.
 
-For a file read, directory listing, screenshot or UI tree that loses its guest connection before the response starts, kumobad waits up to 5 seconds for that sandbox to restore. A successful restore during the read yields HTTP 503 with `reason: "sandbox_restored"`. The CLI and TypeScript SDK retry that read once within the original deadline. They never replay a command, desktop input or a partial transfer.
+For a file read, directory listing, screenshot or UI tree that loses its guest connection before the response starts, kumobad waits up to 5 seconds for that sandbox to restore. A successful restore during the read yields HTTP 503 with `reason: "sandbox_restored"`. The CLI and TypeScript SDK retry that GET once within the original deadline. This includes the SDK’s `screenshotWithState()` and `uiTree()`. The default `screenshot()` runs a guest command and then reads the image file. Only the file GET can retry. Commands, desktop input and partial transfers are never replayed.
 
 The built-in stream viewer reconnects with the same link. **Close the viewer before hibernating to keep the sandbox asleep.** A reconnect through a valid preview link can restore it. If the link expires, request a new one.
 
