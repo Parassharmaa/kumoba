@@ -75,6 +75,7 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
     let id = resolved.id.unwrap_or_default();
     match resolved.operation {
         Operation::Commands => Ok(json_response(200, crate::catalog::catalog())),
+        Operation::Dashboard => Err(fleet_only("open a dashboard directly on one host")),
         Operation::Info => Err(fleet_only("read each host's info from GET /v1/fleet/hosts")),
         Operation::Drain | Operation::Undrain => Err(fleet_only(
             "drain one host with `kumobad fleet drain <host>`",

@@ -147,6 +147,10 @@ pub(super) struct DesktopLink<'a> {
     pub(super) size: Option<(u32, u32)>,
 }
 
+pub(super) fn link_expiry(ttl_seconds: u32) -> u64 {
+    crate::service::now_ms() + u64::from(ttl_seconds.clamp(1, 3600)) * 1000
+}
+
 pub(super) fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -> Response<Body> {
     let DesktopLink {
         view,
@@ -158,7 +162,7 @@ pub(super) fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -
         size,
     } = link;
     let (port, name) = view;
-    let exp_ms = crate::service::now_ms() + u64::from(ttl_seconds.clamp(1, 3600)) * 1000;
+    let exp_ms = link_expiry(ttl_seconds);
     let path = |access| {
         let token = service.preview_key.sign(&crate::preview::PreviewClaims {
             sandbox_id: id.to_string(),

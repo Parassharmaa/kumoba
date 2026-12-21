@@ -604,6 +604,16 @@ async fn connect(
     hyper::client::conn::http1::SendRequest<Full<Bytes>>,
     tokio::task::JoinHandle<hyper::Result<()>>,
 ) {
+    connect_listener(service, super::Listener::Api).await
+}
+
+async fn connect_listener(
+    service: Arc<crate::service::Service>,
+    listener: super::Listener,
+) -> (
+    hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    tokio::task::JoinHandle<hyper::Result<()>>,
+) {
     use hyper_util::rt::TokioIo;
     let (server, client) = UnixStream::pair().unwrap();
     crate::listen::serve(
@@ -612,7 +622,7 @@ async fn connect(
             service,
             tokens: Arc::new(crate::tokens::Tokens::fixed(b"token")),
         }),
-        super::Listener::Api,
+        listener,
         crate::listen::Limits::default(),
     );
     let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
@@ -4182,4 +4192,149 @@ async fn a_preview_request_bounds_the_resume_wait_with_503() {
         .expect("timed out");
     assert_eq!(error.status(), 503);
     assert!(error.to_string().contains("timed out waiting"), "{error}");
+}
+
+async fn dashboard_get(service: &Arc<super::Service>, path: &str) -> hyper::Response<Incoming> {
+    let (mut client, _connection) =
+        connect_listener(service.clone(), super::Listener::Browser).await;
+    client
+        .send_request(
+            Request::get(path)
+                .header("host", "127.0.0.1:7789")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn dashboard_state(service: &Arc<super::Service>, path: &str) -> serde_json::Value {
+    let response = dashboard_get(service, &format!("{path}state")).await;
+    assert_eq!(response.status(), 200);
+    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn dashboard_links_are_scoped_signed_and_expiring() {
+    use crate::preview::Access;
+    let daemon = crate::testing::Daemon::new();
+    let service = daemon.service(daemon.runtime().await).await;
+    let (mut api, _connection) = connect(service.clone()).await;
+    let (status, _, body) = reply(
+        &mut api,
+        json_request("POST", "/v1/dashboard", r#"{"watchOnly":true}"#),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["path"], body["watchPath"]);
+    let path = body["path"].as_str().unwrap();
+    let page = dashboard_get(&service, path).await;
+    assert_eq!(page.status(), 200);
+    assert_eq!(page.headers()["cache-control"], "no-store");
+    assert_eq!(page.headers()["referrer-policy"], "no-referrer");
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let key = &service.preview_key;
+    let now = crate::service::now_ms();
+    let token = path
+        .trim_start_matches("/v1/dashboard/")
+        .trim_end_matches('/');
+    assert!(key.verify(token, now).is_none());
+    let (_, exp) = key.verify_dashboard(token, now).unwrap();
+    assert_eq!(key.verify_dashboard(token, exp), None);
+    let control = key.sign_dashboard(Access::Control, exp);
+    let forged = format!(
+        "{}.{}",
+        control.split_once('.').unwrap().0,
+        token.split_once('.').unwrap().1
+    );
+    for invalid in [
+        "".to_string(),
+        forged,
+        key.sign_dashboard(Access::Watch, now),
+        key.sign(&claim(6090, false, true, Access::Control)),
+    ] {
+        for rest in ["", "state"] {
+            assert_eq!(
+                dashboard_get(&service, &format!("/v1/dashboard/{invalid}/{rest}"))
+                    .await
+                    .status(),
+                403
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn dashboard_lists_only_active_watchable_streams_with_scoped_links() {
+    use crate::preview::Access;
+    let daemon = crate::testing::Daemon::with_guest();
+    let service = daemon
+        .service(daemon.runtime_with(Duration::from_secs(60), 4).await)
+        .await;
+    let (mut api, _connection) = connect(service.clone()).await;
+    let (_, _, links) = reply(&mut api, json_request("POST", "/v1/dashboard", "{}")).await;
+    let watch = links["watchPath"].as_str().unwrap();
+    let control = links["path"].as_str().unwrap();
+    assert_eq!(
+        dashboard_state(&service, watch).await["sandboxes"],
+        serde_json::json!([])
+    );
+    for i in 0..3 {
+        let request = json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"image":"default","labels":{"name":"<test>"},"start":true,"network":{"mode":"blocked"}}"#,
+        );
+        let (status, _, body) = reply(&mut api, request).await;
+        assert_eq!(status, 200, "{body}");
+        if i != 2 {
+            let tokens = service
+                .preview_key
+                .view_tokens(body["id"].as_str().unwrap());
+            engine(&daemon.last_boot().join("view.sock"), Some(&tokens));
+        }
+    }
+    for (path, watch_only) in [(watch, true), (control, false)] {
+        let state = dashboard_state(&service, path).await;
+        assert_eq!(state["watchOnly"], watch_only);
+        let tiles = state["sandboxes"].as_array().unwrap();
+        assert_eq!(tiles.len(), 2, "{state}");
+        assert_ne!(tiles[0]["id"], tiles[1]["id"]);
+        let viewer = tiles[0]["watchUrl"].as_str().unwrap();
+        for asset in ["viewer.js", "view.js"] {
+            let module = dashboard_get(&service, &format!("{viewer}{asset}?token=ignored")).await;
+            assert_eq!(module.status(), 200);
+            assert_eq!(module.headers()["access-control-allow-origin"], "null");
+            assert_eq!(
+                module.headers()["content-security-policy"],
+                "frame-ancestors 'self'"
+            );
+        }
+        assert_eq!(
+            dashboard_get(&service, &format!("{viewer}other"))
+                .await
+                .status(),
+            403
+        );
+        for tile in tiles {
+            assert_eq!(tile["name"], "<test>");
+            let claims = claims_of(&service, tile["watchUrl"].as_str().unwrap());
+            assert_eq!(claims.access, Access::Watch);
+            assert_eq!(claims.sandbox_id, tile["id"]);
+            assert_eq!(claims.exp_ms, links["expiresAtMs"]);
+            if watch_only {
+                assert!(tile.get("url").is_none());
+            } else {
+                assert_eq!(
+                    claims_of(&service, tile["url"].as_str().unwrap()).access,
+                    Access::Control
+                );
+            }
+        }
+    }
 }

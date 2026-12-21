@@ -730,6 +730,31 @@
       "annotations": {
         "readOnlyHint": false
       },
+      "description": "Watch active desktops on this daemon in one grid, with optional control (--open to launch).",
+      "inputSchema": {
+        "properties": {
+          "ttlSeconds": {
+            "default": 3600,
+            "description": "Seconds the dashboard links stay valid, up to 3600",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "watchOnly": {
+            "default": false,
+            "description": "Return only a watch-only dashboard, without desktop control",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "dashboard"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
       "description": "Start the desktop and return a link to its live view.",
       "inputSchema": {
         "properties": {
@@ -2518,6 +2543,31 @@
         "type": "object"
       },
       "name": "expose"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Watch active desktops on this daemon in one grid, with optional control (--open to launch).",
+      "inputSchema": {
+        "properties": {
+          "ttlSeconds": {
+            "default": 3600,
+            "description": "Seconds the dashboard links stay valid, up to 3600",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "watchOnly": {
+            "default": false,
+            "description": "Return only a watch-only dashboard, without desktop control",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "dashboard"
     },
     {
       "annotations": {

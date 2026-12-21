@@ -1,3 +1,4 @@
+mod dashboard;
 mod desktop;
 mod exec;
 mod files;
@@ -304,6 +305,15 @@ pub async fn handle(
         } else {
             response
         });
+    }
+    if listener == Listener::Browser
+        && let Some(path) = request.uri().path().strip_prefix("/v1/dashboard/")
+    {
+        return Ok(closing(
+            dashboard::serve(&service, request.method(), path)
+                .await
+                .unwrap_or_else(error_response),
+        ));
     }
     if listener == Listener::Browser {
         return Ok(closing(json_response(
@@ -638,6 +648,10 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                 json!({"url": service.public_link(&path), "path": path, "expiresAtMs": exp_ms}),
             ))
         }
+        Operation::Dashboard => Ok(dashboard::mint(
+            &service,
+            read_json(request.into_body()).await?,
+        )),
         Operation::Desktop => {
             let body: crate::model::DesktopRequest = read_json(request.into_body()).await?;
             desktop::desktop(&service, id, body).await

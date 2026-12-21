@@ -2,6 +2,8 @@
 
 The `default` image runs an xfce desktop, at 1024x768 unless `kumoba desktop` got `--width` and `--height`, with Chromium, a terminal and a file manager. You see it through `screenshot` and `ui-tree`, and act with `click`, `type`, `key` and the other input commands. Each is one shell command, and `kumoba <command> --help` shows its arguments.
 
+Run `kumoba dashboard --open` to see active watch-capable desktops on one daemon. To share a grid, use `kumoba dashboard --watch-only --json`. Its `url` shows all eligible desktops, including new ones, until expiry.
+
 ## Start
 
 ```sh
