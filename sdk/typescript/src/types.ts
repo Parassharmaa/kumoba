@@ -457,22 +457,32 @@ export type SandboxEvent = {
 export type EventsOptions = CallOptions & {
   /** `nextCursor` from the previous page. Leave it out to start from the oldest kept event. */
   cursor?: string;
-  /** Maximum events in this page, up to 10000. Defaults to 1000. */
+  /** Maximum events per host in this page, up to 10000. Defaults to 1000. */
   limit?: number;
 };
 
-export type EventsPage = {
+type FleetLogStatus = {
+  /** Fleet hosts that did not answer. The cursor keeps their positions. */
+  unavailableHosts?: string[] | undefined;
+  /** Fleet hosts dropped from the cursor on this page. */
+  removedHosts?: string[] | undefined;
+};
+
+export type EventsPage = FleetLogStatus & {
+  /** Fleet hosts whose event logs started over. */
+  resetHosts?: string[] | undefined;
+  /** Fleet hosts where events expired before you read them. */
+  gapHosts?: string[] | undefined;
   /**
-   * Oldest first, in the order kumobad recorded them. That is not always `at` order: a
+   * In recorded order within each host. That is not always `at` order: a
    * stop is stamped when the VM exited and can be recorded after a later event.
    */
   events: SandboxEvent[];
   /** More events are waiting past this page. */
   truncated: boolean;
   /**
-   * Pass it back as `cursor` to read on; on a page with no events it is the cursor that
-   * was passed in. `null` when the page is empty and there was no cursor to return, such
-   * as before the first event.
+   * Pass it back as `cursor` to read on. A single host keeps its cursor on an empty page.
+   * A fleet can drop removed hosts even on an empty page. Null when no position remains.
    */
   nextCursor: string | null;
   /**
@@ -492,6 +502,20 @@ export type AccessLogOptions = CallOptions & {
   since?: Date;
   /** End of the window, exclusive. Defaults to now. */
   until?: Date;
-  /** Maximum entries per page, up to 50000. Defaults to 10000. */
+  /** Resume with the previous page's `nextCursor`, `since` and `until`. */
+  cursor?: string;
+  /** Maximum entries per host per page, up to 50000. Defaults to 10000. */
   limit?: number;
+};
+
+export type AccessLogPage = FleetLogStatus & {
+  /** In recorded order within each host. */
+  entries: AccessEntry[];
+  /** An answering host has more entries. An unavailable host may still owe a page when false. */
+  truncated: boolean;
+  /** Resume with this cursor and the same time window. Null when no pages remain. */
+  nextCursor: string | null;
+  /** The time window used, including any defaults. */
+  since: Date;
+  until: Date;
 };
