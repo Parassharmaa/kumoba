@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use kumoba_protocol::{Entry, EntryKind, MAX_DATA};
+use kumoba_protocol::{Entry, EntryKind, MAX_DATA, MAX_FRAME, Response};
 use std::{
     io,
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -597,11 +597,10 @@ pub(crate) fn list(path: &str, owner: Option<Owner>) -> io::Result<Vec<Entry>> {
 }
 
 fn list_entries(path: &str) -> io::Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(path)? {
+    let entries = std::fs::read_dir(path)?.map(|entry| {
         let entry = entry?;
         let metadata = std::fs::metadata(entry.path()).or_else(|_| entry.metadata())?;
-        entries.push(Entry {
+        Ok(Entry {
             name: entry.file_name().to_string_lossy().into_owned(),
             kind: if metadata.is_dir() {
                 EntryKind::Directory
@@ -611,10 +610,36 @@ fn list_entries(path: &str) -> io::Result<Vec<Entry>> {
                 EntryKind::Other
             },
             size: metadata.size(),
-        });
-        if entries.len() > 100_000 {
-            return Err(invalid("directory has too many entries"));
+        })
+    });
+    collect_entries(entries, MAX_FRAME)
+}
+
+fn collect_entries(
+    source: impl Iterator<Item = io::Result<Entry>>,
+    limit: usize,
+) -> io::Result<Vec<Entry>> {
+    // Start with the response envelope and reuse one buffer to measure each
+    // entry with the same JSON escaping as send. Sorting won't change the size.
+    let mut encoded = serde_json::to_vec(&Response::Entries(Vec::new()))?;
+    let mut bytes = encoded.len();
+    let mut entries = Vec::new();
+    for entry in source {
+        let entry = entry?;
+        if entries.len() == 100_000 {
+            return Err(invalid(
+                "directory has too many entries. Try listing a smaller directory",
+            ));
         }
+        encoded.clear();
+        serde_json::to_writer(&mut encoded, &entry)?;
+        bytes += encoded.len() + usize::from(!entries.is_empty()); // comma
+        if bytes > limit {
+            return Err(invalid(
+                "directory listing exceeds the response size limit. Try listing a smaller directory",
+            ));
+        }
+        entries.push(entry);
     }
     entries.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(entries)
@@ -1535,6 +1560,67 @@ mod tests {
         .unwrap();
         let (before, during) = other.join().unwrap();
         assert_eq!(during, before);
+    }
+
+    #[test]
+    fn listing_counts_json_escaping_and_accepts_the_exact_limit() {
+        let entries = vec![
+            Entry {
+                name: "a\n\t\"\\\u{1}雪".into(),
+                kind: EntryKind::Other,
+                size: u64::MAX,
+            },
+            Entry {
+                name: "b".into(),
+                kind: EntryKind::Directory,
+                size: 0,
+            },
+        ];
+        let bytes = serde_json::to_vec(&Response::Entries(entries.clone()))
+            .unwrap()
+            .len();
+        let source = || entries.iter().cloned().map(Ok);
+        assert_eq!(collect_entries(source(), bytes).unwrap(), entries);
+        let error = collect_entries(source(), bytes - 1).unwrap_err();
+        assert!(error.to_string().contains("response size limit"));
+    }
+
+    #[tokio::test]
+    async fn listing_stops_early_and_returns_a_small_wire_error() {
+        let mut source = (0..90_000).map(|i| {
+            Ok(Entry {
+                name: format!("{i:064x}"),
+                kind: EntryKind::File,
+                size: 0,
+            })
+        });
+        let error = collect_entries(&mut source, MAX_FRAME).unwrap_err();
+        assert!(source.next().is_some());
+        assert!(error.to_string().contains("listing a smaller directory"));
+        let mut bytes = Vec::new();
+        kumoba_protocol::send(&mut bytes, &Response::Error(error.to_string()))
+            .await
+            .unwrap();
+        assert!(bytes.len() < 256);
+    }
+
+    #[test]
+    fn listing_still_limits_the_number_of_short_names() {
+        let source = |count| {
+            (0..count).map(|i| {
+                Ok(Entry {
+                    name: format!("{i:05}"),
+                    kind: EntryKind::File,
+                    size: 0,
+                })
+            })
+        };
+        assert_eq!(
+            collect_entries(source(100_000), MAX_FRAME).unwrap().len(),
+            100_000
+        );
+        let error = collect_entries(source(100_001), MAX_FRAME).unwrap_err();
+        assert!(error.to_string().contains("too many entries"));
     }
 
     #[test]
