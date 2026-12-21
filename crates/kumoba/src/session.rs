@@ -766,6 +766,10 @@ impl Sandbox {
             .await;
             if !matches!(prepared, Ok(Ok(Some(ref line))) if line == kumoba_protocol::RESTORE_READY)
             {
+                // The worker inherited disk.lock. Reap it before allowing
+                // immediate adoption of the still-retryable checkpoint.
+                let _ = child.start_kill();
+                child.wait().await?;
                 return Err(Error::BootFailed(BootFailure::with_log(
                     "worker could not prepare restore; saved memory retained",
                     self.directory.join("worker.log"),
@@ -773,8 +777,12 @@ impl Sandbox {
             }
             // A package upgrade during preparation must not let a different
             // worker consume the checkpoint or execute a remote fork.
-            if let Some(verified) = expected {
-                verified.check(&self.inner.config)?;
+            if let Some(verified) = expected
+                && let Err(error) = verified.check(&self.inner.config)
+            {
+                let _ = child.start_kill();
+                child.wait().await?;
+                return Err(error);
             }
             encoded = kumoba_protocol::COMMIT_RESTORE.as_bytes().to_vec();
         }
