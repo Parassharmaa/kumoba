@@ -101,6 +101,7 @@ export type FakeKumobad = {
   downloadCut: { bytes: number; finish: "end" | "abort" | "hang" } | undefined;
   downloadsClosed: number;
   imagesCut: boolean;
+  shellHead: Buffer;
   shellDrop: boolean;
   watchLinks: boolean;
   desktop: "linux" | "linux-vnc-only" | "macos";
@@ -112,6 +113,7 @@ export type FakeKumobad = {
   desktopRequests: unknown[];
   browserActions: { method: string; path: string; body: unknown }[];
   desktopActions: { id: string; action: string; query: string; body: unknown }[];
+  restored?: (method: string, path: string) => boolean;
   stall: (method: string, path: string) => boolean;
   stalled: string[];
   stalledClosed: number;
@@ -231,6 +233,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     downloadCut: undefined,
     downloadsClosed: 0,
     imagesCut: false,
+    shellHead: Buffer.alloc(0),
     shellDrop: false,
     watchLinks: false,
     desktop: "linux",
@@ -278,6 +281,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       const url = new URL(request.url ?? "/", "http://fake");
       const parts = url.pathname.split("/").filter(Boolean);
       const method = request.method ?? "GET";
+      if (fake.restored?.(method, url.pathname)) {
+        send(response, 503, { error: "unavailable", reason: "sandbox_restored" });
+        return;
+      }
       if (fake.stall(method, url.pathname)) {
         fake.stalled.push(`${method} ${url.pathname}`);
         response.on("close", () => {
@@ -922,9 +929,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     }
     let skip = Number(request.headers["content-length"] ?? 0);
     const parser = new FrameParser();
-    socket.write(
+    const headers = Buffer.from(
       "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: kumoba-shell.v1\r\n\r\n"
     );
+    socket.on("end", () => socket.destroy());
+    socket.write(Buffer.concat([headers, fake.shellHead]));
     const handle = (chunk: Buffer) => {
       const rest = chunk.subarray(Math.min(skip, chunk.length));
       skip -= chunk.length - rest.length;

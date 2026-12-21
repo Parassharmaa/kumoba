@@ -348,6 +348,7 @@ export type AccessDecision =
   | "denied"
   | "failed"
   | "revoked"
+  | "reset"
   | "dropped"
   | (string & {});
 
@@ -363,6 +364,7 @@ export type AccessEntry = {
    * `failed` means the destination was allowed but could not be reached: the DNS lookup
    * failed or timed out, or the connection or the upstream proxy failed.
    * `revoked` means it was allowed, then closed because the sandbox's network changed.
+   * `reset` means hibernation cut off an established connection.
    * `dropped` is a marker, not a connection: `dropped` says how many records from this
    * sandbox were not kept because it exceeded 10000 per hour or the daemon fell behind.
    */
@@ -421,6 +423,7 @@ export type SandboxEvent = {
    * `created`, `started` (finished booting), `stopped` or `deleted`, `network_changed` when
    * its network policy changed, or `secrets_dropped` when an update with
    * `dropUnreachableSecrets` removed secrets, named in `secrets`.
+   * `resumed` marks a pause ending or a successful restore from hibernation.
    * `dropped` is a marker, not a change: `dropped` says how many events for this sandbox
    * kumobad could not write.
    */

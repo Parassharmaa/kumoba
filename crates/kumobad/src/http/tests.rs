@@ -4008,6 +4008,80 @@ async fn create_hibernated(
 }
 
 #[tokio::test]
+async fn a_settled_screenshot_can_retry_if_the_desktop_epoch_changes_during_restore() {
+    let daemon = crate::testing::Daemon::with_guest();
+    let (service, id) = create_hibernated(&daemon, 2).await;
+    let entry = service.entry(&id).await.unwrap();
+    let (mut sender, _connection) = connect(service.clone()).await;
+    let lock = entry.sandbox.lock().await;
+    let path = format!("/v1/sandboxes/{id}/desktop/screenshot?settle=true");
+    let read =
+        tokio::spawn(async move { reply(&mut sender, json_request("GET", &path, "")).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !entry.has_guest_reader() {
+            tokio::task::yield_now().await;
+        }
+        // Queue behind the platform check and ahead of the first guest command.
+        let next = entry.sandbox.lock();
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let start = service.start(&id);
+        tokio::pin!(start);
+        assert!(futures_util::poll!(&mut start).is_pending());
+        drop(lock);
+        let guard = next.await;
+        while entry.desktop.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        entry
+            .desktop_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
+        start.await.unwrap();
+        let (status, _, response) = read.await.unwrap();
+        assert_eq!(status, 503, "{response}");
+        assert_eq!(response["reason"], "sandbox_restored");
+    })
+    .await
+    .expect("screenshot stalled");
+}
+
+#[tokio::test]
+async fn a_reset_read_waits_for_this_sandbox_to_restore_and_ignores_past_resumes() {
+    let daemon = crate::testing::Daemon::with_guest();
+    let (service, id) = create_hibernated(&daemon, 2).await;
+    let entry = service.entry(&id).await.unwrap();
+    let reset = || async {
+        Err::<(), _>(crate::service::ApiError::Sandbox(
+            kumoba::Error::OutcomeUnknown("unexpected end of file".into()),
+        ))
+    };
+    let (mut sender, _connection) = connect(service.clone()).await;
+    let (read, resumed) = tokio::join!(
+        biased;
+        entry.guest_read(reset()),
+        reply(&mut sender, json_request("POST", &format!("/v1/sandboxes/{id}/resume"), "")),
+    );
+    assert_eq!(resumed.0, 200);
+    let error = read.unwrap_err();
+    assert_eq!(
+        (error.status(), error.reason()),
+        (503, Some("sandbox_restored"))
+    );
+    let previous = entry.guest_read(reset()).await.unwrap_err();
+    assert_eq!(previous.reason(), Some("outcome_unknown"));
+    let (_, _, events) = reply(&mut sender, json_request("GET", "/v1/events", "")).await;
+    let kinds: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["sandboxId"] == id)
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert!(kinds.ends_with(&["started", "resumed"]), "{events}");
+}
+
+#[tokio::test]
 async fn a_preview_request_restores_a_hibernated_sandbox_and_records_the_reason() {
     let daemon = crate::testing::Daemon::with_guest();
     let (service, id) = create_hibernated(&daemon, 2).await;

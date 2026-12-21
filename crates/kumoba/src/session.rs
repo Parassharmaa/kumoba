@@ -444,6 +444,7 @@ impl Sandbox {
         }
         self.checkpoint(&directory).await?;
         if let Phase::Running(vm) = &mut self.phase {
+            vm.egress.hibernating();
             vm.request_kill();
             let _ = vm.wait().await;
         }

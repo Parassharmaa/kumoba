@@ -8,7 +8,6 @@ const pointerContext = pointer.getContext("2d");
 const pull = document.getElementById("pull");
 
 const LOCAL_POINTER_MS = 600;
-const MAX_ATTEMPTS = 6;
 const PASTE_WAIT_MS = 120;
 const PASTE_GAP_MS = 300;
 const COPY_WINDOW_MS = 2000;
@@ -18,7 +17,7 @@ const APPLE = /Mac|iPhone|iPad/.test(navigator.platform);
 const local = { x: 0, y: 0 };
 const remote = { x: 0, y: 0, hotX: 0, hotY: 0, shape: false, localUntil: 0, timer: 0 };
 let viewer = null;
-let retry = 0;
+let acceptingInput = false;
 let composing = false;
 let pasteTimer = 0;
 let pasteShift = false;
@@ -77,6 +76,7 @@ canvas.addEventListener("pointerdown", () => keys.focus({ preventScroll: true })
 canvas.addEventListener("mousedown", (event) => event.preventDefault());
 
 keys.addEventListener("keydown", (event) => {
+  if (!acceptingInput) return;
   if (event.code === "CapsLock" || event.isComposing || event.keyCode === 229) return;
   const clipboard = clipboardKey(event);
   if (clipboard === "v") {
@@ -100,11 +100,13 @@ keys.addEventListener("paste", (event) => {
   viewer?.paste(event.clipboardData?.getData("text/plain") ?? "", pasteShift);
 });
 keys.addEventListener("compositionstart", () => {
+  if (!acceptingInput) return;
   composing = true;
   keys.classList.add("composing");
   placeKeys();
 });
 keys.addEventListener("compositionend", (event) => {
+  if (!composing) return;
   composing = false;
   keys.classList.remove("composing");
   if (event.data) viewer?.typeText(event.data);
@@ -164,24 +166,28 @@ function connect() {
   url.hash = "";
   viewer = connectViewer(canvas, url, {
     onConnect: () => {
-      retry = 0;
       const watchOnly = Boolean(viewer?.watchOnly());
+      acceptingInput = !watchOnly;
       pull.hidden = watchOnly;
       setStatus(watchOnly ? "Watching only" : "");
     },
-    onClose: ({ connected, error }) => {
-      if (error && connected) {
-        setStatus(`${error.message}. Reload the page to try again.`);
-        return;
-      }
-      const reason = error ? `${error.message}. ` : "";
-      retry += 1;
-      if (retry > MAX_ATTEMPTS) {
-        setStatus(`${reason || "The live view stopped. "}Reload the page to try again.`);
-        return;
-      }
-      setStatus(`${reason}Reconnecting`);
-      setTimeout(connect, 250 * 2 ** retry);
+    reconnect: true,
+    onReconnecting: () => {
+      acceptingInput = false;
+      composing = false;
+      keys.classList.remove("composing");
+      keys.value = "";
+      clearTimeout(pasteTimer);
+      copyUntil = 0;
+      pulled?.reject(new Error("The live view disconnected"));
+      pulled = null;
+      pull.hidden = true;
+      remote.shape = false;
+      placePointer();
+      setStatus("Reconnecting");
+    },
+    onClose: ({ error }) => {
+      setStatus(`${error?.message ?? "The live view stopped"}. Reload the page to try again.`);
     },
     onClipboard: (text) => {
       if (pulled) {

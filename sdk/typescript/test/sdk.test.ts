@@ -44,6 +44,37 @@ describe("Kumoba", () => {
     });
   });
 
+  it("retries a read once after restore, without replaying commands", async () => {
+    const sandbox = await kumoba.create();
+    let calls = 0;
+    fake.restored = () => ++calls === 1;
+    await sandbox.files.list("/workspace");
+    expect(calls).toBe(2);
+    fake.restored = () => ++calls > 0;
+    await expect(sandbox.files.list("/workspace")).rejects.toMatchObject({
+      reason: "sandbox_restored",
+    });
+    expect(calls).toBe(4);
+    await expect(sandbox.run("echo hello")).rejects.toMatchObject({ reason: "sandbox_restored" });
+    expect(calls).toBe(5);
+  });
+
+  it("keeps cancellation and the original deadline on the second attempt", async () => {
+    const sandbox = await kumoba.create();
+    for (const code of ["aborted", "timeout"]) {
+      let calls = 0;
+      fake.restored = () => ++calls === 1;
+      fake.stall = () => true;
+      const abort = new AbortController();
+      const pending = sandbox.files.list("/workspace", { signal: abort.signal, timeoutMs: 500 });
+      const failed = expect(pending).rejects.toMatchObject({ code });
+      await vi.waitFor(() => expect(calls).toBe(2));
+      if (code === "aborted") abort.abort();
+      await failed;
+      expect(calls).toBe(2);
+    }
+  });
+
   it("creates a started sandbox with sensible defaults", async () => {
     const sandbox = await kumoba.create();
     expect(sandbox.state).toBe("started");

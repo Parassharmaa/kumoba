@@ -288,6 +288,20 @@ describe("kumoba CLI", () => {
     expect(text()).toBe("from stdin");
   });
 
+  it("reopens read-file after restore but never reopens a partial download", async () => {
+    const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create();
+    fake.sandboxes.get(sandbox.id)?.files.set("/tmp/a", Buffer.from("abcdef"));
+    let reads = 0;
+    fake.restored = (_, path) => path.endsWith("/files") && ++reads === 1;
+    const args = ["read-file", sandbox.id, "path=/tmp/a"];
+    expect(await main(args, io())).toBe(0);
+    expect(text()).toBe("abcdef");
+    expect(reads).toBe(2);
+    fake.downloadCut = { bytes: 3, finish: "abort" };
+    expect(await main(args, io())).toBe(1);
+    expect(reads).toBe(3);
+  });
+
   it("fails read-file when the download ends before the declared size", async () => {
     const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create({
       image: "test",
@@ -495,6 +509,59 @@ describe("kumoba CLI", () => {
     stdin = Buffer.from("echo hi\n");
     expect(await main(["shell", sandbox.id], io())).toBe(3);
     expect(text()).toBe("ECHO HI\n");
+  });
+
+  it.each([
+    {
+      name: "an immediate exit",
+      head: encodeFrame({ type: "exit", code: 3 }),
+      code: 3,
+      raw: [false],
+    },
+    { name: "an invalid frame", head: Buffer.from([9, 0, 0, 0, 0]), code: 1, raw: [false] },
+    {
+      name: "initial output and a delayed exit",
+      head: encodeFrame({ type: "data", data: Buffer.from("ready\n") }),
+      code: 3,
+      raw: [true, false],
+      output: "ready\nECHO HI\n",
+    },
+    {
+      name: "a normal shell exit",
+      head: Buffer.alloc(0),
+      code: 3,
+      raw: [true, false],
+      output: "ECHO HI\n",
+    },
+  ])("releases the terminal once after $name", async ({ head, code, raw, output }) => {
+    const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create({
+      image: "test",
+    });
+    fake.shellHead = head;
+    stdin = Buffer.from("echo hi\n");
+    const cli = io();
+    const { terminal } = cli;
+    const modes: boolean[] = [];
+    const resize = new Set<() => void>();
+    let releases = 0;
+    terminal.isTty = true;
+    terminal.setRaw = (on) => modes.push(on);
+    terminal.onResize = (listener) => {
+      resize.add(listener);
+      return () => resize.delete(listener);
+    };
+    terminal.release = () => releases++;
+
+    expect(await main(["shell", sandbox.id], cli)).toBe(code);
+    expect({
+      modes,
+      releases,
+      data: terminal.input.listenerCount("data"),
+      end: terminal.input.listenerCount("end"),
+      resize: resize.size,
+    }).toEqual({ modes: raw, releases: 1, data: 0, end: 0, resize: 0 });
+    if (code === 1) expect(err.join("")).toContain("[protocol]");
+    expect(text()).toBe(output ?? "");
   });
 
   it("says a shell may have run when its connection ends before the shell exits", async () => {

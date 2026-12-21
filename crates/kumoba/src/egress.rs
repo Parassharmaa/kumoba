@@ -56,6 +56,8 @@ pub enum AccessDecision {
     Denied,
     Failed,
     Revoked,
+    /// An established connection cut off when the VM hibernated.
+    Reset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +132,7 @@ const PENDING: u8 = 0;
 const ESTABLISHED: u8 = 1;
 const REVOKED: u8 = 2;
 const RECORDED: u8 = 3;
+const RESET: u8 = 4;
 
 pub(crate) struct AccessScope {
     sink: Option<AccessSink>,
@@ -163,12 +166,12 @@ impl AccessScope {
     pub(crate) fn record(&self, host: &str, port: u16, decision: AccessDecision) {
         let Some(sink) = &self.sink else { return };
         let decision = match decision {
-            AccessDecision::Allowed
-                if self.stage.swap(RECORDED, Ordering::SeqCst) == REVOKED
-                    || self.revoked.load(Ordering::SeqCst) =>
-            {
-                AccessDecision::Revoked
-            }
+            AccessDecision::Allowed => match self.stage.swap(RECORDED, Ordering::SeqCst) {
+                RESET => AccessDecision::Reset,
+                REVOKED => AccessDecision::Revoked,
+                _ if self.revoked.load(Ordering::SeqCst) => AccessDecision::Revoked,
+                _ => AccessDecision::Allowed,
+            },
             decision => decision,
         };
         sink(AccessRecord {
@@ -281,6 +284,16 @@ pub(crate) struct PolicySwitch {
 }
 
 impl PolicySwitch {
+    // Mark only live tunnels after a successful checkpoint, before killing
+    // the worker. A fork keeps its parent worker and never calls this.
+    pub(crate) fn hibernating(&self) {
+        for open in self.tunnels.registry().open.values() {
+            let _ =
+                open.stage
+                    .compare_exchange(ESTABLISHED, RESET, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+
     pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) -> usize {
         let policy = policy.map(Arc::new);
         let mut registry = self.tunnels.registry();
