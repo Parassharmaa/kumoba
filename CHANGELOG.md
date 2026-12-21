@@ -6,7 +6,9 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
+- The TypeScript MCP server avoids repeatedly copying the start of command output and files that arrive in small chunks.
 - Paging through sandbox events and access logs now reuses recent file offsets, so fetching the next page or polling for new events avoids rereading the hour from the start.
+- Listing a directory that exceeds the 8 MiB response limit now tells you to list a smaller directory instead of closing the connection without a reply.
 
 ### Added
 
@@ -19,7 +21,9 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 ### Fixed
 
 - Updating a sandbox with `autoDeleteMinutes: null` now clears the deletion timer. Omitting the field keeps the existing timer.
+- When you resume `GET /v1/events` with a fleet cursor, the response now names each removed host once in `removedHosts` and drops it from the next cursor.
 - Both CLIs' `read-file -o FILE` and the TypeScript SDK's `files.download()` now keep your previous file intact if a download fails or you cancel it.
+- The npm CLI no longer leaves your terminal in raw mode when `kumoba shell` receives an exit or invalid frame with the HTTP upgrade response.
 
 ## [0.21.0] - 2026-12-15
 

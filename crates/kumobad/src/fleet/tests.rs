@@ -1690,10 +1690,12 @@ async fn the_event_feed_reads_every_host_with_one_cursor() {
         .collect();
     assert_eq!(ids, [format!("{}.{}", second.id, summary.meta.id)]);
     assert_eq!(next["unavailableHosts"], json!([first.id]));
+    assert!(next.get("removedHosts").is_none());
     let positions = super::merge::positions(next["nextCursor"].as_str().unwrap());
-    assert!(
-        positions.contains_key(&first.id),
-        "the lost host's position was dropped, so its events would replay from the start"
+    assert_eq!(
+        positions[&first.id],
+        super::merge::positions(&cursor)[&first.id],
+        "the unavailable host must keep its position"
     );
 }
 
@@ -2916,6 +2918,10 @@ async fn merged_cursors_forget_a_host_removed_from_the_fleet() {
     let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
     let now = crate::service::now_ms() - 1_000;
     for host in [&first, &second] {
+        host.service
+            .create(serde_json::from_str(STOPPED).unwrap(), false)
+            .await
+            .unwrap();
         for index in 0..3 {
             host.service
                 .access_log
@@ -2933,7 +2939,11 @@ async fn merged_cursors_forget_a_host_removed_from_the_fleet() {
         .await;
     let cursor = page["nextCursor"].as_str().unwrap().to_string();
     let (_, _, events) = fleet.call("GET", "/v1/events", Value::Null).await;
-    let events_cursor = events["nextCursor"].as_str().map(str::to_string);
+    assert_eq!(events["events"].as_array().unwrap().len(), 2);
+    let events_cursor = events["nextCursor"].as_str().unwrap();
+    let mut expected = super::merge::positions(events_cursor);
+    assert!(expected[&first.id].is_some());
+    assert!(expected.remove(&second.id).flatten().is_some());
     let store = Store::open(
         fleet._dir.path().join("hosts.json"),
         &fleet._dir.path().join("key"),
@@ -2968,14 +2978,34 @@ async fn merged_cursors_forget_a_host_removed_from_the_fleet() {
         cursor.is_none(),
         "paging never ended after a host was removed"
     );
-    if let Some(at) = events_cursor {
-        let (_, _, events) = fleet
-            .call("GET", &format!("/v1/events?cursor={at}"), Value::Null)
-            .await;
-        assert_eq!(events["removedHosts"], json!([second.id]));
-        let next = events["nextCursor"].as_str().unwrap();
-        assert!(!super::merge::positions(next).contains_key(&second.id));
-    }
+    let (_, _, resumed) = fleet
+        .call(
+            "GET",
+            &format!("/v1/events?cursor={events_cursor}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(resumed["removedHosts"], json!([second.id]));
+    assert_eq!(resumed["events"], json!([]));
+    let next = resumed["nextCursor"].as_str().unwrap();
+    assert_eq!(super::merge::positions(next), expected);
+    let (_, _, idle) = fleet
+        .call("GET", &format!("/v1/events?cursor={next}"), Value::Null)
+        .await;
+    assert!(idle.get("removedHosts").is_none());
+    assert_eq!(idle["nextCursor"], next);
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    store.remove(&first.id).unwrap();
+    fleet.poll().await;
+    let (_, _, empty) = fleet
+        .call("GET", &format!("/v1/events?cursor={next}"), Value::Null)
+        .await;
+    assert_eq!(empty["removedHosts"], json!([first.id]));
+    assert_eq!(empty["nextCursor"], Value::Null);
+    let (_, _, idle) = fleet.call("GET", "/v1/events", Value::Null).await;
+    assert!(idle.get("removedHosts").is_none());
+    assert_eq!(idle["nextCursor"], Value::Null);
 }
 
 #[test]

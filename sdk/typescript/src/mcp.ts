@@ -249,28 +249,32 @@ function readableText(bytes: Buffer): boolean {
 }
 
 export class Capture {
-  private readonly half: number;
-  head = Buffer.alloc(0);
+  private readonly headBuffer: Buffer;
+  private headLength = 0;
   private tail: Buffer[] = [];
   private tailLength = 0;
   private cut = 0;
 
   constructor(limit: number) {
-    this.half = Math.floor(limit / 2);
+    this.headBuffer = Buffer.alloc(Math.floor(limit / 2));
+  }
+
+  get head(): Buffer {
+    return this.headBuffer.subarray(0, this.headLength);
   }
 
   push(data: Buffer): void {
-    const room = Math.min(Math.max(this.half - this.head.length, 0), data.length);
-    if (room > 0) this.head = Buffer.concat([this.head, data.subarray(0, room)]);
-    if (data.length > room) {
-      this.tail.push(data.subarray(room));
-      this.tailLength += data.length - room;
+    const copied = data.copy(this.headBuffer, this.headLength);
+    this.headLength += copied;
+    if (data.length > copied) {
+      this.tail.push(data.subarray(copied));
+      this.tailLength += data.length - copied;
     }
-    if (this.tailLength > 2 * this.half) this.trim();
+    if (this.tailLength > 2 * this.headBuffer.length) this.trim();
   }
 
   private trim(): void {
-    const extra = Math.max(this.tailLength - this.half, 0);
+    const extra = Math.max(this.tailLength - this.headBuffer.length, 0);
     const kept = Buffer.concat(this.tail).subarray(extra);
     this.tail = [kept];
     this.tailLength = kept.length;
@@ -278,7 +282,7 @@ export class Capture {
   }
 
   total(): number {
-    return this.head.length + this.tailLength + this.cut;
+    return this.headLength + this.tailLength + this.cut;
   }
 
   private pieces(): { head: Buffer; tail: Buffer; cut: number } {
@@ -290,7 +294,7 @@ export class Capture {
     return {
       head,
       tail: rest,
-      cut: this.cut + (this.head.length - head.length) + (tail.length - rest.length),
+      cut: this.cut + (this.headLength - head.length) + (tail.length - rest.length),
     };
   }
 

@@ -767,6 +767,7 @@ dependencies = [
  "base64",
  "kumoba-protocol",
  "libc",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
