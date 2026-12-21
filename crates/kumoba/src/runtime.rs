@@ -81,6 +81,7 @@ impl Inner {
         disk: Disk,
         source: &Path,
         memory: PathBuf,
+        mount_ids: Vec<kumoba_protocol::MountIdentity>,
     ) -> Result<Sandbox> {
         self.admission.check(config.memory_mib.into())?;
         let id = SandboxId(uuid::Uuid::new_v4());
@@ -99,6 +100,7 @@ impl Inner {
             config,
             clean: true,
             disk,
+            mount_ids,
             memory: Some(SavedMemory {
                 directory: memory,
                 fork: true,
@@ -323,6 +325,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Importing<R> {
                 config,
                 clean: true,
                 disk: Disk::Raw,
+                mount_ids: Vec::new(),
                 memory: None,
             };
             save_manifest(staging.path(), &manifest)?;
@@ -377,6 +380,8 @@ pub(crate) struct Manifest {
     pub disk: Disk,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<SavedMemory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_ids: Vec<kumoba_protocol::MountIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -655,6 +660,7 @@ impl Runtime {
         self.inner.validate_secrets(&config)?;
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
+            let mount_ids = crate::mounts::identities(&config, &inner.config)?;
             let source = std::fs::canonicalize(&config.image)?;
             let machine = is_machine(&source);
             if !machine && !std::fs::metadata(&source)?.is_file() {
@@ -716,6 +722,7 @@ impl Runtime {
                 config,
                 clean: true,
                 disk,
+                mount_ids,
                 memory: None,
             };
             save_manifest(staging.path(), &manifest)?;
@@ -748,7 +755,9 @@ impl Runtime {
                 "the sandbox manifest does not match its disk".into(),
             ));
         }
-        manifest.config.validate()?;
+        // A missing share must not prevent opening the sandbox to inspect,
+        // stop or delete it. Boot checks all paths before consuming memory.
+        manifest.config.validate_settings()?;
         Ok(Sandbox::new(self.inner.clone(), directory, manifest, lock))
     }
 
@@ -800,11 +809,7 @@ impl Runtime {
             )));
         }
         parent.memory_supported("forking")?;
-        if !parent.config().mounts.is_empty() {
-            return Err(Error::InvalidInput(
-                "forking a sandbox with host mounts is not supported yet".into(),
-            ));
-        }
+        let mount_ids = parent.fork_mounts(&self.inner)?;
         if parent.state()? != crate::State::Running {
             return Err(Error::NotRunning);
         }
@@ -833,15 +838,17 @@ impl Runtime {
         resumed?;
         let mut config = parent.config().clone();
         config.secrets.clear();
-        config.mounts.clear();
+        // Host folders are live grants. Each child keeps the same access
+        // mode and root identity. Only the sandbox disk is copied.
         let mut children = Vec::with_capacity(count);
         for _ in 0..count {
             let inner = self.inner.clone();
             let config = config.clone();
             let source = checkpoint.path().to_path_buf();
             let memory = memory.clone();
+            let mount_ids = mount_ids.clone();
             let child = tokio::task::spawn_blocking(move || {
-                inner.create_fork(config, disk, &source, memory)
+                inner.create_fork(config, disk, &source, memory, mount_ids)
             })
             .await
             .map_err(|e| Error::Memory(e.to_string()))??;
