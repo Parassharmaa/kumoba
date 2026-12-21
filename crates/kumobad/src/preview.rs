@@ -108,6 +108,31 @@ impl PreviewKey {
         (claims.access == access && claims.exp_ms > now_ms).then_some(claims)
     }
 
+    fn dashboard_mac(&self, payload: &str) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(&self.0).expect("HMAC accepts any key length");
+        mac.update(b"kumoba dashboard\0");
+        mac.update(payload.as_bytes());
+        mac
+    }
+
+    pub fn sign_dashboard(&self, access: Access, exp_ms: u64) -> String {
+        let payload = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&(access, exp_ms)).expect("claims serialize"));
+        let signature =
+            URL_SAFE_NO_PAD.encode(self.dashboard_mac(&payload).finalize().into_bytes());
+        format!("{payload}.{signature}")
+    }
+
+    pub fn verify_dashboard(&self, token: &str, now_ms: u64) -> Option<(Access, u64)> {
+        let (payload, signature) = token.split_once('.')?;
+        self.dashboard_mac(payload)
+            .verify_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?)
+            .ok()?;
+        let claims: (Access, u64) =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+        (claims.1 > now_ms).then_some(claims)
+    }
+
     pub fn view_tokens(&self, sandbox_id: &str) -> ViewTokens {
         let derive = |purpose: &str| {
             let mut mac = HmacSha256::new_from_slice(&self.0).expect("HMAC accepts any key length");

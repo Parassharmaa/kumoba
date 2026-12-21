@@ -196,6 +196,10 @@ const previewSchema = z.object({
   path: z.string(),
   expiresAtMs: z.number(),
 });
+const dashboardSchema = previewSchema.extend({
+  watchUrl: z.string().nullish(),
+  watchPath: z.string(),
+});
 const desktopSchema = previewSchema.extend({
   viewer: z.enum(["stream", "vnc"]),
   watchUrl: z.string().nullish(),
@@ -564,6 +568,15 @@ export class Api {
       method: "POST",
       path: sandboxPath(id, "/preview"),
       json: { port, ttlSeconds },
+      signal,
+    });
+  }
+
+  async dashboard(ttlSeconds: number, watchOnly: boolean, signal?: AbortSignal) {
+    return this.http.json(dashboardSchema, {
+      method: "POST",
+      path: "/v1/dashboard",
+      json: { ttlSeconds, watchOnly },
       signal,
     });
   }

@@ -418,7 +418,7 @@ pub(super) async fn preview(
         request.uri().query(),
     );
     let tunnel = forward_request(&mut request, connect, &forwarded, claims.port).await?;
-    relay_response(
+    let mut response = relay_response(
         tunnel,
         &mut request,
         token,
@@ -427,5 +427,24 @@ pub(super) async fn preview(
         claims.access,
         operation,
     )
-    .await
+    .await?;
+    if browse && (claims.view || claims.host_view) && response.status() != 101 {
+        let headers = response.headers_mut();
+        headers.insert(
+            "content-security-policy",
+            hyper::header::HeaderValue::from_static("frame-ancestors 'self'"),
+        );
+        headers.insert(
+            "referrer-policy",
+            hyper::header::HeaderValue::from_static("no-referrer"),
+        );
+        // Dashboard frames have opaque origins. Only their two ES modules need CORS.
+        if matches!(rest, "viewer.js" | "view.js") {
+            headers.insert(
+                "access-control-allow-origin",
+                hyper::header::HeaderValue::from_static("null"),
+            );
+        }
+    }
+    Ok(response)
 }

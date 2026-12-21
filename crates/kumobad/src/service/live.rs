@@ -44,6 +44,26 @@ impl Service {
             .map(|screen| screen.with_file_name(LIVE_SOCKET)))
     }
 
+    // Discovery must neither wake a sandbox nor reset its idle timer.
+    pub(crate) async fn probe_view(
+        &self,
+        id: &str,
+        port: u16,
+    ) -> Option<(tokio::net::UnixStream, bool)> {
+        if let Some(path) = self.live_socket(id).await.ok()? {
+            return Some((tokio::net::UnixStream::connect(path).await.ok()?, true));
+        }
+        let entry = self.entry(id).await.ok()?;
+        let agent = {
+            let mut sandbox = entry.sandbox.lock().await;
+            if sandbox.is_paused() || sandbox.state().ok()? != State::Running {
+                return None;
+            }
+            sandbox.agent().ok()?
+        };
+        Some((agent.connect(port).await.ok()?, false))
+    }
+
     pub async fn live_view(&self, id: &str) -> ApiResult<Option<(OperationGuard, PathBuf)>> {
         let entry = self.entry(id).await?;
         let sandbox = entry.sandbox.lock().await;

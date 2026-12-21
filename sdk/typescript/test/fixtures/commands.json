@@ -1057,6 +1057,38 @@
       "summary": "Create a signed, expiring link to a port inside the sandbox"
     },
     {
+      "in": {
+        "ttlSeconds": "body",
+        "watchOnly": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "ttlSeconds": {
+            "default": 3600,
+            "description": "Seconds the dashboard links stay valid, up to 3600",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "watchOnly": {
+            "default": false,
+            "description": "Return only a watch-only dashboard, without desktop control",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "dashboard",
+      "output": "json",
+      "path": "/v1/dashboard",
+      "positional": [],
+      "rest": null,
+      "summary": "Watch active desktops on this daemon in one grid, with optional control (--open to launch)"
+    },
+    {
       "defaultSandbox": true,
       "in": {
         "height": "body",
