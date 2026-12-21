@@ -26,6 +26,10 @@ for _ in $(seq 100); do [[ -S "$work/kumobad.sock" ]] && break; sleep 0.1; done
 set -a; source "$work/env"; set +a
 export KUMOBA_SCREENSHOT="$work/desktop.png"
 export KUMOBA_SMOKE_STATE="$work/state"
+# Run the exact Bash examples published on the solution pages.
+for example in site/examples/{self-hosted,private-agent,browser-qa}.sh; do
+  PATH="$PWD/.local/bin:$PATH" bash "$example"
+done
 bash scripts/desktop-smoke.sh .local/bin/kumoba
 cd sdk/typescript
 npm ci --no-fund --no-audit
