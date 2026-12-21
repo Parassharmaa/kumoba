@@ -229,13 +229,9 @@ pub async fn list(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Respo
 
 pub type Positions = BTreeMap<String, Option<String>>;
 
-fn forget_removed(fleet: &Fleet, positions: &mut Positions) -> Vec<String> {
-    let known: std::collections::BTreeSet<String> = fleet
-        .registry
-        .hosts()
-        .iter()
-        .map(|host| host.record.host_id.clone())
-        .collect();
+fn forget_removed(hosts: &[Arc<Host>], positions: &mut Positions) -> Vec<String> {
+    let known: std::collections::BTreeSet<_> =
+        hosts.iter().map(|host| &host.record.host_id).collect();
     let removed: Vec<String> = positions
         .keys()
         .filter(|id| !known.contains(*id))
@@ -335,7 +331,7 @@ pub async fn access_log(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult
             }
         }
     }
-    let removed = forget_removed(fleet, positions);
+    let removed = forget_removed(&fleet.registry.hosts(), positions);
     let pending = positions.values().any(Option::is_some);
     let mut reply = json!({
         "entries": entries,
@@ -353,7 +349,7 @@ pub async fn access_log(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult
 
 pub async fn events(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Response<Body>> {
     let params = query(request);
-    let previous = optional_param(&params, "cursor")
+    let mut positions = optional_param(&params, "cursor")
         .map(|text| read_cursor(&text))
         .transpose()?
         .unwrap_or_default();
@@ -362,24 +358,20 @@ pub async fn events(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Res
         .filter(|(key, _)| key == "limit")
         .cloned()
         .collect();
-    let starting = previous.clone();
-    let answers = each(
-        fleet,
-        fleet.registry.hosts().to_vec(),
-        move |host, after| {
-            let mut query = url::form_urlencoded::Serializer::new(String::new());
-            for (key, value) in &limit {
-                query.append_pair(key, value);
-            }
-            if let Some(Some(cursor)) = starting.get(&host.record.host_id) {
-                query.append_pair("cursor", cursor);
-            }
-            let path = format!("/v1/events?{}", query.finish());
-            Box::pin(async move { get(&host, after, &path).await })
-        },
-    )
+    let hosts = fleet.registry.hosts();
+    let removed = forget_removed(&hosts, &mut positions);
+    let answers = each(fleet, hosts.to_vec(), |host, after| {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in &limit {
+            query.append_pair(key, value);
+        }
+        if let Some(Some(cursor)) = positions.get(&host.record.host_id) {
+            query.append_pair("cursor", cursor);
+        }
+        let path = format!("/v1/events?{}", query.finish());
+        Box::pin(async move { get(&host, after, &path).await })
+    })
     .await;
-    let mut positions = Positions::new();
     let mut events = Vec::new();
     let mut truncated = false;
     let mut reset = Vec::new();
@@ -400,23 +392,13 @@ pub async fn events(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Res
                 if page["gap"] == true {
                     gap.push(host_id.clone());
                 }
-                let next = page["nextCursor"]
-                    .as_str()
-                    .map(str::to_string)
-                    .or_else(|| previous.get(&host_id).cloned().flatten());
-                if next.is_some() {
-                    positions.insert(host_id, next);
+                if let Some(next) = page["nextCursor"].as_str() {
+                    positions.insert(host_id, Some(next.to_string()));
                 }
             }
-            Err(_) => {
-                if let Some(position) = previous.get(&host_id) {
-                    positions.insert(host_id.clone(), position.clone());
-                }
-                unavailable.push(host_id);
-            }
+            Err(_) => unavailable.push(host_id),
         }
     }
-    let removed = forget_removed(fleet, &mut positions);
     let mut reply = json!({
         "events": events,
         "truncated": truncated,

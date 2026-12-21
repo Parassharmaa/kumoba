@@ -365,6 +365,7 @@ async function runTerminal(
     socket.on("close", () => finish(undefined));
     socket.on("error", () => finish(undefined));
     if (head.length > 0) handle(head);
+    if (done) return;
     if (terminal.isTty) terminal.setRaw(true);
     terminal.input.on("data", onInput);
     terminal.input.on("end", onEnd);

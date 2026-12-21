@@ -321,6 +321,26 @@ impl Connection {
         path: &str,
         body: Option<(&'static str, crate::args::Payload)>,
     ) -> Result<Response<Incoming>, Failure> {
+        let read = method == "GET" && body.is_none();
+        match self.send_once(method, path, body).await {
+            Err(error)
+                if read
+                    && error.status == Some(503)
+                    && error.reason.as_deref() == Some("sandbox_restored")
+                    && error.retry_after.is_none() =>
+            {
+                self.send_once(method, path, None).await
+            }
+            other => other,
+        }
+    }
+
+    async fn send_once(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&'static str, crate::args::Payload)>,
+    ) -> Result<Response<Incoming>, Failure> {
         let (host, mut sender) = self.connect().await?;
         let mut request = Request::builder()
             .method(method)
@@ -792,6 +812,38 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn only_a_read_interrupted_by_restore_is_sent_again_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = connection(&url, &[]).unwrap();
+        let server = tokio::spawn(async move {
+            for method in ["GET", "GET", "POST"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(method.as_bytes()));
+                let body = r#"{"error":"unavailable","reason":"sandbox_restored"}"#;
+                let reply = format!(
+                    "HTTP/1.1 503 Unavailable\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        for (method, path) in [
+            ("GET", "/v1/sandboxes/id/files/list?path=/"),
+            ("POST", "/v1/sandboxes/id/exec"),
+        ] {
+            let error = client.send(method, path, None).await.unwrap_err();
+            assert_eq!(error.reason.as_deref(), Some("sandbox_restored"));
+        }
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -207,7 +207,7 @@ impl Service {
                     ));
                 }
                 if restore_error.is_none() {
-                    self.record_resumed(&entry, Some(ResumeReason::Preview));
+                    self.record_restore(&entry, Some(ResumeReason::Preview));
                 }
             } else if sandbox.is_paused() {
                 sandbox.resume().await.map_err(preview_resume_error)?;

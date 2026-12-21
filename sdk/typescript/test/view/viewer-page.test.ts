@@ -4,13 +4,20 @@ import { describe, expect, it, vi } from "vitest";
 
 const page = vi.hoisted(() => ({
   watchOnly: false,
+  paste: vi.fn(),
+  onReconnecting: null as null | (() => void),
   onConnect: null as null | (() => void),
 }));
 
 vi.mock("../../../../crates/kumoba-view/viewer/view.js", () => ({
-  connectViewer: (_canvas: unknown, _url: unknown, options: { onConnect: () => void }) => {
+  connectViewer: (
+    _canvas: unknown,
+    _url: unknown,
+    options: { reconnect: boolean; onConnect: () => void; onReconnecting: () => void }
+  ) => {
     page.onConnect = options.onConnect;
-    return { watchOnly: () => page.watchOnly, releaseHeldInput: () => {} };
+    page.onReconnecting = options.reconnect ? options.onReconnecting : null;
+    return { paste: page.paste, watchOnly: () => page.watchOnly, releaseHeldInput: () => {} };
   },
 }));
 
@@ -42,6 +49,27 @@ describe("viewer page", () => {
     page.onConnect?.();
     expect(pull.hidden).toBe(false);
     expect(status.textContent).toBe("");
+  });
+
+  it("discards a delayed paste across reconnect and restores the controls", async () => {
+    const { pull, status } = await open(false);
+    page.onConnect?.();
+    const keys = document.getElementById("keys") as HTMLTextAreaElement;
+    vi.useFakeTimers();
+    try {
+      keys.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }));
+      page.onReconnecting?.();
+      expect(status.textContent).toBe("Reconnecting");
+      expect(pull.hidden).toBe(true);
+      keys.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }));
+      page.onConnect?.();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(page.paste).not.toHaveBeenCalled();
+      expect(pull.hidden).toBe(false);
+      expect(status.textContent).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("hides Copy from desktop on a watch-only stream", async () => {

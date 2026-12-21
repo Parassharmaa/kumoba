@@ -7,6 +7,7 @@ import {
   MAX_WAITING_CHARACTERS,
   MODIFIER_KEYS,
   parseMessage,
+  type ServerMessage,
   splitText,
   typedLength,
 } from "./protocol.js";
@@ -18,6 +19,9 @@ export type ViewerClose = { connected: boolean; error?: Error };
 export type ViewerOptions = {
   viewOnly?: boolean;
   firstFrameTimeoutMs?: number;
+  /** Retry a broken transport up to six times. Each new first frame calls onConnect. */
+  reconnect?: boolean;
+  onReconnecting?: () => void;
   onConnect?: () => void;
   onClose?: (close: ViewerClose) => void;
   onClipboard?: (text: string) => void;
@@ -96,6 +100,100 @@ export function connectViewer(
   url: string | URL,
   options: ViewerOptions = {}
 ): Viewer {
+  if (!options.reconnect) return connectStream(canvas, url, options);
+  const target = String(url);
+  const { firstFrameTimeoutMs = 65_000, ...settings } = options;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let attempts = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let connected = false;
+  let ready = false;
+  let watchOnly = false;
+  let viewOnly = options.viewOnly ?? false;
+
+  function waitForFrame() {
+    deadline = setTimeout(() => {
+      clearTimeout(retry);
+      stream.close();
+      options.onClose?.({ connected, error: new Error("The live view sent no frame in time") });
+    }, firstFrameTimeoutMs);
+  }
+
+  // Each socket owns its decoder, playout queue and held input. Accept new
+  // input only after the first frame on the replacement stream.
+  function start(): Viewer {
+    return connectStream(
+      canvas,
+      target,
+      {
+        ...settings,
+        viewOnly: true,
+        onConnect: () => {
+          clearTimeout(deadline);
+          connected = true;
+          ready = true;
+          attempts = 0;
+          stream.setViewOnly(watchOnly || viewOnly);
+          options.onConnect?.();
+        },
+        onClose: (close) => {
+          clearTimeout(deadline);
+          ready = false;
+          options.onClose?.({ ...close, connected });
+        },
+      },
+      () => {
+        if (ready) waitForFrame();
+        ready = false;
+        if (attempts >= 6) return false;
+        retry = setTimeout(
+          () => {
+            stream = start();
+          },
+          500 * 2 ** attempts++
+        );
+        options.onReconnecting?.();
+        return true;
+      },
+      () => {
+        watchOnly = true;
+      }
+    );
+  }
+
+  let stream = start();
+  waitForFrame();
+  return {
+    get stats() {
+      return stream.stats;
+    },
+    viewOnly: () => watchOnly || viewOnly,
+    watchOnly: () => watchOnly,
+    setViewOnly: (next) => {
+      if (watchOnly) return;
+      viewOnly = next;
+      if (ready) stream.setViewOnly(next);
+    },
+    key: (event) => stream.key(event),
+    typeText: (text) => stream.typeText(text),
+    paste: (text, shift) => stream.paste(text, shift),
+    copyFromDesktop: () => stream.copyFromDesktop(),
+    releaseHeldInput: () => stream.releaseHeldInput(),
+    close: () => {
+      clearTimeout(deadline);
+      clearTimeout(retry);
+      stream.close();
+    },
+  };
+}
+
+function connectStream(
+  canvas: HTMLCanvasElement,
+  url: string | URL,
+  options: ViewerOptions,
+  reconnect?: () => boolean,
+  onWatchOnly?: () => void
+): Viewer {
   const context = canvas.getContext("2d", { alpha: false });
   const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
@@ -120,7 +218,7 @@ export function connectViewer(
   let remoteCursor = "default";
   let animation = 0;
   let queue: QueuedFrame[] = [];
-  const early: ArrayBuffer[] = [];
+  const early: ServerMessage[] = [];
   const playout = { floor: null as number | null, late: 0, spread: 0, streak: 0 };
   const last = { captured: 0, arrived: 0 };
   const pressed = new Map<string, KeyEntry>();
@@ -186,11 +284,11 @@ export function connectViewer(
     return [0, 1, 2, 3].map((index) => codec.kv_dirty(index));
   };
 
-  const end = (error?: Error) => {
+  const end = (error?: Error, transient = false) => {
     if (closed) return;
-    const wasConnected = connected;
     shutdown();
-    options.onClose?.(error ? { connected: wasConnected, error } : { connected: wasConnected });
+    if (transient && reconnect?.()) return;
+    options.onClose?.(error ? { connected, error } : { connected });
   };
 
   const present = () => {
@@ -261,8 +359,7 @@ export function connectViewer(
           if (!connected) end(new Error("The live view sent no frame in time"));
         }, options.firstFrameTimeoutMs);
 
-  const handle = (codec: Decoder, data: ArrayBuffer) => {
-    const message = parseMessage(data);
+  const handle = (codec: Decoder, message: ServerMessage) => {
     if (message.type === "hello") {
       if (!codec.kv_open(message.width, message.height))
         throw new Error("The desktop size is not supported");
@@ -270,18 +367,13 @@ export function connectViewer(
       canvas.height = message.height;
       image = null;
       chords = apple || message.chords;
-      if (message.watchOnly) {
-        watchOnly = true;
-        viewOnly = true;
-        applyCursor();
-      }
       transmit({ type: "pause", paused: document.hidden });
       return;
     }
     if (message.type === "frame") {
       const arrived = performance.now();
       stats.received++;
-      stats.bytes += data.byteLength;
+      stats.bytes += message.data.buffer.byteLength;
       queue.push({
         sequence: message.sequence,
         arrived,
@@ -312,23 +404,31 @@ export function connectViewer(
 
   socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
     if (closed || typeof event.data === "string") return;
-    if (!decoder) {
-      early.push(event.data);
-      return;
-    }
     try {
-      handle(decoder, event.data);
+      const message = parseMessage(event.data);
+      if (message.type === "hello" && message.watchOnly) {
+        watchOnly = true;
+        viewOnly = true;
+        onWatchOnly?.();
+        applyCursor();
+      }
+      if (!decoder) early.push(message);
+      else handle(decoder, message);
     } catch (error: unknown) {
       end(asError(error));
     }
   };
-  socket.onclose = (event: CloseEvent) => end(event.reason ? new Error(event.reason) : undefined);
+  socket.onclose = (event: CloseEvent) =>
+    end(
+      event.reason ? new Error(event.reason) : undefined,
+      [1001, 1006, 1012, 1013].includes(event.code)
+    );
   createDecoder().then(
     (codec) => {
       if (closed) return;
       decoder = codec;
       try {
-        for (const data of early.splice(0)) handle(codec, data);
+        for (const message of early.splice(0)) handle(codec, message);
       } catch (error: unknown) {
         end(asError(error));
       }

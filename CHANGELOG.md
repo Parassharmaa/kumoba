@@ -6,19 +6,24 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
+- The TypeScript MCP server avoids repeatedly copying the start of command output and files that arrive in small chunks.
 - Paging through sandbox events and access logs now reuses recent file offsets, so fetching the next page or polling for new events avoids rereading the hour from the start.
+- Listing a directory that exceeds the 8 MiB response limit now tells you to list a smaller directory instead of closing the connection without a reply.
 
 ### Added
 
-- Pause and resume macOS sandboxes on Apple silicon. On APFS, `kumoba hibernate` saves the VM for `resume` or `start` on the same Mac. A failed restore keeps the save for retry. See [macOS sandboxes](https://kumoba.dev/guide/macos).
 - The TypeScript SDK names missing fleet hosts on list, event and access-log pages. Use `kumoba.accessLogPage()` to resume a partial read or catch `AccessLogIncompleteError` from `kumoba.accessLog()`.
 - Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. The default image's `kumoba-browse` now uses a dedicated profile with loopback debugging enabled.
+- Live views reconnect after a transport reset. The CLI and TypeScript SDK retry interrupted reads once after a confirmed restore. The access log marks connections cut off by hibernation as `reset`.
+- Pause and resume macOS sandboxes on Apple silicon. On APFS, `kumoba hibernate` saves the VM for `resume` or `start` on the same Mac. A failed restore keeps the save for retry. See [macOS sandboxes](https://kumoba.dev/guide/macos).
 - Desktop screenshots and UI trees now return a `stateId`. Use it to reject input when the observation has changed, or send up to 32 ordered inputs together with `kumoba actions`, the HTTP API, MCP or the TypeScript SDK.
 - `kumoba dashboard --open` shows active desktops on one daemon in a live grid. Expand a tile to take control, or share a watch-only dashboard with `kumoba dashboard --watch-only`. The TypeScript SDK exposes `kumoba.dashboard()`.
 
 ### Fixed
 
+- When you resume `GET /v1/events` with a fleet cursor, the response now names each removed host once in `removedHosts` and drops it from the next cursor.
 - Both CLIs' `read-file -o FILE` and the TypeScript SDK's `files.download()` now keep your previous file intact if a download fails or you cancel it.
+- The npm CLI no longer leaves your terminal in raw mode when `kumoba shell` receives an exit or invalid frame with the HTTP upgrade response.
 
 ## [0.21.0] - 2026-12-15
 
