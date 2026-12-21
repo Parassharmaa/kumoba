@@ -14,6 +14,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- On x86_64 Linux, set `autoHibernateMinutes` or `--auto-hibernate-minutes` to save an idle sandbox's memory and free its running slot. The next command restores its processes. Manual hibernation also accepts `ifIdleForMs` to protect open operations.
 - Pause, hibernate and fork Linux sandboxes on arm64 Linux with KVM or Apple silicon with Hypervisor.framework. Hibernation and fork require a kernel GICv3. Mac releases now include the patched VM libraries.
 - On x86_64 Linux with Landlock, sandboxes created through the Rust API can hibernate and fork with host folders and open files. Children share the same folders and access modes. If a saved file or folder is missing or replaced, you can put the original back and retry the restore.
 - The TypeScript SDK names missing fleet hosts on list, event and access-log pages. Use `kumoba.accessLogPage()` to resume a partial read or catch `AccessLogIncompleteError` from `kumoba.accessLog()`.
@@ -27,6 +28,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Fixed
 
+- Updating a sandbox with `autoDeleteMinutes: null` now clears the deletion timer. Omitting the field keeps the existing timer.
 - When you resume `GET /v1/events` with a fleet cursor, the response now names each removed host once in `removedHosts` and drops it from the next cursor.
 - Both CLIs' `read-file -o FILE` and the TypeScript SDK's `files.download()` now keep your previous file intact if a download fails or you cancel it.
 - The npm CLI no longer leaves your terminal in raw mode when `kumoba shell` receives an exit or invalid frame with the HTTP upgrade response.

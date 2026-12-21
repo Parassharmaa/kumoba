@@ -12,6 +12,7 @@ import type {
   Exposed,
   ExposeOptions,
   ForkOptions,
+  HibernateOptions,
   RunOptions,
   RunResult,
   SandboxInfo,
@@ -152,15 +153,17 @@ export class Sandbox implements AsyncDisposable {
   }
 
   /**
-   * Save the VM's memory next to its disk and stop it, freeing its RAM. `resume()` or
+   * Save the VM's memory next to its disk and stop it, freeing its RAM. The next command, `resume()` or
    * `start()` restores it with every process where it was; `stop()` discards the saved memory.
    * Supports Linux guests on x86_64 Linux, arm64 Linux or Apple silicon.
    * ARM Linux guests need a kernel GICv3. Native macOS guests need Apple silicon and APFS.
    * Restore a macOS guest on the same Mac. A failed restore keeps its save for retry.
    */
-  async hibernate(options: CallOptions = {}): Promise<void> {
+  async hibernate(options: HibernateOptions = {}): Promise<void> {
     this.current = toInfo(
-      await withDeadline(options, (signal) => this.context.api.hibernate(this.id, signal))
+      await withDeadline(options, (signal) =>
+        this.context.api.hibernate(this.id, signal, options.ifIdleForMs)
+      )
     );
   }
 
@@ -193,10 +196,19 @@ export class Sandbox implements AsyncDisposable {
   }
 
   async update(options: UpdateOptions): Promise<UpdateResult> {
-    const { labels, autoStopMinutes, network, dropUnreachableSecrets } = options;
+    const {
+      labels,
+      autoStopMinutes,
+      autoHibernateMinutes,
+      autoDeleteMinutes,
+      network,
+      dropUnreachableSecrets,
+    } = options;
     const patch = {
       ...(labels === undefined ? {} : { labels }),
       ...(autoStopMinutes === undefined ? {} : { autoStopMinutes }),
+      ...(autoHibernateMinutes === undefined ? {} : { autoHibernateMinutes }),
+      ...(autoDeleteMinutes === undefined ? {} : { autoDeleteMinutes }),
       ...(network === undefined ? {} : { network: toNetwork(network) }),
       ...(dropUnreachableSecrets === undefined ? {} : { dropUnreachableSecrets }),
     };

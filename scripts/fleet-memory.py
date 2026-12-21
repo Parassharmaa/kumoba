@@ -134,6 +134,7 @@ def test(stack, root):
             "image": "test",
             "cpu": 1,
             "memoryMib": 512,
+            "autoHibernateMinutes": 30,
             "start": True,
             "labels": {"team": "a"},
             "network": {"mode": "blocked"},
@@ -163,6 +164,7 @@ def test(stack, root):
         "POST", base + "/fork", {"host": "beta", "labels": {"child": "yes"}}
     )["sandboxes"][0]
     assert child["id"].startswith("beta.") and child["forkedFrom"] == parent
+    assert child["autoHibernateMinutes"] == 30
     assert child["labels"] == {"team": "a", "child": "yes"}
     assert child["network"]["mode"] == "blocked"
     assert api.guest(child["id"], "cat /mnt/ram/marker /root/check") == "parent\ndisk"
@@ -192,6 +194,7 @@ def test(stack, root):
     assert moved.startswith("beta.")
     api.call("GET", base, status=404)
     dest = "/v1/sandboxes/" + moved
+    assert api.call("GET", dest)["autoHibernateMinutes"] == 30
     assert api.call("GET", dest)["hibernated"]
     # The first resume must fail closed, even when the fallback disk is bootable.
     memory = root / "beta/runtime/sandboxes" / moved.split(".")[1] / "memory/memory.img"

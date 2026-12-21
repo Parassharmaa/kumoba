@@ -69,7 +69,11 @@ kumoba start "$id"     # boots again with the same disk
 kumoba delete "$id"    # removes the sandbox and its disk
 ```
 
-A sandbox created with the CLI keeps running until you stop it. Pass `--auto-stop-minutes 15` to stop it after 15 idle minutes (the SDK's default), and `--auto-delete-minutes 60` to have kumobad delete it an hour after it stops.
+A sandbox created with the CLI keeps running until you stop it. Pass `--auto-stop-minutes 15` to stop it after 15 idle minutes (the SDK's default), and `--auto-delete-minutes 60` to have kumobad delete it an hour after it stops. To cancel a deletion timer, pass `--auto-delete-minutes null` to `update`.
+
+On x86_64 Linux, pass `--auto-hibernate-minutes 10` to `create` or `update` to save the guest's memory after ten idle minutes. This overrides auto-stop until you set it to `0`. Open commands, shells, file transfers and previews keep the guest awake. The next command restores it. Auto-delete counts from hibernation and removes both disk and memory if the guest stays stopped.
+
+To hibernate manually without interrupting an open operation, pass `--if-idle-for-ms 0` to `hibernate`. A positive value also requires that many milliseconds of inactivity.
 
 kumobad records each sandbox being created, started, stopped and deleted, with the exact time and why it stopped, and keeps that for 72 hours, also after the sandbox is deleted:
 

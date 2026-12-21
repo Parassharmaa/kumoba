@@ -18,6 +18,8 @@ export type FakeSandbox = {
   cpu: number;
   memoryMib: number;
   autoStopMinutes: number;
+  autoHibernateMinutes?: number;
+  hibernated?: boolean;
   autoDeleteMinutes: number | null;
   network: { mode: string; hosts: string[] };
   createdAtMs: number;
@@ -525,6 +527,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           cpu: input.cpu ?? 2,
           memoryMib: input.memoryMib ?? 4096,
           autoStopMinutes: input.autoStopMinutes ?? 0,
+          autoHibernateMinutes: input.autoHibernateMinutes ?? 0,
           autoDeleteMinutes: input.autoDeleteMinutes ?? null,
           network: input.network ?? { mode: "open", hosts: [] },
           createdAtMs: Date.now() + counter,
@@ -616,6 +619,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           return;
         }
         if (patch.labels) sandbox.labels = patch.labels;
+        if (patch.autoDeleteMinutes !== undefined)
+          sandbox.autoDeleteMinutes = patch.autoDeleteMinutes;
+        if (patch.autoHibernateMinutes !== undefined)
+          sandbox.autoHibernateMinutes = patch.autoHibernateMinutes;
         if (patch.autoStopMinutes !== undefined) sandbox.autoStopMinutes = patch.autoStopMinutes;
         if (patch.network) {
           const network = patch.network;
@@ -661,7 +668,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         running(fake) >= fake.maxRunning
       ) {
         capacityExhausted(response);
-      } else if (method === "POST" && action === "stop" && url.searchParams.has("ifIdleForMs")) {
+      } else if (
+        method === "POST" &&
+        (action === "stop" || action === "hibernate") &&
+        url.searchParams.has("ifIdleForMs")
+      ) {
         const idleForMs = Number(url.searchParams.get("ifIdleForMs"));
         fake.stopIdle.push(url.searchParams.get("ifIdleForMs"));
         if (
@@ -675,6 +686,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           });
         } else {
           sandbox.state = "stopped";
+          if (action === "hibernate") sandbox.hibernated = true;
           send(response, 200, summary(sandbox));
         }
       } else if (method === "POST" && (action === "start" || action === "stop")) {

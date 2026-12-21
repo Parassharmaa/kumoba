@@ -1574,6 +1574,42 @@ describe("idle sandboxes", () => {
     expect(fake.listIdle.length).toBe(asked);
   });
 
+  it("never serializes a non-finite timer as a request to clear retention", async () => {
+    const sandbox = await kumoba.create({ autoDeleteMinutes: 30 });
+    for (const autoDeleteMinutes of [NaN, Infinity, -Infinity]) {
+      await expect(sandbox.update({ autoDeleteMinutes })).rejects.toMatchObject({
+        code: "invalid_request",
+      });
+    }
+    expect((await sandbox.refresh()).autoDeleteMinutes).toBe(30);
+  });
+
+  it("keeps an omitted deletion timer and clears it with null when enabling hibernation", async () => {
+    const sandbox = await kumoba.create({ autoDeleteMinutes: 0 });
+    expect((await sandbox.update({ labels: {} })).autoDeleteMinutes).toBe(0);
+    const updated = await sandbox.update({ autoHibernateMinutes: 1, autoDeleteMinutes: null });
+    expect(updated.autoDeleteMinutes).toBeNull();
+    expect(updated.autoHibernateMinutes).toBe(1);
+    expect((await sandbox.refresh()).autoDeleteMinutes).toBeNull();
+  });
+
+  it("configures auto-hibernation and guards a manual hibernate", async () => {
+    const sandbox = await kumoba.create({ autoHibernateMinutes: 30 });
+    expect(sandbox.info.autoHibernateMinutes).toBe(30);
+    expect((await sandbox.update({ autoHibernateMinutes: 3 })).autoHibernateMinutes).toBe(3);
+    expect((await sandbox.update({ autoHibernateMinutes: 0 })).autoHibernateMinutes).toBe(0);
+    await expect(sandbox.hibernate({ ifIdleForMs: -1 })).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+    await expect(sandbox.hibernate({ ifIdleForMs: 60000 })).rejects.toMatchObject({
+      status: 409,
+      code: "not_idle",
+    });
+    expect(sandbox.info.state).toBe("started");
+    await sandbox.hibernate({ ifIdleForMs: 0 });
+    expect(sandbox.info.hibernated).toBe(true);
+  });
+
   it("stops a sandbox only while it is idle when asked to", async () => {
     const busy = await kumoba.create({ labels: { role: "stop-idle-test" } });
     const quiet = await kumoba.create({ labels: { role: "stop-idle-test" } });

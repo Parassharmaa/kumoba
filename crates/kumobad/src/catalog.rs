@@ -432,10 +432,14 @@ pub static SPECS: &[Spec] = &[
     Spec {
         operation: Operation::Hibernate,
         name: "hibernate",
-        summary: "Save a started sandbox's memory next to its disk and stop it; resume or start brings it back where it was",
+        summary: "Save a started sandbox's memory next to its disk and stop it; the next command, resume or start restores it",
         method: Method::POST,
         path: "/v1/sandboxes/{id}/hibernate",
-        query: &[],
+        query: &[param(
+            "ifIdleForMs",
+            Kind::Integer,
+            "Hibernate only with no open operations and at least this many idle milliseconds, or answer 409 not_idle",
+        )],
         input: Input::None,
         output: Output::Json,
         rest: None,

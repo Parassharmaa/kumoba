@@ -606,10 +606,14 @@ async fn dispatch(
             .await?;
             Ok(json_response(200, json!({"deleted": true})))
         }
-        Operation::Start => Ok(json_response(
-            200,
-            serde_json::to_value(service.start(&id).await?).unwrap(),
-        )),
+        Operation::Start => {
+            let summary = detached(
+                service,
+                move |service| async move { service.start(&id).await },
+            )
+            .await?;
+            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+        }
         Operation::Stop => {
             let idle_ms = millis_param(&query(&request), "ifIdleForMs")?;
             let summary = detached(service, move |service| async move {
@@ -638,8 +642,9 @@ async fn dispatch(
             Ok(json_response(200, serde_json::to_value(summary).unwrap()))
         }
         Operation::Hibernate => {
+            let idle_ms = millis_param(&query(&request), "ifIdleForMs")?;
             let summary = detached(service, move |service| async move {
-                service.hibernate(&id).await
+                service.hibernate(&id, idle_ms).await
             })
             .await?;
             Ok(json_response(200, serde_json::to_value(summary).unwrap()))

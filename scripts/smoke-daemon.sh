@@ -94,7 +94,29 @@ child_id=$(printf '%s' "$forked" | python3 -c 'import json,sys; print(json.load(
 check fork-memory "$(api -X POST "http://d/v1/sandboxes/$child_id/exec" -H 'content-type: application/json' \
   -d '{"argv":["/bin/cat","/mnt/ram/marker"],"timeoutMs":10000}')" "$(printf 'kept\n' | base64)"
 api -X DELETE "http://d/v1/sandboxes/$child_id" >/dev/null
-hibernated=$(api -X POST "http://d/v1/sandboxes/$mem_id/hibernate")
+if [[ "$host_os" == linux && "$image_arch" == x86_64 ]]; then
+  mem_url="http://d/v1/sandboxes/$mem_id"
+  check auto-hibernate-enable "$(api -m 10 -X PATCH "$mem_url" -H 'content-type: application/json' \
+    -d '{"autoHibernateMinutes":1,"autoDeleteMinutes":5}')" '"autoHibernateMinutes":1'
+  check start-sleeper "$(api -m 15 -X POST "$mem_url/exec" -H 'content-type: application/json' \
+    -d '{"argv":["/bin/sh","-c","setsid /bin/sh -c \"echo \\$\\$ > /mnt/ram/pid && exec /bin/sleep 300\" </dev/null >/dev/null 2>&1 & while [ ! -s /mnt/ram/pid ]; do sleep 0.1; done"],"timeoutMs":10000}')" '"exitCode":0'
+  # Allow one minute idle, one 30s reaper tick and time to save the VM.
+  deadline=$((SECONDS + 120))
+  while :; do
+    saved=$(api -m 5 "$mem_url")
+    [[ "$saved" == *'"hibernated":true'* ]] && break
+    if (( SECONDS >= deadline )); then
+      check auto-hibernate-timeout "$saved" '"hibernated":true'
+    fi
+    sleep 1
+  done
+  check auto-hibernated "$saved" '"state":"stopped"'
+  check auto-hibernated-at "$saved" '"stoppedAtMs":'
+  check auto-restore-process "$(api -m 40 -X POST "$mem_url/exec" -H 'content-type: application/json' \
+    -d '{"argv":["/bin/sh","-c","kill -0 $(cat /mnt/ram/pid) && cat /mnt/ram/marker"],"timeoutMs":10000}')" "$(printf 'kept\n' | base64)"
+  check auto-restore-state "$(api -m 5 "$mem_url")" '"state":"started"'
+fi
+hibernated=$(api -m 40 -X POST "http://d/v1/sandboxes/$mem_id/hibernate?ifIdleForMs=0")
 check hibernate "$hibernated" '"hibernated":true'
 check hibernate-stopped "$hibernated" '"state":"stopped"'
 

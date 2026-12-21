@@ -1,7 +1,8 @@
-use super::{ApiError, ApiResult, Entry, OperationGuard, Service, log};
-use crate::events::{EventKind, ResumeReason, StopReason};
-use kumoba::{Network, State};
-use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
+use super::{ApiError, ApiResult, Entry, OperationGuard, Service};
+use crate::events::{EventKind, ResumeReason};
+use kumoba::{Sandbox, State};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::OwnedMutexGuard;
 
 const LIVE_SOCKET: &str = "live.sock";
 const LIVE_START: Duration = Duration::from_secs(5);
@@ -32,10 +33,6 @@ pub(super) async fn screen_answers(screen: &std::path::Path) -> Result<(), Strin
 }
 
 impl Service {
-    pub async fn supports_shell(&self, entry: &Entry) -> bool {
-        entry.sandbox.lock().await.supports_shell()
-    }
-
     pub async fn live_socket(&self, id: &str) -> ApiResult<Option<PathBuf>> {
         let entry = self.entry(id).await?;
         let sandbox = entry.sandbox.lock().await;
@@ -123,17 +120,51 @@ impl Service {
     }
 
     pub async fn operation(&self, id: &str) -> ApiResult<OperationGuard> {
-        Ok(self.entry(id).await?.begin(false))
+        let entry = self.entry(id).await?;
+        let _sandbox = entry.sandbox.lock().await;
+        Ok(entry.begin(false))
+    }
+
+    async fn lock_for_operation(
+        self: &Arc<Self>,
+        id: &str,
+        entry: &Arc<Entry>,
+        reason: Option<ResumeReason>,
+    ) -> ApiResult<OwnedMutexGuard<Sandbox>> {
+        let mut sandbox = entry.sandbox.clone().lock_owned().await;
+        if !sandbox.is_hibernated() {
+            return Ok(sandbox);
+        }
+
+        // Boot consumes saved memory before the guest is ready. Finish it even if the
+        // request disappears, then hand the same lock back for operation admission.
+        let service = self.clone();
+        let entry = entry.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            service
+                .boot_locked(&id, &entry, &mut sandbox, None, reason)
+                .await?;
+            Ok(sandbox)
+        })
+        .await
+        .map_err(|error| ApiError::Io(std::io::Error::other(error)))?
     }
 
     pub async fn running_agent(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         command: Option<kumoba::Command>,
-        preview: bool,
+        shell: bool,
     ) -> ApiResult<(OperationGuard, kumoba::Agent, Option<kumoba::Command>)> {
         let entry = self.entry(id).await?;
-        let mut sandbox = entry.sandbox.lock().await;
+        let mut sandbox = self.lock_for_operation(id, &entry, None).await?;
+        if shell && !sandbox.supports_shell() {
+            return Err(ApiError::Status(
+                422,
+                "this sandbox's image has no shell support; boot it from an image of kumoba 0.3 or later".into(),
+            ));
+        }
         if sandbox.needs_resume() {
             sandbox.resume().await?;
             self.observe(&entry, &mut sandbox)?;
@@ -144,72 +175,27 @@ impl Service {
             .map(|command| sandbox.prepare_command(command))
             .transpose()?;
         let agent = sandbox.agent()?;
-        let operation = entry.begin(preview);
+        let operation = entry.begin(false);
         drop(sandbox);
         Ok((operation, agent, prepared))
     }
 
     pub async fn preview_agent(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         timeout: Duration,
     ) -> ApiResult<(OperationGuard, kumoba::Agent)> {
         let entry = self.entry(id).await?;
         let acquired = tokio::time::timeout(timeout, async {
-            let mut sandbox = entry.sandbox.lock().await;
-            let state = self.observe(&entry, &mut sandbox)?;
-            if state == State::Stopped && sandbox.is_hibernated() {
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return Err(ApiError::Status(
-                        503,
-                        "kumobad is shutting down and cannot restore the sandbox".into(),
-                    ));
-                }
-                if self.drain().is_strict() {
-                    return Err(ApiError::Status(
-                        503,
-                        "kumobad is draining strictly and cannot restore the sandbox".into(),
-                    ));
-                }
-                let config = sandbox.config();
-                if matches!(config.network, Network::Disabled) && !config.secrets.is_empty() {
-                    return Err(ApiError::Status(
-                        503,
-                        "the sandbox's network is blocked and it has secrets, so it cannot restore"
-                            .into(),
-                    ));
-                }
-                let boot = self.metrics.boot();
-                let booted = sandbox.start().await;
-                boot.ended(&booted);
-                let restore_error = sandbox.take_restore_error();
-                if let Some(error) = &restore_error {
-                    log(
-                        "restore_failed",
-                        id,
-                        Some(ApiError::Status(500, error.clone())),
-                    );
-                }
-                if let Err(error) = booted {
-                    return Err(preview_resume_error(error));
-                }
-                if !entry.meta.lock().expect("meta lock").running() {
-                    self.record_start(&entry);
-                }
-                entry.stopped_at_ms.store(0, Ordering::SeqCst);
-                entry.touch();
-                self.observe(&entry, &mut sandbox)?;
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    let _ = self.halt(&entry, &mut sandbox, StopReason::Shutdown).await;
-                    return Err(ApiError::Status(
-                        503,
-                        "kumobad is shutting down and cannot restore the sandbox".into(),
-                    ));
-                }
-                if restore_error.is_none() {
-                    self.record_restore(&entry, Some(ResumeReason::Preview));
-                }
-            } else if sandbox.needs_resume() {
+            let mut sandbox = self
+                .lock_for_operation(id, &entry, Some(ResumeReason::Preview))
+                .await
+                .map_err(|error| match error {
+                    ApiError::Sandbox(error) => preview_resume_error(error),
+                    other => ApiError::Status(503, other.to_string()),
+                })?;
+            self.observe(&entry, &mut sandbox)?;
+            if sandbox.needs_resume() {
                 sandbox.resume().await.map_err(preview_resume_error)?;
                 self.observe(&entry, &mut sandbox)?;
                 self.record_resumed(&entry, Some(ResumeReason::Preview));

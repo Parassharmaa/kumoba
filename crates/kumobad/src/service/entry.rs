@@ -27,7 +27,7 @@ pub struct Entry {
     pub desktop: Mutex<Option<crate::desktop::Observation>>,
     pub desktop_epoch: AtomicU64,
     pub(super) restored: tokio::sync::watch::Sender<()>,
-    pub sandbox: Mutex<Sandbox>,
+    pub sandbox: Arc<Mutex<Sandbox>>,
     pub(super) activity_ms: AtomicU64,
     pub(super) stopped_at_ms: AtomicU64,
     pub(super) operations: AtomicUsize,
@@ -55,6 +55,7 @@ pub struct EntrySnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReapAction {
     Stop,
+    Hibernate,
     Delete,
 }
 
@@ -69,6 +70,10 @@ pub fn reap_action(
         return None;
     }
     match state {
+        State::Running if meta.auto_hibernate_minutes > 0 => {
+            idle_for(snapshot, now_ms, minutes(meta.auto_hibernate_minutes))
+                .then_some(ReapAction::Hibernate)
+        }
         State::Running => (meta.auto_stop_minutes > 0
             && idle_for(snapshot, now_ms, minutes(meta.auto_stop_minutes)))
         .then_some(ReapAction::Stop),
@@ -130,7 +135,7 @@ impl Entry {
             desktop: Mutex::new(None),
             desktop_epoch: AtomicU64::new(0),
             restored: tokio::sync::watch::channel(()).0,
-            sandbox: Mutex::new(sandbox),
+            sandbox: Arc::new(Mutex::new(sandbox)),
             activity_ms: AtomicU64::new(now_ms()),
             stopped_at_ms: AtomicU64::new(stopped_at_ms),
             operations: AtomicUsize::new(0),

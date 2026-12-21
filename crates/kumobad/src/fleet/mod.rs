@@ -434,6 +434,25 @@ async fn reply_value(
     (status, value)
 }
 
+fn same_disk_settings(source: &Value, copy: &Value) -> bool {
+    // Previous daemons omit the disabled timer. Never delete a source if
+    // the destination dropped a positive timer or changed its value.
+    let disabled = json!(0);
+    source.get("autoHibernateMinutes").unwrap_or(&disabled)
+        == copy.get("autoHibernateMinutes").unwrap_or(&disabled)
+        && [
+            "image",
+            "cpu",
+            "memoryMib",
+            "network",
+            "labels",
+            "autoStopMinutes",
+            "autoDeleteMinutes",
+        ]
+        .iter()
+        .all(|field| copy[*field] == source[*field])
+}
+
 fn meta_revision(summary: &Value) -> Result<String, String> {
     let meta = serde_json::from_value(summary.clone()).map_err(|_| "invalid sandbox metadata")?;
     Ok(crate::service::transfer::revision(&meta))
@@ -713,17 +732,7 @@ async fn relocate(
         || copy["state"] != "stopped"
         || copy["hibernated"] == true
         || copy["movedFrom"] != key
-        || [
-            "image",
-            "cpu",
-            "memoryMib",
-            "network",
-            "labels",
-            "autoStopMinutes",
-            "autoDeleteMinutes",
-        ]
-        .iter()
-        .any(|field| copy[*field] != summary[*field])
+        || !same_disk_settings(&summary, &copy)
     {
         return Err(format!(
             "the disk copy {to} did not match its receipt; {from} stays on {host_id}"

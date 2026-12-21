@@ -23,6 +23,7 @@ pub enum Refusal {
     ImageUnavailable(String),
     NoImage(String, Vec<String>),
     NoMatch(BTreeMap<String, String>),
+    NoHibernationHost,
     AllDraining,
     ExceedsHostMemory(u64),
 }
@@ -63,6 +64,11 @@ impl Refusal {
                     "no available host serving the image matches placement {labels:?}"
                 ),
             },
+            Refusal::NoHibernationHost => ApiError::Reasoned {
+                status: 409,
+                reason: "no_matching_host",
+                message: "autoHibernateMinutes needs an x86_64 Linux host matching the image and placement".into(),
+            },
             Refusal::AllDraining => ApiError::draining(
                 "every host in this fleet that could take the sandbox is draining",
             ),
@@ -87,6 +93,7 @@ pub fn candidates(
     image: &str,
     placement: &BTreeMap<String, String>,
     memory_mib: u64,
+    auto_hibernate: bool,
 ) -> Result<Vec<Arc<Host>>, Refusal> {
     let healthy: Vec<&Arc<Host>> = hosts
         .iter()
@@ -106,7 +113,7 @@ pub fn candidates(
         available.dedup();
         return Err(Refusal::NoImage(image.to_string(), available));
     }
-    let matching: Vec<&Arc<Host>> = serving
+    let mut matching: Vec<&Arc<Host>> = serving
         .into_iter()
         .filter(|host| {
             let labels = host.labels();
@@ -117,6 +124,14 @@ pub fn candidates(
         .collect();
     if matching.is_empty() {
         return Err(Refusal::NoMatch(placement.clone()));
+    }
+    if auto_hibernate {
+        matching.retain(|host| {
+            host.supports_hibernation() && host.image_kind(image).as_deref() != Some("macos")
+        });
+        if matching.is_empty() {
+            return Err(Refusal::NoHibernationHost);
+        }
     }
     let mut active: Vec<Arc<Host>> = matching
         .into_iter()
@@ -290,6 +305,10 @@ pub async fn create(
     let memory_mib = body["memoryMib"]
         .as_u64()
         .unwrap_or(u64::from(crate::model::DEFAULT_MEMORY_MIB));
+    let auto_hibernate = !run
+        && body["autoHibernateMinutes"]
+            .as_u64()
+            .is_some_and(|minutes| minutes > 0);
     let start = run || body["start"] == true;
     let wait_ms = match &body["waitMs"] {
         Value::Null => 0,
@@ -313,6 +332,7 @@ pub async fn create(
             &image,
             &placement,
             memory_mib,
+            auto_hibernate,
         )
         .map_err(Refusal::error)?;
         let remaining = deadline.saturating_duration_since(Instant::now());

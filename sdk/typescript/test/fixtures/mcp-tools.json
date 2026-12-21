@@ -193,6 +193,13 @@
             "minimum": 0,
             "type": ["integer", "null"]
           },
+          "autoHibernateMinutes": {
+            "default": 0,
+            "description": "Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "autoStopMinutes": {
             "default": 0,
             "description": "Stop after this many idle minutes; 0 never stops",
@@ -364,8 +371,14 @@
       "inputSchema": {
         "properties": {
           "autoDeleteMinutes": {
+            "description": "Delete this many minutes after stopping. Pass null to clear the timer or omit to keep it",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoHibernateMinutes": {
             "default": null,
-            "description": "Delete this many minutes after stopping; null keeps it",
+            "description": "Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0",
             "format": "uint32",
             "minimum": 0,
             "type": ["integer", "null"]
@@ -526,12 +539,16 @@
       "annotations": {
         "readOnlyHint": false
       },
-      "description": "Save a started sandbox's memory next to its disk and stop it; resume or start brings it back where it was.",
+      "description": "Save a started sandbox's memory next to its disk and stop it; the next command, resume or start restores it.",
       "inputSchema": {
         "properties": {
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "ifIdleForMs": {
+            "description": "Hibernate only with no open operations and at least this many idle milliseconds, or answer 409 not_idle",
+            "type": "integer"
           }
         },
         "required": ["id"],
@@ -2215,6 +2232,13 @@
             "minimum": 0,
             "type": ["integer", "null"]
           },
+          "autoHibernateMinutes": {
+            "default": 0,
+            "description": "Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "autoStopMinutes": {
             "default": 0,
             "description": "Stop after this many idle minutes; 0 never stops",
@@ -2386,8 +2410,14 @@
       "inputSchema": {
         "properties": {
           "autoDeleteMinutes": {
+            "description": "Delete this many minutes after stopping. Pass null to clear the timer or omit to keep it",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoHibernateMinutes": {
             "default": null,
-            "description": "Delete this many minutes after stopping; null keeps it",
+            "description": "Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0",
             "format": "uint32",
             "minimum": 0,
             "type": ["integer", "null"]
@@ -2548,12 +2578,16 @@
       "annotations": {
         "readOnlyHint": false
       },
-      "description": "Save a started sandbox's memory next to its disk and stop it; resume or start brings it back where it was.",
+      "description": "Save a started sandbox's memory next to its disk and stop it; the next command, resume or start restores it.",
       "inputSchema": {
         "properties": {
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "ifIdleForMs": {
+            "description": "Hibernate only with no open operations and at least this many idle milliseconds, or answer 409 not_idle",
+            "type": "integer"
           }
         },
         "required": ["id"],

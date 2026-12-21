@@ -281,6 +281,9 @@ export class Kumoba {
         cpu: options.cpu ?? 2,
         memoryMib: options.memoryMib ?? 4096,
         autoStopMinutes: options.autoStopMinutes ?? 15,
+        ...(options.autoHibernateMinutes === undefined
+          ? {}
+          : { autoHibernateMinutes: options.autoHibernateMinutes }),
         autoDeleteMinutes:
           options.autoDeleteMinutes === undefined ? null : options.autoDeleteMinutes,
         network: toNetwork(options.network),

@@ -210,7 +210,11 @@ impl Daemon {
         }
     }
 
-    fn boots(&self) -> Vec<PathBuf> {
+    pub fn with_deferred_guest() -> Self {
+        Self::with_worker(false, booting_worker)
+    }
+
+    pub fn boots(&self) -> Vec<PathBuf> {
         std::fs::read_to_string(self.root.path().join("boots"))
             .unwrap_or_default()
             .lines()
@@ -218,7 +222,7 @@ impl Daemon {
             .collect()
     }
 
-    fn serve_guests(&self) {
+    pub fn serve_guests(&self) {
         let boots = self.root.path().join("boots");
         let bundle = self.root.path().join("ca-bundle");
         tokio::spawn(async move {

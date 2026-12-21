@@ -81,16 +81,18 @@ await sandbox.delete();
 
 On an x86_64 Linux [fleet with memory transfers enabled](/guide/fleet#fork-or-move-with-memory), use `sandbox.fork({ host: "auto" })` to fork onto another compatible host or pass a host ID. Omit `host` to stay on the parent host.
 
-A Linux sandbox can keep its memory on x86_64 Linux, arm64 Linux or Apple silicon with the bundled VM libraries. On ARM, hibernation and fork require a kernel GICv3. [Native macOS guests on Apple silicon](/guide/macos#pause-and-hibernate) also support pause and hibernation. `pause()` freezes it with its memory in RAM, and `resume()` or any command carries on. `hibernate()` saves its memory next to its disk and stops it, and `resume()` restores every process where it was. For Linux guests, `fork({ count: 3 })` returns three new started sandboxes that carry on from this moment, each with its own disk and identity. `info.paused`, `info.hibernated` and `info.forkedFrom` show which is which. See [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork).
+A Linux sandbox can keep its memory on x86_64 Linux, arm64 Linux or Apple silicon with the bundled VM libraries. On ARM, hibernation and fork require a kernel GICv3. [Native macOS guests on Apple silicon](/guide/macos#pause-and-hibernate) also support pause and hibernation. `pause()` freezes it with its memory in RAM, and `resume()` or any command carries on. `hibernate()` saves its memory next to its disk and stops it, and the next command or `resume()` restores every process where it was. For Linux guests, `fork({ count: 3 })` returns three new started sandboxes that carry on from this moment, each with its own disk and identity. `info.paused`, `info.hibernated` and `info.forkedFrom` show which is which. See [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork).
 
 ```ts
 await sandbox.run(["sh", "-c", "python3 setup.py"]);
 const [a, b] = await sandbox.fork({ count: 2 });
 await a.run(["python3", "try_a.py"]);
 await b.run(["python3", "try_b.py"]);
-await sandbox.hibernate();
+await sandbox.hibernate({ ifIdleForMs: 0 });
 await sandbox.resume();
 ```
+
+To save memory after ten idle minutes, pass `autoHibernateMinutes: 10` to `kumoba.create()` or `sandbox.update()`. A positive value overrides `autoStopMinutes`, including the SDK default of 15. Set it to `0` to use auto-stop again. If you set `autoDeleteMinutes`, the countdown starts when the sandbox hibernates and ends when it resumes. Deletion removes both the disk and saved memory. Use `sandbox.update({ autoHibernateMinutes: 10, autoDeleteMinutes: null })` to clear a previous deletion timer when enabling hibernation.
 
 `files.write()` and `files.upload()` create missing parent directories as the acting user, or as root when no user is set, so a write to `/workspace/src/app/main.py` needs no `files.mkdir()` first. File methods run as a user have the permissions `run()` has as that user, supplementary groups included. [Files](/http-api#files) has the owner, group and mode of created directories and the limits.
 
@@ -167,7 +169,7 @@ Use `accessLogPage()` to read one page at a time. The result includes `entries`,
 
 `list({ idle: true, idleForMs })` returns only started sandboxes with no open operation and no activity for `idleForMs` milliseconds, the test kumobad's auto-stop uses. Each sandbox's `info.activeOperations` counts its open commands, shells, file transfers and preview or live view connections, and `info.openPreviews` the preview and live view ones; a kumobad from 0.9 or earlier leaves both out and refuses `idle`.
 
-`sandbox.stop({ ifIdleForMs })` stops the sandbox only if it is still idle when kumobad takes it, by the same test, so a command or preview that began after your `list()` is never cut off. Otherwise it throws a `KumobaError` with code `not_idle` and status 409, which is not retryable, and the sandbox keeps running. kumobad 0.10 and earlier refuse `ifIdleForMs` with `invalid_request`.
+`sandbox.stop({ ifIdleForMs })` and `sandbox.hibernate({ ifIdleForMs })` act only if it is still idle when kumobad takes it, by the same test, so a command or preview that began after your `list()` is never cut off. Otherwise the call throws a `KumobaError` with code `not_idle` and status 409, which is not retryable, and the sandbox keeps running. kumobad 0.10 and earlier refuse `ifIdleForMs` with `invalid_request`.
 
 `list()` and `listPage()` throw a `KumobaError` with code `invalid_request`, before asking the daemon, when a `labels` key is empty or contains `:`, since a filter cannot express it, or when `limit` is not a whole number of 0 or more.
 

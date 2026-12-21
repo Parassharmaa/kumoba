@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::{OnceLock, atomic::Ordering};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -78,7 +78,7 @@ pub trait Guest {
 struct Sandbox<'a> {
     session: OnceLock<String>,
     epoch: Option<u64>,
-    service: &'a Service,
+    service: &'a Arc<Service>,
     id: &'a str,
 }
 
@@ -637,7 +637,7 @@ pub async fn wait_painted(guest: &impl Guest, id: &str, limit: Duration) -> bool
     }
 }
 
-pub async fn painted(service: &Service, id: &str) -> bool {
+pub async fn painted(service: &Arc<Service>, id: &str) -> bool {
     wait_painted(
         &Sandbox {
             session: OnceLock::new(),
@@ -683,7 +683,7 @@ async fn checked_size(guest: &impl Guest, id: &str) -> ApiResult<(u32, u32)> {
         .ok_or_else(|| ApiError::Status(502, "cannot check desktop bounds".into()))
 }
 
-pub async fn size(service: &Service, id: &str) -> Option<(u32, u32)> {
+pub async fn size(service: &Arc<Service>, id: &str) -> Option<(u32, u32)> {
     screen_size(
         &Sandbox {
             session: OnceLock::new(),
@@ -1271,7 +1271,7 @@ impl Action {
 }
 
 pub async fn handle(
-    service: &Service,
+    service: &Arc<Service>,
     operation: Operation,
     id: &str,
     request: Request<Incoming>,

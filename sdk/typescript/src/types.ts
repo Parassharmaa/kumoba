@@ -22,6 +22,8 @@ export type SandboxInfo = {
   cpu: number;
   memoryMib: number;
   autoStopMinutes: number;
+  /** Idle minutes before hibernation. A positive value takes precedence over auto-stop. */
+  autoHibernateMinutes?: number;
   autoDeleteMinutes: number | null;
   network: Network;
   state: SandboxState;
@@ -38,7 +40,7 @@ export type SandboxInfo = {
   lastActivityAt: Date;
   /**
    * Operations open in the sandbox now: commands, shells, file transfers and preview or
-   * live view connections. While any is open kumobad does not auto-stop it. Absent from
+   * live view connections. An open operation prevents auto-stop and auto-hibernation. Absent from
    * kumobad 0.9 and earlier.
    */
   activeOperations?: number;
@@ -78,6 +80,8 @@ export type CreateOptions = CallOptions & {
   labels?: Record<string, string>;
   /** Minutes of inactivity before kumobad stops the VM. 0 disables auto-stop. Defaults to 15. */
   autoStopMinutes?: number;
+  /** Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0. */
+  autoHibernateMinutes?: number;
   /** Minutes a stopped sandbox is kept before kumobad deletes it. `null` keeps it forever. */
   autoDeleteMinutes?: number | null;
   network?: NetworkOption;
@@ -195,6 +199,11 @@ export type ForkOptions = CallOptions & {
   labels?: Record<string, string>;
 };
 
+export type HibernateOptions = CallOptions & {
+  /** Require no open operations and at least this many idle milliseconds, or throw `not_idle`. */
+  ifIdleForMs?: number;
+};
+
 export type StopOptions = CallOptions & {
   /**
    * Stop only if the sandbox has no open operation and no activity for this many
@@ -220,6 +229,10 @@ export type ListOptions = CallOptions & {
 export type UpdateOptions = CallOptions & {
   labels?: Record<string, string>;
   autoStopMinutes?: number;
+  /** Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0. */
+  autoHibernateMinutes?: number;
+  /** Minutes to retain the stopped sandbox, including saved memory. Pass null to clear the timer. */
+  autoDeleteMinutes?: number | null;
   /**
    * New network policy. On a started sandbox it applies at once, whatever mode it started with:
    * new connections follow it and open connections it no longer allows are closed.
