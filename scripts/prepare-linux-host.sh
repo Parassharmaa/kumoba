@@ -6,4 +6,5 @@ source scripts/host-env.sh
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y -qq --no-install-recommends e2fsprogs patch curl build-essential zstd >/dev/null
 rustup toolchain install 1.99.0 --profile minimal >/dev/null
+rustup target add --toolchain 1.99.0 "$guest_target" >/dev/null
 bash scripts/prepare-libkrun.sh

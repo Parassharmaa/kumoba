@@ -6,6 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
+- Linux packages now include libkrun 2.0.0, libkrun_init and libkrunfw 6.1.1. Resume hibernated sandboxes and save work to disk before upgrading. Older memory snapshots start from the existing disk and lose RAM-only state. Existing macOS installations with libkrun 1.x and libkrunfw 5 remain supported.
 - The TypeScript MCP server avoids repeatedly copying the start of command output and files that arrive in small chunks.
 - Paging through sandbox events and access logs now reuses recent file offsets, so fetching the next page or polling for new events avoids rereading the hour from the start.
 - Listing a directory that exceeds the 8 MiB response limit now tells you to list a smaller directory instead of closing the connection without a reply.

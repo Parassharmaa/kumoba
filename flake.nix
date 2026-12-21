@@ -45,12 +45,12 @@
         x86_64-linux = {
           asset = "libkrunfw-x86_64.tgz";
           dir = "x86_64-linux-gnu";
-          sha256 = "25a5554137dcc11dd71246627264f67539154ee783aa8450acfa79139e802e64";
+          sha256 = "bbe49a97488feeda3fbec9fed5cac2193ee022e352ab2745f709ed64d5d622db";
         };
         aarch64-linux = {
           asset = "libkrunfw-aarch64.tgz";
           dir = "aarch64-linux-gnu";
-          sha256 = "c031d9b582b766b921701e2427c0feb318e63c38207796ef196b613f311de98e";
+          sha256 = "025c0b6459acaa2d737193e075dbab98f33051b3e269168dc689560904439e17";
         };
       };
 
@@ -67,7 +67,7 @@
 
           rustToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal.override {
             extensions = toolchainToml.toolchain.components;
-            targets = toolchainToml.toolchain.targets;
+            targets = toolchainToml.toolchain.targets ++ lib.optional stdenv.isLinux guestTargets.${system};
           };
 
           rustPlatform = pkgs.makeRustPlatform {
@@ -79,24 +79,35 @@
             if stdenv.isLinux then
               stdenv.mkDerivation (finalAttrs: {
                 pname = "kumoba-libkrun";
-                version = "1.19.8";
+                version = "2.0.0";
 
-                src = pkgs.fetchFromGitHub {
-                  owner = "libkrun";
-                  repo = "libkrun";
-                  tag = "v${finalAttrs.version}";
-                  hash = "sha256-JcMkgtoNlY2cK32ZjlyGCne2gIWXTSqQSEiOadUSd4E=";
+                src = pkgs.fetchurl {
+                  name = "libkrun-${finalAttrs.version}.tar.gz";
+                  url = "https://api.github.com/repos/libkrun/libkrun/tarball/v${finalAttrs.version}";
+                  sha256 = "4019c747f3aba923cc5ab575d8ba3669056cdced6d8a6286798c5ecd71c8ed21";
                 };
 
                 patches = [
-                  ./patches/libkrun-1.19.8/0001-close-regressions.patch
-                  ./patches/libkrun-1.19.8/0002-drain-before-reset.patch
-                  ./patches/libkrun-1.19.8/0003-snapshot.patch
+                  ./patches/libkrun-2.0.0/0001-close-regressions.patch
+                  ./patches/libkrun-2.0.0/0002-zero-credit-eof.patch
+                  ./patches/libkrun-2.0.0/0003-snapshot.patch
+                  ./patches/libkrun-2.0.0/0004-init-workspace.patch
                 ];
 
-                cargoDeps = rustPlatform.fetchCargoVendor {
-                  inherit (finalAttrs) src patches;
-                  hash = "sha256-vaZsZ2rwHuCrvP5iB/ZP7I48W6V7tz1RaySMHVG69DY=";
+                # krun-init is a separate musl workspace with its own lockfile.
+                cargoDeps = pkgs.symlinkJoin {
+                  name = "libkrun-vendor";
+                  paths = [
+                    (rustPlatform.fetchCargoVendor {
+                      inherit (finalAttrs) src patches;
+                      hash = "sha256-V5tp/7v5f1ofyY4wP/I3WwamVcNwrHNoqke70PyLrsU=";
+                    })
+                    (rustPlatform.fetchCargoVendor {
+                      inherit (finalAttrs) src patches;
+                      cargoRoot = "init/init-binary";
+                      hash = "sha256-llkeTuSaOnFNWYMM1A0nVXGTu5kSxOpC6l2qeLGpb38=";
+                    })
+                  ];
                 };
 
                 nativeBuildInputs = [
@@ -115,7 +126,8 @@
 
                 buildPhase = ''
                   runHook preBuild
-                  cargo build -p libkrun --release --locked --offline --features blk
+                  cargo build -p libkrun --release --locked --offline --features blk,ffi
+                  cargo build -p krun-init-blob --release --locked --offline --no-default-features --features ffi,libkrun-via-cdylib/ffier-dynlookup
                   runHook postBuild
                 '';
 
@@ -123,20 +135,21 @@
                   runHook preCheck
                   cargo test -p krun-devices --locked --offline --features blk close_regressions -- --test-threads=1
                   cargo test -p krun-devices --locked --offline --features blk
-                  cargo test -p krun-vmm --locked --offline --features blk snapshot
+                  cargo test -p libkrun --locked --offline --features blk,ffi snapshot
                   runHook postCheck
                 '';
 
                 installPhase = ''
                   runHook preInstall
                   mkdir -p $out/lib
-                  install -m 0644 target/release/libkrun.so $out/lib/libkrun.so.1
-                  ln -s libkrun.so.1 $out/lib/libkrun.so
+                  install -m 0644 target/release/libkrun.so $out/lib/libkrun.so.2
+                  install -m 0644 target/release/libkrun_init.so $out/lib/libkrun_init.so.0
+                  ln -s libkrun.so.2 $out/lib/libkrun.so
                   runHook postInstall
                 '';
 
                 meta = {
-                  description = "Patched libkrun 1.19.8 built for kumoba";
+                  description = "Patched libkrun 2.0.0 built for kumoba";
                   homepage = "https://github.com/libkrun/libkrun";
                   license = lib.licenses.asl20;
                   platforms = [
@@ -155,10 +168,10 @@
               in
               stdenv.mkDerivation {
                 pname = "kumoba-libkrunfw";
-                version = "5.6.4";
+                version = "6.1.1";
 
                 src = pkgs.fetchurl {
-                  url = "https://github.com/containers/libkrunfw/releases/download/v5.6.4/${fw.asset}";
+                  url = "https://github.com/libkrun/libkrunfw/releases/download/v6.1.1/${fw.asset}";
                   inherit (fw) sha256;
                 };
 
@@ -171,14 +184,14 @@
                 installPhase = ''
                   runHook preInstall
                   mkdir -p $out/lib
-                  install -m 0644 lib/${fw.dir}/libkrunfw.so.5 $out/lib/libkrunfw.so.5
-                  ln -s libkrunfw.so.5 $out/lib/libkrunfw.so
+                  install -m 0644 lib/${fw.dir}/libkrunfw.so.6 $out/lib/libkrunfw.so.6
+                  ln -s libkrunfw.so.6 $out/lib/libkrunfw.so
                   runHook postInstall
                 '';
 
                 meta = {
-                  description = "Prebuilt libkrunfw 5.6.4 kernel payload for kumoba";
-                  homepage = "https://github.com/containers/libkrunfw";
+                  description = "Prebuilt libkrunfw 6.1.1 kernel payload for kumoba";
+                  homepage = "https://github.com/libkrun/libkrunfw";
                   license = lib.licenses.gpl2Only;
                   platforms = [
                     "x86_64-linux"
@@ -231,8 +244,9 @@
             postInstall =
               lib.optionalString stdenv.isLinux ''
                 mkdir -p $out/lib
-                ln -s ${libkrun}/lib/libkrun.so.1 $out/lib/libkrun.so.1
-                ln -s ${libkrunfw}/lib/libkrunfw.so.5 $out/lib/libkrunfw.so.5
+                ln -s ${libkrun}/lib/libkrun.so.2 $out/lib/libkrun.so.2
+                ln -s ${libkrun}/lib/libkrun_init.so.0 $out/lib/libkrun_init.so.0
+                ln -s ${libkrunfw}/lib/libkrunfw.so.6 $out/lib/libkrunfw.so.6
               ''
               + lib.optionalString stdenv.isDarwin ''
                 mv $out/bin/kumoba-view $out/bin/kumoba-view-host
@@ -317,8 +331,8 @@
             ];
 
             shellHook = lib.optionalString stdenv.isLinux ''
-              export KUMOBAD_LIBKRUN="${linuxPkgs.libkrun}/lib/libkrun.so.1"
-              export KUMOBAD_LIBKRUNFW="${linuxPkgs.libkrunfw}/lib/libkrunfw.so.5"
+              export KUMOBAD_LIBKRUN="${linuxPkgs.libkrun}/lib/libkrun.so.2"
+              export KUMOBAD_LIBKRUNFW="${linuxPkgs.libkrunfw}/lib/libkrunfw.so.6"
             '';
           };
         }
