@@ -6,6 +6,8 @@ Local commands:
   mcp                  serve the daemon's commands to an MCP client as tools, over stdio
   version              this CLI's version and the daemon's
 
+Use browser <action> for browser-<action>, e.g. kumoba browser snapshot <id>.
+
 Arguments are positional values, key=value pairs or --kebab-case flags, coerced through
 each command's schema. key=@file reads a value from a file, key=@- from stdin, and @@
 escapes a literal @. Lists take a,b or repeated flags; maps take repeated key=value.

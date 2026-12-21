@@ -1,6 +1,48 @@
 {
   "cases": [
     {
+      "name": "click a snapshot element in a Chromium tab",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "tools/call",
+        "params": {
+          "name": "browser-click",
+          "arguments": {
+            "id": "sbx-1",
+            "index": 2,
+            "tabId": "A"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true
+        }
+      },
+      "sent": {
+        "method": "POST",
+        "path": "/v1/sandboxes/sbx-1/browser/click",
+        "body": {
+          "index": 2,
+          "tabId": "A"
+        }
+      },
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 31,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"ok\":true}"
+            }
+          ]
+        }
+      }
+    },
+    {
       "name": "initialize answers with the version the client asked for when it is a legacy one",
       "request": {
         "jsonrpc": "2.0",
@@ -32,7 +74,7 @@
             "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
             "websiteUrl": "https://kumoba.dev"
           },
-          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step."
+          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. For Chromium use browser-tabs and browser-snapshot, then browser-click or browser-type with an index from that tab. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step."
         }
       }
     },
@@ -64,7 +106,7 @@
             "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
             "websiteUrl": "https://kumoba.dev"
           },
-          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step."
+          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. For Chromium use browser-tabs and browser-snapshot, then browser-click or browser-type with an index from that tab. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step."
         }
       }
     },
@@ -96,7 +138,7 @@
             "description": "Fast sandboxes for AI agents: run code, files and a desktop in microVMs",
             "websiteUrl": "https://kumoba.dev"
           },
-          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step."
+          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. For Chromium use browser-tabs and browser-snapshot, then browser-click or browser-type with an index from that tab. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step."
         }
       }
     },
@@ -198,7 +240,7 @@
               "listChanged": false
             }
           },
-          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step.",
+          "instructions": "Each tool is one command of the kumobad daemon this server talks to, with the name and arguments the kumoba CLI gives it. A sandbox is a microVM that keeps its disk until it is deleted: create one, pass its id to the tools that act inside it, and delete it when you are done. For Chromium use browser-tabs and browser-snapshot, then browser-click or browser-type with an index from that tab. A failed call returns `kumoba: <message> [<code>]` and a hint naming the next step.",
           "ttlMs": 60000,
           "cacheScope": "public",
           "resultType": "complete",

@@ -1,5 +1,6 @@
 import type { Readable } from "node:stream";
 import { type Api, type ExecEvent, type ExecRequest, toInfo } from "./api.js";
+import { Browser } from "./browser.js";
 import { Desktop } from "./desktop.js";
 import { KumobaError } from "./errors.js";
 import { Files } from "./files.js";
@@ -35,6 +36,7 @@ export type SandboxContext = {
 export class Sandbox implements AsyncDisposable {
   readonly id: string;
   readonly files: Files;
+  readonly browser: Browser;
   readonly desktop: Desktop;
   private current: SandboxInfo;
   private readonly defaultUser: string | undefined;
@@ -46,6 +48,7 @@ export class Sandbox implements AsyncDisposable {
     this.id = info.id;
     this.current = info;
     this.defaultUser = context.defaultUser;
+    this.browser = new Browser(context.api, this.id);
     this.files = new Files(context.api, this.id, this.defaultUser, async (command, options) =>
       this.run(command, options)
     );

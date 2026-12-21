@@ -162,3 +162,17 @@ Claude CodeやCodexのようにシェルを使えるコーディングエージ�
 | `key` | `kumoba key ctrl+shift+t` | `Return`、`Tab`、`Escape`、`F5`などのキー、または`+`でつないだ組み合わせを押します。`Enter`、`ArrowLeft`、`PageUp`などのキー名は大文字と小文字を区別せず、修飾キーと組み合わせた英字も大文字と小文字を区別しないので、`ctrl+A`は`ctrl+a`と同じです |
 
 これらのコマンドはデスクトップを起動したユーザーとして動くので、画面、入力、アクセシビリティツリーはすべて同じセッションのものです。`kumoba desktop`の前に実行すると、それを実行するようにというヒント付きで終了ステータス1で終わります。Linuxのサンドボックスで動き、macOSのサンドボックスにはライブビューだけがあります。同じコマンドは[HTTP API(英語)](/http-api#screenshots-and-input)のルートとしても使えます。
+
+## Chromiumを要素ごとに操作する
+
+最新の`default`イメージで、環境変数`KUMOBA_SANDBOX`にサンドボックスIDを設定します。デスクトップを起動し、`kumoba-browse`でChromiumを開きます。デバッグポートは公開しないでください。
+
+```sh
+kumoba desktop --user kumoba
+kumoba exec --user kumoba -- kumoba-browse https://example.com
+kumoba browser tabs
+kumoba browser snapshot
+kumoba browser click 1
+```
+
+`browser open`で新しいタブを開き、`browser navigate`で読み込みを待ちます。`browser activate`と`browser close`にはタブIDを渡します。`--tab-id ID`で操作対象を指定できます。入力には`kumoba browser type 2 hello --clear`や`kumoba browser type --selector '#q' --text hello`を使います。ページが変わったら再度`snapshot`を実行してください。TypeScriptでは`sandbox.browser`、MCPでは`browser-snapshot`などのツールを使います。

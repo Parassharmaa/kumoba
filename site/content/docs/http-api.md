@@ -345,6 +345,25 @@ Replaces the sandbox's secret set. Returns `{"mountedEnvVars": ["GITHUB_TOKEN"]}
 
 Previews on the preview listener render in a browser: the guest's `content-type`, `content-encoding` and `location` pass through. That listener is a separate origin from the API and answers nothing but previews, so a page from a sandbox cannot reach the API. The same preview path on the API listener is download-only: `content-disposition: attachment`, `content-security-policy: sandbox` and `application/octet-stream`.
 
+## Chromium
+
+[Start Chromium with kumoba-browse](/guide/desktop#control-chromium-by-element). The following routes are relative to `/v1/sandboxes/{id}/browser`. Send POST arguments as JSON. URLs accept HTTP, HTTPS or `about:blank`.
+
+| Method and path | Arguments | Result |
+| --- | --- | --- |
+| GET `/tabs` | | `tabs` array of pages with `id`, `title`, `url`, `active` |
+| POST `/tabs` | `url` | New tab |
+| POST `/tabs/{tabId}/activate` | | `{"ok":true}` |
+| DELETE `/tabs/{tabId}` | | `{"ok":true}` |
+| POST `/navigate` | `url`, optional `tabId` | `ok`, `tabId` after load |
+| GET `/snapshot` | Optional query parameter `tabId` | `tabId`, `elements`, `truncated` |
+| POST `/click` | `index` or CSS `selector`, optional `tabId` | `ok`, `tabId` |
+| POST `/type` | Same target, `text` (up to 64 KiB), optional `clear` and `submit` | `ok`, `tabId` |
+
+The first page in Chromium's most recently active order is the default. A snapshot stores references to up to 150 visible controls in the main document. Each has a one-based `index`, `tag`, explicit `role`, `text`, `label`, `href`, `value` (blank for passwords), `disabled` and viewport coordinates `x`, `y`, `width`, `height`. Strings describing controls are clipped to 160 characters. Use only the latest indexes for that document. Type appends unless you set `clear` to true. Set `submit` to true to request form submission.
+
+An unavailable CDP port returns 503 (`browser_unavailable`). Missing pages, closed tabs and stale elements return 409. CDP operations time out after 20 seconds (504). Responses and WebSocket messages are limited to 1 MiB each (502).
+
 ## Desktop
 
 `POST /v1/sandboxes/{id}/desktop` with `{"user": "kumoba", "ttlSeconds": 3600, "viewer": "stream", "width": 1920, "height": 1080}` (all optional) starts Xvfb, xfce and the live views in an image that has them, and → `{"url": "http://127.0.0.1:7789/v1/preview/<token>/", "path": "...", "expiresAtMs": ..., "processes": {"xvfb": true, ...}, "viewer": "stream"}`. Opening `url` shows the desktop live, with keyboard and mouse. `viewer` chooses the page: `stream`, the default, is kumoba's own viewer, and `vnc` is noVNC, whose link ends in `vnc.html?autoconnect=1&resize=remote&path=...`. An image without the stream viewer gets `vnc` either way, and the response says which one the link opens. For a Linux sandbox kumobad then waits up to 20 s for the desktop to draw its first screen, so a screenshot taken next shows it, and adds `"painted": true`; when the screen is still one colour after 20 s it answers anyway, with `"painted": false` and a `warning`. An image without a desktop answers 422. `width` and `height` set the screen size in pixels, 320 to 4096 wide and 240 to 4096 high, given together; without them the desktop starts at 1024x768. The response carries the screen's `width` and `height`. A desktop that is already running keeps its size, so asking for another one answers 409 with `reason` `desktop_size` and the current size; stop and start the sandbox to change it. For a macOS sandbox nothing is started in the guest: the link opens the stream viewer on the screen as it is read on the host, `user` and `viewer` are ignored, `width` and `height` answer 400 because the image sets the screen size, and `processes` is `{"view": true}`.

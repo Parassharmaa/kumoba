@@ -1510,6 +1510,273 @@
       "summary": "List the desktop's visible named UI elements with the point to click each one"
     },
     {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "browser-tabs",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/browser/tabs",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "List Chromium page tabs"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "url": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": ["id", "url"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "browser-open",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/browser/tabs",
+      "positional": ["id", "url"],
+      "rest": null,
+      "summary": "Open a URL in a new Chromium tab"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "tabId": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "tabId": {
+            "description": "Chromium tab id",
+            "type": "string"
+          }
+        },
+        "required": ["id", "tabId"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "browser-activate",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/browser/tabs/{tabId}/activate",
+      "positional": ["id", "tabId"],
+      "rest": null,
+      "summary": "Activate a Chromium tab"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "tabId": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "tabId": {
+            "description": "Chromium tab id",
+            "type": "string"
+          }
+        },
+        "required": ["id", "tabId"],
+        "type": "object"
+      },
+      "method": "DELETE",
+      "name": "browser-close",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/browser/tabs/{tabId}",
+      "positional": ["id", "tabId"],
+      "rest": null,
+      "summary": "Close a Chromium tab"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "tabId": "body",
+        "url": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "tabId": {
+            "type": ["string", "null"]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": ["id", "url"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "browser-navigate",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/browser/navigate",
+      "positional": ["id", "url"],
+      "rest": null,
+      "summary": "Navigate a Chromium tab and wait for load"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "tabId": "query"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "tabId": {
+            "description": "Chromium tab id (defaults to active)",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "browser-snapshot",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/browser/snapshot",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "List visible interactive elements in a Chromium tab by index"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "id": "path",
+        "index": "body",
+        "selector": "body",
+        "tabId": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "index": {
+            "description": "One-based index from the latest snapshot. Omit when using selector.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "selector": {
+            "description": "CSS selector instead of index.",
+            "type": ["string", "null"]
+          },
+          "tabId": {
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "browser-click",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/browser/click",
+      "positional": ["id", "index"],
+      "rest": null,
+      "summary": "Click by latest snapshot index or CSS selector in Chromium"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "clear": "body",
+        "id": "path",
+        "index": "body",
+        "selector": "body",
+        "submit": "body",
+        "tabId": "body",
+        "text": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "clear": {
+            "default": false,
+            "description": "Replace existing text instead of appending.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "index": {
+            "description": "One-based index from the latest snapshot. Omit when using selector.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "selector": {
+            "description": "CSS selector instead of index.",
+            "type": ["string", "null"]
+          },
+          "submit": {
+            "default": false,
+            "description": "Submit the enclosing form.",
+            "type": "boolean"
+          },
+          "tabId": {
+            "type": ["string", "null"]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": ["id", "text"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "browser-type",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/browser/type",
+      "positional": ["id", "index", "text"],
+      "rest": null,
+      "summary": "Type by latest snapshot index or CSS selector in Chromium"
+    },
+    {
       "in": {
         "id": "path",
         "secrets": "body"

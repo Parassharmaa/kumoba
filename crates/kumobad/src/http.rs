@@ -638,6 +638,16 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                 json!({"url": service.public_link(&path), "path": path, "expiresAtMs": exp_ms}),
             ))
         }
+        operation @ (Operation::BrowserTabs
+        | Operation::BrowserOpen
+        | Operation::BrowserActivate
+        | Operation::BrowserClose
+        | Operation::BrowserNavigate
+        | Operation::BrowserSnapshot
+        | Operation::BrowserClick
+        | Operation::BrowserType) => {
+            crate::browser::handle(&service, &id, operation, resolved.tab_id, request).await
+        }
         Operation::Desktop => {
             let body: crate::model::DesktopRequest = read_json(request.into_body()).await?;
             desktop::desktop(&service, id, body).await

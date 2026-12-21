@@ -356,6 +356,17 @@ describe("kumoba CLI", () => {
     }
   });
 
+  it("routes grouped browser commands", async () => {
+    const { id } = await new Kumoba({ url: fake.url, token: fake.token }).create();
+    expect(await main(["--json", "browser", "click", id, "2"], io())).toBe(0);
+    expect(await main(["browser", "type", id, "--selector", "#q", "--text", "hello"], io())).toBe(
+      0
+    );
+    expect(fake.browserActions.map((a) => a.body)).toEqual([
+      { index: 2 },
+      { selector: "#q", text: "hello" },
+    ]);
+  });
   it("prints the ui tree as lines and says when it was cut", async () => {
     const { id } = await new Kumoba({ url: fake.url, token: fake.token }).create({ image: "test" });
     expect(await main(["ui-tree", id, "--limit", "2"], io())).toBe(0);

@@ -18,6 +18,7 @@ export type KumobaErrorCode =
   | "not_idle"
   | "guest_error"
   | "internal"
+  | "browser_unavailable"
   | "bad_gateway"
   | "gateway_timeout"
   | "protocol"

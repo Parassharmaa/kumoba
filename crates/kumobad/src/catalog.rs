@@ -49,6 +49,14 @@ pub enum Operation {
     Type,
     Key,
     UiTree,
+    BrowserTabs,
+    BrowserOpen,
+    BrowserActivate,
+    BrowserClose,
+    BrowserNavigate,
+    BrowserSnapshot,
+    BrowserClick,
+    BrowserType,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -686,6 +694,106 @@ pub static SPECS: &[Spec] = &[
         },
     },
     Spec {
+        operation: Operation::BrowserTabs,
+        name: "browser-tabs",
+        summary: "List Chromium page tabs",
+        method: Method::GET,
+        path: "/v1/sandboxes/{id}/browser/tabs",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&[]),
+    },
+    Spec {
+        operation: Operation::BrowserOpen,
+        name: "browser-open",
+        summary: "Open a URL in a new Chromium tab",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/browser/tabs",
+        query: &[],
+        input: Input::Json(body::<crate::browser::Open>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["url"]),
+    },
+    Spec {
+        operation: Operation::BrowserActivate,
+        name: "browser-activate",
+        summary: "Activate a Chromium tab",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/browser/tabs/{tabId}/activate",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&[]),
+    },
+    Spec {
+        operation: Operation::BrowserClose,
+        name: "browser-close",
+        summary: "Close a Chromium tab",
+        method: Method::DELETE,
+        path: "/v1/sandboxes/{id}/browser/tabs/{tabId}",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&[]),
+    },
+    Spec {
+        operation: Operation::BrowserNavigate,
+        name: "browser-navigate",
+        summary: "Navigate a Chromium tab and wait for load",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/browser/navigate",
+        query: &[],
+        input: Input::Json(body::<crate::browser::Navigate>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["url"]),
+    },
+    Spec {
+        operation: Operation::BrowserSnapshot,
+        name: "browser-snapshot",
+        summary: "List visible interactive elements in a Chromium tab by index",
+        method: Method::GET,
+        path: "/v1/sandboxes/{id}/browser/snapshot",
+        query: &[param(
+            "tabId",
+            Kind::String,
+            "Chromium tab id (defaults to active)",
+        )],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&[]),
+    },
+    Spec {
+        operation: Operation::BrowserClick,
+        name: "browser-click",
+        summary: "Click by latest snapshot index or CSS selector in Chromium",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/browser/click",
+        query: &[],
+        input: Input::Json(body::<crate::browser::Click>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["index"]),
+    },
+    Spec {
+        operation: Operation::BrowserType,
+        name: "browser-type",
+        summary: "Type by latest snapshot index or CSS selector in Chromium",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/browser/type",
+        query: &[],
+        input: Input::Json(body::<crate::browser::Type>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&["index", "text"]),
+    },
+    Spec {
         operation: Operation::SetSecrets,
         name: "set-secrets",
         summary: "Replace a sandbox's secrets",
@@ -760,6 +868,7 @@ pub static SPECS: &[Spec] = &[
 ];
 
 pub struct Resolved {
+    pub tab_id: Option<String>,
     pub operation: Operation,
     pub id: Option<String>,
     pub query: &'static [Param],
@@ -782,17 +891,23 @@ pub fn resolve(method: &Method, path: &str) -> Option<Resolved> {
             return None;
         }
         let mut id = None;
+        let mut tab_id = None;
         for (expected, actual) in template.iter().zip(&segments) {
             if expected.starts_with('{') {
                 if actual.is_empty() {
                     return None;
                 }
-                id = Some((*actual).to_string());
+                if *expected == "{tabId}" {
+                    tab_id = Some((*actual).to_string());
+                } else {
+                    id = Some((*actual).to_string());
+                }
             } else if expected != actual {
                 return None;
             }
         }
         Some(Resolved {
+            tab_id,
             operation: spec.operation,
             id,
             query: spec.query,
@@ -820,7 +935,17 @@ fn describe(spec: &Spec) -> Value {
     let mut required = Vec::new();
     let mut positional = Vec::new();
     for name in path_params(spec.path) {
-        properties.insert(name.into(), kind_schema(Kind::String, "Sandbox id"));
+        properties.insert(
+            name.into(),
+            kind_schema(
+                Kind::String,
+                if name == "tabId" {
+                    "Chromium tab id"
+                } else {
+                    "Sandbox id"
+                },
+            ),
+        );
         locations.insert(name.into(), "path".into());
         required.push(Value::from(name));
         positional.push(Value::from(name));

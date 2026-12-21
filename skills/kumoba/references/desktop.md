@@ -56,3 +56,7 @@ kumoba desktop --user kumoba --json | jq -r .watchUrl
 `url` is the live view with keyboard and mouse, and `watchUrl` a link that can only watch. Both expire after `--ttl-seconds`, an hour at most; run `desktop` again for new links. They point at the daemon's preview listener, `127.0.0.1:7789` by default, so a person on another machine needs that port forwarded or the daemon's public preview URL.
 
 A macOS sandbox has the live view but none of the input commands.
+
+## Chromium
+
+After launching with `kumoba-browse`, run `kumoba browser tabs`, then `kumoba browser snapshot`. Use the latest one-based indexes with `kumoba browser click 1` or `kumoba browser type 2 hello --clear`. Refresh after the page changes. Add `--tab-id ID` to target a specific page. Use `kumoba browser navigate https://example.com` to wait for load. If CDP is unavailable on an older image, use the desktop actions above.

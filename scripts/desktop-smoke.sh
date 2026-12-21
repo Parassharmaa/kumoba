@@ -78,10 +78,16 @@ check screenshot-json-height "$shown" '"height":768'
 check ui-tree-text "$("${cli[@]}" ui-tree)" 'frame "Terminal'
 exact browse-as-root-exit "$(status "${cli[@]}" exec "$id" -- kumoba-browse about:blank)" 1
 check browse-as-root-hint "$(cat "$scratch/err")" "--user kumoba -- kumoba-browse"
-printf '<title>kumoba smoke</title><a href="#">kumoba smoke link</a>\n' | "${cli[@]}" write-file "$id" --path /tmp/desktop-smoke.html > /dev/null
+printf '<title>kumoba smoke</title><a href="#">kumoba smoke link</a><input><button onclick="this.remove()">remove me</button>\n' | "${cli[@]}" write-file "$id" --path /tmp/desktop-smoke.html > /dev/null
 exact browse "$(status "${cli[@]}" exec "$id" --user kumoba -- kumoba-browse file:///tmp/desktop-smoke.html)" 0
 for _ in $(seq 90); do browser_link && break; sleep 1; done
 check browser-page-link "$("${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
+check browser-tabs "$("${cli[@]}" browser tabs --json)" 'desktop-smoke.html'
+check browser-snapshot "$("${cli[@]}" browser snapshot --json)" 'remove me'
+"${cli[@]}" browser type 2 "$marker" --clear > /dev/null
+"${cli[@]}" browser click 3 > /dev/null
+exact stale-index "$(status "${cli[@]}" browser click 3)" 1
+check browser-field "$("${cli[@]}" browser snapshot --json)" "$marker"
 check browser-control "$("${cli[@]}" ui-tree --limit 500)" 'entry "Address and search bar"'
 python3 -I "$(dirname "$0")/mcp-smoke.py" --desktop "${cli[@]}"
 if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then

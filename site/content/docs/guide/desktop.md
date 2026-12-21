@@ -176,3 +176,21 @@ await sandbox.desktop.type("hello");
 Like `kumoba desktop`, `start()` returns once the desktop has drawn its first screen, with `painted: true`, or after 20 s with `painted: false` and a `warning`. `screenshot({ settle: true })` waits for the screen to stop changing, like `kumoba screenshot --settle`.
 
 `await sandbox.desktop.liveView()` returns the live view's link, so code can hand a person the page to watch. It is the link kumobad prints, unless the client sets `publicUrl`. See the [TypeScript SDK](/typescript) for every desktop method. These methods drive the desktop of a Linux image; on a macOS sandbox only `start()` and `liveView()` work.
+
+## Control Chromium by element
+
+On a recent `default` image, set `KUMOBA_SANDBOX` to your sandbox ID. Start the desktop and launch Chromium with the helper so the daemon can reach its loopback debugging port.
+
+```sh
+kumoba desktop --user kumoba
+kumoba exec --user kumoba -- kumoba-browse https://example.com
+kumoba browser tabs
+kumoba browser snapshot
+kumoba browser click 1
+```
+
+Use `kumoba browser navigate https://example.com` to wait for a page to load or `kumoba browser open https://example.com` to create a tab. Pass a tab ID from `tabs` to `browser activate` or `browser close`. Add `--tab-id ID` to snapshot, navigate, click or type to choose a tab explicitly.
+
+On a form, use `kumoba browser type 2 hello --clear --submit` if field 2 is the one you want. To use CSS, try `kumoba browser type --selector '#q' --text hello` or `kumoba browser click --selector 'button'`. Refresh the snapshot after navigation or DOM changes. Keep the CDP port private. Anyone with access can control the browser.
+
+In TypeScript use `await sandbox.browser.snapshot()`, then `await sandbox.browser.click(1)` or `await sandbox.browser.type("#q", "hello", { clear: true })`. MCP exposes the same actions as `browser-snapshot`, `browser-click` and the other `browser-*` tools.

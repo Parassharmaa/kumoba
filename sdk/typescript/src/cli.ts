@@ -111,6 +111,10 @@ function hoist(tokens: readonly string[]): string[] {
       index += 1;
     } else break;
   }
+  const group = tokens[index] === "help" ? index + 1 : index;
+  const sub = tokens[group + 1];
+  if (tokens[group] === "browser" && sub && !sub.startsWith("-"))
+    return hoist([...tokens.slice(0, group), `browser-${sub}`, ...tokens.slice(group + 2)]);
   if (globals.length === 0) return [...tokens];
   const command = tokens[index];
   if (command === undefined) return [];
@@ -515,6 +519,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
           `kumobad ${(await fetchCatalog(new Http(url, token, tls, true), shownUrl(url))).version}\n`
         );
       } catch {}
+      return 0;
+    }
+    if (first === "browser" || (first === "help" && topic === "browser")) {
+      io.stdout(readFileSync(new URL("./cli-spec/browser-help.txt", import.meta.url), "utf8"));
       return 0;
     }
     if (first === "help" && topic === "errors") {

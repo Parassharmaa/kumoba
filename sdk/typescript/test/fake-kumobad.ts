@@ -109,6 +109,7 @@ export type FakeKumobad = {
   desktopWithoutSize: boolean;
   desktopRoutes: boolean;
   desktopRequests: unknown[];
+  browserActions: { method: string; path: string; body: unknown }[];
   desktopActions: { id: string; action: string; query: string; body: unknown }[];
   stall: (method: string, path: string) => boolean;
   stalled: string[];
@@ -223,6 +224,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     listLimits: [],
     listIdle: [],
     stopIdle: [],
+    browserActions: [],
     desktopActions: [],
     listCap: Number.POSITIVE_INFINITY,
     downloadCut: undefined,
@@ -659,6 +661,25 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           ...link(fake, `/v1/preview/token-${String(port)}/`),
           expiresAtMs: Date.now() + 60_000,
         });
+      } else if (action === "browser") {
+        const raw = (await body(request)).toString();
+        fake.browserActions.push({
+          method,
+          path: parts.slice(4).join("/") + url.search,
+          body: raw ? JSON.parse(raw) : null,
+        });
+        const tab = { id: "A", title: "Test", url: "about:blank", active: true };
+        send(
+          response,
+          200,
+          parts[4] === "snapshot"
+            ? { tabId: "A", elements: [], truncated: false }
+            : parts.length === 5 && parts[4] === "tabs"
+              ? method === "GET"
+                ? { tabs: [tab] }
+                : tab
+              : { ok: true, tabId: "A" }
+        );
       } else if (action === "desktop" && parts[4] !== undefined && !fake.desktopRoutes) {
         send(response, 404, { error: "not_found", message: "route not found" });
       } else if (action === "desktop" && parts[4] !== undefined) {
