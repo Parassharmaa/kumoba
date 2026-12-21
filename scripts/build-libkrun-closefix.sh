@@ -33,9 +33,12 @@ patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0001-close-regressions.patch"
 if [[ "$mode" == patched ]]; then
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0002-zero-credit-eof.patch"
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0003-snapshot.patch"
-  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0006-check-restore.patch"
 fi
 patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0004-init-workspace.patch"
+if [[ "$mode" == patched ]]; then
+  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0005-sparse-writes.patch"
+  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0008-check-restore.patch"
+fi
 libc=$(getconf GNU_LIBC_VERSION | tr ' ' -)
 export CARGO_TARGET_DIR="$cache/target-$mode-$libc"
 cd "$source_dir"
