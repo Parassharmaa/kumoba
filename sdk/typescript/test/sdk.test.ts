@@ -34,6 +34,16 @@ afterEach(async () => {
 });
 
 describe("Kumoba", () => {
+  it("forks onto the requested fleet host and keeps the parent id", async () => {
+    const parent = await kumoba.create();
+    const [child] = await parent.fork({ host: "b", labels: { child: "yes" } });
+    expect(child?.info).toMatchObject({
+      id: "b.child",
+      forkedFrom: parent.id,
+      labels: { child: "yes" },
+    });
+  });
+
   it("retries a read once after restore, without replaying commands", async () => {
     const sandbox = await kumoba.create();
     let calls = 0;

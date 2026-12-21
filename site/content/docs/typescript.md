@@ -79,7 +79,9 @@ await sandbox.start();
 await sandbox.delete();
 ```
 
-A Linux sandbox can keep its memory on x86_64 Linux, arm64 Linux or Apple silicon with the bundled VM libraries. On ARM, hibernation and fork require a kernel GICv3. `pause()` freezes it with its memory in RAM, and `resume()` or any command carries on. `hibernate()` saves its memory next to its disk and stops it, and `resume()` restores every process where it was. `fork({ count: 3 })` returns three new started sandboxes that carry on from this moment, each with its own disk and identity. `info.paused`, `info.hibernated` and `info.forkedFrom` show which is which. See [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork).
+On an x86_64 Linux [fleet with memory transfers enabled](/guide/fleet#fork-or-move-with-memory), use `sandbox.fork({ host: "auto" })` to fork onto another compatible host or pass a host ID. Omit `host` to stay on the parent host.
+
+A Linux sandbox can keep its memory on x86_64 Linux, arm64 Linux or Apple silicon with the bundled VM libraries. On ARM, hibernation and fork require a kernel GICv3. [Native macOS guests on Apple silicon](/guide/macos#pause-and-hibernate) also support pause and hibernation. `pause()` freezes it with its memory in RAM, and `resume()` or any command carries on. `hibernate()` saves its memory next to its disk and stops it, and `resume()` restores every process where it was. For Linux guests, `fork({ count: 3 })` returns three new started sandboxes that carry on from this moment, each with its own disk and identity. `info.paused`, `info.hibernated` and `info.forkedFrom` show which is which. See [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork).
 
 ```ts
 await sandbox.run(["sh", "-c", "python3 setup.py"]);

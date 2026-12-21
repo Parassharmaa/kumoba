@@ -358,11 +358,13 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     config.memory_mib = 512;
     let mut sandbox = runtime.create(config).await?;
     sandbox.start().await?;
+    // The reader can run at any point after restore. Publish the counter
+    // by rename so it never sees an empty file between truncate and write.
     read(
         &mut sandbox,
         "mkdir -p /mnt/ram && mount -t tmpfs ram /mnt/ram && echo parent > /mnt/ram/marker \
          && echo 0123456789abcdef0123456789abcdef > /etc/machine-id \
-         && setsid sh -c 'echo $$ > /mnt/ram/pid; i=0; while true; do i=$((i+1)); echo $i > /mnt/ram/next && mv /mnt/ram/next /mnt/ram/count; sleep 0.1; done' \
+         && setsid sh -c 'echo $$ > /mnt/ram/pid; i=0; while true; do i=$((i+1)); echo $i > /mnt/ram/next && mv /mnt/ram/next /mnt/ram/count || exit 1; sleep 0.1; done' \
             </dev/null >/dev/null 2>&1 & sleep 1; cat /mnt/ram/pid",
     )
     .await?;
@@ -629,5 +631,152 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         child.delete().await?;
     }
     sandbox.delete().await?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires x86_64 KVM and Landlock ABI 3; run scripts/test-vm.sh"]
+async fn mounted_folders_keep_handles_and_access_across_restore_and_fork()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    let state = root.join("state");
+    let input = root.join("input");
+    let output = root.join("output");
+    fs::create_dir(&input)?;
+    fs::create_dir(&output)?;
+    fs::write(input.join("lines"), "first\nsecond\nthird\n")?;
+    fs::write(root.join("outside"), "private")?;
+    symlink(root.join("outside"), output.join("escape"))?;
+    let mut host = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), &state)?;
+    host.max_running = 3;
+    let runtime = Runtime::open(host).await?;
+    let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
+    config.mounts = vec![
+        kumoba::HostMount {
+            source: input.clone(),
+            target: "/workspace/in".into(),
+            read_only: true,
+        },
+        kumoba::HostMount {
+            source: output.clone(),
+            target: "/workspace/out".into(),
+            read_only: false,
+        },
+    ];
+    let mut parent = runtime.create(config).await?;
+    parent.start().await?;
+    // Only the first boot opens these files. The shell blocks between
+    // requests with an advanced input offset and a writable output handle.
+    let setup = r#"
+        mkdir -p /mnt/ram && mount -t tmpfs ram /mnt/ram || exit 1
+        setsid sh -ec '
+            exec 3</workspace/in/lines 4>/workspace/out/log
+            cd /workspace/out
+            while read -r line <&3; do
+                echo "$line" >&4
+                echo "$line" > /mnt/ram/result
+                while [ ! -f /mnt/ram/go ]; do sleep 0.05; done
+                rm /mnt/ram/go
+            done
+        ' </dev/null >/dev/null 2>&1 &
+        until test -s /mnt/ram/result; do sleep 0.05; done
+        cat /mnt/ram/result
+    "#;
+    assert_eq!(read(&mut parent, setup).await?, "first");
+    let advance = "rm /mnt/ram/result && touch /mnt/ram/go && \
+        until test -s /mnt/ram/result; do sleep 0.05; done; cat /mnt/ram/result";
+    let protection = r#"
+        cd /workspace || exit 1
+        if echo bad > in/lines || touch in/new || rm in/lines; then exit 1; fi
+        # A guest remount cannot enable writes at the server.
+        mount -t virtiofs -o remount,rw kumoba-0 /workspace/in || exit 1
+        grep -Eq ' /workspace/in virtiofs rw(,| )' /proc/mounts || exit 1
+        if echo bad > in/lines || touch in/new || rm in/lines; then exit 1; fi
+        test "$(grep -c ' /workspace/in ' /proc/mounts)" = 1 &&
+        test "$(grep -c ' /workspace/out ' /proc/mounts)" = 1 &&
+        test "$(cat in/lines | head -1)" = first &&
+        ! cat out/escape
+    "#;
+    read(&mut parent, protection).await?;
+    parent.hibernate().await?;
+    let id = parent.id();
+    let generation = saved_generation(&state, &parent)?;
+    drop(parent);
+
+    fs::rename(&input, root.join("original"))?;
+    let mut parent = runtime.get(id).await?;
+    assert!(parent.set_mounts(vec![]).is_err());
+    assert!(parent.resume().await.is_err());
+    fs::create_dir(&input)?;
+    assert!(
+        parent
+            .resume()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("host folder identity changed")
+    );
+    fs::remove_dir(&input)?;
+    symlink(root.join("original"), &input)?;
+    assert!(parent.resume().await.is_err());
+    fs::remove_file(&input)?;
+    fs::rename(root.join("original"), &input)?;
+
+    // The grant is now valid, but a descriptor refers to a missing,
+    // replaced or redirected file. All three failures precede commit.
+    let log = output.join("log");
+    fs::rename(&log, root.join("saved"))?;
+    let failure = parent.resume().await.unwrap_err();
+    assert!(
+        failure.to_string().contains("saved memory retained"),
+        "{failure}"
+    );
+    fs::write(&log, "replacement")?;
+    assert!(parent.resume().await.is_err());
+    assert_eq!(fs::read_to_string(&log)?, "replacement");
+    fs::remove_file(&log)?;
+    symlink(root.join("outside"), &log)?;
+    assert!(parent.resume().await.is_err());
+    assert!(parent.is_hibernated());
+    assert_eq!(saved_generation(&state, &parent)?, generation);
+    fs::remove_file(&log)?;
+    fs::rename(root.join("saved"), &log)?;
+    parent.resume().await?;
+    expect_vm_reseeds(&mut parent, 1).await?;
+    assert_eq!(read(&mut parent, advance).await?, "second");
+    assert_eq!(fs::read_to_string(&log)?, "first\nsecond\n");
+    read(&mut parent, protection).await?;
+
+    // A failed capture must return the parent's original live descriptors.
+    fs::rename(&log, root.join("held"))?;
+    assert!(runtime.fork(&mut parent, 1).await.is_err());
+    fs::rename(root.join("held"), &log)?;
+    assert_eq!(read(&mut parent, "cat /mnt/ram/result").await?, "second");
+    let children = runtime.fork(&mut parent, 2).await?;
+    for (i, mut child) in children.into_iter().enumerate() {
+        assert_eq!(child.config().mounts, parent.config().mounts);
+        expect_vm_reseeds(&mut child, 2).await?;
+        assert_eq!(read(&mut child, advance).await?, "third");
+        read(&mut child, protection).await?;
+        read(&mut child, &format!("echo child > /workspace/out/child{i}")).await?;
+        assert_eq!(
+            read(&mut parent, &format!("cat /workspace/out/child{i}")).await?,
+            "child"
+        );
+        child.delete().await?;
+    }
+    assert_eq!(read(&mut parent, advance).await?, "third");
+    assert_eq!(fs::read_to_string(&log)?, "first\nsecond\nthird\n");
+    assert_eq!(
+        fs::read_to_string(input.join("lines"))?,
+        "first\nsecond\nthird\n"
+    );
+    assert!(!input.join("new").exists());
+    assert_eq!(fs::read_to_string(root.join("outside"))?, "private");
+    parent.delete().await?;
     Ok(())
 }

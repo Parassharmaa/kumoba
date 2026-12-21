@@ -11,10 +11,10 @@ index 0541129..2515d92 100644
   "krun-arch",
   "libloading",
 diff --git a/bindings/libkrun-via-cdylib/ffier-krun.json b/bindings/libkrun-via-cdylib/ffier-krun.json
-index 5fe1155..8ce7fb4 100644
+index 03e2702..ce19d37 100644
 --- a/bindings/libkrun-via-cdylib/ffier-krun.json
 +++ b/bindings/libkrun-via-cdylib/ffier-krun.json
-@@ -2463,7 +2463,7 @@
+@@ -2513,7 +2513,7 @@
          {
            "name": "snapshot",
            "doc": [
@@ -24,10 +24,10 @@ index 5fe1155..8ce7fb4 100644
            "receiver": "ref",
            "params": [
 diff --git a/include/libkrun.h b/include/libkrun.h
-index dce5f5b..4488985 100644
+index 67cdead..a9ec436 100644
 --- a/include/libkrun.h
 +++ b/include/libkrun.h
-@@ -951,7 +951,7 @@ typedef KrunResult (*krun_vmm_handle_pause_sync_fn)(KrunVmmHandle handle, KrunEr
+@@ -959,7 +959,7 @@ typedef KrunResult (*krun_vmm_handle_pause_sync_fn)(KrunVmmHandle handle, KrunEr
  KrunResult krun_vmm_handle_resume_sync(KrunVmmHandle handle, KrunError* err_out);
  typedef KrunResult (*krun_vmm_handle_resume_sync_fn)(KrunVmmHandle handle, KrunError* err_out);
 
@@ -446,7 +446,7 @@ index 259460d..1e078af 100644
 +    }
  }
 diff --git a/src/devices/src/virtio/mmio.rs b/src/devices/src/virtio/mmio.rs
-index 697787b..bc6066e 100644
+index 21aaf76..036fa1a 100644
 --- a/src/devices/src/virtio/mmio.rs
 +++ b/src/devices/src/virtio/mmio.rs
 @@ -573,15 +573,35 @@ impl Snapshottable for MmioTransport {
@@ -955,10 +955,10 @@ index 0000000..523e0e1
 +    return ret;
 +}
 diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
-index 6a8dda2..446478a 100644
+index 1b71f41..f240a12 100644
 --- a/src/libkrun/src/api/vmm_builder.rs
 +++ b/src/libkrun/src/api/vmm_builder.rs
-@@ -365,7 +365,7 @@ impl VmmHandle {
+@@ -373,7 +373,7 @@ impl VmmHandle {
          self.sync_control(None, false)
      }
 
@@ -967,7 +967,7 @@ index 6a8dda2..446478a 100644
      pub fn snapshot(&self, directory: &std::path::Path) -> Result<(), VmControlError> {
          self.sync_control(Some(directory.to_owned()), true)
      }
-@@ -376,7 +376,7 @@ impl VmmHandle {
+@@ -384,7 +384,7 @@ impl VmmHandle {
          path: Option<std::path::PathBuf>,
          pause: bool,
      ) -> Result<(), VmControlError> {
@@ -976,7 +976,7 @@ index 6a8dda2..446478a 100644
          {
              let (reply, result) = crossbeam_channel::bounded(1);
              {
-@@ -391,12 +391,12 @@ impl VmmHandle {
+@@ -399,12 +399,12 @@ impl VmmHandle {
                  .map_err(|e| VmControlError::Internal(e.to_string().into()))?
                  .map_err(|e| VmControlError::Internal(e.into()))
          }
@@ -991,7 +991,7 @@ index 6a8dda2..446478a 100644
              ))
          }
      }
-@@ -549,15 +549,29 @@ impl<'vmm> Vmm<'vmm> {
+@@ -557,15 +557,29 @@ impl<'vmm> Vmm<'vmm> {
                  vmm,
                  mut event_manager,
                  ..
@@ -1029,7 +1029,7 @@ index 6a8dda2..446478a 100644
              #[cfg(feature = "aws-nitro")]
              VmmInner::Nitro(enclave) => {
                  let exit_code = enclave.run().map_err(|e| {
-@@ -952,3 +966,9 @@ mod tests {
+@@ -961,3 +975,9 @@ mod tests {
          );
      }
  }
@@ -1040,10 +1040,10 @@ index 6a8dda2..446478a 100644
 +#[unsafe(no_mangle)]
 +pub extern "C" fn krun_kumoba_arm_parked_restore_v2() {}
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index de9ed96..5a773b9 100644
+index 66c6a39..26047b8 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
-@@ -1455,7 +1455,9 @@ pub fn build_microvm(
+@@ -1468,7 +1468,9 @@ pub fn build_microvm(
          .map_err(StartMicrovmError::Internal)?;
 
      let mut vmm = Vmm {
@@ -1054,7 +1054,7 @@ index de9ed96..5a773b9 100644
          devices_paused: false,
          #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))]
          vmgenid_enabled: vm_resources.acpi_enabled && !cfg!(feature = "tee"),
-@@ -1664,9 +1666,20 @@ pub fn build_microvm(
+@@ -1677,9 +1679,20 @@ pub fn build_microvm(
          println!("Starting TEE/microVM.");
      }
 
@@ -1076,7 +1076,7 @@ index de9ed96..5a773b9 100644
              if vmm.pci_device_manager.is_some()
                  || vm_resources.split_irqchip
                  || !vmm.vmgenid_enabled
-@@ -1675,7 +1688,32 @@ pub fn build_microvm(
+@@ -1688,7 +1701,14 @@ pub fn build_microvm(
                      "requires ACPI, MMIO and in-kernel irqchip without TEE".into(),
                  ));
              }
@@ -1088,6 +1088,14 @@ index de9ed96..5a773b9 100644
 +                ));
 +            }
 +            let _state = apply_restore(&mut vmm, &vcpus, dir)?;
++            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+             if CHECK_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
+                 // All CPU, KVM and device state was accepted. Leave devices
+                 // paused and never create the threads that enter KVM_RUN.
+@@ -1709,6 +1729,25 @@ pub fn build_microvm(
+                     return Err(StartMicrovmError::Restore("restore cancelled".into()));
+                 }
+             }
 +            #[cfg(target_arch = "aarch64")]
 +            {
 +                vmm.devices_paused = true;
@@ -1110,7 +1118,7 @@ index de9ed96..5a773b9 100644
              for device in vmm.mmio_device_manager.snapshottables() {
                  let mut device = device.lock().unwrap();
                  device.resume().map_err(|e| {
-@@ -1686,9 +1724,13 @@ pub fn build_microvm(
+@@ -1719,9 +1758,13 @@ pub fn build_microvm(
                  })?;
              }
          }
@@ -1126,7 +1134,7 @@ index de9ed96..5a773b9 100644
              dir.display()
          )));
      }
-@@ -1704,8 +1746,10 @@ pub fn build_microvm(
+@@ -1737,8 +1780,10 @@ pub fn build_microvm(
          })
          .map_err(StartMicrovmError::VmGenId)?;
      }
@@ -1139,7 +1147,7 @@ index de9ed96..5a773b9 100644
 
      // Clippy thinks we don't need Arc<Mutex<...
      // but we don't want to change the event_manager interface
-@@ -3337,13 +3381,18 @@ pub mod tests {
+@@ -3370,13 +3415,18 @@ pub mod tests {
      }
  }
 
@@ -1161,7 +1169,7 @@ index de9ed96..5a773b9 100644
      use super::vstate::VmState;
 
      let restore = |e: String| StartMicrovmError::Restore(e);
-@@ -3360,20 +3409,25 @@ fn apply_restore(
+@@ -3393,20 +3443,25 @@ fn apply_restore(
          &manifest.regions,
      )
      .map_err(|e| restore(e.to_string()))?;
@@ -1199,7 +1207,7 @@ index de9ed96..5a773b9 100644
      for (device, saved) in vmm
          .mmio_device_manager
          .snapshottables()
-@@ -3395,7 +3449,7 @@ fn apply_restore(
+@@ -3428,7 +3483,7 @@ fn apply_restore(
              })
              .map_err(|e| restore(format!("cannot restore device {}: {e:?}", saved.id)))?;
      }
@@ -1824,108 +1832,6 @@ index d6f66f5..be2c545 100644
                                  error!("could not confirm VM resume: {error}");
                                  vm.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
                              })
-diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
-index db87787..30d1f5e 100644
---- a/src/libkrun/src/vmm/snapshot.rs
-+++ b/src/libkrun/src/vmm/snapshot.rs
-@@ -74,24 +74,45 @@ pub struct Vmstate {
- }
-
- pub fn host_cpu() -> String {
--    let info = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
--    let mut fields = Vec::new();
--    for key in [
--        "vendor_id",
--        "cpu family",
--        "model",
--        "model name",
--        "CPU implementer",
--        "CPU part",
--    ] {
--        if let Some(value) = info.lines().find_map(|line| {
--            let (name, value) = line.split_once(':')?;
--            (name.trim() == key).then(|| value.trim().to_string())
--        }) {
--            fields.push(format!("{key}={value}"));
-+    #[cfg(target_os = "macos")]
-+    {
-+        let mut model = [0u8; 256];
-+        let mut len = model.len();
-+        let ret = unsafe {
-+            libc::sysctlbyname(
-+                c"hw.model".as_ptr(),
-+                model.as_mut_ptr().cast(),
-+                &mut len,
-+                std::ptr::null_mut(),
-+                0,
-+            )
-+        };
-+        if ret != 0 {
-+            return String::new();
-+        }
-+        format!("hvf:{}", String::from_utf8_lossy(&model[..len]))
-+    }
-+    #[cfg(target_os = "linux")]
-+    {
-+        let info = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-+        let mut fields = Vec::new();
-+        for key in [
-+            "vendor_id",
-+            "cpu family",
-+            "model",
-+            "model name",
-+            "CPU implementer",
-+            "CPU part",
-+        ] {
-+            if let Some(value) = info.lines().find_map(|line| {
-+                let (name, value) = line.split_once(':')?;
-+                (name.trim() == key).then(|| value.trim().to_string())
-+            }) {
-+                fields.push(format!("{key}={value}"));
-+            }
-         }
-+        fields.join(";")
-     }
--    fields.join(";")
- }
-
- impl Manifest {
-@@ -241,13 +262,15 @@ pub fn map_memory(
-         let aligned = (host as u64).is_multiple_of(page)
-             && saved.size.is_multiple_of(page)
-             && saved.offset.is_multiple_of(page);
--        if aligned {
-+        // HVF has already registered these host pages. Replacing the mapping
-+        // would detach it from Hypervisor.framework and the balloon manager.
-+        if cfg!(target_os = "linux") && aligned {
-             let mapped = unsafe {
-                 libc::mmap(
-                     host as *mut libc::c_void,
-                     saved.size as usize,
-                     libc::PROT_READ | libc::PROT_WRITE,
--                    libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE,
-+                    libc::MAP_PRIVATE | libc::MAP_FIXED | noreserve(),
-                     file.as_raw_fd(),
-                     saved.offset as libc::off_t,
-                 )
-@@ -537,3 +560,17 @@ mod tests {
-         fs::remove_dir_all(&dir).unwrap();
-     }
- }
-+
-+#[cfg(target_os = "linux")]
-+fn noreserve() -> i32 {
-+    libc::MAP_NORESERVE
-+}
-+#[cfg(target_os = "macos")]
-+fn noreserve() -> i32 {
-+    0
-+}
-+
-+#[cfg(target_os = "macos")]
-+mod hvf_state;
-+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-+pub(super) mod kvm_state;
 diff --git a/src/libkrun/src/vmm/snapshot/hvf_state.rs b/src/libkrun/src/vmm/snapshot/hvf_state.rs
 new file mode 100644
 index 0000000..32c4427
@@ -2337,6 +2243,108 @@ index 0000000..c8f080c
 +        assert_eq!(size(kvm_bindings::KVM_REG_SIZE_U512), 64);
 +    }
 +}
+diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
+index db87787..30d1f5e 100644
+--- a/src/libkrun/src/vmm/snapshot.rs
++++ b/src/libkrun/src/vmm/snapshot.rs
+@@ -74,24 +74,45 @@ pub struct Vmstate {
+ }
+
+ pub fn host_cpu() -> String {
+-    let info = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+-    let mut fields = Vec::new();
+-    for key in [
+-        "vendor_id",
+-        "cpu family",
+-        "model",
+-        "model name",
+-        "CPU implementer",
+-        "CPU part",
+-    ] {
+-        if let Some(value) = info.lines().find_map(|line| {
+-            let (name, value) = line.split_once(':')?;
+-            (name.trim() == key).then(|| value.trim().to_string())
+-        }) {
+-            fields.push(format!("{key}={value}"));
++    #[cfg(target_os = "macos")]
++    {
++        let mut model = [0u8; 256];
++        let mut len = model.len();
++        let ret = unsafe {
++            libc::sysctlbyname(
++                c"hw.model".as_ptr(),
++                model.as_mut_ptr().cast(),
++                &mut len,
++                std::ptr::null_mut(),
++                0,
++            )
++        };
++        if ret != 0 {
++            return String::new();
++        }
++        format!("hvf:{}", String::from_utf8_lossy(&model[..len]))
++    }
++    #[cfg(target_os = "linux")]
++    {
++        let info = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
++        let mut fields = Vec::new();
++        for key in [
++            "vendor_id",
++            "cpu family",
++            "model",
++            "model name",
++            "CPU implementer",
++            "CPU part",
++        ] {
++            if let Some(value) = info.lines().find_map(|line| {
++                let (name, value) = line.split_once(':')?;
++                (name.trim() == key).then(|| value.trim().to_string())
++            }) {
++                fields.push(format!("{key}={value}"));
++            }
+         }
++        fields.join(";")
+     }
+-    fields.join(";")
+ }
+
+ impl Manifest {
+@@ -241,13 +262,15 @@ pub fn map_memory(
+         let aligned = (host as u64).is_multiple_of(page)
+             && saved.size.is_multiple_of(page)
+             && saved.offset.is_multiple_of(page);
+-        if aligned {
++        // HVF has already registered these host pages. Replacing the mapping
++        // would detach it from Hypervisor.framework and the balloon manager.
++        if cfg!(target_os = "linux") && aligned {
+             let mapped = unsafe {
+                 libc::mmap(
+                     host as *mut libc::c_void,
+                     saved.size as usize,
+                     libc::PROT_READ | libc::PROT_WRITE,
+-                    libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE,
++                    libc::MAP_PRIVATE | libc::MAP_FIXED | noreserve(),
+                     file.as_raw_fd(),
+                     saved.offset as libc::off_t,
+                 )
+@@ -537,3 +560,17 @@ mod tests {
+         fs::remove_dir_all(&dir).unwrap();
+     }
+ }
++
++#[cfg(target_os = "linux")]
++fn noreserve() -> i32 {
++    libc::MAP_NORESERVE
++}
++#[cfg(target_os = "macos")]
++fn noreserve() -> i32 {
++    0
++}
++
++#[cfg(target_os = "macos")]
++mod hvf_state;
++#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
++pub(super) mod kvm_state;
 diff --git a/src/libkrun/src/vmm/tests.rs b/src/libkrun/src/vmm/tests.rs
 index 4c82b6b..ad0645a 100644
 --- a/src/libkrun/src/vmm/tests.rs

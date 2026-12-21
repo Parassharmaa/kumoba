@@ -50,14 +50,16 @@ impl Service {
         id: &str,
         port: u16,
     ) -> Option<(tokio::net::UnixStream, bool)> {
-        if let Some(path) = self.live_socket(id).await.ok()? {
-            return Some((tokio::net::UnixStream::connect(path).await.ok()?, true));
-        }
         let entry = self.entry(id).await.ok()?;
         let agent = {
             let mut sandbox = entry.sandbox.lock().await;
             if sandbox.is_paused() || sandbox.state().ok()? != State::Running {
                 return None;
+            }
+            if let Some(screen) = sandbox.screen_socket() {
+                let path = screen.with_file_name(LIVE_SOCKET);
+                drop(sandbox);
+                return Some((tokio::net::UnixStream::connect(path).await.ok()?, true));
             }
             sandbox.agent().ok()?
         };
@@ -66,10 +68,15 @@ impl Service {
 
     pub async fn live_view(&self, id: &str) -> ApiResult<Option<(OperationGuard, PathBuf)>> {
         let entry = self.entry(id).await?;
-        let sandbox = entry.sandbox.lock().await;
+        let mut sandbox = entry.sandbox.lock().await;
         let Some(screen) = sandbox.screen_socket() else {
             return Ok(None);
         };
+        if sandbox.needs_resume() {
+            sandbox.resume().await?;
+            self.observe(&entry, &mut sandbox)?;
+            self.record_memory(&entry, EventKind::Resumed);
+        }
         let live = screen.with_file_name(LIVE_SOCKET);
         let unavailable = |detail: String| {
             ApiError::Status(422, format!("the live view did not start ({detail})"))
@@ -127,7 +134,7 @@ impl Service {
     ) -> ApiResult<(OperationGuard, kumoba::Agent, Option<kumoba::Command>)> {
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
-        if sandbox.is_paused() {
+        if sandbox.needs_resume() {
             sandbox.resume().await?;
             self.observe(&entry, &mut sandbox)?;
             self.record_memory(&entry, EventKind::Resumed);
@@ -202,7 +209,7 @@ impl Service {
                 if restore_error.is_none() {
                     self.record_restore(&entry, Some(ResumeReason::Preview));
                 }
-            } else if sandbox.is_paused() {
+            } else if sandbox.needs_resume() {
                 sandbox.resume().await.map_err(preview_resume_error)?;
                 self.observe(&entry, &mut sandbox)?;
                 self.record_resumed(&entry, Some(ResumeReason::Preview));

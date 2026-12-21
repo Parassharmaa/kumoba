@@ -81,22 +81,30 @@ Pass the `nextCursor` it prints as `--cursor` to see only what happened since. A
 
 ## Pause, hibernate and fork
 
-With the bundled VM libraries, a Linux sandbox on x86_64 Linux, arm64 Linux or Apple silicon can keep its memory: its processes, open files and anything in `tmpfs` carry on where they were.
+With the bundled VM libraries, a Linux sandbox on x86_64 Linux, arm64 Linux or Apple silicon can keep its memory: its processes, open files and anything in `tmpfs` carry on where they were. On ARM, hibernation and fork need a kernel GICv3. [Native macOS guests](/guide/macos#pause-and-hibernate) support pause and hibernation on Apple silicon. Only Linux guests can fork.
 
 ```sh
 kumoba pause "$id"       # freeze the VM; its memory stays in RAM
 kumoba resume "$id"      # carry on; any command resumes it too
 kumoba hibernate "$id"   # save its memory next to the disk and stop it
 kumoba resume "$id"      # restore it, every process where it was
-kumoba fork "$id" --count 3   # three new sandboxes that carry on from this moment
+kumoba fork "$id" --count 3   # Linux only, three copies
 ```
 
-A paused sandbox keeps its running slot and its RAM. A hibernated one frees both, and its saved memory takes about as much disk as the guest has written to its RAM; `kumoba stop` discards it. A fork pauses the sandbox for a moment, then starts each copy with its own disk. Each child gets fresh entropy. If the original had a machine ID, the agent replaces it in each child. The child does not inherit secrets configured through kumobad.
+A paused sandbox keeps its running slot and its RAM. A hibernated one frees both. On Linux its saved memory takes about as much disk as the guest has written to its RAM. On macOS you need APFS and the same Mac for restore. `kumoba stop` discards saved memory.
+
+A local fork of a Linux guest pauses the sandbox for a moment, then starts each copy with its own disk. Each child gets fresh entropy. If the original had a machine ID, the agent replaces it in each child. The child does not inherit secrets configured through kumobad.
 
 The bundled ARM kernel has no VMGenID driver. On x86_64 Linux, each restore from hibernation and each fork changes the VM generation ID and signals the guest kernel to reseed its random number generator. Pausing and resuming keeps the same ID.
 
 > [!WARNING]
 > A fork copies everything already in process memory, including keys, TLS sessions and the state of random number and UUID generators. Processes can run before the kernel handles the signal. Fork before starting sensitive applications, or stop them before forking and restart them separately in each child. If you keep them running, arrange for them to reseed their generators, rotate keys that must be unique and establish new sessions before using them.
+
+Only x86_64 Linux supports hibernation and fork with host folders. If you use the Rust API to mount host folders, each child shares those folders with the parent and siblings. **Writes to a writable folder affect the host and every copy.** Use read-only mounts for shared inputs and keep private output on the sandbox disk. Stop applications that rely on exclusive access before you fork.
+
+On x86_64 Linux, use an unprivileged worker, the patched libkrun, Landlock ABI 3 or later and a filesystem that records creation times. Set `SandboxConfig.mounts` or call `set_mounts` while stopped. Choose separate canonical host directories outside the runtime store and targets below `/workspace`. The HTTP API does not accept host paths.
+
+Keep the original folders and files in place. A restore reopens guest-held files by identity and preserves their offsets. It does not roll back host edits. If a file is missing, replaced or inaccessible, put the original back, check its permissions and retry the restore. To abandon the saved memory, stop the sandbox before changing mounts. Close deleted files before hibernating or forking. Nested mounts, hard-linked files, special files and extended attributes are unsupported.
 
 A pause keeps connections open unless a peer times out. After a restore, or in a forked child, listening sockets survive but clients must reconnect. The parent keeps its connections. Check the outcome of interrupted commands and transfers before trying again. Close any live views before hibernating if you want the sandbox to stay asleep. A reconnect through a preview link can wake it. [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork) has the details.
 

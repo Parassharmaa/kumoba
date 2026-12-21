@@ -1916,54 +1916,12 @@ async fn a_failed_boot_records_no_run() {
     assert_eq!(service.entry(&id).await.unwrap().meta().stopped_at_ms, None);
 }
 
-async fn shut(daemon: &crate::testing::Daemon, runtime: &Runtime, old: Arc<Service>) {
-    use fs2::FileExt;
-    let ids = runtime.list().await.unwrap();
-    let weak = Arc::downgrade(&old);
-    drop(old);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while weak.strong_count() > 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "old service stayed alive"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    for id in ids {
-        let lock = daemon
-            .state_dir()
-            .join("sandboxes")
-            .join(id.to_string())
-            .join("disk.lock");
-        loop {
-            let unlocked = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock)
-                .ok()
-                .is_some_and(|file| {
-                    if file.try_lock_exclusive().is_ok() {
-                        let _ = file.unlock();
-                        true
-                    } else {
-                        false
-                    }
-                });
-            if unlocked {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "{id} stayed locked");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-}
-
 async fn reopen(
     daemon: &crate::testing::Daemon,
     runtime: &Runtime,
     old: Arc<Service>,
 ) -> Arc<Service> {
-    shut(daemon, runtime, old).await;
+    daemon.shut(runtime, old).await;
     daemon.service(runtime.clone()).await
 }
 
@@ -2001,7 +1959,7 @@ async fn stop_times_survive_a_restart_and_a_lost_daemon_closes_its_runs() {
         .unwrap();
     service.start(&unsaved).await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
-    shut(&daemon, &runtime, service).await;
+    daemon.shut(&runtime, service).await;
     let died = started_at + (now_ms() - started_at) / 2;
     std::fs::File::options()
         .write(true)
@@ -2227,7 +2185,7 @@ async fn a_daemon_lost_with_its_vms_is_stamped_at_its_last_heartbeat() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     let before_beat = now_ms();
     service.reap().await;
-    shut(&daemon, &runtime, service).await;
+    daemon.shut(&runtime, service).await;
     let started = std::fs::metadata(
         daemon
             .state_dir()
@@ -2306,6 +2264,24 @@ async fn a_shutdown_records_a_stop_for_every_running_sandbox() {
 }
 
 #[tokio::test]
+async fn a_second_move_commit_sees_a_deleted_source_as_missing() {
+    let daemon = crate::testing::Daemon::new();
+    let service = daemon.service(daemon.runtime().await).await;
+    let id = created(&service, BLOCKED).await;
+    let entry = service.entry(&id).await.unwrap();
+    let revision = transfer::revision(&entry.meta());
+    let lock = entry.sandbox.lock().await;
+    let first = service.delete_unchanged(&id, 0, Some(&revision));
+    let second = service.delete_unchanged(&id, 0, Some(&revision));
+    tokio::pin!(first, second);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    drop(lock);
+    first.await.unwrap();
+    assert_eq!(second.await.unwrap_err().status(), 404);
+}
+
+#[tokio::test]
 async fn racing_deletes_record_one_deletion() {
     let daemon = crate::testing::Daemon::new();
     let service = daemon.service(daemon.runtime().await).await;
@@ -2350,4 +2326,56 @@ async fn deleting_a_running_sandbox_records_its_stop_then_its_deletion() {
             (EventKind::Deleted, id.as_str(), None),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_restarted_daemon_keeps_native_memory_out_of_moves_and_cold_boots() {
+    let daemon = crate::testing::Daemon::new();
+    let runtime = daemon.runtime().await;
+    let image = tempfile::tempdir().unwrap();
+    for name in ["root.raw", "aux.img"] {
+        std::fs::write(image.path().join(name), name).unwrap();
+    }
+    std::fs::write(
+        image.path().join("machine.json"),
+        br#"{"cpus":1,"memory_mib":512}"#,
+    )
+    .unwrap();
+    let sandbox = runtime
+        .create(SandboxConfig::new(image.path()))
+        .await
+        .unwrap();
+    let id = sandbox.id().to_string();
+    drop(sandbox);
+    let dir = daemon
+        .state_dir()
+        .join("sandboxes")
+        .join(&id)
+        .canonicalize()
+        .unwrap();
+    let path = dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["version"] = 4.into();
+    manifest["memory"] = serde_json::json!({"directory":dir.join("memory")});
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let mut adopted = meta(0, None);
+    adopted.id = id.clone();
+    std::fs::create_dir_all(daemon.meta_dir()).unwrap();
+    std::fs::write(
+        daemon.meta_dir().join(format!("{id}.json")),
+        serde_json::to_vec(&adopted).unwrap(),
+    )
+    .unwrap();
+    let service = daemon.service(runtime).await;
+    let entry = service.entry(&id).await.unwrap();
+    {
+        let _lock = entry.sandbox.lock().await;
+        assert!(service.summary(&entry).unwrap().hibernated);
+    }
+    assert!(service.export(&id).await.is_err());
+    assert!(service.delete_unchanged(&id, 0, None).await.is_err());
+    assert!(service.resume(&id).await.is_err());
+    assert!(service.summary(&entry).unwrap().hibernated);
+    assert!(!dir.join("worker.log").exists());
 }

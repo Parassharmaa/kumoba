@@ -135,7 +135,8 @@ export class Sandbox implements AsyncDisposable {
 
   /**
    * Freeze the VM's vCPUs. Its processes and memory stay in RAM, and `resume()`, or any
-   * command or file call, picks up where it left off. Needs a Linux guest and Kumoba’s patched libkrun.
+   * command or file call, picks up where it left off. Supports Linux guests on x86_64 Linux, arm64 Linux or Apple silicon
+   * and macOS guests on Apple silicon.
    */
   async pause(options: CallOptions = {}): Promise<void> {
     this.current = toInfo(
@@ -153,7 +154,9 @@ export class Sandbox implements AsyncDisposable {
   /**
    * Save the VM's memory next to its disk and stop it, freeing its RAM. `resume()` or
    * `start()` restores it with every process where it was; `stop()` discards the saved memory.
-   * Needs a Linux guest, Kumoba’s patched libkrun and, on ARM, a kernel GICv3.
+   * Supports Linux guests on x86_64 Linux, arm64 Linux or Apple silicon.
+   * ARM Linux guests need a kernel GICv3. Native macOS guests need Apple silicon and APFS.
+   * Restore a macOS guest on the same Mac. A failed restore keeps its save for retry.
    */
   async hibernate(options: CallOptions = {}): Promise<void> {
     this.current = toInfo(
@@ -169,7 +172,7 @@ export class Sandbox implements AsyncDisposable {
    */
   async fork(options: ForkOptions = {}): Promise<Sandbox[]> {
     const summaries = await withDeadline(options, (signal) =>
-      this.context.api.fork(this.id, { count: options.count, labels: options.labels }, signal)
+      this.context.api.fork(this.id, options, signal)
     );
     return summaries.map((summary) => new Sandbox(this.context, toInfo(summary)));
   }

@@ -38,7 +38,9 @@ patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0004-init-workspace.patch"
 if [[ "$mode" == patched ]]; then
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0005-sparse-writes.patch"
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0006-vmgenid.patch"
-  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0007-arm-snapshot.patch"
+  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0009-virtiofs.patch"
+  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0010-check-restore.patch"
+  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0011-arm-snapshot.patch"
 fi
 libc=$(getconf GNU_LIBC_VERSION | tr ' ' -)
 export CARGO_TARGET_DIR="$cache/target-$mode-$libc"
@@ -64,6 +66,9 @@ mv "$output/libkrun.so.2.next" "$output/libkrun.so.2"
   rustc +1.99.0 -Vv
   gcc --version | head -1
   sha256sum "$archive" "$patches"/*.patch Cargo.lock init/init-binary/Cargo.lock "$output/libkrun.so.2" "$output/libkrun_init.so.0"
+  if [[ "$mode" == patched && $(uname -m) == x86_64 ]]; then
+    readelf --dyn-syms --wide "$output/libkrun.so.2" | grep -w kumoba_check_restore_v2
+  fi
   readelf -d "$output/libkrun.so.2" | grep SONAME | grep -F '[libkrun.so.2]'
   readelf -d "$output/libkrun_init.so.0" | grep SONAME | grep -F '[libkrun_init.so.0]'
 } > "$output/build-manifest.txt"

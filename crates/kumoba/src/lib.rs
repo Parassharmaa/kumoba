@@ -24,6 +24,7 @@ pub use egress::{
 mod execution;
 mod public_http;
 mod runtime;
+pub use runtime::transfer;
 mod secret_https;
 mod secret_stream;
 mod secrets;

@@ -5,7 +5,7 @@ mod name;
 mod network;
 mod policy;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use broker::{Broker, raw_target};
 #[cfg(test)]

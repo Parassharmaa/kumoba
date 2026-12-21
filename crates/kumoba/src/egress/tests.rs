@@ -1889,6 +1889,14 @@ async fn echo_server() -> SocketAddr {
     address
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) async fn established_echo_tunnel(path: &Path, target: &str) -> UnixStream {
+    let _dial = TestDial::new(&[target], echo_server().await);
+    let mut client = open_tunnel(path, target).await.unwrap();
+    assert!(echoes(&mut client).await);
+    client
+}
+
 async fn open_tunnel(path: &Path, target: &str) -> Option<UnixStream> {
     let mut client = UnixStream::connect(path).await.unwrap();
     client

@@ -114,6 +114,24 @@ d371e8385e751d26 https://host-a.example.com:7788: active tls version=0.10.0 gues
 345f7ed97ec0b278 https://host-b.example.com:7788: FAIL unhealthy (host 345f7ed97ec0b278 is unavailable: connecting timed out)
 ```
 
+## Fork or move with memory
+
+By default a fork stays beside the parent. On x86_64 Linux you can send a fork to another trusted host with `kumoba fork "$id" --host HOST_ID` or let the fleet pick another host with `--host auto`. The HTTP field is `host` and the SDK accepts `sandbox.fork({ host: "auto" })`. All children go to one host and share a checkpoint, including the parent's processes and open files. Each gets its own disk, random seed and machine ID. A single daemon rejects the `host` option.
+
+> [!WARNING]
+> A memory checkpoint can contain credentials and private data. Enable transfers only between hosts you trust to run each other's VM state. Anyone with fleet API access can request a fork between enabled hosts. Protect the fleet machine and both state directories as you would the guest disks and RAM.
+
+1. Connect each host over mutual TLS (including pairing) or a private Unix socket. Use matching CPUs and identical builds of the worker, patched libkrun 2.0.0, libkrun_init and firmware. Only snapshot format 3 is supported.
+2. On each host, create a different high-entropy ASCII token of at least 32 bytes, separate from its API token. Set the file mode to 0600 and set `KUMOBAD_TRANSFER_TOKEN_FILE` to its path before starting the host.
+3. Copy each transfer token securely into a private directory on the fleet machine, with mode 0600 and the host ID as the filename. Set `KUMOBA_FLEET_TRANSFER_DIR` to that directory for both the fleet server and the `kumobad fleet` commands. Only include trusted hosts.
+4. Fork a started sandbox, or hibernate it and use `kumobad fleet move` as below. The moved sandbox stays hibernated under its new ID until you resume it. Remove host secrets before a move. Forks omit host secret bindings. For checkpoints saved before this feature, resume and hibernate again on the original host before moving.
+
+The fleet checks architecture, guest protocol, CPU, worker, firmware and patched libkrun build. It skips unavailable or draining hosts and reports rejection reasons by host. A fork needs running slots and memory for every child. A move needs room for the stopped sandbox and enough memory budget to run it later. The destination checks disk space during reception. Leave space for each child's writable layer and for a temporary copy of the writable disk during validation and again on first resume.
+
+The source resumes after making the checkpoint. The fleet streams sparse memory, VM state and the disk layer, including the base when it cannot verify a matching image on the destination. Raw disks travel in full apart from holes. Time to first use grows with the data sent. The destination checks a move with its actual VMM and a temporary disk before acknowledging it. Validation stops before any guest vCPU runs. It needs no connection to the source after the copy. Public archives remain disk-only.
+
+A transfer failure leaves the source in place. A failed child restore fails the fork. A failed first restore of a moved sandbox keeps its checkpoint for another attempt. After a lost reply, check both hosts before retrying. The fleet only deletes an unchanged hibernated source after a fresh acknowledgment from the destination. If the source changed during the move, both copies remain.
+
 ## Move sandboxes between hosts
 
 A stopped sandbox lives on the host that created it. To move one, or to empty a host you drain:
@@ -123,11 +141,11 @@ kumobad fleet move HOST_A.SANDBOX_ID HOST_B   # or leave HOST_B out for the acti
 kumobad fleet drain HOST_A --move-stopped     # drain, then move every stopped sandbox off it
 ```
 
-Both export the sandbox from its host, import it on another active host of the same architecture and guest protocol, and only then delete the original, printing a line `{"from": "...", "to": "..."}` per sandbox with its new id. Without a named host the fleet picks among the hosts with room for the disk, and a drain spreads its moves across the hosts with room, sending each to the one that has taken the fewest bytes so far; a host that refuses the import (short of disk, draining, or the disk is larger than its images) passes it to the next.
+For a stopped sandbox without saved memory, both commands export the sandbox from its host, import it on another active host of the same architecture and guest protocol, and only then delete the original, printing a line `{"from": "...", "to": "..."}` per sandbox with its new id. Without a named host the fleet picks among the hosts with room for the disk, and a drain spreads its moves across the hosts with room, sending each to the one that has taken the fewest bytes so far; a host that refuses the import (short of disk, draining, or the disk is larger than its images) passes it to the next.
 
 - A moved sandbox takes its whole disk on the new host, even where it shared most of it with its image on the old one, so a host taking many moves needs that much free space.
-- The original is deleted only if it is still stopped as it was when it was exported. If it was started in between, it stays, the copy is removed, and the line has an `error`; move it again.
-- A sandbox that fails stays where it was, with an `error` in its line, and `drain --move-stopped` exits 1. If the reply to an import is lost, the copy may already exist on the new host while the original stays too; running the same command again finds that copy by its `movedFrom` key and finishes the move instead of copying again.
+- The original is deleted only if it is still stopped as it was when it was exported. If it changed or another move raced with this one, the fleet keeps the destination and reports its ID in the error. Check both hosts before removing any duplicate. Upgrade older source hosts before moving, as they reject the revision guard.
+- A sandbox that fails stays where it was, with an `error` in its line, and `drain --move-stopped` exits 1. If the reply to an import is lost, the copy may already exist on the new host while the original stays too; running the same command again checks the disk receipt on eligible hosts and compares fresh exports of both disks and settings before reusing a copy. A named move checks only that host. Memory receipts cannot be reused for disk moves.
 - Secrets stay behind: set them again on the new host. Running sandboxes are not moved: stop them, or let them stop, and run the command again. A host that is down can't export, so move sandboxes off a host while it still answers.
 
 Through the fleet API, `GET /v1/sandboxes/{id}/export` reaches the sandbox's host and `POST /v1/sandboxes/import?host=HOST_ID` sends an archive to that host, or to the active host with the most free disk without `host`.

@@ -15,11 +15,14 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 ### Added
 
 - Pause, hibernate and fork Linux sandboxes on arm64 Linux with KVM or Apple silicon with Hypervisor.framework. Hibernation and fork require a kernel GICv3. Mac releases now include the patched VM libraries.
+- On x86_64 Linux with Landlock, sandboxes created through the Rust API can hibernate and fork with host folders and open files. Children share the same folders and access modes. If a saved file or folder is missing or replaced, you can put the original back and retry the restore.
 - The TypeScript SDK names missing fleet hosts on list, event and access-log pages. Use `kumoba.accessLogPage()` to resume a partial read or catch `AccessLogIncompleteError` from `kumoba.accessLog()`.
 - On x86_64 Linux, each restore from hibernation and each forked child gets a fresh VM generation ID so the guest kernel can reseed its random number generator. Running applications still need to refresh their own random state, keys and sessions.
 - Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. The default image's `kumoba-browse` now uses a dedicated profile with loopback debugging enabled.
 - Live views reconnect after a transport reset. The CLI and TypeScript SDK retry interrupted reads once after a confirmed restore. The access log marks connections cut off by hibernation as `reset`.
+- Pause and resume macOS sandboxes on Apple silicon. On APFS, `kumoba hibernate` saves the VM for `resume` or `start` on the same Mac. A failed restore keeps the save for retry. See [macOS sandboxes](https://kumoba.dev/guide/macos).
 - Desktop screenshots and UI trees now return a `stateId`. Use it to reject input when the observation has changed, or send up to 32 ordered inputs together with `kumoba actions`, the HTTP API, MCP or the TypeScript SDK.
+- Trusted x86_64 Linux fleets can fork a running sandbox onto another compatible host with `kumoba fork --host` or `sandbox.fork({ host })`, and move hibernated sandboxes with their processes and memory using `kumobad fleet move`.
 - `kumoba dashboard --open` shows active desktops on one daemon in a live grid. Expand a tile to take control, or share a watch-only dashboard with `kumoba dashboard --watch-only`. The TypeScript SDK exposes `kumoba.dashboard()`.
 
 ### Fixed
