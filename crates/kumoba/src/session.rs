@@ -269,13 +269,24 @@ impl Sandbox {
         let Some(memory) = self.manifest.memory.clone() else {
             return self.boot_with(reservation, None).await;
         };
+        let init = self
+            .inner
+            .config
+            .library
+            .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
+        if !init.is_file() {
+            return Err(Error::Boot(format!(
+                "libkrun 2 requires {}; saved memory retained",
+                init.display()
+            )));
+        }
         let restored = self
             .boot_with(reservation, Some(memory.directory.clone()))
             .await;
         if self.manifest.memory.is_some() {
             return restored;
         }
-        if memory.directory.starts_with(&self.directory) {
+        if !memory.fork && memory.directory == self.directory.join(MEMORY_DIR) {
             let _ = std::fs::remove_dir_all(&memory.directory);
         }
         if let Err(error) = restored {
@@ -305,7 +316,7 @@ impl Sandbox {
             return Ok(());
         };
         save_manifest(&self.directory, &self.manifest)?;
-        if memory.directory.starts_with(&self.directory) {
+        if !memory.fork && memory.directory == self.directory.join(MEMORY_DIR) {
             let _ = std::fs::remove_dir_all(&memory.directory);
         }
         Ok(())
@@ -465,12 +476,9 @@ impl Sandbox {
             .to_str()
             .filter(|path| !path.contains('\n'))
             .ok_or_else(|| Error::InvalidInput("unusable memory snapshot path".into()))?;
-        let was_paused = self.is_paused();
+        // The synchronous VMM operation restores the previous run state on error.
         if let Err(error) = self.control(&format!("snapshot {command}")).await {
             let _ = std::fs::remove_dir_all(directory);
-            if matches!(error, Error::Memory(_)) && !was_paused {
-                let _ = self.control("resume").await;
-            }
             return Err(error);
         }
         if let Phase::Running(vm) = &mut self.phase {
@@ -580,15 +588,8 @@ impl Sandbox {
             disk_format,
             restore,
         };
-        // Native memory stays committed through worker startup, the guest
-        // handshake, clock and trust setup. Only restore_native consumes it.
-        if !native_restore {
-            if worker.restore.is_some() {
-                self.manifest.memory = None;
-            }
-            self.manifest.clean = false;
-            save_manifest(&self.directory, &self.manifest)?;
-        }
+        let mut encoded = serde_json::to_vec(&worker)?;
+        encoded.push(b'\n');
         let log = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -623,11 +624,41 @@ impl Sandbox {
             });
         }
         let mut child = process.spawn()?;
-        let owner = child.stdin.take().unwrap();
-        let control = child
-            .stdout
-            .take()
-            .map(|output| BufReader::new(output).lines());
+        let mut owner = child.stdin.take().unwrap();
+        let mut control = BufReader::new(child.stdout.take().unwrap()).lines();
+        if worker.restore.is_some() {
+            // The worker must load the libraries and resolve the restore API before
+            // we consume the snapshot. It cannot start vCPUs until we commit below.
+            let prepared = tokio::time::timeout(boot_timeout, async {
+                owner
+                    .write_all(kumoba_protocol::PREPARE_RESTORE.as_bytes())
+                    .await?;
+                owner.write_all(&encoded).await?;
+                owner.flush().await?;
+                control.next_line().await
+            })
+            .await;
+            if !matches!(prepared, Ok(Ok(Some(ref line))) if line == kumoba_protocol::RESTORE_READY)
+            {
+                return Err(Error::BootFailed(BootFailure::with_log(
+                    "worker could not prepare restore; saved memory retained",
+                    self.directory.join("worker.log"),
+                )));
+            }
+            encoded = kumoba_protocol::COMMIT_RESTORE.as_bytes().to_vec();
+        }
+        // Only restore_native consumes a native save, after agent readiness,
+        // clock synchronization and trust setup have succeeded.
+        if !native_restore {
+            let memory = self.manifest.memory.take();
+            let clean = self.manifest.clean;
+            self.manifest.clean = false;
+            if let Err(error) = save_manifest(&self.directory, &self.manifest) {
+                self.manifest.memory = memory;
+                self.manifest.clean = clean;
+                return Err(error);
+            }
+        }
         let (kill, mut kill_rx) = oneshot::channel();
         let (exit_tx, exit) = watch::channel(None);
         let inner = self.inner.clone();
@@ -659,7 +690,7 @@ impl Sandbox {
         });
         self.phase = Phase::Running(Box::new(Running {
             owner: Some(owner),
-            control,
+            control: Some(control),
             paused: false,
             socket,
             agent: None,
@@ -679,8 +710,6 @@ impl Sandbox {
             unreachable!()
         };
         let mut guard = CancelGuard { vm, armed: true };
-        let mut encoded = serde_json::to_vec(&worker)?;
-        encoded.push(b'\n');
         let owner = guard.vm.owner.as_mut().unwrap();
         let sent = match owner.write_all(&encoded).await {
             Ok(()) => owner.flush().await,
@@ -1513,6 +1542,127 @@ mod tests {
             serde_json::from_reader(File::open(sandbox.directory.join("manifest.json")).unwrap())
                 .unwrap();
         manifest.config.network
+    }
+
+    #[tokio::test]
+    async fn missing_or_unloadable_init_leaves_hibernation_retryable() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"disk").unwrap();
+        let worker = state.path().join("worker");
+        std::fs::write(
+            &worker,
+            "#!/bin/sh\nread -r config\necho 'cannot load init' >&2\nexit 125\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        let ram = directory.join("memory.img");
+        std::fs::write(&ram, b"saved guest").unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory,
+            fork: false,
+        });
+        sandbox.manifest.clean = true;
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let manifest = sandbox.directory.join("manifest.json");
+        let before = std::fs::read(&manifest).unwrap();
+
+        let error = sandbox.resume().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(kumoba_protocol::KRUN_INIT_LIBRARY)
+        );
+        assert!(!sandbox.directory.join("worker.log").exists());
+        assert!(sandbox.is_hibernated());
+        assert!(sandbox.take_restore_error().is_none());
+        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+        assert_eq!(std::fs::read(&ram).unwrap(), b"saved guest");
+
+        // An existing file can still fail to load. Only worker readiness permits consumption.
+        std::fs::write(
+            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
+            b"broken",
+        )
+        .unwrap();
+        let error = sandbox.resume().await.unwrap_err();
+        assert!(error.to_string().contains("cannot load init"), "{error}");
+        assert!(sandbox.take_restore_error().is_none());
+        assert!(!sandbox.directory.join("worker-restore.log").exists());
+        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+        assert_eq!(std::fs::read(&ram).unwrap(), b"saved guest");
+        let id = sandbox.id();
+        drop(sandbox);
+        assert!(runtime.get(id).await.unwrap().is_hibernated());
+    }
+
+    #[tokio::test]
+    async fn rejected_memory_retries_the_same_disk_without_deleting_sandbox_files() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = state.path().join("worker");
+        std::fs::write(
+            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
+            b"stub",
+        )
+        .unwrap();
+        // Record both attempts in the worker logs and refuse to boot.
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+IFS= read -r config
+case "$config" in
+    "prepare-restore "*)
+        config=${config#prepare-restore }
+        echo restore-ready
+        IFS= read -r command
+        [ "$command" = restore ] || exit 1
+        ;;
+esac
+printf '%s' "$config" >&2
+exit 125
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"original").unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let disk = sandbox.directory.join("root.raw");
+        std::fs::write(&disk, b"retained").unwrap();
+        // A bad memory path must never cause cleanup to remove the sandbox itself.
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory: sandbox.directory.clone(),
+            fork: false,
+        });
+        assert!(sandbox.start().await.is_err());
+        assert!(sandbox.take_restore_error().is_some());
+        let attempt = |name: &str| -> WorkerConfig {
+            serde_json::from_reader(File::open(sandbox.directory.join(name)).unwrap()).unwrap()
+        };
+        let restore = attempt("worker-restore.log");
+        let cold = attempt("worker.log");
+        assert_eq!(restore.restore.as_ref(), Some(&sandbox.directory));
+        assert_eq!(cold.restore, None);
+        assert_eq!(restore.disk, disk);
+        assert_eq!(cold.disk, disk);
+        assert_eq!(std::fs::read(disk).unwrap(), b"retained");
     }
 
     #[tokio::test]
