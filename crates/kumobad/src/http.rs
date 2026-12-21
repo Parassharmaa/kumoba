@@ -351,11 +351,28 @@ where
         .map_err(|error| ApiError::Io(std::io::Error::other(error)))?
 }
 
-async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResult<Response<Body>> {
+async fn route(request: Request<Incoming>, service: Arc<Service>) -> ApiResult<Response<Body>> {
     let Some(resolved) = crate::catalog::resolve(request.method(), request.uri().path()) else {
         return Err(ApiError::Status(404, "route not found".into()));
     };
     known_params(&query(&request), resolved.query)?;
+    if matches!(
+        resolved.operation,
+        Operation::ReadFile | Operation::ListFiles | Operation::Screenshot | Operation::UiTree
+    ) {
+        let entry = service
+            .entry(resolved.id.as_deref().expect("sandbox read"))
+            .await?;
+        return entry.guest_read(dispatch(request, service, resolved)).await;
+    }
+    dispatch(request, service, resolved).await
+}
+
+async fn dispatch(
+    mut request: Request<Incoming>,
+    service: Arc<Service>,
+    resolved: crate::catalog::Resolved,
+) -> ApiResult<Response<Body>> {
     let id = resolved.id.unwrap_or_default();
     match resolved.operation {
         Operation::Commands => Ok(json_response(200, crate::catalog::catalog())),

@@ -113,6 +113,7 @@ export type FakeKumobad = {
   desktopRequests: unknown[];
   browserActions: { method: string; path: string; body: unknown }[];
   desktopActions: { id: string; action: string; query: string; body: unknown }[];
+  restored?: (method: string, path: string) => boolean;
   stall: (method: string, path: string) => boolean;
   stalled: string[];
   stalledClosed: number;
@@ -280,6 +281,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       const url = new URL(request.url ?? "/", "http://fake");
       const parts = url.pathname.split("/").filter(Boolean);
       const method = request.method ?? "GET";
+      if (fake.restored?.(method, url.pathname)) {
+        send(response, 503, { error: "unavailable", reason: "sandbox_restored" });
+        return;
+      }
       if (fake.stall(method, url.pathname)) {
         fake.stalled.push(`${method} ${url.pathname}`);
         response.on("close", () => {

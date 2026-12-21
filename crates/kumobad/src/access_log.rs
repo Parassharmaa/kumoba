@@ -69,6 +69,7 @@ impl AccessEntry {
                 kumoba::AccessDecision::Denied => "denied",
                 kumoba::AccessDecision::Failed => "failed",
                 kumoba::AccessDecision::Revoked => "revoked",
+                kumoba::AccessDecision::Reset => "reset",
             }
             .to_string(),
             bytes_in: record.bytes_in,
@@ -312,6 +313,7 @@ mod tests {
             (kumoba::AccessDecision::Allowed, "allowed"),
             (kumoba::AccessDecision::Failed, "failed"),
             (kumoba::AccessDecision::Revoked, "revoked"),
+            (kumoba::AccessDecision::Reset, "reset"),
         ] {
             let entry = AccessEntry::new(
                 "sbx".into(),

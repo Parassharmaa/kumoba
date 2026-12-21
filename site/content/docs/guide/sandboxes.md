@@ -91,7 +91,9 @@ kumoba resume "$id"      # restore it, every process where it was
 kumoba fork "$id" --count 3   # three new sandboxes that carry on from this moment
 ```
 
-A paused sandbox keeps its running slot and its RAM. A hibernated one frees both, and its saved memory takes about as much disk as the guest has written to its RAM; `kumoba stop` discards it. A fork pauses the sandbox for a moment, then starts each copy with its own disk, random seed and machine id, without the original's secrets. Restored and forked guests see their network connections reset and reconnect. [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork) has the details.
+A paused sandbox keeps its running slot and its RAM. A hibernated one frees both, and its saved memory takes about as much disk as the guest has written to its RAM; `kumoba stop` discards it. A fork pauses the sandbox for a moment, then starts each copy with its own disk, random seed and machine id, without the original's secrets.
+
+A pause keeps connections open unless a peer times out. After a restore, or in a forked child, listening sockets survive but clients must reconnect. The parent keeps its connections. Check the outcome of interrupted commands and transfers before trying again. Close any live views before hibernating if you want the sandbox to stay asleep. A reconnect through a preview link can wake it. [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork) has the details.
 
 To move a stopped sandbox to another host, export it there and import it:
 

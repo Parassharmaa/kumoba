@@ -381,6 +381,88 @@ function asError(error) {
   return error instanceof Error ? error : new Error(String(error));
 }
 function connectViewer(canvas, url, options = {}) {
+  if (!options.reconnect) return connectStream(canvas, url, options);
+  const target = String(url);
+  const { firstFrameTimeoutMs = 65e3, ...settings } = options;
+  let deadline;
+  let attempts = 0;
+  let retry;
+  let connected = false;
+  let ready = false;
+  let watchOnly = false;
+  let viewOnly = options.viewOnly ?? false;
+  function waitForFrame() {
+    deadline = setTimeout(() => {
+      clearTimeout(retry);
+      stream.close();
+      options.onClose?.({ connected, error: new Error("The live view sent no frame in time") });
+    }, firstFrameTimeoutMs);
+  }
+  function start() {
+    return connectStream(
+      canvas,
+      target,
+      {
+        ...settings,
+        viewOnly: true,
+        onConnect: () => {
+          clearTimeout(deadline);
+          connected = true;
+          ready = true;
+          attempts = 0;
+          stream.setViewOnly(watchOnly || viewOnly);
+          options.onConnect?.();
+        },
+        onClose: (close) => {
+          clearTimeout(deadline);
+          ready = false;
+          options.onClose?.({ ...close, connected });
+        }
+      },
+      () => {
+        if (ready) waitForFrame();
+        ready = false;
+        if (attempts >= 6) return false;
+        retry = setTimeout(
+          () => {
+            stream = start();
+          },
+          500 * 2 ** attempts++
+        );
+        options.onReconnecting?.();
+        return true;
+      },
+      () => {
+        watchOnly = true;
+      }
+    );
+  }
+  let stream = start();
+  waitForFrame();
+  return {
+    get stats() {
+      return stream.stats;
+    },
+    viewOnly: () => watchOnly || viewOnly,
+    watchOnly: () => watchOnly,
+    setViewOnly: (next) => {
+      if (watchOnly) return;
+      viewOnly = next;
+      if (ready) stream.setViewOnly(next);
+    },
+    key: (event) => stream.key(event),
+    typeText: (text) => stream.typeText(text),
+    paste: (text, shift) => stream.paste(text, shift),
+    copyFromDesktop: () => stream.copyFromDesktop(),
+    releaseHeldInput: () => stream.releaseHeldInput(),
+    close: () => {
+      clearTimeout(deadline);
+      clearTimeout(retry);
+      stream.close();
+    }
+  };
+}
+function connectStream(canvas, url, options, reconnect, onWatchOnly) {
   const context = canvas.getContext("2d", { alpha: false });
   const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
@@ -461,11 +543,11 @@ function connectViewer(canvas, url, options = {}) {
     stats.decodeMs += performance.now() - started;
     return [0, 1, 2, 3].map((index) => codec.kv_dirty(index));
   };
-  const end = (error) => {
+  const end = (error, transient = false) => {
     if (closed) return;
-    const wasConnected = connected;
     shutdown();
-    options.onClose?.(error ? { connected: wasConnected, error } : { connected: wasConnected });
+    if (transient && reconnect?.()) return;
+    options.onClose?.(error ? { connected, error } : { connected });
   };
   const present = () => {
     animation = 0;
@@ -525,8 +607,7 @@ function connectViewer(canvas, url, options = {}) {
   const firstFrameTimeout = options.firstFrameTimeoutMs === void 0 ? void 0 : setTimeout(() => {
     if (!connected) end(new Error("The live view sent no frame in time"));
   }, options.firstFrameTimeoutMs);
-  const handle = (codec, data) => {
-    const message2 = parseMessage(data);
+  const handle = (codec, message2) => {
     if (message2.type === "hello") {
       if (!codec.kv_open(message2.width, message2.height))
         throw new Error("The desktop size is not supported");
@@ -534,18 +615,13 @@ function connectViewer(canvas, url, options = {}) {
       canvas.height = message2.height;
       image = null;
       chords = apple || message2.chords;
-      if (message2.watchOnly) {
-        watchOnly = true;
-        viewOnly = true;
-        applyCursor();
-      }
       transmit({ type: "pause", paused: document.hidden });
       return;
     }
     if (message2.type === "frame") {
       const arrived = performance.now();
       stats.received++;
-      stats.bytes += data.byteLength;
+      stats.bytes += message2.data.buffer.byteLength;
       queue.push({
         sequence: message2.sequence,
         arrived,
@@ -575,23 +651,30 @@ function connectViewer(canvas, url, options = {}) {
   };
   socket.onmessage = (event) => {
     if (closed || typeof event.data === "string") return;
-    if (!decoder) {
-      early.push(event.data);
-      return;
-    }
     try {
-      handle(decoder, event.data);
+      const message2 = parseMessage(event.data);
+      if (message2.type === "hello" && message2.watchOnly) {
+        watchOnly = true;
+        viewOnly = true;
+        onWatchOnly?.();
+        applyCursor();
+      }
+      if (!decoder) early.push(message2);
+      else handle(decoder, message2);
     } catch (error) {
       end(asError(error));
     }
   };
-  socket.onclose = (event) => end(event.reason ? new Error(event.reason) : void 0);
+  socket.onclose = (event) => end(
+    event.reason ? new Error(event.reason) : void 0,
+    [1001, 1006, 1012, 1013].includes(event.code)
+  );
   createDecoder().then(
     (codec) => {
       if (closed) return;
       decoder = codec;
       try {
-        for (const data of early.splice(0)) handle(codec, data);
+        for (const message2 of early.splice(0)) handle(codec, message2);
       } catch (error) {
         end(asError(error));
       }

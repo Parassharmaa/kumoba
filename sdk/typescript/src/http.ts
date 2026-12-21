@@ -308,6 +308,26 @@ export class Http {
   }
 
   async open(init: HttpInit): Promise<IncomingMessage> {
+    try {
+      return await this.openOnce(init);
+    } catch (error) {
+      // Only the daemon knows that this read crossed a successful restore.
+      // A successful response, including a partial download, never gets here.
+      if (
+        init.method === "GET" &&
+        init.json === undefined &&
+        init.body === undefined &&
+        error instanceof KumobaError &&
+        error.status === 503 &&
+        error.reason === "sandbox_restored" &&
+        error.retryAfterSeconds === undefined
+      )
+        return this.openOnce(init);
+      throw error;
+    }
+  }
+
+  private async openOnce(init: HttpInit): Promise<IncomingMessage> {
     if (init.signal?.aborted) throw abortedError(init.signal);
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
     const payload = init.json === undefined ? undefined : Buffer.from(JSON.stringify(init.json));
