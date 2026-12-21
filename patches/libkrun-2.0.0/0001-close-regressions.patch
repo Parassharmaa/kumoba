@@ -1,17 +1,18 @@
---- a/src/devices/src/virtio/vsock/unix.rs
-+++ b/src/devices/src/virtio/vsock/unix.rs
-@@ -765,5 +765,183 @@
- impl AsRawFd for UnixAcceptorProxy {
-     fn as_raw_fd(&self) -> RawFd {
-         self.fd.as_raw_fd()
-+    }
-+}
+diff --git a/src/devices/src/virtio/vsock/unix_proxy/mod.rs b/src/devices/src/virtio/vsock/unix_proxy/mod.rs
+index 45f61bb..50b49fe 100644
+--- a/src/devices/src/virtio/vsock/unix_proxy/mod.rs
++++ b/src/devices/src/virtio/vsock/unix_proxy/mod.rs
+@@ -516,3 +516,194 @@ impl AsRawFd for UnixAcceptorProxy {
+         sys::as_raw_acceptor_fd(self)
+     }
+ }
 +
-+#[cfg(all(test, target_os = "linux"))]
++#[cfg(all(test, unix))]
 +mod close_regressions {
 +    use super::*;
-+    use crate::virtio::queue::{tests::VirtQueue, DescriptorChain};
++    use crate::virtio::queue::{DescriptorChain, tests::VirtQueue};
 +    use std::{io::Write, os::unix::net::UnixStream};
++    #[cfg(target_os = "linux")]
 +    use utils::epoll::{ControlOperation, Epoll, EpollEvent};
 +    use vm_memory::{Bytes, GuestAddress};
 +
@@ -38,8 +39,15 @@
 +        }
 +        vq.avail.idx.set(count);
 +    }
++    #[cfg(target_os = "macos")]
++    fn closed_event(_proxy: &UnixProxy, mut peer: UnixStream, bytes: &[u8]) -> EventSet {
++        peer.write_all(bytes).unwrap();
++        drop(peer);
++        EventSet::IN | EventSet::HANG_UP
++    }
++    #[cfg(target_os = "linux")]
 +    fn closed_event(proxy: &UnixProxy, mut peer: UnixStream, bytes: &[u8]) -> EventSet {
-+        let epoll = Epoll::new().unwrap();
++        let mut epoll = Epoll::new().unwrap();
 +        epoll
 +            .ctl(
 +                ControlOperation::Add,
@@ -66,6 +74,10 @@
 +            let used = vq.used.ring[i].get();
 +            let addr = 0x1000 + u64::from(used.id) * 0x1000;
 +            let op: u16 = mem.read_obj(GuestAddress(addr + 30)).unwrap();
++            if op == uapi::VSOCK_OP_SHUTDOWN {
++                let flags: u32 = mem.read_obj(GuestAddress(addr + 32)).unwrap();
++                assert_eq!(flags, uapi::VSOCK_FLAGS_SHUTDOWN_SEND);
++            }
 +            ops.push(op);
 +            if op == uapi::VSOCK_OP_RW {
 +                let len: u32 = mem.read_obj(GuestAddress(addr + 24)).unwrap();
@@ -89,7 +101,7 @@
 +        proxy.update_peer_credit(&pkt)
 +    }
 +    #[test]
-+    fn final_bytes_precede_reset_on_combined_readable_hangup() {
++    fn final_bytes_precede_shutdown_on_combined_readable_hangup() {
 +        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
 +        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
 +        buffers(&vq, 16);
@@ -98,11 +110,11 @@
 +        let ev = closed_event(&proxy, peer, payload);
 +        let update = proxy.process_event(ev);
 +        assert_eq!(received(&mem, &vq).0, payload);
-+        assert_eq!(received(&mem, &vq).1.last(), Some(&uapi::VSOCK_OP_RST));
-+        assert_eq!(proxy.status, ProxyStatus::Closed);
++        assert_eq!(received(&mem, &vq).1.last(), Some(&uapi::VSOCK_OP_SHUTDOWN));
++        assert!(proxy.host_read_closed);
 +        assert!(update.signal_queue);
-+        assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
-     }
++        assert_eq!(update.polling.unwrap().2, EventSet::empty());
++    }
 +    #[test]
 +    fn hangup_waits_for_credit_without_losing_tail() {
 +        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
@@ -121,7 +133,7 @@
 +        credit(&mut proxy, &mem, &vq, 1024);
 +        proxy.process_event(ev);
 +        assert_eq!(received(&mem, &vq).0, b"tail");
-+        assert_eq!(proxy.status, ProxyStatus::Closed);
++        assert!(proxy.host_read_closed);
 +    }
 +    #[test]
 +    fn hangup_waits_for_receive_buffers() {
@@ -132,12 +144,13 @@
 +        let ev = closed_event(&proxy, peer, b"tail");
 +        let update = proxy.process_event(ev);
 +        assert_eq!(proxy.status, ProxyStatus::Connected);
-+        assert!(update.polling.is_none());
++        assert!(update.rx_starved);
 +        assert!(update.push_credit_req.is_none());
 +        vq.avail.idx.set(16);
++        proxy.resume_rx();
 +        proxy.process_event(ev);
 +        assert_eq!(received(&mem, &vq).0, b"tail");
-+        assert_eq!(proxy.status, ProxyStatus::Closed);
++        assert!(proxy.host_read_closed);
 +    }
 +    #[test]
 +    fn empty_close_does_not_wait_for_credit() {
@@ -147,8 +160,8 @@
 +        let (mut proxy, peer) = proxy(&mem, &vq, 0);
 +        let ev = closed_event(&proxy, peer, b"");
 +        proxy.process_event(ev);
-+        assert_eq!(proxy.status, ProxyStatus::Closed);
-+        assert_eq!(received(&mem, &vq).1, vec![uapi::VSOCK_OP_RST]);
++        assert!(proxy.host_read_closed);
++        assert_eq!(received(&mem, &vq).1, vec![uapi::VSOCK_OP_SHUTDOWN]);
 +    }
 +    #[test]
 +    fn partially_delivered_close_resumes_after_forwarded_credit() {
@@ -167,11 +180,11 @@
 +        proxy.update_peer_credit(&pkt);
 +        proxy.process_event(ev);
 +        assert_eq!(received(&mem, &vq).0, b"12345678");
-+        assert_eq!(received(&mem, &vq).1.last(), Some(&uapi::VSOCK_OP_RST));
-+        assert_eq!(proxy.status, ProxyStatus::Closed);
++        assert_eq!(received(&mem, &vq).1.last(), Some(&uapi::VSOCK_OP_SHUTDOWN));
++        assert!(proxy.host_read_closed);
 +    }
 +    #[test]
-+    fn write_half_close_keeps_existing_data_then_reset_semantics() {
++    fn write_half_close_delivers_data_then_shutdown() {
 +        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
 +        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
 +        buffers(&vq, 16);
@@ -180,7 +193,7 @@
 +        peer.shutdown(std::net::Shutdown::Write).unwrap();
 +        proxy.process_event(EventSet::IN);
 +        assert_eq!(received(&mem, &vq).0, b"tail");
-+        assert_eq!(received(&mem, &vq).1.last(), Some(&uapi::VSOCK_OP_RST));
-+        assert_eq!(proxy.status, ProxyStatus::Closed);
++        assert_eq!(received(&mem, &vq).1.last(), Some(&uapi::VSOCK_OP_SHUTDOWN));
++        assert!(proxy.host_read_closed);
 +    }
- }
++}
