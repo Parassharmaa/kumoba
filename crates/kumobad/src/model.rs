@@ -119,9 +119,22 @@ pub struct UpdateRequest {
         description = "Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0"
     )]
     pub auto_hibernate_minutes: Option<u32>,
-    #[serde(default)]
-    #[schemars(description = "Delete this many minutes after stopping; null keeps it")]
+    #[serde(
+        default,
+        deserialize_with = "delete_timer",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        description = "Delete this many minutes after stopping. Pass null to clear the timer or omit to keep it"
+    )]
     pub auto_delete_minutes: Option<Option<u32>>,
+}
+
+// Serde supplies None for an omitted PATCH field. A present null clears the timer.
+fn delete_timer<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<u32>>, D::Error> {
+    Option::<u32>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize)]

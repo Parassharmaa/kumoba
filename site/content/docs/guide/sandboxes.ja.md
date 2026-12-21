@@ -69,7 +69,7 @@ kumoba start "$id"     # boots again with the same disk
 kumoba delete "$id"    # removes the sandbox and its disk
 ```
 
-CLIで作成したサンドボックスは手動で停止するまで動作し続けます。操作がない状態が15分続いたら停止するには`--auto-stop-minutes 15`を指定します（SDKでは既定値）。停止から1時間後にkumobadで自動削除するには`--auto-delete-minutes 60`を指定します。
+CLIで作成したサンドボックスは手動で停止するまで動作し続けます。操作がない状態が15分続いたら停止するには`--auto-stop-minutes 15`を指定します（SDKでは既定値）。停止から1時間後にkumobadで自動削除するには`--auto-delete-minutes 60`を指定します。自動削除を解除するには、`update`に`--auto-delete-minutes null`を指定します。
 
 x86_64 Linuxホストでは、`create`または`update`に`--auto-hibernate-minutes 10`を指定すると、操作がない状態が10分続いたときにメモリを保存して休止します。`0`に戻すまで自動停止よりも優先されます。コマンドの実行中、シェルやプレビューの接続中、ファイルの転送中は休止しません。次のコマンドで実行を再開します。自動削除の時間は休止時点から数え、再開しないまま期限が来るとディスクと保存したメモリを削除します。
 

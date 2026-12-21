@@ -1533,6 +1533,15 @@ describe("idle sandboxes", () => {
     expect(fake.listIdle.length).toBe(asked);
   });
 
+  it("keeps an omitted deletion timer and clears it with null when enabling hibernation", async () => {
+    const sandbox = await kumoba.create({ autoDeleteMinutes: 0 });
+    expect((await sandbox.update({ labels: {} })).autoDeleteMinutes).toBe(0);
+    const updated = await sandbox.update({ autoHibernateMinutes: 1, autoDeleteMinutes: null });
+    expect(updated.autoDeleteMinutes).toBeNull();
+    expect(updated.autoHibernateMinutes).toBe(1);
+    expect((await sandbox.refresh()).autoDeleteMinutes).toBeNull();
+  });
+
   it("configures auto-hibernation and guards a manual hibernate", async () => {
     const sandbox = await kumoba.create({ autoHibernateMinutes: 30 });
     expect(sandbox.info.autoHibernateMinutes).toBe(30);

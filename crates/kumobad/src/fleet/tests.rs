@@ -383,6 +383,61 @@ async fn the_fleet_takes_its_own_token_and_not_a_hosts() {
 }
 
 #[tokio::test]
+async fn mixed_fleet_places_auto_hibernation_only_on_x86_linux() {
+    let mut hosts = Vec::new();
+    let mut dirs = Vec::new();
+    for (id, os, arch, slots) in [
+        ("arm", "linux", "aarch64", 8),
+        ("mac", "macos", "x86_64", 6),
+        ("linux", "linux", "x86_64", 1),
+    ] {
+        let (socket, dir) = scripted_host(
+            json!({
+                "hostId": id, "version": super::health::VERSION,
+                "images": [{"name": "default", "kind": "linux"}],
+                "labels": {"zone": id}, "platform": {"os": os, "arch": arch}
+            }),
+            json!({"running": 0, "maxRunning": slots}),
+            200,
+            json!({"id": "sbx"}),
+        )
+        .await;
+        dirs.push(dir);
+        hosts.push(NewHost {
+            host_id: id.into(),
+            url: format!("unix://{}", socket.display()),
+            preview_url: None,
+            labels: BTreeMap::new(),
+            credentials: Credentials {
+                token: "t".into(),
+                ..Credentials::default()
+            },
+        });
+    }
+    let mut fleet = TestFleet::new(&hosts).await;
+    for (minutes, id) in [(0, "arm.sbx"), (2, "linux.sbx")] {
+        let (status, _, created) = fleet
+            .call(
+                "POST",
+                "/v1/sandboxes",
+                json!({"image":"default", "autoHibernateMinutes":minutes}),
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        assert_eq!(created["id"], id);
+    }
+    let (status, _, error) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image":"default", "autoHibernateMinutes":1,"placement":{"zone":"arm"}}),
+        )
+        .await;
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["reason"], "no_matching_host");
+}
+
+#[tokio::test]
 async fn fleet_forwards_auto_hibernation_settings_and_the_idle_guard() {
     let host = TestHost::new(1, &[]).await;
     let mut fleet = TestFleet::new(&[host.new_host(None)]).await;
@@ -399,7 +454,8 @@ async fn fleet_forwards_auto_hibernation_settings_and_the_idle_guard() {
         assert_eq!(created["autoHibernateMinutes"], 2);
         created
     } else {
-        assert_eq!(status, 400, "{created}");
+        assert_eq!(status, 409, "{created}");
+        assert_eq!(created["reason"], "no_matching_host");
         assert!(
             created["message"]
                 .as_str()
@@ -606,6 +662,7 @@ async fn hosts_rank_by_the_smaller_of_free_slots_and_free_memory() {
         "default",
         &BTreeMap::new(),
         4096,
+        false,
     )
     .unwrap()
     .iter()
@@ -1687,6 +1744,7 @@ async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
         "macos",
         &BTreeMap::new(),
         4096,
+        false,
     )
     .unwrap();
     let order: Vec<&str> = candidates
@@ -1777,6 +1835,7 @@ async fn a_host_reporting_numbers_past_the_integer_range_never_ranks_ahead() {
             image,
             &BTreeMap::new(),
             4096,
+            false,
         )
         .unwrap()
         .iter()

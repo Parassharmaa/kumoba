@@ -90,7 +90,7 @@ await sandbox.hibernate({ ifIdleForMs: 0 });
 await sandbox.resume();
 ```
 
-To save memory after ten idle minutes, pass `autoHibernateMinutes: 10` to `kumoba.create()` or `sandbox.update()`. A positive value overrides `autoStopMinutes`, including the SDK default of 15. Set it to `0` to use auto-stop again. If you set `autoDeleteMinutes`, the countdown starts when the sandbox hibernates and ends when it resumes. Deletion removes both the disk and saved memory.
+To save memory after ten idle minutes, pass `autoHibernateMinutes: 10` to `kumoba.create()` or `sandbox.update()`. A positive value overrides `autoStopMinutes`, including the SDK default of 15. Set it to `0` to use auto-stop again. If you set `autoDeleteMinutes`, the countdown starts when the sandbox hibernates and ends when it resumes. Deletion removes both the disk and saved memory. Use `sandbox.update({ autoHibernateMinutes: 10, autoDeleteMinutes: null })` to clear a previous deletion timer when enabling hibernation.
 
 `files.write()` and `files.upload()` create missing parent directories as the acting user, or as root when no user is set, so a write to `/workspace/src/app/main.py` needs no `files.mkdir()` first. File methods run as a user have the permissions `run()` has as that user, supplementary groups included. [Files](/http-api#files) has the owner, group and mode of created directories and the limits.
 

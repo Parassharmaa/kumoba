@@ -200,7 +200,7 @@ impl Service {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            self.boot_locked(id, &entry, &mut sandbox, reservation)
+            self.boot_locked(id, &entry, &mut sandbox, reservation, None)
                 .await?;
         }
         self.summary(&entry)
@@ -212,6 +212,7 @@ impl Service {
         entry: &Entry,
         sandbox: &mut Sandbox,
         reservation: Option<Reservation>,
+        mut resume_reason: Option<ResumeReason>,
     ) -> ApiResult<()> {
         if self.observe(entry, sandbox)? != State::Running {
             self.admit_lifecycle()?;
@@ -233,6 +234,7 @@ impl Service {
             };
             boot.ended(&booted);
             if let Some(error) = sandbox.take_restore_error() {
+                resume_reason = None;
                 log("restore_failed", id, Some(ApiError::Status(500, error)));
             }
             booted?;
@@ -246,6 +248,9 @@ impl Service {
         if self.shutting_down.load(Ordering::SeqCst) {
             let _ = self.halt(entry, sandbox, StopReason::Shutdown).await;
             self.admit_lifecycle()?;
+        }
+        if let Some(reason) = resume_reason {
+            self.record_resumed(entry, Some(reason));
         }
         Ok(())
     }

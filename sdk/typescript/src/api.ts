@@ -425,6 +425,7 @@ export class Api {
       labels?: Record<string, string>;
       autoStopMinutes?: number;
       autoHibernateMinutes?: number;
+      autoDeleteMinutes?: number | null;
       network?: Network;
       dropUnreachableSecrets?: boolean;
     },

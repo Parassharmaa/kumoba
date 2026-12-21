@@ -193,12 +193,19 @@ export class Sandbox implements AsyncDisposable {
   }
 
   async update(options: UpdateOptions): Promise<UpdateResult> {
-    const { labels, autoStopMinutes, autoHibernateMinutes, network, dropUnreachableSecrets } =
-      options;
+    const {
+      labels,
+      autoStopMinutes,
+      autoHibernateMinutes,
+      autoDeleteMinutes,
+      network,
+      dropUnreachableSecrets,
+    } = options;
     const patch = {
       ...(labels === undefined ? {} : { labels }),
       ...(autoStopMinutes === undefined ? {} : { autoStopMinutes }),
       ...(autoHibernateMinutes === undefined ? {} : { autoHibernateMinutes }),
+      ...(autoDeleteMinutes === undefined ? {} : { autoDeleteMinutes }),
       ...(network === undefined ? {} : { network: toNetwork(network) }),
       ...(dropUnreachableSecrets === undefined ? {} : { dropUnreachableSecrets }),
     };

@@ -18,6 +18,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Fixed
 
+- Updating a sandbox with `autoDeleteMinutes: null` now clears the deletion timer. Omitting the field keeps the existing timer.
 - Both CLIs' `read-file -o FILE` and the TypeScript SDK's `files.download()` now keep your previous file intact if a download fails or you cancel it.
 
 ## [0.21.0] - 2026-12-15

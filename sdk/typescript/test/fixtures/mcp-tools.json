@@ -371,8 +371,7 @@
       "inputSchema": {
         "properties": {
           "autoDeleteMinutes": {
-            "default": null,
-            "description": "Delete this many minutes after stopping; null keeps it",
+            "description": "Delete this many minutes after stopping. Pass null to clear the timer or omit to keep it",
             "format": "uint32",
             "minimum": 0,
             "type": ["integer", "null"]
@@ -2403,8 +2402,7 @@
       "inputSchema": {
         "properties": {
           "autoDeleteMinutes": {
-            "default": null,
-            "description": "Delete this many minutes after stopping; null keeps it",
+            "description": "Delete this many minutes after stopping. Pass null to clear the timer or omit to keep it",
             "format": "uint32",
             "minimum": 0,
             "type": ["integer", "null"]

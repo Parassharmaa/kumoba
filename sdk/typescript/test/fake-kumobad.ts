@@ -607,6 +607,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           return;
         }
         if (patch.labels) sandbox.labels = patch.labels;
+        if (patch.autoDeleteMinutes !== undefined)
+          sandbox.autoDeleteMinutes = patch.autoDeleteMinutes;
         if (patch.autoHibernateMinutes !== undefined)
           sandbox.autoHibernateMinutes = patch.autoHibernateMinutes;
         if (patch.autoStopMinutes !== undefined) sandbox.autoStopMinutes = patch.autoStopMinutes;

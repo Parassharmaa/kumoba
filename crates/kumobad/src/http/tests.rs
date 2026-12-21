@@ -4036,6 +4036,88 @@ async fn create_hibernated(
 }
 
 #[tokio::test]
+async fn disconnect_during_automatic_restore_finishes_boot_without_an_open_operation() {
+    let daemon = crate::testing::Daemon::with_deferred_guest();
+    let (service, id) = create_hibernated(&daemon, 1).await;
+    let (server, mut client) = UnixStream::pair().unwrap();
+    let api = Arc::new(super::Api {
+        service: service.clone(),
+        tokens: Arc::new(crate::tokens::Tokens::fixed(b"token")),
+    });
+    let connection = Arc::downgrade(&api);
+    crate::listen::serve(
+        server,
+        api,
+        super::Listener::Api,
+        crate::listen::Limits::default(),
+    );
+    let body = r#"{"argv":["/bin/true"]}"#;
+    let request = format!(
+        "POST /v1/sandboxes/{id}/exec HTTP/1.1\r\nHost: d\r\nAuthorization: Bearer token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // The worker has the restore path, but no agent has answered Hello yet.
+        while daemon.boots().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(client);
+        while connection.strong_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        daemon.serve_guests();
+        let entry = service.entry(&id).await.unwrap();
+        drop(entry.sandbox.lock().await);
+        let summary = service.summary(&entry).unwrap();
+        assert_eq!(summary.state, "started");
+        assert!(summary.meta.running());
+        assert_eq!(summary.active_operations, 0);
+        let _next = service.running_agent(&id, None, false).await.unwrap();
+        assert_eq!(daemon.boots().len(), 1);
+    })
+    .await
+    .expect("restore did not finish after disconnect");
+}
+
+#[tokio::test]
+async fn patch_clears_auto_delete_only_for_an_explicit_null() {
+    let daemon = crate::testing::Daemon::new();
+    let service = daemon.service(daemon.runtime().await).await;
+    let (mut sender, _connection) = connect(service).await;
+    let (_, _, created) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"image":"default","autoDeleteMinutes":1}"#,
+        ),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/v1/sandboxes/{id}");
+    let clear = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        r#"{"autoHibernateMinutes":5,"autoDeleteMinutes":null}"#
+    } else {
+        r#"{"autoHibernateMinutes":0,"autoDeleteMinutes":null}"#
+    };
+    for (patch, expected) in [
+        ("{}", serde_json::json!(1)),
+        (clear, serde_json::Value::Null),
+        (r#"{"autoDeleteMinutes":0}"#, serde_json::json!(0)),
+        ("{}", serde_json::json!(0)),
+    ] {
+        let (status, _, updated) = reply(&mut sender, json_request("PATCH", &path, patch)).await;
+        assert_eq!(status, 200, "{updated}");
+        assert_eq!(updated["autoDeleteMinutes"], expected);
+        assert_eq!(
+            summary_of(&mut sender, id).await["autoDeleteMinutes"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn concurrent_commands_restore_once_and_leave_plain_stopped_sandboxes_alone() {
     let daemon = crate::testing::Daemon::with_guest();
     let (service, id) = create_hibernated(&daemon, 1).await;

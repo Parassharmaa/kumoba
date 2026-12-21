@@ -281,6 +281,12 @@ impl Host {
         Some(room(free, disk["minFreeBytes"].as_i64().unwrap_or(0), 0))
     }
 
+    pub fn supports_hibernation(&self) -> bool {
+        self.status().info.is_some_and(|info| {
+            info["platform"]["os"] == "linux" && info["platform"]["arch"] == "x86_64"
+        })
+    }
+
     pub fn platform(&self) -> Option<(String, u64)> {
         let status = self.status();
         let info = status.info.as_ref()?;

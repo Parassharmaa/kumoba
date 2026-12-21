@@ -3,7 +3,7 @@ use crate::service::{ApiError, ApiResult, Service};
 use hyper::Response;
 use kumoba::{Command, Termination};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 pub(crate) const DESKTOP_HELPER: &str = "/usr/local/bin/kumoba-desktop";
 const DESKTOP_VNC_PORT: u16 = 6080;
@@ -213,7 +213,7 @@ pub(super) fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -
 }
 
 pub(super) async fn desktop(
-    service: &Service,
+    service: &Arc<Service>,
     id: String,
     body: crate::model::DesktopRequest,
 ) -> ApiResult<Response<Body>> {

@@ -229,6 +229,8 @@ export type UpdateOptions = CallOptions & {
   autoStopMinutes?: number;
   /** Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0. */
   autoHibernateMinutes?: number;
+  /** Minutes to retain the stopped sandbox, including saved memory. Pass null to clear the timer. */
+  autoDeleteMinutes?: number | null;
   /**
    * New network policy. On a started sandbox it applies at once, whatever mode it started with:
    * new connections follow it and open connections it no longer allows are closed.

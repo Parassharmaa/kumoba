@@ -12,7 +12,7 @@ use kumoba_protocol::desktop::CDP_PORT;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::timeout,
@@ -202,7 +202,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = ApiResult<S>>
 }
 
 pub async fn handle(
-    service: &Service,
+    service: &Arc<Service>,
     id: &str,
     op: Operation,
     tab: Option<String>,
