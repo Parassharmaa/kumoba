@@ -43,6 +43,9 @@ fi
 libc=$(getconf GNU_LIBC_VERSION | tr ' ' -)
 export CARGO_TARGET_DIR="$cache/target-$mode-$libc"
 cd "$source_dir"
+# krun_init_src embeds CARGO_MANIFEST_DIR at compile time. The archive keeps
+# old timestamps, so a restored target cache can point at yesterday's tempdir.
+touch init/init-binary/src/lib.rs
 cargo +1.99.0 test -p krun-devices --locked --features blk close_regressions -- --nocapture --test-threads=1
 cargo +1.99.0 test -p krun-devices --locked --features blk
 if [[ "$mode" == patched ]]; then
