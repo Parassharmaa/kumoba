@@ -248,6 +248,13 @@ impl Sandbox {
     pub fn is_paused(&self) -> bool {
         matches!(&self.phase, Phase::Running(vm) if vm.paused && !vm.tainted)
     }
+    /// A native VM can be running while its agent still needs to reconnect
+    /// after a cancelled or failed clock exchange.
+    pub fn needs_resume(&self) -> bool {
+        self.is_paused()
+            || matches!(&self.phase, Phase::Running(vm)
+            if !vm.tainted && vm.os == "macos" && vm.agent.is_none())
+    }
     pub fn is_hibernated(&self) -> bool {
         matches!(self.phase, Phase::Stopped) && self.manifest.memory.is_some()
     }
@@ -255,12 +262,13 @@ impl Sandbox {
         self.restore_error.take()
     }
     async fn boot(&mut self, reservation: Option<Reservation>) -> Result<()> {
-        let Some(memory) = self.manifest.memory.clone() else {
-            return self.boot_with(reservation, None).await;
-        };
+        // Native saves need neither libkrun nor its preparation handshake.
         if self.manifest.version == crate::runtime::MACOS_SAVED {
             return self.restore_native(reservation).await;
         }
+        let Some(memory) = self.manifest.memory.clone() else {
+            return self.boot_with(reservation, None).await;
+        };
         let restored = self
             .boot_with(reservation, Some(memory.directory.clone()))
             .await;
@@ -408,7 +416,7 @@ impl Sandbox {
         if self.state()? != State::Running {
             return Err(Error::NotRunning);
         }
-        if !self.is_paused() {
+        if !self.needs_resume() {
             return Ok(());
         }
         if crate::runtime::is_machine(&self.directory) {
@@ -545,7 +553,7 @@ impl Sandbox {
             tokio::task::spawn_blocking(move || crate::layer::repair(&layer, &base)).await??;
         }
         let egress = broker.policy();
-        let native_restore = machine_vm && restore.is_some();
+        let native_restore = self.manifest.version == crate::runtime::MACOS_SAVED;
         if native_restore {
             self.reset_native_storage()?;
         }
@@ -561,16 +569,19 @@ impl Sandbox {
             memory_mib: self.manifest.config.memory_mib,
             lock_fd: self.lock.as_raw_fd(),
             mounts: self.manifest.config.mounts.clone(),
-            // An older worker ignores restore for a Mac. Give it a directory
-            // without machine.json so it cannot accidentally cold-boot.
+            // The native source is either the machine or its saved state.
+            // Older workers cannot cold-boot the latter (no machine.json).
+            // Reserve WorkerConfig.restore for libkrun's prepare/commit.
             machine: if native_restore {
-                restore.clone()
+                Some(self.directory.join(MEMORY_DIR))
             } else {
                 machine
             },
             disk_format,
             restore,
         };
+        // Native memory stays committed through worker startup, the guest
+        // handshake, clock and trust setup. Only restore_native consumes it.
         if !native_restore {
             if worker.restore.is_some() {
                 self.manifest.memory = None;
@@ -970,6 +981,9 @@ impl Sandbox {
         if vm.tainted || vm.paused {
             return Err(Error::NotRunning);
         }
+        if vm.os == "macos" && vm.agent.is_none() {
+            vm.reconnect_native().await?;
+        }
         let mut guard = CancelGuard { vm, armed: true };
         let response = tokio::time::timeout(timeout, async {
             let stream = guard
@@ -1137,6 +1151,9 @@ impl Sandbox {
             if vm.tainted || vm.paused {
                 return Err(Error::NotRunning);
             }
+            if vm.os == "macos" && vm.agent.is_none() {
+                vm.reconnect_native().await?;
+            }
             let result = vm
                 .exec(
                     request,
@@ -1226,7 +1243,7 @@ impl Sandbox {
             self.discard_memory()?;
             return Ok(StopOutcome::AlreadyStopped);
         }
-        if self.is_paused() {
+        if self.needs_resume() {
             self.resume().await?;
         }
         let grace = if crate::runtime::is_machine(&self.directory) {
@@ -1369,7 +1386,11 @@ impl Sandbox {
             .join(self.id().to_string());
         if !matches!(self.phase, Phase::Deleted) {
             self.available()?;
-            self.stop().await?;
+            // Deleting a stopped save needs neither a working disk nor space
+            // to recreate it. Move the complete directory to trash atomically.
+            if self.state()? == State::Running {
+                self.stop().await?;
+            }
             std::fs::rename(&self.directory, &trash)?;
             self.phase = Phase::Deleted;
             File::open(self.directory.parent().unwrap())?.sync_all()?;

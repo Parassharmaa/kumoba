@@ -762,7 +762,12 @@ impl Runtime {
             ));
         }
         manifest.config.validate()?;
-        Ok(Sandbox::new(self.inner.clone(), directory, manifest, lock))
+        let native = is_machine(&directory);
+        let sandbox = Sandbox::new(self.inner.clone(), directory, manifest, lock);
+        if native {
+            sandbox.cleanup_native_saves()?;
+        }
+        Ok(sandbox)
     }
 
     pub async fn list(&self) -> Result<Vec<SandboxId>> {

@@ -72,7 +72,7 @@ impl Service {
         let Some(screen) = sandbox.screen_socket() else {
             return Ok(None);
         };
-        if sandbox.is_paused() {
+        if sandbox.needs_resume() {
             sandbox.resume().await?;
             self.observe(&entry, &mut sandbox)?;
             self.record_memory(&entry, EventKind::Resumed);
@@ -134,7 +134,7 @@ impl Service {
     ) -> ApiResult<(OperationGuard, kumoba::Agent, Option<kumoba::Command>)> {
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
-        if sandbox.is_paused() {
+        if sandbox.needs_resume() {
             sandbox.resume().await?;
             self.observe(&entry, &mut sandbox)?;
             self.record_memory(&entry, EventKind::Resumed);
@@ -209,7 +209,7 @@ impl Service {
                 if restore_error.is_none() {
                     self.record_restore(&entry, Some(ResumeReason::Preview));
                 }
-            } else if sandbox.is_paused() {
+            } else if sandbox.needs_resume() {
                 sandbox.resume().await.map_err(preview_resume_error)?;
                 self.observe(&entry, &mut sandbox)?;
                 self.record_resumed(&entry, Some(ResumeReason::Preview));

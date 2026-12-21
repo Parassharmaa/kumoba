@@ -604,16 +604,29 @@ fn valid_staging(name: &str) -> bool {
     })
 }
 
-pub fn run(config: &WorkerConfig, directory: &Path) -> Result<(), Failure> {
-    let directory = match &config.restore {
-        Some(memory) if memory == directory => {
-            memory.parent().ok_or("missing machine directory")?
-        }
-        Some(_) => return Err("invalid macOS restore directory".into()),
-        None => directory,
-    };
+// The macOS worker receives a plain v3 config. Its source is either
+// the sandbox itself or the memory subdirectory of that same sandbox.
+fn machine_source<'a>(
+    disk: &'a Path,
+    source: &'a Path,
+) -> Result<(&'a Path, Option<&'a Path>), Failure> {
+    let directory = disk.parent().ok_or("missing machine directory")?;
+    if source == directory {
+        Ok((directory, None))
+    } else if source == directory.join("memory") {
+        Ok((directory, Some(source)))
+    } else {
+        Err("invalid macOS machine source".into())
+    }
+}
+
+pub fn run(config: &WorkerConfig, source: &Path) -> Result<(), Failure> {
+    if config.restore.is_some() {
+        return Err("macOS does not use libkrun restore".into());
+    }
+    let (directory, restore) = machine_source(&config.disk, source)?;
     let mut machine = Machine::load(directory)?;
-    machine.machine_identifier = if config.restore.is_some() {
+    machine.machine_identifier = if restore.is_some() {
         std::fs::read_to_string(directory.join("identifier"))?
     } else {
         own_identifier(directory)?
@@ -630,7 +643,7 @@ pub fn run(config: &WorkerConfig, directory: &Path) -> Result<(), Failure> {
         });
     let (events, receiver) = mpsc::channel();
     let vm = Vm::new(configuration, events.clone(), config.egress_socket.clone());
-    let started = match &config.restore {
+    let started = match restore {
         Some(memory) => {
             if let Some(error) = &unsupported {
                 return Err(error.clone().into());
@@ -674,6 +687,20 @@ pub fn run(config: &WorkerConfig, directory: &Path) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_sources_distinguish_restore_from_cold_boot_without_libkrun() {
+        let root = Path::new("/sandbox");
+        let disk = root.join("root.raw");
+        let memory = root.join("memory");
+        assert_eq!(machine_source(&disk, root).unwrap(), (root, None));
+        assert_eq!(
+            machine_source(&disk, &memory).unwrap(),
+            (root, Some(memory.as_path()))
+        );
+        assert!(machine_source(&disk, Path::new("/other/memory")).is_err());
+        assert!(machine_source(&disk, &root.join(".saving-temp")).is_err());
+    }
 
     #[test]
     fn save_targets_are_private_staging_directories() {

@@ -82,7 +82,16 @@ impl Running {
     }
 
     pub(super) async fn resume_native(&mut self) -> Result<()> {
-        self.native("resume").await?;
+        if self.paused {
+            self.native("resume").await?;
+            // VZ is running now, even if the clock request gets cancelled.
+            self.paused = false;
+            self.agent.take();
+        }
+        self.reconnect_native().await
+    }
+
+    pub(super) async fn reconnect_native(&mut self) -> Result<()> {
         // A stale or interrupted vsock must not terminate a resumed guest.
         // Only publish the fresh session after the clock reply and its ACK.
         let stream = tokio::time::timeout(Duration::from_secs(10), async {
@@ -98,7 +107,6 @@ impl Running {
             Error::Boot("the resumed macOS agent did not answer; retry resume".into())
         })??;
         self.agent = Some(stream);
-        self.paused = false;
         Ok(())
     }
 }
@@ -119,9 +127,7 @@ impl Sandbox {
         }
         let memory = self.directory.join(MEMORY_DIR);
         if memory.try_exists()? {
-            return Err(Error::Memory(
-                "the macOS memory directory already exists".into(),
-            ));
+            self.cleanup_native_saves()?;
         }
         let staging = tempfile::Builder::new()
             .prefix(".saving-")
@@ -152,6 +158,7 @@ impl Sandbox {
         // No yield between publishing the manifest and requesting termination.
         // The paused original is expendable only after that commit.
         if let Phase::Running(vm) = &mut self.phase {
+            vm.egress.hibernating();
             vm.tainted = true;
             vm.owner.take(); // EOF asks the worker to stop the paused VZ machine.
             match tokio::time::timeout(Duration::from_secs(10), vm.wait()).await {
@@ -211,21 +218,59 @@ impl Sandbox {
         Ok(())
     }
 
+    // The caller holds disk.lock and has validated the manifest. A crash
+    // before publication or after consumption can strand a whole machine.
+    pub(crate) fn cleanup_native_saves(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let staged = name
+                .to_str()
+                .is_some_and(|name| name.starts_with(".saving-"));
+            let orphan = name == MEMORY_DIR && self.manifest.memory.is_none();
+            if (orphan || staged) && entry.file_type()?.is_dir() {
+                if orphan {
+                    // Ensure the manifest that no longer references this save
+                    // is durable before removing its last recovery files.
+                    sync_directory(&self.directory)?;
+                }
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn consume_native(&mut self) -> Result<()> {
+        self.consume_native_with(sync_directory)
+    }
+
+    fn consume_native_with(&mut self, sync: fn(&Path) -> std::io::Result<()>) -> Result<()> {
         let mut next = self.manifest.clone();
         next.memory = None;
         next.version = next.disk.manifest_version();
         next.clean = false;
         persist_manifest(&self.directory, &next)?;
         self.manifest = next;
-        File::open(&self.directory)?.sync_all()?;
-        let _ = fs::remove_dir_all(self.directory.join(MEMORY_DIR));
+        // The rename committed this transition. A directory sync failure
+        // defers reclamation until adoption or the next save. Reporting a
+        // failed restore here would leave a live VM outside daemon accounting.
+        if sync(&self.directory).is_ok() {
+            let _ = fs::remove_dir_all(self.directory.join(MEMORY_DIR));
+        }
         Ok(())
     }
 
     pub(super) async fn restore_native(
         &mut self,
         reservation: Option<crate::Reservation>,
+    ) -> Result<()> {
+        self.restore_native_with(reservation, sync_directory).await
+    }
+
+    async fn restore_native_with(
+        &mut self,
+        reservation: Option<crate::Reservation>,
+        sync: fn(&Path) -> std::io::Result<()>,
     ) -> Result<()> {
         self.memory_supported("restoring")?;
         self.restore_error = None;
@@ -242,17 +287,14 @@ impl Sandbox {
                 "missing saved macOS state or machine identifier".into(),
             ));
         }
-        let result = self
-            .boot_with(reservation, Some(memory))
-            .await
-            .and_then(|()| {
-                if self.state()? != State::Running {
-                    return Err(Error::Boot(
-                        "the restored macOS worker exited during startup".into(),
-                    ));
-                }
-                self.consume_native()
-            });
+        let result = self.boot_with(reservation, None).await.and_then(|()| {
+            if self.state()? != State::Running {
+                return Err(Error::Boot(
+                    "the restored macOS worker exited during startup".into(),
+                ));
+            }
+            self.consume_native_with(sync)
+        });
         if let Err(error) = &result {
             self.restore_error = Some(error.to_string());
             if self.manifest.memory.is_some() && self.state()? == State::Running {
@@ -261,6 +303,10 @@ impl Sandbox {
         }
         result
     }
+}
+
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    File::open(directory)?.sync_all()
 }
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]

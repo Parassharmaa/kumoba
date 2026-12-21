@@ -289,7 +289,7 @@ impl Service {
             if state != State::Running {
                 return Err(ApiError::not_started(id));
             }
-            if sandbox.is_paused() {
+            if sandbox.needs_resume() {
                 sandbox.resume().await?;
                 self.observe(&entry, &mut sandbox)?;
                 self.record_memory(&entry, EventKind::Resumed);
