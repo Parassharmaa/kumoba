@@ -1,4 +1,15 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -6,7 +17,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseEndpoint } from "../src/http.js";
-import { Kumoba, KumobaError, type Sandbox } from "../src/index.js";
+import { AccessLogIncompleteError, Kumoba, KumobaError, type Sandbox } from "../src/index.js";
 import { toArgv } from "../src/shell.js";
 import { type FakeKumobad, startFakeKumobad } from "./fake-kumobad.js";
 
@@ -994,14 +1005,64 @@ describe("Sandbox.files", () => {
     await expect(consume()).rejects.toMatchObject(truncated);
     const directory = mkdtempSync(join(tmpdir(), "kumoba-download-"));
     try {
-      await expect(
-        sandbox.files.download("/workspace/c.bin", join(directory, "c.bin"))
-      ).rejects.toMatchObject(truncated);
+      const file = join(directory, "c.bin");
+      const download = () => sandbox.files.download("/workspace/c.bin", file);
+      writeFileSync(file, "previous", { mode: 0o600 });
+      await expect(download()).rejects.toMatchObject(truncated);
+      expect(readFileSync(file, "utf8")).toBe("previous");
+      expect(readdirSync(directory)).toEqual(["c.bin"]);
+      rmSync(file);
+      await expect(download()).rejects.toMatchObject(truncated);
+      expect(readdirSync(directory)).toEqual([]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
     fake.downloadCut = undefined;
     expect((await sandbox.files.read("/workspace/c.bin")).length).toBe(10);
+  });
+
+  it("creates downloads and preserves permission bits on replacement", async () => {
+    const sandbox = await kumoba.create();
+    const directory = mkdtempSync(join(tmpdir(), "kumoba-download-"));
+    const file = join(directory, "out");
+    try {
+      await sandbox.files.write("/remote", "previous");
+      await sandbox.files.download("/remote", file);
+      expect(readFileSync(file, "utf8")).toBe("previous");
+      expect(statSync(file).mode & 0o777).toBe(0o666 & ~process.umask());
+      chmodSync(file, 0o750);
+      await sandbox.files.write("/remote", "xyz");
+      await sandbox.files.download("/remote", file);
+      expect(readFileSync(file, "utf8")).toBe("xyz");
+      expect(statSync(file).mode & 0o777).toBe(0o750);
+      expect(readdirSync(directory)).toEqual(["out"]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses symlinks, special files and read-only download destinations", async () => {
+    const sandbox = await kumoba.create();
+    await sandbox.files.write("/remote", "xyz");
+    const directory = mkdtempSync(join(tmpdir(), "kumoba-download-"));
+    const file = join(directory, "out");
+    const link = join(directory, "link");
+    const fifo = join(directory, "fifo");
+    try {
+      writeFileSync(file, "previous");
+      symlinkSync(file, link);
+      execFileSync("mkfifo", [fifo]);
+      await expect(sandbox.files.download("/remote", link)).rejects.toThrow("regular file");
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      await expect(sandbox.files.download("/remote", fifo)).rejects.toThrow("regular file");
+      expect(statSync(fifo).isFIFO()).toBe(true);
+      chmodSync(file, 0o444);
+      await expect(sandbox.files.download("/remote", file)).rejects.toThrow("read-only");
+      expect(readFileSync(file, "utf8")).toBe("previous");
+      expect(readdirSync(directory).sort()).toEqual(["fifo", "link", "out"]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("closes the connection when a caller stops a stalled stream", async () => {
@@ -1525,6 +1586,136 @@ describe("idle sandboxes", () => {
   });
 });
 
+describe("fleet reads", () => {
+  const unavailableHosts = ["h2"];
+  const partial = { entries: [], truncated: false, nextCursor: "c1", unavailableHosts };
+
+  it("names the missing hosts even on a bounded list", async () => {
+    const page = { sandboxes: [], truncated: true, unavailableHosts };
+    fake.fleetRead = () => page;
+    expect(await kumoba.listPage()).toEqual(page);
+    await expect(kumoba.list()).rejects.toMatchObject({ code: "list_truncated", unavailableHosts });
+    await expect(kumoba.list({ limit: 2 })).rejects.toMatchObject({
+      code: "list_truncated",
+      unavailableHosts,
+    });
+  });
+
+  it("keeps each host's event feed status and the fleet cursor", async () => {
+    const page = {
+      events: [],
+      truncated: false,
+      nextCursor: "c1",
+      unavailableHosts,
+      reset: true,
+      resetHosts: ["h1"],
+      gap: true,
+      gapHosts: ["h3"],
+      removedHosts: ["h4"],
+    };
+    fake.fleetRead = () => page;
+    expect(await kumoba.events()).toEqual(page);
+  });
+
+  it.each([false, true])(
+    "reports an outstanding access log when truncated is %s",
+    async (truncated) => {
+      fake.fleetRead = vi.fn().mockReturnValueOnce({ ...partial, truncated });
+      await expect(kumoba.accessLog().next()).rejects.toMatchObject({
+        code: "access_log_incomplete",
+        unavailableHosts,
+        nextCursor: "c1",
+      });
+      expect(fake.fleetRead).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it("resumes the same window after an offline host recovers without replaying completed hosts", async () => {
+    const entry = {
+      sandboxId: "h1.a",
+      labels: {},
+      host: "example.com",
+      port: 443,
+      decision: "allowed",
+      bytesIn: 10,
+      bytesOut: 2,
+      startedAtMs: 5,
+      completedAtMs: 10,
+    };
+    const requests = vi.fn((url: URL) => {
+      if (!url.searchParams.has("cursor")) return { ...partial, entries: [entry] };
+      return { entries: [{ ...entry, sandboxId: "h2.b" }], truncated: false, nextCursor: null };
+    });
+    fake.fleetRead = requests;
+
+    const log = kumoba.accessLog({ until: new Date(7_200_000), limit: 1 });
+    expect(await log.next()).toMatchObject({
+      value: { sandboxId: "h1.a", completedAt: new Date(10) },
+    });
+    const error = await log.next().catch((cause: unknown) => cause);
+    expect.assert(error instanceof AccessLogIncompleteError);
+    expect(error).toBeInstanceOf(KumobaError);
+    expect.assert(error.nextCursor === "c1");
+    expect(requests).toHaveBeenCalledTimes(1);
+
+    const { since, until, nextCursor } = error;
+    const resume = { since, until, cursor: nextCursor, limit: 1 };
+    requests.mockReturnValueOnce(partial).mockReturnValueOnce(partial);
+    const stalled = await kumoba.accessLogPage(resume);
+    expect(stalled).toEqual({ ...partial, since: new Date(0), until: new Date(7_200_000) });
+    await expect(kumoba.accessLog(resume).next()).rejects.toMatchObject({
+      unavailableHosts,
+      nextCursor: "c1",
+    });
+    expect(requests).toHaveBeenCalledTimes(3);
+    const remaining = await kumoba.accessLogPage(resume);
+    expect(remaining.entries.map((e) => e.sandboxId)).toEqual(["h2.b"]);
+    expect(remaining.entries[0]?.startedAt).toEqual(new Date(5));
+    expect(remaining.nextCursor).toBeNull();
+    const window = "?sinceMs=0&untilMs=7200000&limit=1";
+    const retry = `${window}&cursor=c1`;
+    expect(requests.mock.calls.map(([url]) => url.search)).toEqual([window, retry, retry, retry]);
+  });
+
+  it("requires both original dates when resuming a fleet access log", async () => {
+    fake.fleetRead = vi.fn().mockReturnValue(partial);
+    for (const window of [{}, { since: new Date(0) }, { until: new Date(7_200_000) }]) {
+      const options = { cursor: "c1", ...window };
+      await expect(kumoba.accessLogPage(options)).rejects.toMatchObject({
+        code: "invalid_request",
+      });
+      await expect(kumoba.accessLog(options).next()).rejects.toMatchObject({
+        code: "invalid_request",
+      });
+    }
+    expect(fake.fleetRead).not.toHaveBeenCalled();
+  });
+
+  const resumeWindow = { cursor: "c1", since: new Date(0), until: new Date(7_200_000) };
+
+  it("reports a removed host even when the fleet has no cursor left", async () => {
+    const page = { entries: [], truncated: false, nextCursor: null, removedHosts: ["h2"] };
+    fake.fleetRead = () => page;
+    expect(await kumoba.accessLogPage(resumeWindow)).toMatchObject(page);
+    await expect(kumoba.accessLog(resumeWindow).next()).rejects.toMatchObject({
+      code: "access_log_incomplete",
+      removedHosts: ["h2"],
+      nextCursor: null,
+    });
+  });
+
+  it.each(["c1", null])(
+    "stops when a truncated log fails to advance beyond c1 with %s",
+    async (nextCursor) => {
+      fake.fleetRead = vi.fn().mockReturnValueOnce({ entries: [], truncated: true, nextCursor });
+      await expect(kumoba.accessLog(resumeWindow).next()).rejects.toMatchObject({
+        code: "protocol",
+      });
+      expect(fake.fleetRead).toHaveBeenCalledTimes(1);
+    }
+  );
+});
+
 describe("Kumoba.accessLog", () => {
   it("pages through the daemon's access log inside the window", async () => {
     const base = {
@@ -1702,6 +1893,7 @@ describe("cancellation and timeouts", () => {
         for await (const _entry of kumoba.accessLog(o));
       },
     ],
+    ["kumoba.accessLogPage", (_t, o) => kumoba.accessLogPage(o)],
     ["kumoba.events", (_t, o) => kumoba.events(o)],
     ["kumoba.deleteSecrets", (_t, o) => kumoba.deleteSecrets(["TOKEN"], o)],
     ["sandbox.refresh", (t, o) => t.sandbox.refresh(o)],
@@ -1880,6 +2072,27 @@ describe("cancellation and timeouts", () => {
     expect(error).toMatchObject({ code: "timeout" });
     expect(execs).toBe(2);
     expect(fake.stalled).toEqual([`GET /v1/sandboxes/${t.sandbox.id}/files`]);
+  });
+
+  it("discards only staged bytes on download cancellation or timeout", async () => {
+    const { sandbox, local } = await target();
+    const file = join(local, "out");
+    writeFileSync(file, "previous");
+    fake.downloadCut = { bytes: 3, finish: "hang" };
+    const controller = new AbortController();
+    const pending = sandbox.files.download("/w/b.txt", file, { signal: controller.signal });
+    await vi.waitFor(() => expect(readdirSync(local)).toHaveLength(3));
+    expect(readFileSync(file, "utf8")).toBe("previous");
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: "aborted" });
+    expect(readdirSync(local).sort()).toEqual(["out", "up.txt"]);
+    expect(readFileSync(file, "utf8")).toBe("previous");
+    rmSync(file);
+    await expect(
+      sandbox.files.download("/w/b.txt", file, { timeoutMs: 300 })
+    ).rejects.toMatchObject({ code: "timeout" });
+    expect(readdirSync(local)).toEqual(["up.txt"]);
+    await until(() => fake.downloadsClosed === 2);
   });
 
   it("aborts a download partway through as aborted, not as a cut-off file", async () => {

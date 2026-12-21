@@ -90,9 +90,11 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 | JSON | most | Pretty JSON on a terminal, one line of JSON when piped or with `--json`. `-q` prints only the `id`s, one per line, and says on stderr when the reply was cut short (`truncated`), so a `list` with more matches than `--limit` (1000 by default) does not look complete |
 | Stream | `run`, `exec` | The guest's stdout and stderr on yours, as they arrive |
 | Terminal | `shell` | An interactive terminal in yours, until the shell exits |
-| Bytes | `read-file` | The file on stdout, or into `-o FILE` as it arrives; `-o -` also means stdout. Exits 1 if the transfer ends before the whole file arrived, and removes a partial `-o FILE` |
+| Bytes | `read-file` | Streams to stdout by default or with `-o -`. With `-o FILE`, saves the complete file. Exits 1 if the transfer ends early |
 | Image | `screenshot` | Saves the PNG into `-o FILE`, or a new file in `$KUMOBA_HOME/screenshots` (`~/.kumoba/screenshots`). That folder must be yours with mode 0700, and the CLI creates each file new with mode 0600 and refuses to write through an existing file or a symbolic link, and prints its path and size, as in `/home/me/.kumoba/screenshots/sbx-1-1764834000000.png 1024x768`. `--json` prints `{"path", "width", "height", "bytes"}`, `-q` only the path, and `-o -` writes the PNG to stdout |
 | Elements | `ui-tree` | One line per element, indented under the element that holds it: `push button "Send" at 812,440`. The point is the element's centre, ready for `click`. Says on stderr when there were more than `--limit`. `--json` prints the elements with their bounds |
+
+With `read-file -o FILE`, both CLIs write to a temporary file in the same directory. They replace `FILE` only after checking the download and closing the file. If the transfer fails or you cancel it, your previous copy stays intact. You need write access to the directory and to any existing file. The replacement keeps the file's read, write and execute bits. The CLIs refuse symbolic links and special files. To send bytes to a pipe or device, use stdout.
 
 `write-file` reads the file content from `content=@path`, or from stdin when it is piped. It creates missing parent directories as `--user`, or as root without it. `read-file`, `write-file` and `list-files` with `--user` have the permissions `exec --user` has, supplementary groups included; [Files](/http-api#files) has the owner, group and mode of created directories and the limits.
 

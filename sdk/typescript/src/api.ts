@@ -44,7 +44,12 @@ const summarySchema = z.object({
 });
 
 const updatedSchema = summarySchema.extend({ droppedSecrets: z.array(z.string()).optional() });
-const listSchema = z.object({ sandboxes: z.array(summarySchema), truncated: z.boolean() });
+const hostIds = z.array(z.string()).optional();
+const listSchema = z.object({
+  sandboxes: z.array(summarySchema),
+  truncated: z.boolean(),
+  unavailableHosts: hostIds,
+});
 const forkedSchema = z.object({ sandboxes: z.array(summarySchema) });
 const imagesSchema = z.object({ images: z.array(z.string()) });
 const maxRunningSourceSchema = z.discriminatedUnion("mode", [
@@ -171,6 +176,8 @@ const accessLogSchema = z.object({
   entries: z.array(accessEntrySchema),
   truncated: z.boolean(),
   nextCursor: z.string().nullable().optional(),
+  unavailableHosts: hostIds,
+  removedHosts: hostIds,
 });
 
 const eventSchema = z.object({
@@ -191,6 +198,10 @@ const eventsSchema = z.object({
   nextCursor: z.string().nullable(),
   reset: z.boolean().optional(),
   gap: z.boolean().optional(),
+  unavailableHosts: hostIds,
+  removedHosts: hostIds,
+  resetHosts: hostIds,
+  gapHosts: hostIds,
 });
 
 const previewSchema = z.object({
@@ -381,7 +392,7 @@ export class Api {
     limit: number | undefined,
     signal?: AbortSignal,
     idle?: { idleForMs?: number | undefined }
-  ): Promise<{ sandboxes: Summary[]; truncated: boolean }> {
+  ): Promise<z.infer<typeof listSchema>> {
     const query = new URLSearchParams();
     if (idle) {
       query.set("idle", "true");
@@ -525,11 +536,7 @@ export class Api {
       cursor?: string;
     },
     signal?: AbortSignal
-  ): Promise<{
-    entries: AccessEntrySummary[];
-    truncated: boolean;
-    nextCursor?: string | null | undefined;
-  }> {
+  ): Promise<z.infer<typeof accessLogSchema>> {
     const params = new URLSearchParams({
       sinceMs: String(query.sinceMs),
       untilMs: String(query.untilMs),
@@ -546,13 +553,7 @@ export class Api {
   async events(
     query: { cursor?: string | undefined; limit?: number | undefined },
     signal?: AbortSignal
-  ): Promise<{
-    events: EventSummary[];
-    truncated: boolean;
-    nextCursor: string | null;
-    reset?: boolean | undefined;
-    gap?: boolean | undefined;
-  }> {
+  ): Promise<z.infer<typeof eventsSchema>> {
     const params = new URLSearchParams();
     if (query.cursor) params.set("cursor", query.cursor);
     if (query.limit !== undefined) params.set("limit", String(query.limit));
