@@ -273,7 +273,12 @@ async fn read(
     sandbox: &mut kumoba::Sandbox,
     script: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let output = sandbox.exec(shell(script)).await?;
+    let output = sandbox.exec(shell(script)).await.map_err(|error| {
+        format!(
+            "guest command {script:?} failed in {}: {error}",
+            sandbox.id()
+        )
+    })?;
     assert_eq!(
         output.termination,
         Termination::Exited(0),
@@ -439,8 +444,10 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     );
     const CYCLES: usize = 10;
     for cycle in 1..=CYCLES {
+        eprintln!("memory cycle {cycle}: hibernating");
         sandbox.hibernate().await?;
         assert!(generations.insert(saved_generation(state.path(), &sandbox)?));
+        eprintln!("memory cycle {cycle}: restoring");
         sandbox.resume().await?;
         if let Some(error) = sandbox.take_restore_error() {
             let log = std::fs::read_to_string(
@@ -463,6 +470,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     }
 
     let timer = std::time::Instant::now();
+    eprintln!("memory cycles complete, forking into two children");
     let mut children = runtime.fork(&mut sandbox, 2).await?;
     eprintln!("fork into 2 took {:?}", timer.elapsed());
     assert_eq!(children.len(), 2);
