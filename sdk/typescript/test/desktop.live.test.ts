@@ -91,14 +91,18 @@ describe.skipIf(!live)("default image desktop", () => {
     await sandbox.desktop.hotkey("ctrl+A");
     await sandbox.desktop.type("e");
     await sandbox.desktop.press("Enter");
+    const home = await sandbox.run(
+      "for _ in $(seq 20); do [ -s /tmp/sdk-home ] && break; sleep 0.5; done; cat /tmp/sdk-home"
+    );
+    expect(home.stdout).toBe("sdk-home-ok\n");
     await sandbox.desktop.type("echo sdk-arrow-ok > /tmp/sdk-arrowx1");
     await sandbox.desktop.press("ARROWLEFT");
     await sandbox.desktop.hotkey("BackSpace");
     await sandbox.desktop.hotkey("ENTER");
     const keyed = await sandbox.run(
-      "for _ in $(seq 20); do [ -s /tmp/sdk-arrow1 ] && break; sleep 0.5; done; cat /tmp/sdk-home /tmp/sdk-arrow1"
+      "for _ in $(seq 20); do [ -s /tmp/sdk-arrow1 ] && break; sleep 0.5; done; cat /tmp/sdk-arrow1"
     );
-    expect(keyed.stdout).toBe("sdk-home-ok\nsdk-arrow-ok\n");
+    expect(keyed.stdout).toBe("sdk-arrow-ok\n");
 
     const png = await sandbox.desktop.screenshot({ cursor: true });
     expect([...png.subarray(0, 4)]).toEqual([0x89, 0x50, 0x4e, 0x47]);
@@ -115,6 +119,21 @@ describe.skipIf(!live)("default image desktop", () => {
 
     await sandbox.desktop.click(10, 10);
     expect(await sandbox.desktop.position()).toEqual({ x: 10, y: 10 });
+
+    const { stateId } = await sandbox.desktop.uiTree();
+    const moved = await sandbox.desktop.actions(
+      [
+        { kind: "move", x: 15, y: 20 },
+        { kind: "move", x: 20, y: 25 },
+      ],
+      { stateId }
+    );
+    expect(moved).toEqual({ executed: 2, total: 2, stateId: null });
+    await expect(sandbox.desktop.move(30, 30, { stateId })).rejects.toMatchObject({
+      status: 409,
+      code: "stale_state",
+    });
+    expect(await sandbox.desktop.position()).toEqual({ x: 20, y: 25 });
 
     const tree = await sandbox.desktop.accessibilityTree({ maxDepth: 3 });
     expect(tree.root).not.toBeNull();
