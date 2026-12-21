@@ -498,9 +498,10 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
     ) -> Result<Vec<Sandbox>> {
         let producer = Producer::stamp(&runtime.inner.config)?;
         let profile = runtime.transfer_profile().await?;
+        producer.check(&runtime.inner.config)?;
         let fork = self.fork();
         let mut copies = self
-            .install(runtime, config, disk_limit, count, profile)
+            .install(runtime, config, disk_limit, count, profile, Some(&producer))
             .await?;
         let verify = async {
             if !fork {
@@ -536,6 +537,7 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
         disk_limit: u64,
         count: usize,
         profile: Profile,
+        expected: Option<&Producer>,
     ) -> Result<Vec<Sandbox>> {
         config.validate()?;
         if !config.secrets.is_empty()
@@ -646,6 +648,7 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
                 disk,
                 config,
                 reservations.into_iter().map(Some).collect(),
+                expected,
             )
             .await
     }

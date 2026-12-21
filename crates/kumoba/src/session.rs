@@ -240,10 +240,10 @@ impl Sandbox {
         Ok(())
     }
     pub async fn start(&mut self) -> Result<()> {
-        self.boot(None).await
+        self.boot(None, None).await
     }
     pub async fn start_reserved(&mut self, reservation: Reservation) -> Result<()> {
-        self.boot(Some(reservation)).await
+        self.boot(Some(reservation), None).await
     }
     pub fn is_paused(&self) -> bool {
         matches!(&self.phase, Phase::Running(vm) if vm.paused && !vm.tainted)
@@ -254,9 +254,13 @@ impl Sandbox {
     pub fn take_restore_error(&mut self) -> Option<String> {
         self.restore_error.take()
     }
-    async fn boot(&mut self, reservation: Option<Reservation>) -> Result<()> {
+    pub(crate) async fn boot(
+        &mut self,
+        reservation: Option<Reservation>,
+        expected: Option<&crate::transfer::Producer>,
+    ) -> Result<()> {
         let Some(memory) = self.manifest.memory.clone() else {
-            return self.boot_with(reservation, None).await;
+            return self.boot_with(reservation, None, None).await;
         };
         let init = self
             .inner
@@ -274,16 +278,18 @@ impl Sandbox {
             let config = self.inner.config.clone();
             let directory = memory.directory.clone();
             let shape = self.config().clone();
-            tokio::task::spawn_blocking(move || {
-                origin.verify(crate::transfer::Profile::read(&config)?, &directory, &shape)
+            let verified = tokio::task::spawn_blocking(move || {
+                let stamp = crate::transfer::Producer::stamp(&config)?;
+                origin.verify(stamp.profile(&config)?, &directory, &shape)?;
+                Ok::<_, Error>(stamp)
             })
             .await??;
             return self
-                .restore_transferred(reservation, memory.directory, save_manifest)
+                .restore_transferred(reservation, memory.directory, &verified, save_manifest)
                 .await;
         }
         let restored = self
-            .boot_with(reservation, Some(memory.directory.clone()))
+            .boot_with(reservation, Some(memory.directory.clone()), expected)
             .await;
         if self.manifest.memory.is_some() {
             return restored;
@@ -300,7 +306,7 @@ impl Sandbox {
             if memory.fork {
                 return Err(error);
             }
-            return self.boot_with(None, None).await;
+            return self.boot_with(None, None, None).await;
         }
         let refreshed = match self.set_guest_clock().await {
             Ok(()) if memory.fork => self.new_identity().await,
@@ -316,10 +322,12 @@ impl Sandbox {
         &mut self,
         reservation: Option<Reservation>,
         directory: PathBuf,
+        verified: &crate::transfer::Producer,
         save: fn(&std::path::Path, &Manifest) -> Result<()>,
     ) -> Result<()> {
         let result = async {
-            self.boot_with(reservation, Some(directory)).await?;
+            self.boot_with(reservation, Some(directory), Some(verified))
+                .await?;
             self.set_guest_clock().await?;
             self.discard_with(save)
         }
@@ -466,7 +474,7 @@ impl Sandbox {
     }
     pub async fn resume(&mut self) -> Result<()> {
         if self.is_hibernated() {
-            return self.boot(None).await;
+            return self.boot(None, None).await;
         }
         if self.state()? != State::Running {
             return Err(Error::NotRunning);
@@ -652,6 +660,7 @@ impl Sandbox {
         &mut self,
         reservation: Option<Reservation>,
         restore: Option<PathBuf>,
+        expected: Option<&crate::transfer::Producer>,
     ) -> Result<()> {
         self.available()?;
         self.manifest.config.validate()?;
@@ -737,6 +746,9 @@ impl Sandbox {
         encoded.push(b'\n');
         let mut process = self.worker_process()?;
         let producer = crate::transfer::Producer::stamp(&self.inner.config).ok();
+        if expected.is_some() && expected != producer.as_ref() {
+            return Err(Error::Integrity);
+        }
         let mut child = process.spawn()?;
         let mut owner = child.stdin.take().unwrap();
         let mut control = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -758,6 +770,11 @@ impl Sandbox {
                     "worker could not prepare restore; saved memory retained",
                     self.directory.join("worker.log"),
                 )));
+            }
+            // A package upgrade during preparation must not let a different
+            // worker consume the checkpoint or execute a remote fork.
+            if let Some(verified) = expected {
+                verified.check(&self.inner.config)?;
             }
             encoded = kumoba_protocol::COMMIT_RESTORE.as_bytes().to_vec();
         }
@@ -1743,6 +1760,58 @@ exit 0
     }
 
     #[tokio::test]
+    async fn a_worker_replacement_during_preparation_cannot_commit_a_restore() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        let worker = state.path().join("worker");
+        let init = state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY);
+        std::fs::write(&image, b"disk").unwrap();
+        std::fs::write(&init, b"original").unwrap();
+        std::fs::write(
+            &worker,
+            format!(
+                r#"#!/bin/sh
+IFS= read -r config
+printf replaced > "$0.replacement"
+/bin/mv "$0.replacement" "{}"
+echo restore-ready
+IFS= read -r command || exit 1
+echo "$command" > "$0.committed"
+exit 125
+"#,
+                init.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory: directory.clone(),
+            fork: false,
+            transferred: true,
+            origin: None,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let stamp = crate::transfer::Producer::stamp(&sandbox.inner.config).unwrap();
+        let error = sandbox
+            .restore_transferred(None, directory, &stamp, save_manifest)
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(init).unwrap(), b"replaced");
+        assert!(!worker.with_extension("committed").exists(), "{error}");
+        assert!(sandbox.is_hibernated());
+    }
+
+    #[tokio::test]
     async fn moved_restore_rolls_back_after_worker_commit_and_keeps_memory_on_enospc() {
         let state = tempfile::tempdir().unwrap();
         let worker = state.path().join("worker");
@@ -1787,8 +1856,14 @@ exit 125
         });
         save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
         let before = std::fs::read(sandbox.directory.join("manifest.json")).unwrap();
+        std::fs::write(
+            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
+            b"init",
+        )
+        .unwrap();
+        let stamp = crate::transfer::Producer::stamp(&sandbox.inner.config).unwrap();
         let error = sandbox
-            .restore_transferred(None, directory.clone(), save_manifest)
+            .restore_transferred(None, directory.clone(), &stamp, save_manifest)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("committed"), "{error}");
@@ -1839,7 +1914,7 @@ exit 125
             agent.read_u8().await.unwrap();
         });
         let error = sandbox
-            .restore_transferred(None, directory.clone(), |dir, next| {
+            .restore_transferred(None, directory.clone(), &stamp, |dir, next| {
                 assert!(next.memory.is_none());
                 assert_eq!(std::fs::read(dir.join("root.raw")).unwrap(), b"modified");
                 save_manifest(dir, next)?;

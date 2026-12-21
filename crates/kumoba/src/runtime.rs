@@ -823,6 +823,7 @@ impl Runtime {
             disk,
             config,
             (0..count).map(|_| None).collect(),
+            None,
         )
         .await
     }
@@ -833,6 +834,7 @@ impl Runtime {
         disk: Disk,
         config: SandboxConfig,
         slots: Vec<Option<Reservation>>,
+        expected: Option<&transfer::Producer>,
     ) -> Result<Vec<Sandbox>> {
         let mut children = Vec::with_capacity(slots.len());
         let result = async {
@@ -852,10 +854,7 @@ impl Runtime {
                 children.push(child);
             }
             for (child, slot) in children.iter_mut().zip(slots) {
-                match slot {
-                    Some(slot) => child.start_reserved(slot).await?,
-                    None => child.start().await?,
-                }
+                child.boot(slot, expected).await?;
             }
             Ok::<_, Error>(())
         }

@@ -739,10 +739,12 @@ async fn delete_copy(
     marker: u64,
     revision: &str,
 ) -> Result<u16, String> {
-    let request = hyper::Request::delete(format!("/v1/sandboxes/{id}?ifStoppedAtMs={marker}"))
-        .header(crate::http::transfer::REVISION, revision)
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .map_err(|error| error.to_string())?;
+    // Older hosts reject unknown query parameters but ignore unknown headers.
+    let request = hyper::Request::delete(format!(
+        "/v1/sandboxes/{id}?ifStoppedAtMs={marker}&ifRevision={revision}"
+    ))
+    .body(http_body_util::Empty::<bytes::Bytes>::new())
+    .map_err(|error| error.to_string())?;
     let upstream = host
         .upstream(MOVE_UNHEALTHY_AFTER)
         .map_err(|e| e.to_string())?;
@@ -770,26 +772,17 @@ async fn settle(
     let to = route::join(&destination.record.host_id, to_id);
     match delete_copy(source, sandbox_id, marker, revision).await {
         Ok(200) => Ok(json!({"from":from,"to":to})),
-        Ok(409) => {
-            let removed = matches!(
-                delete_copy(
-                    destination,
-                    to_id,
-                    copy["stoppedAtMs"].as_u64().unwrap_or(0),
-                    &meta_revision(copy)?
-                )
-                .await,
-                Ok(200)
-            );
-            let outcome = if removed {
-                "was removed"
-            } else {
-                "could not be removed"
-            };
-            Err(format!(
-                "{from} changed after export and stays on the source; copy {to} {outcome}"
-            ))
-        }
+        // Another attempt may already have committed this receipt. Never
+        // discard a published destination based on a source-side conflict.
+        Ok(409) => Err(format!(
+            "{from} changed after export and stays on the source; copy {to} was kept"
+        )),
+        Ok(404) => Err(format!(
+            "{from} is no longer on the source; check copy {to} before retrying"
+        )),
+        Ok(400) => Err(format!(
+            "{from} was copied to {to}, but the source refused the revision guard; upgrade the source before retrying"
+        )),
         Ok(status) => Err(format!(
             "{from} was copied to {to}, but source deletion failed ({status})"
         )),

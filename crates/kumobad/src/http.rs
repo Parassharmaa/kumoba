@@ -581,23 +581,18 @@ async fn dispatch(
             ))
         }
         Operation::Delete => {
-            let revision = request
-                .headers()
-                .get(transfer::REVISION)
-                .map(|value| {
-                    value
-                        .to_str()
-                        .map(str::to_owned)
-                        .map_err(|_| ApiError::bad_request("invalid move revision"))
-                })
-                .transpose()?;
-            let unchanged = optional_param(&query(&request), "ifStoppedAtMs")
+            let params = query(&request);
+            let revision = optional_param(&params, "ifRevision");
+            let unchanged = optional_param(&params, "ifStoppedAtMs")
                 .map(|value| {
                     value.parse::<u64>().map_err(|_| {
                         ApiError::bad_request("invalid ifStoppedAtMs: expected a whole number")
                     })
                 })
                 .transpose()?;
+            if revision.is_some() && unchanged.is_none() {
+                return Err(ApiError::bad_request("ifRevision requires ifStoppedAtMs"));
+            }
             detached(service, move |service| async move {
                 match unchanged {
                     Some(stopped_at_ms) => {

@@ -534,6 +534,7 @@
     {
       "in": {
         "id": "path",
+        "ifRevision": "query",
         "ifStoppedAtMs": "query"
       },
       "input": "none",
@@ -541,6 +542,10 @@
         "properties": {
           "id": {
             "description": "Sandbox id",
+            "type": "string"
+          },
+          "ifRevision": {
+            "description": "Also require this disk move revision. Requires ifStoppedAtMs",
             "type": "string"
           },
           "ifStoppedAtMs": {

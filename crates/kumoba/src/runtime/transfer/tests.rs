@@ -96,7 +96,7 @@ async fn move_installs_private_sparse_files_and_verifies_a_reused_base() {
         assert!(runtime.read_archive(&bytes[..]).await.is_err());
         let transfer = Incoming::read(&bytes[..]).await.unwrap();
         let mut copy = transfer
-            .install(&runtime, shape(root), DISK, 1, profile())
+            .install(&runtime, shape(root), DISK, 1, profile(), None)
             .await
             .unwrap()
             .pop()
@@ -137,7 +137,7 @@ async fn invalid_incomplete_and_over_capacity_transfers_publish_nothing() {
         async move {
             Incoming::read(&data[..])
                 .await?
-                .install(&runtime, shape(root), DISK, count, profile())
+                .install(&runtime, shape(root), DISK, count, profile(), None)
                 .await
         }
     };

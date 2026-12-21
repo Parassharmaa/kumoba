@@ -435,7 +435,11 @@ impl Service {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            let changed = self.observe(&entry, &mut sandbox)? != State::Stopped
+            let state = self.observe(&entry, &mut sandbox)?;
+            if state == State::Deleted {
+                return Err(ApiError::sandbox_not_found(id));
+            }
+            let changed = state != State::Stopped
                 || crate::model::stop_marker(&entry.meta()) != stopped_at_ms
                 || expected.is_some_and(|revision| {
                     sandbox.is_hibernated() || super::transfer::revision(&entry.meta()) != revision

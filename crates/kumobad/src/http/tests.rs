@@ -900,6 +900,35 @@ async fn an_import_keeps_the_clocks_and_refuses_forged_settings() {
 }
 
 #[tokio::test]
+async fn disk_move_revision_is_mandatory_when_requested_and_needs_a_stop_marker() {
+    let daemon = crate::testing::Daemon::new();
+    let service = daemon.service(daemon.runtime().await).await;
+    let created = service
+        .create(
+            serde_json::from_str(r#"{"image":"default"}"#).unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    let id = &created.meta.id;
+    let revision = crate::service::transfer::revision(&created.meta);
+    let (mut sender, _connection) = connect(service.clone()).await;
+    for (query, expected) in [
+        (format!("ifRevision={revision}"), 400),
+        ("ifStoppedAtMs=0&ifRevision=stale".to_owned(), 409),
+        (format!("ifStoppedAtMs=0&ifRevision={revision}"), 200),
+    ] {
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("DELETE", &format!("/v1/sandboxes/{id}?{query}"), ""),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+        assert_eq!(service.entry(id).await.is_ok(), expected != 200);
+    }
+}
+
+#[tokio::test]
 async fn a_sandbox_changed_after_its_export_is_not_deleted_by_the_move() {
     let daemon = crate::testing::Daemon::new();
     let service = daemon.service(daemon.runtime().await).await;

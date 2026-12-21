@@ -3481,15 +3481,12 @@ async fn a_move_keeps_the_original_when_it_changed_and_finds_a_lost_copy() {
         super::find_copy(std::slice::from_ref(&destination), &source, &id, &key).await,
         Some(format!("{}.{}", second.id, copy.meta.id))
     );
+    // A conflict cannot authorize deleting a published destination. Another
+    // attempt may already be committing the same receipt.
     let changed = super::settle(&source, &id, 1, &revision, &destination, &json!(copy)).await;
     assert!(changed.unwrap_err().contains("stays on"));
-    assert_eq!((first.sandboxes(), second.sandboxes()), (1, 0));
+    assert_eq!((first.sandboxes(), second.sandboxes()), (1, 1));
 
-    let copy = second
-        .service
-        .import(&archive[..], Some(key.clone()))
-        .await
-        .unwrap();
     let moved = super::relocate(registry, &first.id, &id, None, &mut BTreeMap::new())
         .await
         .unwrap();
