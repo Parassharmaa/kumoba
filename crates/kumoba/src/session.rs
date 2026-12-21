@@ -1663,6 +1663,21 @@ mod tests {
         manifest.config.network
     }
 
+    async fn reopen_checkpoint(runtime: &crate::Runtime, id: SandboxId) -> Sandbox {
+        // Parallel worker tests can briefly inherit an open lock until exec.
+        // Only retry contention after the original sandbox has been dropped.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match runtime.get(id).await {
+                    Err(Error::InUse) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    result => return result.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("checkpoint stayed locked after dropping its owner")
+    }
+
     #[tokio::test]
     async fn missing_or_unloadable_init_leaves_hibernation_retryable() {
         let state = tempfile::tempdir().unwrap();
@@ -1724,7 +1739,7 @@ mod tests {
         assert_eq!(std::fs::read(&ram).unwrap(), b"saved guest");
         let id = sandbox.id();
         drop(sandbox);
-        assert!(runtime.get(id).await.unwrap().is_hibernated());
+        assert!(reopen_checkpoint(&runtime, id).await.is_hibernated());
     }
 
     #[tokio::test]
@@ -1947,7 +1962,7 @@ exit 125
         assert_eq!(std::fs::read(directory.join("memory.img")).unwrap(), b"RAM");
         let id = sandbox.id();
         drop(sandbox);
-        assert!(runtime.get(id).await.unwrap().is_hibernated());
+        assert!(reopen_checkpoint(&runtime, id).await.is_hibernated());
     }
 
     #[tokio::test]
