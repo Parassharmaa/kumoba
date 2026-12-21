@@ -352,11 +352,13 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     config.memory_mib = 512;
     let mut sandbox = runtime.create(config).await?;
     sandbox.start().await?;
+    // The reader can run at any point after restore. Publish the counter
+    // by rename so it never sees an empty file between truncate and write.
     read(
         &mut sandbox,
         "mkdir -p /mnt/ram && mount -t tmpfs ram /mnt/ram && echo parent > /mnt/ram/marker \
          && echo 0123456789abcdef0123456789abcdef > /etc/machine-id \
-         && setsid sh -c 'echo $$ > /mnt/ram/pid; i=0; while true; do i=$((i+1)); echo $i > /mnt/ram/count; sleep 0.1; done' \
+         && setsid sh -c 'echo $$ > /mnt/ram/pid; i=0; while true; do i=$((i+1)); echo $i > /mnt/ram/next && mv /mnt/ram/next /mnt/ram/count || exit 1; sleep 0.1; done' \
             </dev/null >/dev/null 2>&1 & sleep 1; cat /mnt/ram/pid",
     )
     .await?;
