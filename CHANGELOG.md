@@ -6,6 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
+- The TypeScript MCP server avoids repeatedly copying the start of command output and files that arrive in small chunks.
 - Paging through sandbox events and access logs now reuses recent file offsets, so fetching the next page or polling for new events avoids rereading the hour from the start.
 
 ### Added

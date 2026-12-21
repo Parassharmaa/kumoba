@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { type AddressInfo, createServer as createNetServer, type Socket } from "node:net";
 import { Readable } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommandSpec } from "../src/cli-args.js";
 import { VERSION } from "../src/cli-errors.js";
 import {
@@ -170,6 +170,39 @@ describe("kumoba mcp", () => {
     expect(escaped).not.toMatch(/\p{Cc}/u);
     expect(escaped).toBe('{"name":"a\\u001b[2J\\u007f\\u009bb "}');
     expect(JSON.parse(escaped)).toEqual(value);
+  });
+
+  it("fills the output prefix one byte at a time without concatenating it", () => {
+    const capture = new Capture(TEXT_LIMIT / 2);
+    const chunk = Buffer.from("x");
+    using concat = vi.spyOn(Buffer, "concat");
+    for (let index = 0; index < TEXT_LIMIT / 4; index += 1) capture.push(chunk);
+    expect(concat.mock.calls.length).toBe(0);
+    expect(capture.head.toString()).toBe("x".repeat(TEXT_LIMIT / 4));
+  });
+
+  it("only returns written bytes from a fragmented binary file", () => {
+    const capture = new Capture(8);
+    expect(capture.head.length).toBe(0);
+    capture.push(Buffer.from([0xff]));
+    capture.push(Buffer.from([0x00]));
+    expect(fileContent(capture)).toEqual([{ type: "text", text: '{"base64":"/wA=","bytes":2}' }]);
+    capture.push(Buffer.from([1, 2, 3, 4, 5, 6, 7]));
+    const binary = fileContent(capture);
+    expect(binary[0]?.text).toBe('{"base64":"/wABAg==","bytes":9}');
+    expect(binary[1]?.text).toContain("first 4 of 9 bytes");
+  });
+
+  it("joins split UTF-8 and counts both partial characters when truncating", () => {
+    const fragmented = (value: string) => {
+      const capture = new Capture(8);
+      for (const byte of Buffer.from(value)) capture.push(Buffer.from([byte]));
+      expect(capture.readable()).toBe(true);
+      expect(capture.total()).toBe(Buffer.byteLength(value));
+      return capture.text(outputNote);
+    };
+    expect(fragmented("ab🌎cd")).toBe("ab🌎cd");
+    expect(fragmented("ab🌎0123456789🌎cd")).toBe(`ab${outputNote(18)}cd`);
   });
 
   it("keeps the head and the tail of long output", () => {
