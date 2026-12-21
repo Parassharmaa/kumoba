@@ -44,12 +44,17 @@ The commands the daemon serves:
 | --- | --- |
 | `run` | Run one command in a fresh sandbox, stream its output, delete the sandbox |
 | `create`, `start`, `stop`, `delete` | Sandbox lifecycle; `create` leaves it stopped unless you pass `--start` |
+| `pause`, `resume` | Freeze a VM in RAM or resume a paused or hibernated VM |
+| `hibernate`, `fork` | Save memory and release the slot, or start independent Linux guests from a running guest. See [platform requirements](/guide/sandboxes#pause-hibernate-and-fork) and [remote forks](/guide/fleet#fork-or-move-with-memory) |
 | `list`, `get`, `update` | Find sandboxes by label, show one, change labels, timers or network |
-| `exec` | Run a command in a started sandbox and stream its output |
-| `shell` | Open an interactive shell in a started sandbox ([Open a shell](/guide/shell)) |
+| `exec` | Run a command and stream its output. A hibernated guest restores first |
+| `shell` | Open an interactive shell, restoring a hibernated guest first ([Open a shell](/guide/shell)) |
 | `read-file`, `write-file`, `list-files` | Guest files |
 | `expose` | A signed, expiring link to a port inside the sandbox |
 | `desktop` | Start the desktop and link to a live view in the browser |
+| `dashboard` | [See active desktops on one daemon](/guide/desktop#watch-several-desktops-together). Use `--watch-only` to share a view without control |
+| `browser` | [Control Chromium](/guide/desktop#control-chromium-by-element). Manage tabs, navigate, inspect elements, click and type |
+| `action`, `actions` | [Check the screen before sending input](/guide/desktop#check-the-screen-before-sending-input). Pass `--state-id` to guard one action or a batch of up to 32 |
 | `screenshot`, `ui-tree` | See the desktop: a PNG of the screen, or its named buttons, fields and windows with the point to click each one |
 | `click`, `hover`, `drag`, `scroll`, `type`, `key` | Drive the desktop's mouse and keyboard ([Let an agent drive the desktop](/guide/desktop#let-an-agent-drive-the-desktop)) |
 | `set-secrets`, `delete-secrets` | Secrets that never enter the guest |
@@ -60,6 +65,8 @@ The commands the daemon serves:
 | `info` | This host's id, versions, image digests, platform, limits and labels |
 | `drain`, `undrain` | Stop creating sandboxes on this host, `--strict` to also refuse starts, and resume |
 | `commands` | Every command the daemon serves, with its JSON Schema |
+
+A hibernated guest appears as `"state": "stopped"` with `"hibernated": true`. A command, shell or file request can restore it. A guest you explicitly stopped needs `start`. On x86_64 Linux, `--auto-hibernate-minutes` on `create` or `update` takes precedence over auto-stop when positive. [Check the deletion timer](/guide/sandboxes#stop-restart-and-delete) before enabling it.
 
 ## Arguments
 
@@ -73,7 +80,7 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 ```
 
 - **Positional values** fill the command's positional arguments in order: the sandbox id, then any others the command takes, such as the `x` and `y` of `click`. `kumoba <command> --help` shows them in its usage line.
-- **A default sandbox.** With `KUMOBA_SANDBOX` set to a sandbox id, the commands that work inside one sandbox take it when you leave the id out: `exec`, `shell`, `read-file`, `write-file`, `list-files`, `get`, `desktop`, `screenshot`, `ui-tree`, `click`, `hover`, `drag`, `scroll`, `type` and `key`. So `kumoba click 300 200` and `kumoba exec -- ls` act on that sandbox. The id comes from the variable only when the command line parses with the id left out, so `kumoba click <id> 300 200` still works, and an explicit id always wins: a value given twice, as in `kumoba type <id> hello --text bye`, is refused (`text given twice`) instead of read another way. When the id came from the variable and no such sandbox exists, the hint says so. Commands that create, start, stop, change, export or delete a sandbox always need the id. A command that misses its id says to pass it or set `KUMOBA_SANDBOX`, and `kumoba <command> --help` says whether the command takes it.
+- **A default sandbox.** With `KUMOBA_SANDBOX` set to a sandbox id, the commands that work inside one sandbox take it when you leave the id out: `exec`, `shell`, `read-file`, `write-file`, `list-files`, `get`, `desktop`, `browser`, `screenshot`, `ui-tree`, `click`, `hover`, `drag`, `scroll`, `type`, `key`, `action` and `actions`. So `kumoba click 300 200` and `kumoba exec -- ls` act on that sandbox. The id comes from the variable only when the command line parses with the id left out, so `kumoba click <id> 300 200` still works, and an explicit id always wins: a value given twice, as in `kumoba type <id> hello --text bye`, is refused (`text given twice`) instead of read another way. When the id came from the variable and no such sandbox exists, the hint says so. Commands that create, start, stop, change, export or delete a sandbox always need the id. A command that misses its id says to pass it or set `KUMOBA_SANDBOX`, and `kumoba <command> --help` says whether the command takes it.
 - **`--kebab-case value`**, `--kebab-case=value` and `camelCase=value` set any argument. A boolean flag needs no value.
 - **Everything after `--`** is the command's trailing list: the program and arguments for `run` and `exec`. A program without a `/` is looked up on the guest's `PATH`.
 - **Types** come from the schema: integers and booleans are checked, enums list their choices, `null` clears a nullable value, and a list with `minItems` cannot be left empty, whether it is given as a flag, a JSON array or in `--args`. The Node.js build also checks a value typed as a flag against the schema's `pattern`; the native build, and values given as JSON, leave that check to the daemon.
@@ -95,6 +102,8 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 | Elements | `ui-tree` | One line per element, indented under the element that holds it: `push button "Send" at 812,440`. The point is the element's centre, ready for `click`. Says on stderr when there were more than `--limit`. `--json` prints the elements with their bounds |
 
 With `read-file -o FILE`, both CLIs write to a temporary file in the same directory. They replace `FILE` only after checking the download and closing the file. If the transfer fails or you cancel it, your previous copy stays intact. You need write access to the directory and to any existing file. The replacement keeps the file's read, write and execute bits. The CLIs refuse symbolic links and special files. To send bytes to a pipe or device, use stdout.
+
+If the encoded `list-files` reply would exceed 8 MiB, the guest returns an error and keeps the connection open. List a smaller directory. A listing also has a 100,000-entry limit.
 
 `write-file` reads the file content from `content=@path`, or from stdin when it is piped. It creates missing parent directories as `--user`, or as root without it. `read-file`, `write-file` and `list-files` with `--user` have the permissions `exec --user` has, supplementary groups included; [Files](/http-api#files) has the owner, group and mode of created directories and the limits.
 
@@ -123,6 +132,8 @@ hint: start it with `kumoba start sbx-1`
 ```
 
 A message of several lines, such as a boot failure that quotes the worker's log, keeps `[<code>]` on its first line and indents the rest by two spaces, so the `hint:` line is always the last unindented one.
+
+After a confirmed restore, the CLIs retry an interrupted file read, directory listing, screenshot or UI tree once if no response data has arrived. They never replay commands, desktop input or partial transfers.
 
 Both CLIs open a fresh connection for every request. Once it is connected (after the TLS handshake), the command may have reached kumobad, so any failure from then on, such as a reset, a close, a TLS error, a reply or an error reply that breaks off, a stream or a shell that ends before the command exits, or a reply that is not JSON, is `protocol`, exit 1, with the reason `outcome_unknown` unless the command only reads. Only a failure before that point, or a TLS refusal of the client certificate, is `unreachable`, exit 3. The first request, for the daemon's command list, only reads, so any failure of it before its reply begins is `unreachable`, exit 3, too; one whose reply breaks off partway is `protocol`, exit 1.
 
@@ -167,6 +178,7 @@ kumobad itself reports a request body it cannot read without quoting a value fro
 | `conflict` (`no_matching_host`) | From a fleet: no available host that serves the image has every placement label the call asked for | Change or drop `--placement`; `kumobad fleet list` on the fleet shows each host's labels |
 | `conflict` | The sandbox is in the wrong state for the call | `kumoba get <id>` shows its state |
 | `draining` | The host is draining: its operator stopped it from creating sandboxes, and with `--strict` from starting them | The host was drained on purpose; create the sandbox on another host, or wait or ask its operator |
+| `stale_state` | The desktop changed, the token expired or an input already used it | Take a fresh screenshot or UI tree and decide again. After a partial batch, check `executed` before sending more input |
 | `not_idle` | A stop or hibernate with `--if-idle-for-ms` found the sandbox in use, so it kept running | Retry after the sandbox becomes idle |
 | `capacity` | Every running slot is in use | Retry after the `Retry-After` seconds, or `kumoba capacity` shows the slots in use |
 | `exceeds_host_memory` | The sandbox asks for more memory than the host's whole memory budget | Ask for less with `--memory-mib`; `kumoba capacity` shows the budget |

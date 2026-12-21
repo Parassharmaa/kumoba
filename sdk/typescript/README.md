@@ -82,10 +82,12 @@ See [Show it in your own page](https://kumoba.dev/guide/live-view-anywhere#show-
 ## What a sandbox gives you
 
 - `run(command, { cwd, env, timeoutMs, onStdout })`: `/bin/sh -c` for a string, argv for an array. Never throws on a non-zero exit; check `result.ok`.
-- `files.write / readText / read / stream / upload / list / remove`
+- `files.write / readText / read / stream / upload / download / list / remove`. A failed or cancelled `download()` preserves the existing file. Use a writable directory and a regular file or a new path.
 - `setSecrets([...])`: values never enter the guest; they are injected into HTTPS requests to the hosts you name.
 - `expose(port, { ttlSeconds })`: a signed, expiring link through `kumobad` to a port in the VM.
 - `desktop.start / screenshot / click / type / hotkey` on images with the desktop installed, and `desktop.liveView()` for a link that shows the desktop in a browser, or `liveView({ watchOnly: true })` for one that only watches. `start()` returns once the desktop has drawn, and `screenshot({ settle: true })` waits for the screen to stop changing. `start()` and `liveView()` also work on macOS sandboxes.
+- `desktop.screenshotWithState()` and `desktop.uiTree()` return a `stateId` for the next input or [batch of actions](https://kumoba.dev/guide/desktop#check-the-screen-before-sending-input). `browser.snapshot()`, `browser.click()` and `browser.type()` control Chromium. `kumoba.dashboard({ watchOnly: true })` shares a read-only grid for one daemon.
+- [Pause, resume, hibernate and fork](https://kumoba.dev/guide/sandboxes#pause-hibernate-and-fork) with `pause()`, `resume()`, `hibernate()` and `fork()` on supported hosts. On x86_64 Linux, `autoHibernateMinutes` saves idle guests and releases their slots. The next command restores the guest. Auto-delete counts from hibernation.
 - `start / stop / delete / update({ network })`, plus `kumoba.list` (every match), `kumoba.listPage` (a bounded page and whether more matched), `kumoba.get`, `kumoba.find`, `kumoba.accessLog()` for every proxied connection and `kumoba.events()` for every sandbox being created, started, stopped and deleted.
 
 On a fleet, check `unavailableHosts` on `listPage()`, `events()` and `accessLogPage()`. Events and access logs follow each host's recorded order. To [resume a partial access log](https://kumoba.dev/typescript#find-sandboxes-and-read-the-access-log), pass the page's `nextCursor` as `cursor` with the same `since` and `until`, even when `truncated` is false. The `accessLog()` iterator yields the partial page's entries and then throws `AccessLogIncompleteError` with those fields.

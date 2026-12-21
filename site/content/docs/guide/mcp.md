@@ -125,16 +125,26 @@ The server finds `kumobad` the way the CLI does: through `KUMOBA_URL`, `KUMOBA_T
 
 With Claude Code, pass each one with `--env`, as in `claude mcp add --env KUMOBA_SANDBOX=<id> --transport stdio kumoba -- kumoba mcp`.
 
+## Protect an agent's next action
+
+Use `screenshot` or `ui-tree` to observe the desktop, then pass its `stateId` to a desktop input tool. Only the latest observation is valid, for one request and up to 30 seconds. On `stale_state`, observe again before acting. The `actions` tool checks the state once for up to 32 ordered actions. A failed batch can leave earlier actions in effect. Read `executed` and `error` before continuing.
+
+For [Chromium](/guide/desktop#control-chromium-by-element), use `browser-tabs` and `browser-snapshot` to locate the page and its elements. Pass an index or CSS selector to `browser-click` or `browser-type`. Take another snapshot after the page changes. A browser index and a desktop state token serve different purposes.
+
+The `dashboard` tool returns links for the [whole daemon](/guide/desktop#watch-several-desktops-together). Set `watchOnly` to `true` before sharing. Anyone with the link can see active desktops, including ones that appear while the link is valid.
+
 ## What the tools return
 
 | Tool | Returns |
 | --- | --- |
 | `exec`, `run` | JSON with `exitCode`, `stdout` and `stderr`, or `timedOut: true` instead of the exit code. A command that exits non-zero is a normal result: read `exitCode`. Past 48 KiB, each stream keeps its first and last 24 KiB around a note of how many bytes were cut |
-| `screenshot` | The screen as an image, and a JSON line with its `width`, `height`, `bytes` and `format`. `click` and the other desktop tools take points in those pixels. It is a PNG unless the agent passes `format: "jpeg"` (with `quality` from 1 to 100, 80 by default). A tool result carries up to 3 MiB, so when a PNG is larger, as a busy page on a desktop of 1920x1080 or more can be, the tool takes the screen again as a JPEG at quality 80, then 55, then 30, and the JSON line's `note` says so. The JPEG keeps the full size, so the points still match. A `format` the agent passes is kept as it is, a screen still over 3 MiB at quality 30 is an error, and a kumobad older than this release only refuses the large PNG |
-| `ui-tree` | One line per element, as `push button "Send" at 812,440`, the same as the CLI prints |
+| `screenshot` | The screen as an image, and a JSON line with its `width`, `height`, `bytes`, `format` and `stateId`. `click` and the other desktop tools take points in those pixels. It is a PNG unless the agent passes `format: "jpeg"` (with `quality` from 1 to 100, 80 by default). A tool result carries up to 3 MiB, so when a PNG is larger, as a busy page on a desktop of 1920x1080 or more can be, the tool takes the screen again as a JPEG at quality 80, then 55, then 30, and the JSON line's `note` says so. The JPEG keeps the full size, so the points still match. A `format` the agent passes is kept as it is, a screen still over 3 MiB at quality 30 is an error, and a kumobad older than this release only refuses the large PNG |
+| `ui-tree` | The `stateId` followed by one line per element, as `push button "Send" at 812,440`, the same as the CLI prints |
 | `read-file` | The file as text, or JSON with `base64` and `bytes` when it is not UTF-8 text or holds control characters other than tabs and line breaks. Past 96 KiB, text keeps its first and last 48 KiB around a note, and base64 holds the first 48 KiB, so read the rest with `exec`, such as with `sed` or `tail` |
 | `write-file` | Takes `content` as UTF-8 text. For a binary file, write it base64-encoded and decode it with `exec`, as in `base64 -d` |
 | every other tool | The daemon's JSON reply. Past 96 KiB, it keeps its first and last 48 KiB around a note; ask for less with arguments such as `limit` |
+
+The npm MCP server now copies fragmented output into a fixed-size buffer. The size limits and omitted-byte counts stay the same.
 
 Tools that only read, such as `list`, `get` and `screenshot`, carry the `readOnlyHint` annotation. Every tool is listed except `shell`, which needs a terminal, `commands`, which the tool list replaces, and `export` and `import`, which move whole sandbox archives: in the [catalog](/http-api) they are the commands with output `terminal` or `"mcp": false`.
 

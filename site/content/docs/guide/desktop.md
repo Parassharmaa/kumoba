@@ -41,6 +41,8 @@ To share a dashboard, run `kumoba dashboard --watch-only --json` and send the re
 
 ## What the live view does
 
+The viewer tries to reconnect after a transport reset and discards input from the disconnected session. A watch-only link stays watch-only. Reconnecting through a preview can wake a hibernated guest. Close the view first if you want it to stay asleep.
+
 The live view is kumoba's own viewer. It sends the desktop to your browser only when the screen changes, so a still desktop uses no bandwidth and almost no CPU.
 
 - **Text and windows are exact.** Every pixel matches the desktop. Scrolling and dragging a window send only the newly shown part.
@@ -206,6 +208,8 @@ if (result.error) console.log(result.executed, result.error.message);
 ```
 
 ## Control Chromium by element
+
+The updated `kumoba-browse` starts Chromium with a dedicated profile. Your usual cookies and sign-ins may be absent. Keep the debugging endpoint on guest loopback (`127.0.0.1:9222`). Do not expose it through a preview link.
 
 On a recent `default` image, set `KUMOBA_SANDBOX` to your sandbox ID. Start the desktop and launch Chromium with the helper so the daemon can reach its loopback debugging port.
 

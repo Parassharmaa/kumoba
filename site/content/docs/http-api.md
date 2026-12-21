@@ -340,7 +340,7 @@ Closing the connection ends the shell. A request without the upgrade gets `426 u
 
   An upload whose body sends nothing for 60 seconds is answered `408`. Each sandbox runs at most 8 uploads at a time; more wait until one finishes, so uploads never take the guest connections that commands, previews and the desktop need.
 - `GET /v1/sandboxes/{id}/files?path=/abs/path[&user=name]` → the raw bytes, `application/octet-stream`. `Content-Length` and `x-file-size` carry the file's size. If reading the file fails partway, for example because the sandbox stops, kumobad closes the connection before that many bytes, so the client sees a failed transfer instead of a short file. Daemons before this release ended the body cleanly instead; compare the bytes received with `x-file-size` to catch that.
-- `GET /v1/sandboxes/{id}/files/list?path=/abs/dir[&user=name]` → `{"entries": [{"name": "a.txt", "kind": "file", "size": 5}, ...]}`. `kind` is `file`, `directory` or `other`.
+- `GET /v1/sandboxes/{id}/files/list?path=/abs/dir[&user=name]` → `{"entries": [{"name": "a.txt", "kind": "file", "size": 5}, ...]}`. `kind` is `file`, `directory` or `other`. The guest accepts at most 100,000 entries and an encoded reply of at most 8 MiB, including JSON escaping. The updated guest agent returns an error when either limit is exceeded. List a smaller directory.
 
 Reads and lists run with the user's permissions when `user` is given, supplementary groups included.
 

@@ -193,6 +193,18 @@ publish() {
   status="$status${reason:+ $reason}"
   expect "release-pr publish: $1" "$2" "$status"
 }
+# Exercise the same Unreleased-to-release conversion used by the bot.
+cp -R "$pub" "$work/notes"
+set_unreleased "$work/notes" '\n### Before upgrading\n\n- Save work to disk.\n\n### Added\n\n- A feature.\n'
+bash "$work/notes/scripts/release-edits.sh" 0.14.0 v0.13.0 2026-12-02 "$work/notes"
+notes=$(bash "$work/notes/scripts/release-notes.sh" 0.14.0)
+expect 'upgrade warning precedes install instructions' yes "$(
+  [[ "$notes" == *'Save work to disk.'*'## Install'* ]] && echo yes || echo no
+)"
+expect 'both host archives include the VM libraries' yes "$(
+  [[ "$notes" == *'Linux and macOS'*'libkrun_init'* && "$notes" != *'brew install '*'libkrun'* ]] && echo yes || echo no
+)"
+
 release_commit 0.13.1 && bundle good
 release_commit 0.13.1 && printf 'pub const VERSION: u32 = 9;\n' > "$pub/crates/kumoba-protocol/src/lib.rs" && amend && bundle code
 release_commit 0.13.1 && printf 'echo pwned\n' > "$pub/scripts/next-version.sh" && amend && bundle script

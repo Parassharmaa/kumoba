@@ -29,7 +29,7 @@ The release and Nix flake include the patched libkrun, libkrun_init and libkrunf
 For a manual installation on a Mac, libkrun 2 requires `libkrun_init.0.dylib` next to `libkrun.2.dylib` and libkrunfw 6. You can keep an existing libkrun 1.x installation with libkrunfw 5 for ordinary boots. To hibernate or fork Linux sandboxes on ARM, use the bundled libraries on a host with a kernel GICv3. On Apple silicon that requires macOS 15 or later.
 
 > [!WARNING]
-> Before upgrading a Linux host, resume hibernated sandboxes and save work to disk. If the memory format or libkrun version changes, Kumoba boots from the existing disk. Running processes and files held only in RAM are lost.
+> Before [upgrading](/guide/upgrade), resume hibernated guests on the original host and save work to disk. An incompatible local x86_64 Linux snapshot can fall back to the existing disk, losing running processes and files held only in RAM.
 
 You need about 2 GB of free disk for the `default` image. `scripts/check-host.sh` in the repository checks a machine and estimates how many sandboxes fit in its memory.
 
