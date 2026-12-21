@@ -100,6 +100,7 @@ export type FakeKumobad = {
   downloadCut: { bytes: number; finish: "end" | "abort" | "hang" } | undefined;
   downloadsClosed: number;
   imagesCut: boolean;
+  shellHead: Buffer;
   shellDrop: boolean;
   watchLinks: boolean;
   desktop: "linux" | "linux-vnc-only" | "macos";
@@ -230,6 +231,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     downloadCut: undefined,
     downloadsClosed: 0,
     imagesCut: false,
+    shellHead: Buffer.alloc(0),
     shellDrop: false,
     watchLinks: false,
     desktop: "linux",
@@ -912,9 +914,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     }
     let skip = Number(request.headers["content-length"] ?? 0);
     const parser = new FrameParser();
-    socket.write(
+    const headers = Buffer.from(
       "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: kumoba-shell.v1\r\n\r\n"
     );
+    socket.on("end", () => socket.destroy());
+    socket.write(Buffer.concat([headers, fake.shellHead]));
     const handle = (chunk: Buffer) => {
       const rest = chunk.subarray(Math.min(skip, chunk.length));
       skip -= chunk.length - rest.length;
