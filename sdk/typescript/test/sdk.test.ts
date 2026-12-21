@@ -1,4 +1,15 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -994,14 +1005,64 @@ describe("Sandbox.files", () => {
     await expect(consume()).rejects.toMatchObject(truncated);
     const directory = mkdtempSync(join(tmpdir(), "kumoba-download-"));
     try {
-      await expect(
-        sandbox.files.download("/workspace/c.bin", join(directory, "c.bin"))
-      ).rejects.toMatchObject(truncated);
+      const file = join(directory, "c.bin");
+      const download = () => sandbox.files.download("/workspace/c.bin", file);
+      writeFileSync(file, "previous", { mode: 0o600 });
+      await expect(download()).rejects.toMatchObject(truncated);
+      expect(readFileSync(file, "utf8")).toBe("previous");
+      expect(readdirSync(directory)).toEqual(["c.bin"]);
+      rmSync(file);
+      await expect(download()).rejects.toMatchObject(truncated);
+      expect(readdirSync(directory)).toEqual([]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
     fake.downloadCut = undefined;
     expect((await sandbox.files.read("/workspace/c.bin")).length).toBe(10);
+  });
+
+  it("creates downloads and preserves permission bits on replacement", async () => {
+    const sandbox = await kumoba.create();
+    const directory = mkdtempSync(join(tmpdir(), "kumoba-download-"));
+    const file = join(directory, "out");
+    try {
+      await sandbox.files.write("/remote", "previous");
+      await sandbox.files.download("/remote", file);
+      expect(readFileSync(file, "utf8")).toBe("previous");
+      expect(statSync(file).mode & 0o777).toBe(0o666 & ~process.umask());
+      chmodSync(file, 0o750);
+      await sandbox.files.write("/remote", "xyz");
+      await sandbox.files.download("/remote", file);
+      expect(readFileSync(file, "utf8")).toBe("xyz");
+      expect(statSync(file).mode & 0o777).toBe(0o750);
+      expect(readdirSync(directory)).toEqual(["out"]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses symlinks, special files and read-only download destinations", async () => {
+    const sandbox = await kumoba.create();
+    await sandbox.files.write("/remote", "xyz");
+    const directory = mkdtempSync(join(tmpdir(), "kumoba-download-"));
+    const file = join(directory, "out");
+    const link = join(directory, "link");
+    const fifo = join(directory, "fifo");
+    try {
+      writeFileSync(file, "previous");
+      symlinkSync(file, link);
+      execFileSync("mkfifo", [fifo]);
+      await expect(sandbox.files.download("/remote", link)).rejects.toThrow("regular file");
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      await expect(sandbox.files.download("/remote", fifo)).rejects.toThrow("regular file");
+      expect(statSync(fifo).isFIFO()).toBe(true);
+      chmodSync(file, 0o444);
+      await expect(sandbox.files.download("/remote", file)).rejects.toThrow("read-only");
+      expect(readFileSync(file, "utf8")).toBe("previous");
+      expect(readdirSync(directory).sort()).toEqual(["fifo", "link", "out"]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("closes the connection when a caller stops a stalled stream", async () => {
@@ -1863,6 +1924,27 @@ describe("cancellation and timeouts", () => {
     expect(error).toMatchObject({ code: "timeout" });
     expect(execs).toBe(2);
     expect(fake.stalled).toEqual([`GET /v1/sandboxes/${t.sandbox.id}/files`]);
+  });
+
+  it("discards only staged bytes on download cancellation or timeout", async () => {
+    const { sandbox, local } = await target();
+    const file = join(local, "out");
+    writeFileSync(file, "previous");
+    fake.downloadCut = { bytes: 3, finish: "hang" };
+    const controller = new AbortController();
+    const pending = sandbox.files.download("/w/b.txt", file, { signal: controller.signal });
+    await vi.waitFor(() => expect(readdirSync(local)).toHaveLength(3));
+    expect(readFileSync(file, "utf8")).toBe("previous");
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: "aborted" });
+    expect(readdirSync(local).sort()).toEqual(["out", "up.txt"]);
+    expect(readFileSync(file, "utf8")).toBe("previous");
+    rmSync(file);
+    await expect(
+      sandbox.files.download("/w/b.txt", file, { timeoutMs: 300 })
+    ).rejects.toMatchObject({ code: "timeout" });
+    expect(readdirSync(local)).toEqual(["up.txt"]);
+    await until(() => fake.downloadsClosed === 2);
   });
 
   it("aborts a download partway through as aborted, not as a cut-off file", async () => {

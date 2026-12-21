@@ -10,6 +10,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 - Desktop screenshots and UI trees now return a `stateId`. Use it to reject input when the observation has changed, or send up to 32 ordered inputs together with `kumoba actions`, the HTTP API, MCP or the TypeScript SDK.
 - `kumoba dashboard --open` shows active desktops on one daemon in a live grid. Expand a tile to take control, or share a watch-only dashboard with `kumoba dashboard --watch-only`. The TypeScript SDK exposes `kumoba.dashboard()`.
 
+### Fixed
+
+- Both CLIs' `read-file -o FILE` and the TypeScript SDK's `files.download()` now keep your previous file intact if a download fails or you cancel it.
+
 ## [0.21.0] - 2026-12-15
 
 ### Added
