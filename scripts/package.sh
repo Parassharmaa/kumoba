@@ -12,8 +12,8 @@ output_dir=${2:-.local/dist}
 image=${KUMOBA_IMAGE:-}
 platform="$host_os-$image_arch"
 if [[ "$host_os" == linux ]]; then
-  : "${KUMOBAD_LIBKRUN:?KUMOBAD_LIBKRUN must point at the patched libkrun.so.1}"
-  : "${KUMOBAD_LIBKRUNFW:?KUMOBAD_LIBKRUNFW must point at libkrunfw.so.5}"
+  : "${KUMOBAD_LIBKRUN:?KUMOBAD_LIBKRUN must point at the patched libkrun.so.2}"
+  : "${KUMOBAD_LIBKRUNFW:?KUMOBAD_LIBKRUNFW must point at libkrunfw.so.6}"
 elif [[ -n "$image" ]]; then
   echo 'Images are packaged on Linux (GNU tar sparse support)' >&2; exit 2
 fi
@@ -28,10 +28,11 @@ fi
 cp LICENSE NOTICE "$stage/licenses/"
 if [[ "$host_os" == linux ]]; then
   mkdir -p "$stage/lib"
-  install -m 0644 "$KUMOBAD_LIBKRUN" "$stage/lib/libkrun.so.1"
-  install -m 0644 "$KUMOBAD_LIBKRUNFW" "$stage/lib/libkrunfw.so.5"
-  tar -xzf .local/libkrun-closefix/libkrun-1.19.8.tar.gz --wildcards --strip-components=1 -O '*/LICENSE' > "$stage/licenses/libkrun-LICENSE"
-  cp patches/libkrun-1.19.8/*.patch "$stage/licenses/"
+  install -m 0644 "$KUMOBAD_LIBKRUN" "$stage/lib/libkrun.so.2"
+  install -m 0644 "$(dirname "$KUMOBAD_LIBKRUN")/libkrun_init.so.0" "$stage/lib/libkrun_init.so.0"
+  install -m 0644 "$KUMOBAD_LIBKRUNFW" "$stage/lib/libkrunfw.so.6"
+  tar -xzf .local/libkrun-closefix/libkrun-2.0.0.tar.gz --wildcards --strip-components=1 -O '*/LICENSE' > "$stage/licenses/libkrun-LICENSE"
+  cp patches/libkrun-2.0.0/*.patch "$stage/licenses/"
 fi
 if [[ -n "$image" ]]; then
   mkdir -p "$stage/images"

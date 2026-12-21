@@ -23,7 +23,21 @@ pub struct Daemon {
 fn booting_worker(root: &Path) -> String {
     let boots = root.join("boots");
     format!(
-        "#!/bin/sh\nread -r config\ndir=${{config#*\\\"socket\\\":\\\"}}\ndir=${{dir%%/agent.sock\\\"*}}\nprintf '%s\\n' \"$dir\" >> '{}'\nwhile [ ! -e \"$dir/exit\" ]; do /bin/sleep 0.02; done\nexit \"$(/bin/cat \"$dir/exit\")\"\n",
+        r#"#!/bin/sh
+IFS= read -r config
+case "$config" in
+    "prepare-restore "*)
+        echo restore-ready
+        IFS= read -r command
+        [ "$command" = restore ] || exit 125
+        ;;
+esac
+dir=${{config#*\"socket\":\"}}
+dir=${{dir%%/agent.sock\"*}}
+printf '%s\n' "$dir" >> '{}'
+while [ ! -e "$dir/exit" ]; do /bin/sleep 0.02; done
+exit "$(/bin/cat "$dir/exit")"
+"#,
         boots.display()
     )
 }
@@ -182,6 +196,11 @@ impl Daemon {
             .unwrap();
         let worker = root.path().join("worker");
         std::fs::write(&worker, script(root.path())).unwrap();
+        std::fs::write(
+            root.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
+            b"stub",
+        )
+        .unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(root.path().join("default.raw"), [b'k'; 512]).unwrap();
         Self {

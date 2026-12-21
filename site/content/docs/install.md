@@ -26,6 +26,11 @@ The Nix flake bundles the patched libkrun and libkrunfw on Linux, and includes a
 | macOS 14 or later, Apple silicon | `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd` |
 | Linux, x86_64 or arm64, glibc 2.28 or later (RHEL 8, Ubuntu 20.04 and newer) | Write access to `/dev/kvm`, and `zstd`. The release includes the libkrun build kumoba needs. |
 
+On a Mac, libkrun 2 requires `libkrun_init.0.dylib` next to `libkrun.2.dylib` and libkrunfw 6. You can keep an existing libkrun 1.x installation with libkrunfw 5.
+
+> [!WARNING]
+> Before upgrading a Linux host, resume hibernated sandboxes and save work to disk. If the memory format or libkrun version changes, Kumoba boots from the existing disk. Running processes and files held only in RAM are lost.
+
 You need about 2 GB of free disk for the `default` image. `scripts/check-host.sh` in the repository checks a machine and estimates how many sandboxes fit in its memory.
 
 ## Sign the worker after `cargo install` (macOS)
