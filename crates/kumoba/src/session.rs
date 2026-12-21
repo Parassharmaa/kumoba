@@ -60,7 +60,7 @@ impl Export {
 pub struct Sandbox {
     inner: Arc<Inner>,
     directory: PathBuf,
-    manifest: Manifest,
+    pub(crate) manifest: Manifest,
     lock: File,
     phase: Phase,
     copying: Arc<AtomicBool>,
@@ -162,7 +162,7 @@ impl Drop for CancelGuard<'_> {
         }
     }
 }
-struct CopyGuard(Arc<AtomicBool>);
+pub(crate) struct CopyGuard(Arc<AtomicBool>);
 impl Drop for CopyGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -257,6 +257,35 @@ impl Sandbox {
         let Some(memory) = self.manifest.memory.clone() else {
             return self.boot_with(reservation, None).await;
         };
+        if memory.transferred {
+            let origin = memory.origin.clone().ok_or(Error::Integrity)?;
+            let config = self.inner.config.clone();
+            let directory = memory.directory.clone();
+            let shape = self.config().clone();
+            tokio::task::spawn_blocking(move || {
+                origin.verify(crate::transfer::Profile::read(&config)?, &directory, &shape)
+            })
+            .await??;
+            let result = async {
+                self.boot_with(reservation, Some(memory.directory.clone()))
+                    .await?;
+                self.set_guest_clock().await?;
+                self.discard_memory()
+            }
+            .await;
+            if let Err(error) = result {
+                self.restore_error = Some(error.to_string());
+                if matches!(self.phase, Phase::Running(_)) {
+                    self.force_stop().await?;
+                }
+                crate::transfer::rollback(&self.directory, self.manifest.disk)?;
+                self.manifest.clean = true;
+                self.manifest.memory = Some(memory);
+                save_manifest(&self.directory, &self.manifest)?;
+                return Err(error);
+            }
+            return Ok(());
+        }
         let restored = self
             .boot_with(reservation, Some(memory.directory.clone()))
             .await;
@@ -272,6 +301,9 @@ impl Sandbox {
                 self.directory.join("worker.log"),
                 self.directory.join("worker-restore.log"),
             );
+            if memory.fork {
+                return Err(error);
+            }
             return self.boot_with(None, None).await;
         }
         let refreshed = match self.set_guest_clock().await {
@@ -417,9 +449,19 @@ impl Sandbox {
         }
         self.end_run();
         self.manifest.clean = true;
+        let config = self.inner.config.clone();
+        let path = directory.clone();
+        let origin = tokio::task::spawn_blocking(move || {
+            crate::transfer::Origin::capture(crate::transfer::Profile::read(&config)?, &path)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
         self.manifest.memory = Some(crate::runtime::SavedMemory {
             directory,
             fork: false,
+            origin,
+            transferred: false,
         });
         save_manifest(&self.directory, &self.manifest)?;
         Ok(())
@@ -441,6 +483,12 @@ impl Sandbox {
             vm.paused = true;
         }
         Ok(())
+    }
+    pub(crate) fn hold_disk(&self) -> Result<(CopyGuard, File)> {
+        self.available()?;
+        let lock = self.lock.try_clone()?;
+        self.copying.store(true, Ordering::Release);
+        Ok((CopyGuard(self.copying.clone()), lock))
     }
     pub(crate) fn disk_files(&self) -> (crate::runtime::Disk, PathBuf) {
         (self.manifest.disk, self.directory.clone())
@@ -530,7 +578,11 @@ impl Sandbox {
             disk_format,
             restore,
         };
-        if worker.restore.is_some() {
+        if self.manifest.memory.as_ref().is_some_and(|m| m.transferred) {
+            let inner = self.inner.clone();
+            let (disk, directory) = self.disk_files();
+            tokio::task::spawn_blocking(move || inner.backup(&directory, disk)).await??;
+        } else if worker.restore.is_some() {
             self.manifest.memory = None;
         }
         self.manifest.clean = false;

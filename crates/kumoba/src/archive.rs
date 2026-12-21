@@ -287,7 +287,15 @@ pub(crate) struct Reading<R> {
 }
 
 impl<R: AsyncRead + Unpin> Reading<R> {
-    pub(crate) async fn start(mut reader: R) -> Result<Self> {
+    pub(crate) async fn start(reader: R) -> Result<Self> {
+        let part = Self::part(reader).await?;
+        part.info.check()?;
+        Ok(part)
+    }
+
+    // The private transfer also carries non-sector-aligned files. Its caller
+    // supplies a tighter per-file size bound before writing anything.
+    pub(crate) async fn part(mut reader: R) -> Result<Self> {
         let mut hash = Sha256::new();
         let mut head = [0u8; 24];
         reader
@@ -316,11 +324,19 @@ impl<R: AsyncRead + Unpin> Reading<R> {
         hash.update(&manifest);
         let info: ArchiveInfo = serde_json::from_slice(&manifest)
             .map_err(|error| damaged(&format!("its manifest is unreadable: {error}")))?;
-        info.check()?;
         Ok(Self { reader, hash, info })
     }
 
-    pub(crate) async fn copy_into(mut self, disk: &Path) -> Result<()> {
+    pub(crate) async fn copy_into(self, disk: &Path) -> Result<()> {
+        let mut reader = self.copy_part(disk).await?;
+        let mut extra = [0u8; 1];
+        if reader.read(&mut extra).await? != 0 {
+            return Err(damaged("it has bytes after its checksum"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn copy_part(mut self, disk: &Path) -> Result<R> {
         let mut file = tokio::fs::OpenOptions::new().write(true).open(disk).await?;
         file.set_len(self.info.disk_bytes).await?;
         let mut next = 0u64;
@@ -382,13 +398,9 @@ impl<R: AsyncRead + Unpin> Reading<R> {
         if digest[..] != self.hash.finalize()[..] {
             return Err(damaged("its checksum does not match its contents"));
         }
-        let mut extra = [0u8; 1];
-        if self.reader.read(&mut extra).await? != 0 {
-            return Err(damaged("it has bytes after its checksum"));
-        }
         file.flush().await?;
         file.sync_all().await?;
-        Ok(())
+        Ok(self.reader)
     }
 }
 

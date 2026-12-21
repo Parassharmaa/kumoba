@@ -1,3 +1,4 @@
+pub mod transfer;
 use crate::admission::{Admission, Need, Slot};
 use crate::{DiskMode, Error, Result, RuntimeConfig, Sandbox, SandboxConfig, SandboxId};
 use fs2::FileExt;
@@ -102,6 +103,8 @@ impl Inner {
             memory: Some(SavedMemory {
                 directory: memory,
                 fork: true,
+                origin: None,
+                transferred: false,
             }),
         };
         save_manifest(staging.path(), &manifest)?;
@@ -384,6 +387,10 @@ pub(crate) struct SavedMemory {
     pub directory: PathBuf,
     #[serde(default)]
     pub fork: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<transfer::Origin>,
+    #[serde(default)]
+    pub transferred: bool,
 }
 
 pub const MAX_FORKS: usize = 16;
@@ -749,6 +756,13 @@ impl Runtime {
             ));
         }
         manifest.config.validate()?;
+        if manifest
+            .memory
+            .as_ref()
+            .is_some_and(|memory| memory.transferred)
+        {
+            transfer::rollback(&directory, manifest.disk)?;
+        }
         Ok(Sandbox::new(self.inner.clone(), directory, manifest, lock))
     }
 
@@ -799,6 +813,63 @@ impl Runtime {
                 "a fork makes 1 to {MAX_FORKS} sandboxes"
             )));
         }
+        let checkpoint = self.fork_checkpoint(parent).await?;
+        let (disk, _) = parent.disk_files();
+        let mut config = parent.config().clone();
+        config.secrets.clear();
+        config.mounts.clear();
+        self.restore_forks(
+            checkpoint.path(),
+            disk,
+            config,
+            (0..count).map(|_| None).collect(),
+        )
+        .await
+    }
+
+    async fn restore_forks(
+        &self,
+        source: &Path,
+        disk: Disk,
+        config: SandboxConfig,
+        slots: Vec<Option<Reservation>>,
+    ) -> Result<Vec<Sandbox>> {
+        let mut children = Vec::with_capacity(slots.len());
+        let result = async {
+            for _ in 0..slots.len() {
+                let inner = self.inner.clone();
+                let shape = config.clone();
+                let source = source.to_owned();
+                let child = tokio::task::spawn_blocking(move || {
+                    inner.create_fork(
+                        shape,
+                        disk,
+                        &source,
+                        source.join(crate::session::MEMORY_DIR),
+                    )
+                })
+                .await??;
+                children.push(child);
+            }
+            for (child, slot) in children.iter_mut().zip(slots) {
+                match slot {
+                    Some(slot) => child.start_reserved(slot).await?,
+                    None => child.start().await?,
+                }
+            }
+            Ok::<_, Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            for mut child in children {
+                let _ = child.delete().await;
+            }
+            return Err(error);
+        }
+        Ok(children)
+    }
+
+    async fn fork_checkpoint(&self, parent: &mut Sandbox) -> Result<tempfile::TempDir> {
         parent.memory_supported("forking")?;
         if !parent.config().mounts.is_empty() {
             return Err(Error::InvalidInput(
@@ -831,40 +902,7 @@ impl Runtime {
         }
         copied?;
         resumed?;
-        let mut config = parent.config().clone();
-        config.secrets.clear();
-        config.mounts.clear();
-        let mut children = Vec::with_capacity(count);
-        for _ in 0..count {
-            let inner = self.inner.clone();
-            let config = config.clone();
-            let source = checkpoint.path().to_path_buf();
-            let memory = memory.clone();
-            let child = tokio::task::spawn_blocking(move || {
-                inner.create_fork(config, disk, &source, memory)
-            })
-            .await
-            .map_err(|e| Error::Memory(e.to_string()))??;
-            children.push(child);
-        }
-        let mut started = Vec::with_capacity(count);
-        let mut failure = None;
-        for mut child in children {
-            if failure.is_none()
-                && let Err(error) = child.start().await
-            {
-                failure = Some(error);
-            }
-            started.push(child);
-        }
-        drop(checkpoint);
-        if let Some(error) = failure {
-            for mut child in started {
-                let _ = child.delete().await;
-            }
-            return Err(error);
-        }
-        Ok(started)
+        Ok(checkpoint)
     }
 
     pub fn open_snapshot(&self, path: impl AsRef<Path>) -> Result<Snapshot> {
