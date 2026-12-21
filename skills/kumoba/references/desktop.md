@@ -59,6 +59,26 @@ kumoba desktop --user kumoba --json | jq -r .watchUrl
 
 A macOS sandbox has the live view but none of the input commands.
 
+## Check the screen before sending input
+
+With `KUMOBA_SANDBOX` set and the desktop running, read the latest `stateId` from `screenshot --json` or `ui-tree --json`. Pass it to an input command such as `kumoba click 300 200 --state-id "$state"`. To send several inputs after one check, use a JSON array. This example uses jq.
+
+```sh
+state=$(kumoba screenshot --settle --json | jq -er .stateId)
+kumoba actions '[{"kind":"key","key":"Tab"},{"kind":"key","key":"Return"}]' --state-id "$state"
+```
+
+Only the latest observation works, for up to 30 seconds and one input request. On `stale_state`, look again before deciding what to do. A batch stops on the first failure. Check `executed` against `total` before continuing. In MCP, pass `stateId` alongside the `actions` array. In TypeScript, use `desktop.uiTree()` or `desktop.screenshotWithState()` to get a token.
+
+```ts
+const { stateId } = await sandbox.desktop.uiTree();
+const result = await sandbox.desktop.actions(
+  [{ kind: "key", key: "Tab" }, { kind: "key", key: "Return" }],
+  { stateId }
+);
+if (result.error) console.log(result.executed, result.error.message);
+```
+
 ## Chromium
 
 After launching with `kumoba-browse`, run `kumoba browser tabs`, then `kumoba browser snapshot`. Use the latest one-based indexes with `kumoba browser click 1` or `kumoba browser type 2 hello --clear`. Refresh after the page changes. Add `--tab-id ID` to target a specific page. Use `kumoba browser navigate https://example.com` to wait for load. If CDP is unavailable on an older image, use the desktop actions above.

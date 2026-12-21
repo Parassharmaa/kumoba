@@ -160,7 +160,7 @@ The [kumoba agent skill](/guide/coding-agents) teaches the same commands, along 
 
 | Command | Example | What it does |
 | --- | --- | --- |
-| `screenshot` | `kumoba screenshot --settle` | Saves a PNG of the screen into `~/.kumoba/screenshots` and prints its path and size. `--settle` waits up to 3 s for the screen to stop changing, and never stops on a screen of one colour, `-o FILE` picks the file, `--format jpeg` (with `--quality 1` to `100`) saves a much smaller JPEG of a large or busy screen, `--json` prints `{"path", "format", "width", "height", "bytes"}` |
+| `screenshot` | `kumoba screenshot --settle` | Saves a PNG of the screen into `~/.kumoba/screenshots` and prints its path and size. `--settle` waits up to 3 s for the screen to stop changing, and never stops on a screen of one colour, `-o FILE` picks the file, `--format jpeg` (with `--quality 1` to `100`) saves a much smaller JPEG of a large or busy screen, `--json` prints `{"path", "format", "width", "height", "bytes", "stateId"}` |
 | `ui-tree` | `kumoba ui-tree` | Lists the visible named elements, one per line: `push button "Send" at 812,440`. `--limit` and `--max-depth` bound it, `--json` adds each element's box |
 | `click` | `kumoba click 812 440` | Clicks at a point. `--button right` or `middle`, `--double` for a double-click |
 | `hover` | `kumoba hover 812 440` | Moves the pointer there without clicking |
@@ -184,6 +184,26 @@ await sandbox.desktop.type("hello");
 Like `kumoba desktop`, `start()` returns once the desktop has drawn its first screen, with `painted: true`, or after 20 s with `painted: false` and a `warning`. `screenshot({ settle: true })` waits for the screen to stop changing, like `kumoba screenshot --settle`.
 
 `await sandbox.desktop.liveView()` returns the live view's link, so code can hand a person the page to watch. It is the link kumobad prints, unless the client sets `publicUrl`. See the [TypeScript SDK](/typescript) for every desktop method. These methods drive the desktop of a Linux image; on a macOS sandbox only `start()` and `liveView()` work.
+
+## Check the screen before sending input
+
+With `KUMOBA_SANDBOX` set and the desktop running, read the latest `stateId` from `screenshot --json` or `ui-tree --json`. Pass it to an input command such as `kumoba click 300 200 --state-id "$state"`. To send several inputs after one check, use a JSON array. This example uses jq.
+
+```sh
+state=$(kumoba screenshot --settle --json | jq -er .stateId)
+kumoba actions '[{"kind":"key","key":"Tab"},{"kind":"key","key":"Return"}]' --state-id "$state"
+```
+
+Only the latest observation works, for up to 30 seconds and one input request. On `stale_state`, look again before deciding what to do. A batch stops on the first failure. Check `executed` against `total` before continuing. In MCP, pass `stateId` alongside the `actions` array. In TypeScript, use `desktop.uiTree()` or `desktop.screenshotWithState()` to get a token.
+
+```ts
+const { stateId } = await sandbox.desktop.uiTree();
+const result = await sandbox.desktop.actions(
+  [{ kind: "key", key: "Tab" }, { kind: "key", key: "Return" }],
+  { stateId }
+);
+if (result.error) console.log(result.executed, result.error.message);
+```
 
 ## Control Chromium by element
 

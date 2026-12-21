@@ -667,6 +667,8 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             desktop::desktop(&service, id, body).await
         }
         operation @ (Operation::Screenshot
+        | Operation::Action
+        | Operation::Actions
         | Operation::Click
         | Operation::Hover
         | Operation::Drag

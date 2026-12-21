@@ -1374,6 +1374,7 @@
       "response": {
         "status": 200,
         "body": {
+          "stateId": "seen",
           "elements": [],
           "truncated": false
         }
@@ -1385,7 +1386,7 @@
           "content": [
             {
               "type": "text",
-              "text": "no visible named elements on the screen"
+              "text": "stateId: seen\nno visible named elements on the screen"
             }
           ]
         }
@@ -1446,7 +1447,8 @@
           "name": "click",
           "arguments": {
             "x": 300,
-            "y": 200
+            "y": 200,
+            "stateId": "seen"
           }
         }
       },
@@ -1463,7 +1465,8 @@
         "path": "/v1/sandboxes/sbx-1/desktop/click",
         "body": {
           "x": 300,
-          "y": 200
+          "y": 200,
+          "stateId": "seen"
         }
       },
       "reply": {

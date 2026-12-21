@@ -1125,7 +1125,9 @@ describe("Sandbox extras", () => {
     const sandbox = await kumoba.create({ user: "kumoba" });
     expect(await sandbox.desktop.display()).toEqual({ width: 1024, height: 768 });
     expect([...(await sandbox.desktop.screenshot())]).toEqual([...png]);
+    fake.desktopRoutes = false;
     await sandbox.desktop.click(10, 20, { button: "right" });
+    fake.desktopRoutes = true;
     expect(fake.execs.map((call) => call.argv[2])).toEqual(
       expect.arrayContaining(["/usr/local/bin/kumoba-desktop 'click' '10' '20' 'right' '0'"])
     );
@@ -1232,6 +1234,39 @@ describe("Sandbox extras", () => {
     expect(fake.desktopActions.map(({ action, query }) => ({ action, query }))).toEqual(
       Array(3).fill({ action: "screenshot", query: "?settle=true&user=kumoba" })
     );
+  });
+
+  it("binds single inputs and ordered batches to the observation", async () => {
+    const { desktop } = await kumoba.create({ user: "kumoba" });
+    const shot = await desktop.screenshotWithState();
+    expect(shot.stateId).toBe("frame");
+    await desktop.click(10, 20, { stateId: shot.stateId });
+    const tree = await desktop.uiTree({ limit: 2 });
+    expect(tree.stateId).toBe("tree");
+    expect(
+      await desktop.actions(
+        [
+          { kind: "type", text: "hello" },
+          { kind: "key", key: "Return" },
+        ],
+        { stateId: tree.stateId }
+      )
+    ).toEqual({ executed: 2, total: 2, stateId: null });
+    await desktop.move(1, 2);
+    expect(fake.desktopActions[4]?.body).toEqual({
+      action: { kind: "hover", x: 1, y: 2, user: "kumoba" },
+    });
+    expect(fake.desktopActions[1]?.body).toMatchObject({
+      action: { kind: "click", x: 10, y: 20, user: "kumoba" },
+      stateId: "frame",
+    });
+    expect(fake.desktopActions[3]?.body).toEqual({
+      actions: [
+        { kind: "type", text: "hello", user: "kumoba" },
+        { kind: "key", key: "Return", user: "kumoba" },
+      ],
+      stateId: "tree",
+    });
   });
 
   it("presses keys through kumobad, which reads the key names", async () => {

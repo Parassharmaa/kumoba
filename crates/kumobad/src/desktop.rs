@@ -9,8 +9,13 @@ use crate::{
 };
 use hyper::{Request, Response, body::Incoming};
 use kumoba::Termination;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::{OnceLock, atomic::Ordering};
 use std::time::Duration;
+use tokio::time::Instant;
 
 const HELPER: &str = crate::http::DESKTOP_HELPER;
 const DISPLAY_SOCKET: &str = "/tmp/.X11-unix/X0";
@@ -66,15 +71,21 @@ pub struct Ran {
 }
 
 pub trait Guest {
+    fn session(&self) -> &OnceLock<String>;
     fn run(&self, invocation: Invocation) -> impl Future<Output = ApiResult<Ran>> + Send;
 }
 
 struct Sandbox<'a> {
+    session: OnceLock<String>,
+    epoch: Option<u64>,
     service: &'a Service,
     id: &'a str,
 }
 
 impl Guest for Sandbox<'_> {
+    fn session(&self) -> &OnceLock<String> {
+        &self.session
+    }
     async fn run(&self, invocation: Invocation) -> ApiResult<Ran> {
         let (program, args) = invocation
             .argv
@@ -90,10 +101,16 @@ impl Guest for Sandbox<'_> {
         if let Some(stdin) = invocation.stdin {
             command = command.stdin(stdin);
         }
-        let (_operation, agent, command) = self
+        let (operation, agent, command) = self
             .service
             .running_agent(self.id, Some(command), false)
             .await?;
+        if self
+            .epoch
+            .is_some_and(|epoch| epoch != operation.entry().desktop_epoch.load(Ordering::SeqCst))
+        {
+            return Err(stale());
+        }
         let mut ran = Ran::default();
         let summary = match agent
             .exec_streamed(
@@ -169,7 +186,7 @@ fn failed(what: &str, ran: &Ran) -> ApiError {
 
 fn probe_script() -> String {
     format!(
-        "[ -x {HELPER} ] || exit {NO_HELPER}; stat -c %U {DISPLAY_SOCKET} 2>/dev/null || exit {NO_DISPLAY}"
+        "[ -x {HELPER} ] || exit {NO_HELPER}; stat -c '%U %i:%z' {DISPLAY_SOCKET} 2>/dev/null || exit {NO_DISPLAY}"
     )
 }
 
@@ -182,16 +199,24 @@ async fn owner(guest: &impl Guest, id: &str) -> ApiResult<String> {
         .await?;
     match ran.exit {
         Some(0) => {
-            let owner = String::from_utf8_lossy(&ran.stdout).trim().to_string();
+            let output = String::from_utf8_lossy(&ran.stdout);
+            let Some((owner, session)) = output.trim().split_once(' ') else {
+                return Err(failed("check", &ran));
+            };
+            // The X socket is replaced even when a restarted desktop looks identical.
+            if guest.session().get_or_init(|| session.to_owned()) != session {
+                return Err(stale());
+            }
             if owner.is_empty() {
                 Err(failed("check", &ran))
             } else {
-                Ok(owner)
+                Ok(owner.to_owned())
             }
         }
         Some(NO_HELPER) => Err(no_desktop(format!(
             "sandbox {id} has no desktop: its image lacks {HELPER}; use an image with a desktop, such as default"
         ))),
+        Some(NO_DISPLAY) if guest.session().get().is_some() => Err(stale()),
         Some(NO_DISPLAY) => Err(not_started(id)),
         _ => Err(failed("check", &ran)),
     }
@@ -202,9 +227,48 @@ async fn as_user(guest: &impl Guest, id: &str, user: Option<String>) -> ApiResul
     Ok(user.unwrap_or(owner))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Guarded<T> {
+    /// Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.
+    state_id: Option<String>,
+    #[serde(flatten)]
+    input: T,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Single {
+    #[schemars(extend("type" = "object"))]
+    action: Action,
+}
+
+pub type ActionRequest = Guarded<Single>;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Batch {
+    #[schemars(length(min = 1, max = 32))]
+    actions: Vec<Action>,
+}
+
+pub type ActionsRequest = Guarded<Batch>;
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ButtonRequest {
+    button: crate::model::MouseButton,
+    /// Press at the current pointer position when true, release when false.
+    down: bool,
+    user: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Action {
     Click(ClickRequest),
+    Button(ButtonRequest),
+    Move(HoverRequest),
     Hover(HoverRequest),
     Drag(DragRequest),
     Scroll(ScrollRequest),
@@ -216,7 +280,8 @@ impl Action {
     fn name(&self) -> &'static str {
         match self {
             Self::Click(_) => "click",
-            Self::Hover(_) => "hover",
+            Self::Button(_) => "button",
+            Self::Move(_) | Self::Hover(_) => "hover",
             Self::Drag(_) => "drag",
             Self::Scroll(_) => "scroll",
             Self::Type(_) => "type",
@@ -227,7 +292,8 @@ impl Action {
     fn user(&self) -> Option<String> {
         match self {
             Self::Click(request) => request.user.clone(),
-            Self::Hover(request) => request.user.clone(),
+            Self::Button(request) => request.user.clone(),
+            Self::Move(request) | Self::Hover(request) => request.user.clone(),
             Self::Drag(request) => request.user.clone(),
             Self::Scroll(request) => request.user.clone(),
             Self::Type(request) => request.user.clone(),
@@ -247,7 +313,10 @@ impl Action {
                 ApiError::bad_request(format!("text is over {MAX_TEXT} characters")),
             ),
             Self::Key(request)
-                if request.key.is_empty()
+                if request
+                    .key
+                    .split('+')
+                    .any(|part| part.is_empty() || (part.len() > 1 && part.starts_with('-')))
                     || request.key.len() > MAX_KEY
                     || request
                         .key
@@ -269,6 +338,18 @@ impl Action {
             argv
         };
         let argv = match self {
+            Self::Button(request) => vec![
+                "/usr/bin/env".into(),
+                "DISPLAY=:0".into(),
+                "xdotool".into(),
+                if request.down { "mousedown" } else { "mouseup" }.into(),
+                match request.button {
+                    crate::model::MouseButton::Left => "1",
+                    crate::model::MouseButton::Middle => "2",
+                    crate::model::MouseButton::Right => "3",
+                }
+                .into(),
+            ],
             Self::Click(request) => helper(&[
                 "click".into(),
                 request.x.to_string(),
@@ -276,7 +357,7 @@ impl Action {
                 request.button.name().into(),
                 if request.double { "1" } else { "0" }.into(),
             ]),
-            Self::Hover(request) => {
+            Self::Move(request) | Self::Hover(request) => {
                 helper(&["move".into(), request.x.to_string(), request.y.to_string()])
             }
             Self::Drag(request) => helper(&[
@@ -312,13 +393,14 @@ impl Action {
 
     pub fn reply(&self) -> Value {
         match self {
+            Self::Button(request) => json!({"button":request.button,"down":request.down}),
             Self::Click(request) => json!({
                 "x": request.x,
                 "y": request.y,
                 "button": request.button,
                 "double": request.double,
             }),
-            Self::Hover(request) => json!({"x": request.x, "y": request.y}),
+            Self::Move(request) | Self::Hover(request) => json!({"x": request.x, "y": request.y}),
             Self::Drag(request) => json!({
                 "fromX": request.from_x,
                 "fromY": request.from_y,
@@ -400,8 +482,20 @@ fn chord(key: &str) -> String {
 }
 
 pub async fn perform(guest: &impl Guest, id: &str, action: &Action) -> ApiResult<Value> {
+    perform_before(guest, id, action, None).await
+}
+
+async fn perform_before(
+    guest: &impl Guest,
+    id: &str,
+    action: &Action,
+    expires: Option<Instant>,
+) -> ApiResult<Value> {
     action.check()?;
     let user = as_user(guest, id, action.user()).await?;
+    if expires.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(stale());
+    }
     let ran = guest.run(action.invocation(user)).await?;
     if ran.exit != Some(0) {
         return Err(failed(action.name(), &ran));
@@ -509,8 +603,8 @@ pub async fn screenshot(
         return capture_as(guest, &user, shot).await;
     }
     let mut last = capture(guest, &user).await?;
-    let deadline = tokio::time::Instant::now() + SETTLE_LIMIT;
-    while tokio::time::Instant::now() + SETTLE_INTERVAL <= deadline {
+    let deadline = Instant::now() + SETTLE_LIMIT;
+    while Instant::now() + SETTLE_INTERVAL <= deadline {
         tokio::time::sleep(SETTLE_INTERVAL).await;
         let next = capture(guest, &user).await?;
         let settled = next == last && !blank_checked(&next).await;
@@ -526,7 +620,7 @@ pub async fn screenshot(
 }
 
 pub async fn wait_painted(guest: &impl Guest, id: &str, limit: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + limit;
+    let deadline = Instant::now() + limit;
     let Ok(user) = as_user(guest, id, None).await else {
         return false;
     };
@@ -536,7 +630,7 @@ pub async fn wait_painted(guest: &impl Guest, id: &str, limit: Duration) -> bool
         {
             return true;
         }
-        if tokio::time::Instant::now() + PAINT_INTERVAL > deadline {
+        if Instant::now() + PAINT_INTERVAL > deadline {
             return false;
         }
         tokio::time::sleep(PAINT_INTERVAL).await;
@@ -544,7 +638,17 @@ pub async fn wait_painted(guest: &impl Guest, id: &str, limit: Duration) -> bool
 }
 
 pub async fn painted(service: &Service, id: &str) -> bool {
-    wait_painted(&Sandbox { service, id }, id, PAINT_LIMIT).await
+    wait_painted(
+        &Sandbox {
+            session: OnceLock::new(),
+            service,
+            id,
+            epoch: None,
+        },
+        id,
+        PAINT_LIMIT,
+    )
+    .await
 }
 
 fn display_size(stdout: &[u8]) -> Option<(u32, u32)> {
@@ -561,22 +665,35 @@ fn display_size(stdout: &[u8]) -> Option<(u32, u32)> {
 }
 
 pub async fn screen_size(guest: &impl Guest, id: &str) -> Option<(u32, u32)> {
-    let user = as_user(guest, id, None).await.ok()?;
+    checked_size(guest, id).await.ok()
+}
+
+async fn checked_size(guest: &impl Guest, id: &str) -> ApiResult<(u32, u32)> {
+    let user = as_user(guest, id, None).await?;
     let ran = guest
         .run(Invocation::new(
             vec![HELPER.into(), "display".into()],
             Some(user),
         ))
-        .await
-        .ok()?;
+        .await?;
     if ran.exit != Some(0) {
-        return None;
+        return Err(failed("display", &ran));
     }
     display_size(&ran.stdout)
+        .ok_or_else(|| ApiError::Status(502, "cannot check desktop bounds".into()))
 }
 
 pub async fn size(service: &Service, id: &str) -> Option<(u32, u32)> {
-    screen_size(&Sandbox { service, id }, id).await
+    screen_size(
+        &Sandbox {
+            session: OnceLock::new(),
+            service,
+            id,
+            epoch: None,
+        },
+        id,
+    )
+    .await
 }
 
 pub fn blank(png: &[u8]) -> bool {
@@ -895,6 +1012,264 @@ async fn linux_only(service: &Service, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
+enum Source {
+    Image(Shot),
+    Tree(u32, usize),
+}
+
+pub struct Observation {
+    session: String,
+    token: String,
+    epoch: u64,
+    expires: Instant,
+    user: Option<String>,
+    source: Source,
+    digest: [u8; 32],
+}
+
+fn stale() -> ApiError {
+    ApiError::Coded {
+        status: 409,
+        code: "stale_state",
+        message: "desktop state is stale; run screenshot or ui-tree again and use the new stateId"
+            .into(),
+    }
+}
+
+impl Observation {
+    fn new(
+        session: &str,
+        epoch: u64,
+        user: Option<String>,
+        source: Source,
+        bytes: &[u8],
+    ) -> ApiResult<Self> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut random = [0; 16];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| ApiError::Status(500, "cannot generate desktop stateId".into()))?;
+        Ok(Self {
+            session: session.to_owned(),
+            token: format!("{:032x}", u128::from_be_bytes(random)),
+            epoch,
+            expires: Instant::now() + Duration::from_secs(30),
+            user,
+            source,
+            digest: Sha256::digest(bytes).into(),
+        })
+    }
+
+    fn check(&self, token: &str, epoch: u64) -> ApiResult<()> {
+        if self.token != token || self.epoch != epoch || Instant::now() >= self.expires {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    async fn validate(
+        &self,
+        guest: &impl Guest,
+        id: &str,
+        token: &str,
+        epoch: u64,
+    ) -> ApiResult<()> {
+        self.check(token, epoch)?;
+        if guest.session().get_or_init(|| self.session.clone()) != &self.session {
+            return Err(stale());
+        }
+        let bytes = match self.source {
+            Source::Image(shot) => screenshot(guest, id, false, self.user.clone(), shot).await?,
+            Source::Tree(depth, limit) => ui_tree(guest, id, depth, limit, self.user.clone())
+                .await?
+                .to_string()
+                .into_bytes(),
+        };
+        if self.digest != <[u8; 32]>::from(Sha256::digest(bytes)) || Instant::now() >= self.expires
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+}
+
+// Common names are translated by the desktop helper. For other names ask the
+// guest's X11 library once, without sending any keys or opening the display.
+async fn check_key_names(guest: &impl Guest, id: &str, actions: &[Action]) -> ApiResult<()> {
+    let mut names = Vec::new();
+    for action in actions {
+        let Action::Key(request) = action else {
+            continue;
+        };
+        for part in request.key.split('+') {
+            let lower = part.to_ascii_lowercase();
+            if (part.len() == 1
+                && (part.as_bytes()[0].is_ascii_alphanumeric() || r#"=-,./;'[]\`"#.contains(part)))
+                || modifier(&lower).is_some()
+                || named(&lower).is_some()
+                || function_key(&lower).is_some()
+                || matches!(
+                    lower.as_str(),
+                    "insert" | "space" | "capslock" | "printscreen" | "plus"
+                )
+            {
+                continue;
+            }
+            names.push(part.to_owned());
+        }
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    let user = owner(guest, id).await?;
+    let mut argv = vec![
+        "/usr/bin/python3".into(),
+        "-I".into(),
+        "-c".into(),
+        "import ctypes, sys
+lookup = ctypes.CDLL('libX11.so.6').XStringToKeysym
+if any(not lookup(name.encode()) for name in sys.argv[1:]):
+    sys.exit(3)"
+            .into(),
+    ];
+    argv.extend(names);
+    let ran = guest.run(Invocation::new(argv, Some(user))).await?;
+    match ran.exit {
+        Some(0) => Ok(()),
+        Some(3) => Err(ApiError::bad_request(
+            "unknown X11 key name in desktop actions",
+        )),
+        _ => Err(failed("validate keys", &ran)),
+    }
+}
+
+struct Input {
+    actions: Vec<Action>,
+    state_id: Option<String>,
+    batch: bool,
+}
+
+impl Input {
+    async fn read(operation: Operation, body: Incoming) -> ApiResult<Self> {
+        macro_rules! single {
+            ($variant:ident) => {{
+                let guarded: Guarded<_> = read_json(body).await?;
+                (Action::$variant(guarded.input), guarded.state_id)
+            }};
+        }
+        let (action, state_id) = match operation {
+            Operation::Click => single!(Click),
+            Operation::Hover => single!(Hover),
+            Operation::Drag => single!(Drag),
+            Operation::Scroll => single!(Scroll),
+            Operation::Type => single!(Type),
+            Operation::Key => single!(Key),
+            Operation::Action => {
+                let request: ActionRequest = read_json(body).await?;
+                (request.input.action, request.state_id)
+            }
+            Operation::Actions => {
+                let request: ActionsRequest = read_json(body).await?;
+                return Ok(Self {
+                    actions: request.input.actions,
+                    state_id: request.state_id,
+                    batch: true,
+                });
+            }
+            _ => return Err(ApiError::Status(404, "route not found".into())),
+        };
+        Ok(Self {
+            actions: vec![action],
+            state_id,
+            batch: false,
+        })
+    }
+
+    async fn execute(
+        &self,
+        guest: &impl Guest,
+        id: &str,
+        state: &mut Option<Observation>,
+        epoch: u64,
+    ) -> ApiResult<Value> {
+        let total = self.actions.len();
+        if !(1..=32).contains(&total) {
+            return Err(ApiError::bad_request("give 1 to 32 actions"));
+        }
+        for action in &self.actions {
+            action.check()?;
+        }
+        if let Some(token) = &self.state_id {
+            let observed = state.as_ref().ok_or_else(stale)?;
+            observed.check(token, epoch)?;
+            guest.session().get_or_init(|| observed.session.clone());
+        }
+        if self.batch {
+            check_key_names(guest, id, &self.actions).await?;
+        }
+        if self.batch || self.state_id.is_some() {
+            let mut points = self.actions.iter().flat_map(Action::points).peekable();
+            if points.peek().is_some() {
+                let (width, height) = checked_size(guest, id).await?;
+                if points.any(|(x, y)| u32::from(x) >= width || u32::from(y) >= height) {
+                    return Err(ApiError::bad_request(format!(
+                        "point outside desktop {width}x{height}"
+                    )));
+                }
+            }
+        }
+        if let Some(token) = &self.state_id {
+            let observed = state.as_ref().ok_or_else(stale)?;
+            if let Err(error) = observed.validate(guest, id, token, epoch).await {
+                if observed.token == *token {
+                    *state = None;
+                }
+                return Err(error);
+            }
+        }
+        // A cancelled or failed helper may already have sent input.
+        let expires = state
+            .take()
+            .filter(|_| self.state_id.is_some())
+            .map(|s| s.expires);
+        if !self.batch {
+            let mut reply = perform_before(guest, id, &self.actions[0], expires).await?;
+            if self.state_id.is_some() {
+                reply["stateId"] = Value::Null;
+            }
+            return Ok(reply);
+        }
+        for (executed, action) in self.actions.iter().enumerate() {
+            let result = if executed == 0 {
+                perform_before(guest, id, action, expires).await
+            } else {
+                perform(guest, id, action).await
+            };
+            if let Err(error) = result {
+                if executed == 0 && error.code() == "stale_state" {
+                    return Err(error);
+                }
+                return Ok(
+                    json!({"executed":executed,"total":total,"stateId":null,"error":{"index":executed,"code":error.code(),"message":error.to_string()}}),
+                );
+            }
+        }
+        Ok(json!({"executed":total,"total":total,"stateId":null}))
+    }
+}
+
+impl Action {
+    fn points(&self) -> Vec<(u16, u16)> {
+        match self {
+            Self::Click(r) => vec![(r.x, r.y)],
+            Self::Move(r) | Self::Hover(r) => vec![(r.x, r.y)],
+            Self::Scroll(r) => vec![(r.x, r.y)],
+            Self::Drag(r) => vec![(r.from_x, r.from_y), (r.to_x, r.to_y)],
+            _ => vec![],
+        }
+    }
+}
+
 pub async fn handle(
     service: &Service,
     operation: Operation,
@@ -902,26 +1277,42 @@ pub async fn handle(
     request: Request<Incoming>,
 ) -> ApiResult<Response<Body>> {
     linux_only(service, id).await?;
-    let guest = Sandbox { service, id };
     let params = query(&request);
-    let action = match operation {
+    let entry = service.entry(id).await?;
+    let input = match operation {
+        Operation::Screenshot | Operation::UiTree => None,
+        _ => Some(Input::read(operation, request.into_body()).await?),
+    };
+    let mut state = entry.desktop.lock().await;
+    let epoch = entry.desktop_epoch.load(Ordering::SeqCst);
+    let guest = Sandbox {
+        session: OnceLock::new(),
+        service,
+        id,
+        epoch: Some(epoch),
+    };
+    let user = optional_param(&params, "user");
+    match operation {
         Operation::Screenshot => {
             let shot = Shot::from_params(&params)?;
-            let png = screenshot(
-                &guest,
-                id,
-                flag(&params, "settle")?,
-                optional_param(&params, "user"),
-                shot,
-            )
-            .await?;
-            return Ok(Response::builder()
+            let png = screenshot(&guest, id, flag(&params, "settle")?, user.clone(), shot).await?;
+            let observation = Observation::new(
+                guest.session().get().expect("screen probed"),
+                epoch,
+                user,
+                Source::Image(shot),
+                &png,
+            )?;
+            let token = observation.token.clone();
+            *state = Some(observation);
+            Ok(Response::builder()
+                .header("x-kumoba-state-id", token)
                 .status(200)
                 .header("content-type", shot.format().mime())
                 .header("cache-control", "no-store")
                 .header("content-length", png.len())
                 .body(full(png))
-                .expect("static response headers"));
+                .expect("static response headers"))
         }
         Operation::UiTree => {
             let max_depth = bounded(&params, "maxDepth", DEFAULT_DEPTH, MAX_DEPTH)?;
@@ -931,25 +1322,31 @@ pub async fn handle(
                 u32::try_from(DEFAULT_ELEMENTS).unwrap_or(u32::MAX),
                 u32::try_from(MAX_ELEMENTS).unwrap_or(u32::MAX),
             )?;
-            let value = ui_tree(
+            let mut value = ui_tree(
                 &guest,
                 id,
                 max_depth,
                 usize::try_from(limit).unwrap_or(MAX_ELEMENTS),
-                optional_param(&params, "user"),
+                user.clone(),
             )
             .await?;
-            return Ok(json_response(200, value));
+            let observation = Observation::new(
+                guest.session().get().expect("screen probed"),
+                epoch,
+                user,
+                Source::Tree(max_depth, limit as usize),
+                value.to_string().as_bytes(),
+            )?;
+            value["stateId"] = json!(observation.token);
+            *state = Some(observation);
+            Ok(json_response(200, value))
         }
-        Operation::Click => Action::Click(read_json(request.into_body()).await?),
-        Operation::Hover => Action::Hover(read_json(request.into_body()).await?),
-        Operation::Drag => Action::Drag(read_json(request.into_body()).await?),
-        Operation::Scroll => Action::Scroll(read_json(request.into_body()).await?),
-        Operation::Type => Action::Type(read_json(request.into_body()).await?),
-        Operation::Key => Action::Key(read_json(request.into_body()).await?),
-        _ => return Err(ApiError::Status(404, "route not found".into())),
-    };
-    Ok(json_response(200, perform(&guest, id, &action).await?))
+        _ => {
+            let input = input.expect("mutation");
+            let reply = input.execute(&guest, id, &mut state, epoch).await?;
+            Ok(json_response(200, reply))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -960,8 +1357,10 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        session: OnceLock<String>,
         calls: Mutex<Vec<Invocation>>,
         probe: Option<(i32, &'static str)>,
+        fail_key: bool,
         helper_exit: i32,
         frames: Mutex<Vec<Vec<u8>>>,
         tree: &'static str,
@@ -1016,14 +1415,36 @@ mod tests {
     }
 
     impl Guest for Fake {
+        fn session(&self) -> &OnceLock<String> {
+            &self.session
+        }
         async fn run(&self, invocation: Invocation) -> ApiResult<Ran> {
             self.calls.lock().unwrap().push(invocation.clone());
             let script = invocation.argv.get(2).cloned().unwrap_or_default();
             if script.starts_with("[ -x") {
-                let (exit, stdout) = self.probe.unwrap_or((0, "kumoba\n"));
+                let (exit, stdout) = self.probe.unwrap_or((0, "kumoba socket-1\n"));
                 return Ok(Ran {
                     exit: Some(exit),
                     stdout: stdout.into(),
+                    ..Ran::default()
+                });
+            }
+            if invocation.argv[0] == "/usr/bin/python3" {
+                return Ok(Ran {
+                    exit: Some(3),
+                    ..Ran::default()
+                });
+            }
+            if invocation.argv[1] == "display" {
+                return Ok(Ran {
+                    exit: Some(0),
+                    stdout: br#"{"displays":[{"width":1024,"height":768}]}"#.to_vec(),
+                    ..Ran::default()
+                });
+            }
+            if self.fail_key && invocation.argv[1] == "hotkey" {
+                return Ok(Ran {
+                    exit: Some(1),
                     ..Ran::default()
                 });
             }
@@ -1064,6 +1485,197 @@ mod tests {
                 },
                 ..Ran::default()
             })
+        }
+    }
+
+    fn key_input(token: Option<String>) -> Input {
+        Input {
+            state_id: token,
+            batch: false,
+            actions: vec![serde_json::from_value(json!({"kind":"key","key":"Return"})).unwrap()],
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_input_rechecks_the_frame_and_consumes_the_observation() {
+        let frame = png(10, 10, 1);
+        let fake = Fake {
+            frames: Mutex::new(vec![frame.clone()]),
+            ..Fake::default()
+        };
+        let make =
+            || Observation::new("socket-1", 1, None, Source::Image(Shot::Png), &frame).unwrap();
+        let observed = make();
+        let request = key_input(Some(observed.token.clone()));
+        let mut state = Some(observed);
+        let wrong = key_input(Some("other".into()));
+        let error = wrong.execute(&fake, "s1", &mut state, 1).await.unwrap_err();
+        assert_eq!((error.status(), error.code()), (409, "stale_state"));
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            request.execute(&fake, "s1", &mut state, 1).await.unwrap()["key"],
+            "Return"
+        );
+        assert!(state.is_none());
+        assert_eq!(
+            request
+                .execute(&fake, "s1", &mut state, 1)
+                .await
+                .unwrap_err()
+                .code(),
+            "stale_state"
+        );
+        state = Some(make());
+        key_input(None)
+            .execute(&fake, "s1", &mut state, 1)
+            .await
+            .unwrap();
+        assert!(state.is_none());
+
+        let mut observed = make();
+        let token = observed.token.clone();
+        assert_eq!(
+            observed
+                .validate(&fake, "s1", &token, 2)
+                .await
+                .unwrap_err()
+                .code(),
+            "stale_state"
+        );
+        observed.expires = Instant::now();
+        assert_eq!(
+            observed
+                .validate(&fake, "s1", &token, 1)
+                .await
+                .unwrap_err()
+                .code(),
+            "stale_state"
+        );
+        let observed = make();
+        fake.frames.lock().unwrap()[0] = png(10, 10, 2);
+        assert_eq!(
+            observed
+                .validate(&fake, "s1", &observed.token, 1)
+                .await
+                .unwrap_err()
+                .code(),
+            "stale_state"
+        );
+    }
+
+    #[tokio::test]
+    async fn batches_validate_before_input_and_stop_at_the_first_failure() {
+        let fake = Fake::default();
+        let mut batch = Input {
+            actions: vec![],
+            state_id: None,
+            batch: true,
+        };
+        for actions in [
+            vec![],
+            vec![click(); 33],
+            vec![
+                click(),
+                Action::Key(KeyRequest {
+                    key: "ctrl++x".into(),
+                    user: None,
+                }),
+            ],
+        ] {
+            batch.actions = actions;
+            assert_eq!(
+                batch
+                    .execute(&fake, "s", &mut None, 0)
+                    .await
+                    .unwrap_err()
+                    .status(),
+                400
+            );
+        }
+        assert!(fake.calls.lock().unwrap().is_empty());
+        let request:ActionsRequest=serde_json::from_value(json!({"actions":[{"kind":"click","x":3,"y":4},{"kind":"drag","fromX":1,"fromY":2,"toX":1024,"toY":0}]})).unwrap();
+        batch.actions = request.input.actions;
+        assert_eq!(
+            batch
+                .execute(&fake, "s", &mut None, 0)
+                .await
+                .unwrap_err()
+                .status(),
+            400
+        );
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+        batch.actions = vec![click(), key_input(None).actions.remove(0), click()];
+        let fake = Fake {
+            fail_key: true,
+            ..Fake::default()
+        };
+        let reply = batch.execute(&fake, "s", &mut None, 0).await.unwrap();
+        assert_eq!(reply["executed"], 1);
+        assert_eq!(reply["error"]["index"], 1);
+        assert_eq!(reply["total"], 3);
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[3].argv[1], "click");
+        assert_eq!(calls[5].argv[1], "hotkey");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_display_or_an_unknown_later_key_prevents_input() {
+        let fake = Fake {
+            probe: Some((0, "kumoba socket-2")),
+            ..Fake::default()
+        };
+        let observed =
+            Observation::new("socket-1", 1, None, Source::Image(Shot::Png), b"same").unwrap();
+        let input = key_input(Some(observed.token.clone()));
+        let error = input
+            .execute(&fake, "s", &mut Some(observed), 1)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "stale_state");
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+
+        let fake = Fake::default();
+        let input = Input {
+            batch: true,
+            state_id: None,
+            actions: vec![
+                click(),
+                Action::Key(KeyRequest {
+                    key: "ctrl+NoSuchKeyName".into(),
+                    user: None,
+                }),
+            ],
+        };
+        assert_eq!(
+            input
+                .execute(&fake, "s", &mut None, 1)
+                .await
+                .unwrap_err()
+                .status(),
+            400
+        );
+        assert!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call.argv[0] != HELPER)
+        );
+    }
+
+    #[test]
+    fn button_actions_press_and_release_at_the_pointer() {
+        for (down, command) in [(true, "mousedown"), (false, "mouseup")] {
+            let request: ActionRequest = serde_json::from_value(
+                json!({"action":{"kind":"button","button":"right","down":down},"stateId":"obs"}),
+            )
+            .unwrap();
+            assert_eq!(request.state_id.as_deref(), Some("obs"));
+            assert_eq!(
+                request.input.action.invocation("kumoba".into()).argv,
+                ["/usr/bin/env", "DISPLAY=:0", "xdotool", command, "3"]
+            );
         }
     }
 
@@ -1331,7 +1943,7 @@ mod tests {
             frames: Mutex::new(frames),
             ..Fake::default()
         };
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let shot = screenshot(&fake, "s1", true, None, Shot::Png)
             .await
             .unwrap();
@@ -1479,7 +2091,7 @@ mod tests {
             frames: Mutex::new(vec![solid(4, 3)]),
             ..Fake::default()
         };
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         assert_eq!(
             screenshot(&dark, "s1", true, None, Shot::Png)
                 .await
@@ -1501,7 +2113,7 @@ mod tests {
             frames: Mutex::new(vec![solid(4, 3)]),
             ..Fake::default()
         };
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         assert!(!wait_painted(&dark, "s1", PAINT_LIMIT).await);
         assert!(started.elapsed() <= PAINT_LIMIT);
         let stopped = Fake {

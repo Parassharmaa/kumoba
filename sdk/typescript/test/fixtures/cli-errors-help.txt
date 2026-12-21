@@ -40,6 +40,9 @@ first line and indents the rest by two spaces.
   invalid_request
       The daemon refused a value; the message names it.
       Next: `kumoba <command> --help` shows the arguments.
+  stale_state
+      The desktop observation changed, expired or was already used.
+      Next: run screenshot or ui-tree again with --json and use the new stateId.
   conflict (not_started)
       The sandbox is stopped, and the call needs it started.
       Next: start it with `kumoba start <id>`.

@@ -292,6 +292,7 @@ impl Service {
     }
 
     fn record_stop(&self, entry: &Entry, at_ms: u64, reason: StopReason) {
+        entry.desktop_epoch.fetch_add(1, Ordering::SeqCst);
         self.close_run(&mut entry.meta.lock().expect("meta lock"), at_ms, reason);
     }
 

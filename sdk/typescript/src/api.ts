@@ -1,6 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import type { Readable } from "node:stream";
 import { z } from "zod";
+import type { DesktopAction } from "./desktop.js";
 import { KumobaError } from "./errors.js";
 import {
   type Body,
@@ -602,12 +603,88 @@ export class Api {
     });
   }
 
+  async action(
+    id: string,
+    action: DesktopAction,
+    stateId?: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    await this.http.json(anySchema, {
+      method: "POST",
+      path: sandboxPath(id, "/desktop/action"),
+      json: { action, stateId },
+      signal,
+    });
+  }
+
+  async actions(
+    id: string,
+    actions: readonly DesktopAction[],
+    stateId?: string,
+    signal?: AbortSignal
+  ) {
+    return this.http.json(
+      z.object({
+        executed: z.number(),
+        total: z.number(),
+        stateId: z.null(),
+        error: z.object({ code: z.string(), message: z.string(), index: z.number() }).optional(),
+      }),
+      {
+        method: "POST",
+        path: sandboxPath(id, "/desktop/actions"),
+        json: { actions, stateId },
+        signal,
+      }
+    );
+  }
+
+  async uiTree(
+    id: string,
+    options: { limit?: number; maxDepth?: number },
+    user?: string,
+    signal?: AbortSignal
+  ) {
+    const query = new URLSearchParams();
+    if (user) query.set("user", user);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.maxDepth !== undefined) query.set("maxDepth", String(options.maxDepth));
+    const point = z.object({ x: z.number(), y: z.number() });
+    return this.http.json(
+      z.object({
+        stateId: z.string(),
+        truncated: z.boolean(),
+        elements: z.array(
+          z.object({
+            role: z.string(),
+            name: z.string(),
+            center: point,
+            bounds: point.extend({ width: z.number(), height: z.number() }),
+            depth: z.number(),
+          })
+        ),
+      }),
+      { method: "GET", path: sandboxPath(id, "/desktop/ui-tree", query), signal }
+    );
+  }
+
+  async screenshotWithState(id: string, settle = false, user?: string, signal?: AbortSignal) {
+    const { bytes, stateId } = await this.capture(id, settle, user, signal);
+    if (typeof stateId !== "string" || !stateId)
+      throw new KumobaError("desktop state requires a newer kumobad", { code: "upgrade_required" });
+    return { bytes, stateId };
+  }
+
   async screenshot(
     id: string,
     settle: boolean,
     user: string | undefined,
     signal?: AbortSignal
   ): Promise<Buffer> {
+    return (await this.capture(id, settle, user, signal)).bytes;
+  }
+
+  private async capture(id: string, settle: boolean, user?: string, signal?: AbortSignal) {
     const query = new URLSearchParams();
     if (settle) query.set("settle", "true");
     if (user) query.set("user", user);
@@ -616,7 +693,10 @@ export class Api {
       path: sandboxPath(id, "/desktop/screenshot", query),
       signal,
     });
-    return readBody(checkedDownload(response, signal), MAX_SCREENSHOT_BYTES);
+    return {
+      bytes: await readBody(checkedDownload(response, signal), MAX_SCREENSHOT_BYTES),
+      stateId: response.headers["x-kumoba-state-id"],
+    };
   }
 
   async key(

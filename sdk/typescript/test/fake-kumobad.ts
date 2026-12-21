@@ -706,10 +706,17 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           body: asked,
         });
         if (parts[4] === "screenshot") {
-          response.writeHead(200, { "content-type": "image/png" });
+          response.writeHead(200, { "content-type": "image/png", "x-kumoba-state-id": "frame" });
           response.end(fakePng(1024, 768));
+        } else if (parts[4] === "actions" && Array.isArray(asked.actions)) {
+          send(response, 200, {
+            total: asked.actions.length,
+            executed: asked.actions.length,
+            stateId: null,
+          });
         } else if (parts[4] === "ui-tree") {
           send(response, 200, {
+            stateId: "tree",
             elements: [
               {
                 role: "frame",
