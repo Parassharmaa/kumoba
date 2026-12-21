@@ -236,8 +236,8 @@ impl Vmm {
         // The exact format, device list and layout are bound to the original
         // manifest digest and producer binary. libkrun checks them again
         // against the actual VM before it maps memory.
-        if self.manifest_version != 2 || self.libkrun_version != "2.0.0" {
-            return Err(invalid("expected libkrun 2.0.0 snapshot format 2"));
+        if self.manifest_version != 3 || self.libkrun_version != "2.0.0" {
+            return Err(invalid("expected libkrun 2.0.0 snapshot format 3"));
         }
         if self.arch != profile.arch || self.cpu != profile.cpu {
             return Err(invalid("architecture or host CPU"));

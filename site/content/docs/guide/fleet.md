@@ -121,7 +121,7 @@ By default a fork stays beside the parent. On x86_64 Linux you can send a fork t
 > [!WARNING]
 > A memory checkpoint can contain credentials and private data. Enable transfers only between hosts you trust to run each other's VM state. Anyone with fleet API access can request a fork between enabled hosts. Protect the fleet machine and both state directories as you would the guest disks and RAM.
 
-1. Connect each host over mutual TLS (including pairing) or a private Unix socket. Use matching CPUs and identical builds of the worker, patched libkrun 2.0.0, libkrun_init and firmware. Only snapshot format 2 is supported.
+1. Connect each host over mutual TLS (including pairing) or a private Unix socket. Use matching CPUs and identical builds of the worker, patched libkrun 2.0.0, libkrun_init and firmware. Only snapshot format 3 is supported.
 2. On each host, create a different high-entropy ASCII token of at least 32 bytes, separate from its API token. Set the file mode to 0600 and set `KUMOBAD_TRANSFER_TOKEN_FILE` to its path before starting the host.
 3. Copy each transfer token securely into a private directory on the fleet machine, with mode 0600 and the host ID as the filename. Set `KUMOBA_FLEET_TRANSFER_DIR` to that directory for both the fleet server and the `kumobad fleet` commands. Only include trusted hosts.
 4. Fork a started sandbox, or hibernate it and use `kumobad fleet move` as below. The moved sandbox stays hibernated under its new ID until you resume it. Remove host secrets before a move. Forks omit host secret bindings. For checkpoints saved before this feature, resume and hibernate again on the original host before moving.

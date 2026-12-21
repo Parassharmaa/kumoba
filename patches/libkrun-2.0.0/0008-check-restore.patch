@@ -1,6 +1,6 @@
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
-@@ -777,6 +777,18 @@
+@@ -781,6 +781,18 @@
      Ok((regions, 0u64))
  }
 -
@@ -20,10 +20,10 @@
  /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
  pub fn build_microvm(
      restore_from: Option<std::path::PathBuf>,
-@@ -1663,6 +1675,12 @@
+@@ -1676,6 +1688,12 @@
                  ));
              }
-             apply_restore(&vmm, &vcpus, &dir)?;
+             apply_restore(&vmm, &vcpus, dir)?;
 +            if CHECK_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
 +                // All CPU, KVM and device state was accepted. Leave devices
 +                // paused and never create the threads that enter KVM_RUN.

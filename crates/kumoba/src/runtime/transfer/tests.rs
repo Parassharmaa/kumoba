@@ -18,7 +18,7 @@ fn profile() -> Profile {
 }
 
 fn manifest() -> serde_json::Value {
-    json!({"manifest_version":2,"libkrun_version":"2.0.0","arch":"x86_64","cpu":profile().cpu,"vcpu_count":1,
+    json!({"manifest_version":3,"libkrun_version":"2.0.0","arch":"x86_64","cpu":profile().cpu,"vcpu_count":1,
         "regions":[{"guest_addr":0,"offset":0,"size":RAM}],"devices":["root","vsock"]})
 }
 
@@ -196,7 +196,8 @@ fn cpu_build_protocol_layout_and_manifest_mismatches_fail_closed() {
     for (field, value) in [
         ("manifest_version", json!(0)),
         ("manifest_version", json!(1)),
-        ("manifest_version", json!(3)),
+        ("manifest_version", json!(2)),
+        ("manifest_version", json!(4)),
         ("libkrun_version", json!("1.19.8")),
         ("libkrun_version", json!("")),
         ("vcpu_count", json!(2)),
