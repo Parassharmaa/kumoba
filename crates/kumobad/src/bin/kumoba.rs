@@ -450,10 +450,10 @@ fn print_command(spec: &Value) {
     }
     let output = match (spec["output"].as_str(), spec["render"].as_str()) {
         (Some("bytes"), Some("image")) => {
-            "the path and size of the image it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the image to stdout"
+            "the path and size of the image it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json includes stateId, -o - writes the image to stdout"
         }
         (_, Some("elements")) => {
-            "one line per element: its role, its name and the point to click; --json prints JSON"
+            "one line per element: its role, its name and the point to click; --json includes stateId"
         }
         (Some("terminal"), _) => "an interactive terminal; it exits with the shell's status",
         (Some("events"), _) => "the command's stdout and stderr, and its exit status",
@@ -749,6 +749,7 @@ fn write_image(path: &std::path::Path, image: &[u8], fresh: bool) -> std::io::Re
 }
 
 struct Screenshot {
+    state_id: Option<String>,
     bytes: bytes::Bytes,
     format: ImageFormat,
     width: u32,
@@ -758,6 +759,11 @@ struct Screenshot {
 async fn read_image(
     response: hyper::Response<hyper::body::Incoming>,
 ) -> Result<Screenshot, Failure> {
+    let state_id = response
+        .headers()
+        .get("x-kumoba-state-id")
+        .and_then(|s| s.to_str().ok())
+        .map(str::to_owned);
     let bytes = client::read_all(response, IMAGE_LIMIT).await?;
     let Some((format, width, height)) = image_size(&bytes) else {
         return Err(Failure::failed(
@@ -766,6 +772,7 @@ async fn read_image(
         ));
     };
     Ok(Screenshot {
+        state_id,
         bytes,
         format,
         width,
@@ -781,6 +788,7 @@ async fn save_image(
 ) -> Result<i32, Failure> {
     let Screenshot {
         bytes: png,
+        state_id,
         format,
         width,
         height,
@@ -803,10 +811,11 @@ async fn save_image(
         )
     })?;
     if parsed.json {
-        say!(
-            "{}",
-            serde_json::json!({"path": shown, "format": format.name(), "width": width, "height": height, "bytes": png.len()})
-        );
+        let mut details = serde_json::json!({"path": shown, "format": format.name(), "width": width, "height": height, "bytes": png.len()});
+        if let Some(token) = state_id {
+            details["stateId"] = Value::String(token);
+        }
+        say!("{details}");
     } else if parsed.quiet {
         say!("{shown}");
     } else {

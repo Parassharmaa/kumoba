@@ -49,6 +49,8 @@ export class Sandbox implements AsyncDisposable {
     this.files = new Files(context.api, this.id, this.defaultUser, async (command, options) =>
       this.run(command, options)
     );
+    const asUser = (input: import("./desktop.js").DesktopAction) =>
+      this.defaultUser === undefined ? input : { user: this.defaultUser, ...input };
     this.desktop = new Desktop(async (command, options) => this.run(command, options), this.files, {
       start: async (signal, size) =>
         context.api.desktop(
@@ -59,6 +61,13 @@ export class Sandbox implements AsyncDisposable {
           this.defaultUser,
           size
         ),
+      observe: (settle, signal) =>
+        context.api.screenshotWithState(this.id, settle, this.defaultUser, signal),
+      tree: (options, signal) => context.api.uiTree(this.id, options, this.defaultUser, signal),
+      action: (input, stateId, signal) =>
+        context.api.action(this.id, asUser(input), stateId, signal),
+      actions: (inputs, stateId, signal) =>
+        context.api.actions(this.id, inputs.map(asUser), stateId, signal),
       settledScreenshot: async (signal) =>
         context.api.screenshot(this.id, true, this.defaultUser, signal),
       key: async (key, signal) => context.api.key(this.id, key, this.defaultUser, signal),

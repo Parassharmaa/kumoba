@@ -108,6 +108,8 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         | Operation::WriteFile
         | Operation::ListFiles
         | Operation::Screenshot
+        | Operation::Action
+        | Operation::Actions
         | Operation::Click
         | Operation::Hover
         | Operation::Drag

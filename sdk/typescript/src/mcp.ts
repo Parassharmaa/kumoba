@@ -162,9 +162,9 @@ export const offered = (spec: CommandSpec): boolean =>
 function description(spec: CommandSpec, sandbox: string | undefined): string {
   const returns =
     spec.output === "bytes" && spec.render === "image"
-      ? " Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width and height."
+      ? " Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width, height and stateId."
       : spec.render === "elements"
-        ? " Returns one line per element: its role, its name and the point to click."
+        ? " Returns stateId and one line per element: its role, its name and the point to click."
         : spec.output === "events"
           ? " Returns the exit code, stdout and stderr as JSON."
           : spec.output === "bytes"
@@ -378,6 +378,7 @@ export function imageContent(shot: Screenshot, note?: string): Content[] {
     text(
       JSON.stringify({
         bytes: shot.bytes.length,
+        stateId: shot.stateId,
         format: shot.format,
         height: shot.height,
         width: shot.width,
@@ -406,9 +407,10 @@ export async function screenshotContent(
 }
 
 function elements(value: unknown): Content[] {
-  const record = (value ?? {}) as { elements?: unknown; truncated?: unknown };
+  const record = (value ?? {}) as { elements?: unknown; truncated?: unknown; stateId?: string };
   const listed = Array.isArray(record.elements) ? (record.elements as Element[]) : [];
   const lines = listed.map(elementLine);
+  if (record.stateId) lines.unshift(`stateId: ${record.stateId}`);
   if (listed.length === 0) lines.push(NO_ELEMENTS);
   if (record.truncated === true) lines.push(MORE_ELEMENTS);
   return [text(lines.join("\n"))];

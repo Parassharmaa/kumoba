@@ -70,7 +70,29 @@ export type DesktopStartOptions = CallOptions & {
   height?: number;
 };
 
+export type DesktopAction = (
+  | { kind: "click"; x: number; y: number; button?: MouseButton; double?: boolean }
+  | { kind: "button"; button: MouseButton; down: boolean }
+  | { kind: "hover" | "move"; x: number; y: number }
+  | { kind: "drag"; fromX: number; fromY: number; toX: number; toY: number; button?: MouseButton }
+  | { kind: "scroll"; x: number; y: number; direction: "up" | "down"; amount?: number }
+  | { kind: "type"; text: string }
+  | { kind: "key"; key: string }
+) & { user?: string };
+export type DesktopInputOptions = CallOptions & { stateId?: string };
+
 type Daemon = {
+  observe: (settle: boolean, signal: Signal) => Promise<{ bytes: Buffer; stateId: string }>;
+  tree: (
+    options: { limit?: number; maxDepth?: number },
+    signal: Signal
+  ) => ReturnType<import("./api.js").Api["uiTree"]>;
+  action: (action: DesktopAction, stateId: string | undefined, signal: Signal) => Promise<void>;
+  actions: (
+    actions: readonly DesktopAction[],
+    stateId: string | undefined,
+    signal: Signal
+  ) => ReturnType<import("./api.js").Api["actions"]>;
   start: (
     signal: Signal,
     size: { width: number; height: number } | undefined
@@ -137,7 +159,7 @@ function unexpectedOutput(args: readonly (string | number)[], cause: unknown): K
 
 /**
  * Drive the Xvfb/xfce desktop in images built from `images/default`.
- * `start()`, `press()`, `hotkey()`, `liveView()` and a settled screenshot ask kumobad; the other calls shell out to
+ * Input and stateful observations go through kumobad. Legacy helper calls use
  * `/usr/local/bin/kumoba-desktop` inside the guest.
  */
 export class Desktop {
@@ -292,15 +314,60 @@ export class Desktop {
     });
   }
 
+  /** Capture a PNG and the stateId for the next input. */
+  async screenshotWithState(options: CallOptions & { settle?: boolean } = {}) {
+    return withDeadline(options, (signal) => this.daemon.observe(options.settle ?? false, signal));
+  }
+
+  /** List visible named elements and the stateId for the next input. */
+  async uiTree(options: CallOptions & { limit?: number; maxDepth?: number } = {}) {
+    return withDeadline(options, (signal) => this.daemon.tree(options, signal));
+  }
+
+  async action(action: DesktopAction, options: DesktopInputOptions = {}): Promise<void> {
+    await withDeadline(options, (signal) => this.daemon.action(action, options.stateId, signal));
+  }
+
+  /** Stops at the first error. Check executed before continuing. */
+  async actions(actions: readonly DesktopAction[], options: DesktopInputOptions = {}) {
+    return withDeadline(options, (signal) => this.daemon.actions(actions, options.stateId, signal));
+  }
+
+  // Only fall back when an old daemon has no action route. Never retry guarded input.
+  private async sendInput(action: DesktopAction, options: DesktopInputOptions): Promise<boolean> {
+    try {
+      await this.action(action, options);
+      return true;
+    } catch (error) {
+      if (
+        options.stateId === undefined &&
+        error instanceof KumobaError &&
+        error.status === 404 &&
+        error.reason !== "sandbox_not_found" &&
+        error.message === "route not found"
+      )
+        return false;
+      throw error;
+    }
+  }
+
   async click(
     x: number,
     y: number,
-    options: CallOptions & { button?: MouseButton; double?: boolean } = {}
+    options: DesktopInputOptions & { button?: MouseButton; double?: boolean } = {}
   ): Promise<void> {
+    if (
+      await this.sendInput(
+        { kind: "click", x, y, button: options.button ?? "left", double: options.double ?? false },
+        options
+      )
+    )
+      return;
     await this.command(["click", x, y, options.button ?? "left", options.double ? 1 : 0], options);
   }
 
-  async move(x: number, y: number, options: CallOptions = {}): Promise<void> {
+  async move(x: number, y: number, options: DesktopInputOptions = {}): Promise<void> {
+    if (await this.sendInput({ kind: "hover", x, y }, options)) return;
     await this.command(["move", x, y], options);
   }
 
@@ -308,8 +375,15 @@ export class Desktop {
     from: { x: number; y: number },
     to: { x: number; y: number },
     button: MouseButton = "left",
-    options: CallOptions = {}
+    options: DesktopInputOptions = {}
   ): Promise<void> {
+    if (
+      await this.sendInput(
+        { kind: "drag", fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, button },
+        options
+      )
+    )
+      return;
     await this.command(["drag", from.x, from.y, to.x, to.y, button], options);
   }
 
@@ -318,8 +392,9 @@ export class Desktop {
     y: number,
     direction: "up" | "down",
     amount = 1,
-    options: CallOptions = {}
+    options: DesktopInputOptions = {}
   ): Promise<void> {
+    if (await this.sendInput({ kind: "scroll", x, y, direction, amount }, options)) return;
     await this.command(["scroll", x, y, direction, amount], options);
   }
 
@@ -328,7 +403,8 @@ export class Desktop {
   }
 
   /** Type text with xdotool. Multi-line and non-ASCII text is fine. */
-  async type(text: string, options: CallOptions = {}): Promise<void> {
+  async type(text: string, options: DesktopInputOptions = {}): Promise<void> {
+    if (await this.sendInput({ kind: "type", text }, options)) return;
     const path = `${SCRATCH}/${randomUUID()}.txt`;
     await withDeadline(options, async (signal) => {
       await this.files.write(path, text, { signal });
@@ -346,12 +422,17 @@ export class Desktop {
   }
 
   /** Press one key with optional modifiers, for example `press("a", ["ctrl"])`. */
-  async press(key: string, modifiers: string[] = [], options: CallOptions = {}): Promise<void> {
+  async press(
+    key: string,
+    modifiers: string[] = [],
+    options: DesktopInputOptions = {}
+  ): Promise<void> {
     await this.hotkey([...modifiers, key].join("+"), options);
   }
 
   /** Press a combination written as `"ctrl+shift+t"`. */
-  async hotkey(keys: string, options: CallOptions = {}): Promise<void> {
+  async hotkey(keys: string, options: DesktopInputOptions = {}): Promise<void> {
+    if (options.stateId !== undefined) return this.action({ kind: "key", key: keys }, options);
     await withDeadline(options, (signal) =>
       newerDaemon("hotkey()", () => this.daemon.key(keys, signal))
     );

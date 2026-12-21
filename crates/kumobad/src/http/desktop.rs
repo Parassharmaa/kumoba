@@ -239,6 +239,9 @@ pub(super) async fn desktop(
             },
         ));
     }
+    let entry = service.entry(&id).await?;
+    let mut observation = entry.desktop.lock().await;
+    *observation = None;
     let mut command = Command::new(DESKTOP_HELPER)
         .arg("start")
         .timeout(Duration::from_secs(90))

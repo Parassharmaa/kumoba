@@ -56,3 +56,23 @@ kumoba desktop --user kumoba --json | jq -r .watchUrl
 `url` is the live view with keyboard and mouse, and `watchUrl` a link that can only watch. Both expire after `--ttl-seconds`, an hour at most; run `desktop` again for new links. They point at the daemon's preview listener, `127.0.0.1:7789` by default, so a person on another machine needs that port forwarded or the daemon's public preview URL.
 
 A macOS sandbox has the live view but none of the input commands.
+
+## Check the screen before sending input
+
+With `KUMOBA_SANDBOX` set and the desktop running, read the latest `stateId` from `screenshot --json` or `ui-tree --json`. Pass it to an input command such as `kumoba click 300 200 --state-id "$state"`. To send several inputs after one check, use a JSON array. This example uses jq.
+
+```sh
+state=$(kumoba screenshot --settle --json | jq -er .stateId)
+kumoba actions '[{"kind":"key","key":"Tab"},{"kind":"key","key":"Return"}]' --state-id "$state"
+```
+
+Only the latest observation works, for up to 30 seconds and one input request. On `stale_state`, look again before deciding what to do. A batch stops on the first failure. Check `executed` against `total` before continuing. In MCP, pass `stateId` alongside the `actions` array. In TypeScript, use `desktop.uiTree()` or `desktop.screenshotWithState()` to get a token.
+
+```ts
+const { stateId } = await sandbox.desktop.uiTree();
+const result = await sandbox.desktop.actions(
+  [{ kind: "key", key: "Tab" }, { kind: "key", key: "Return" }],
+  { stateId }
+);
+if (result.error) console.log(result.executed, result.error.message);
+```
