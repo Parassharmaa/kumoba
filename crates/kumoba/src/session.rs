@@ -1392,7 +1392,11 @@ impl Sandbox {
             .join(self.id().to_string());
         if !matches!(self.phase, Phase::Deleted) {
             self.available()?;
-            self.stop().await?;
+            // A stopped child may need deletion because the disk is full.
+            // Avoid rewriting its manifest just to discard the checkpoint.
+            if self.state()? == State::Running {
+                self.stop().await?;
+            }
             std::fs::rename(&self.directory, &trash)?;
             self.phase = Phase::Deleted;
             File::open(self.directory.parent().unwrap())?.sync_all()?;

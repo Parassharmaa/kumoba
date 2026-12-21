@@ -626,7 +626,8 @@ async fn mounted_folders_keep_handles_and_access_across_restore_and_fork()
         cd /workspace || exit 1
         if echo bad > in/lines || touch in/new || rm in/lines; then exit 1; fi
         # A guest remount cannot enable writes at the server.
-        mount -t virtiofs -o remount,rw kumoba-0 /workspace/in 2>/dev/null || true
+        mount -t virtiofs -o remount,rw kumoba-0 /workspace/in || exit 1
+        grep -Eq ' /workspace/in virtiofs rw(,| )' /proc/mounts || exit 1
         if echo bad > in/lines || touch in/new || rm in/lines; then exit 1; fi
         test "$(grep -c ' /workspace/in ' /proc/mounts)" = 1 &&
         test "$(grep -c ' /workspace/out ' /proc/mounts)" = 1 &&
