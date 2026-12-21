@@ -41,7 +41,7 @@ fn clone_file(source: &Path, target: &Path) -> bool {
     let (Ok(input), Ok(output)) = (File::open(source), File::create(target)) else {
         return false;
     };
-    unsafe { libc::ioctl(output.as_raw_fd(), linux::FICLONE as _, input.as_raw_fd()) == 0 }
+    unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) == 0 }
 }
 
 #[cfg(target_os = "macos")]
@@ -82,8 +82,6 @@ fn full_copy(source: &Path, target: &Path) -> io::Result<u64> {
 mod linux {
     use super::*;
     use std::os::unix::io::AsRawFd;
-
-    pub(super) const FICLONE: libc::c_ulong = 0x4004_9409;
 
     pub fn copy_disk(source: &Path, target: &Path) -> io::Result<u64> {
         let input = File::open(source)?;

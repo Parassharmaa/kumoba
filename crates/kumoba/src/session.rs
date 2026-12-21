@@ -285,6 +285,8 @@ impl Sandbox {
                 init.display()
             )));
         }
+        self.memory_supported("restoring")?;
+        self.check_checkpoint_mounts()?;
         if memory.transferred {
             let origin = memory.origin.clone().ok_or(Error::Integrity)?;
             let config = self.inner.config.clone();
@@ -315,6 +317,13 @@ impl Sandbox {
                 self.directory.join("worker.log"),
                 self.directory.join("worker-restore.log"),
             );
+            // A committed ARM VM may already have changed the disk. Replaying
+            // RAM or returning a cold boot as a successful fork is unsafe.
+            if cfg!(target_arch = "aarch64") {
+                return Err(Error::Memory(format!(
+                    "the VM failed after committing the restore. Saved memory cannot be replayed safely. Start again to boot from disk. {error}"
+                )));
+            }
             // A cold boot would lose the mounted guest's state and could
             // leave a fork looking successful without its copied processes.
             if memory.fork || !self.config().mounts.is_empty() {
@@ -427,7 +436,19 @@ impl Sandbox {
         if crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput("forking macOS sandboxes is unsupported: kumoba cannot safely duplicate a Mac identity".into()));
         }
+        self.check_checkpoint_mounts()?;
         self.memory_supported("forking")
+    }
+
+    fn check_checkpoint_mounts(&self) -> Result<()> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && !self.config().mounts.is_empty()
+        {
+            return Err(Error::InvalidInput(
+                "checkpointing host folders requires x86_64 Linux".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn memory_supported(&self, operation: &str) -> Result<()> {
@@ -439,9 +460,22 @@ impl Sandbox {
                 "{operation} macOS sandboxes needs an Apple silicon Mac"
             )));
         }
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        #[cfg(target_os = "macos")]
+        if self.inner.config.uses_legacy_krun() {
             return Err(Error::InvalidInput(format!(
-                "{operation} a sandbox needs an x86_64 Linux host"
+                "{operation} a sandbox requires Kumoba's patched libkrun 2, not legacy libkrun"
+            )));
+        }
+        if cfg!(target_arch = "aarch64")
+            && !self
+                .inner
+                .config
+                .library
+                .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY)
+                .is_file()
+        {
+            return Err(Error::InvalidInput(format!(
+                "{operation} a sandbox requires Kumoba's patched libkrun 2 and libkrun_init"
             )));
         }
         Ok(())
@@ -524,6 +558,7 @@ impl Sandbox {
     }
     pub async fn hibernate(&mut self) -> Result<()> {
         self.memory_supported("hibernating")?;
+        self.check_checkpoint_mounts()?;
         if self.state()? != State::Running {
             return Err(Error::NotRunning);
         }
@@ -1766,6 +1801,55 @@ mod tests {
         manifest.config.network
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn legacy_library_beside_init_cannot_consume_saved_memory() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let library = dir.join("libkrun.dylib");
+        let legacy = dir.join("libkrun.1.19.6.dylib");
+        std::fs::write(&legacy, b"legacy").unwrap();
+        std::os::unix::fs::symlink(&legacy, &library).unwrap();
+        std::fs::write(dir.join(kumoba_protocol::KRUN_INIT_LIBRARY), b"stub").unwrap();
+        let image = dir.join("base.raw");
+        std::fs::write(&image, b"disk").unwrap();
+        let mut config =
+            crate::RuntimeConfig::new("/usr/bin/false", &library, &image, dir.join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        for operation in ["pausing", "hibernating", "forking"] {
+            assert!(matches!(
+                sandbox.memory_supported(operation),
+                Err(Error::InvalidInput(_))
+            ));
+        }
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        let ram = directory.join("memory.img");
+        std::fs::write(&ram, b"saved guest").unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory,
+            fork: false,
+            origin: None,
+            transferred: false,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let manifest = sandbox.directory.join("manifest.json");
+        let before = std::fs::read(&manifest).unwrap();
+        assert!(matches!(
+            sandbox.resume().await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(sandbox.is_hibernated());
+        assert_eq!(std::fs::read(manifest).unwrap(), before);
+        assert_eq!(std::fs::read(ram).unwrap(), b"saved guest");
+        assert!(!sandbox.directory.join("worker.log").exists());
+    }
+
     async fn reopen_checkpoint(runtime: &crate::Runtime, id: SandboxId) -> Sandbox {
         // Parallel worker tests can briefly inherit an open lock until exec.
         // Only retry contention after the original sandbox has been dropped.
@@ -1816,6 +1900,17 @@ mod tests {
             }
         }
         sandbox.set_mounts(vec![mount]).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                sandbox.check_checkpoint_mounts(),
+                Err(Error::InvalidInput(_))
+            ));
+            assert!(matches!(
+                sandbox.check_fork_support(),
+                Err(Error::InvalidInput(_))
+            ));
+        }
         let directory = sandbox.directory.join(MEMORY_DIR);
         std::fs::create_dir(&directory).unwrap();
         let ram = directory.join("memory.img");
@@ -2140,7 +2235,7 @@ exit 125
     }
 
     #[tokio::test]
-    async fn rejected_memory_retries_the_same_disk_without_deleting_sandbox_files() {
+    async fn committed_restore_failure_preserves_disk_and_reports_failure() {
         let state = tempfile::tempdir().unwrap();
         let worker = state.path().join("worker");
         std::fs::write(
@@ -2194,7 +2289,11 @@ exit 125
         let restore = attempt("worker-restore.log");
         let cold = attempt("worker.log");
         assert_eq!(restore.restore.as_ref(), Some(&sandbox.directory));
-        assert_eq!(cold.restore, None);
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(cold.restore, restore.restore, "unexpected cold boot");
+        } else {
+            assert_eq!(cold.restore, None);
+        }
         assert_eq!(restore.disk, disk);
         assert_eq!(cold.disk, disk);
         assert_eq!(std::fs::read(disk).unwrap(), b"retained");

@@ -81,7 +81,7 @@ Pass the `nextCursor` it prints as `--cursor` to see only what happened since. A
 
 ## Pause, hibernate and fork
 
-Linux guests on x86_64 Linux and [macOS guests on Apple silicon](/guide/macos#pause-and-hibernate) can keep their processes and open files in memory. Only x86_64 Linux hosts support fork.
+With the bundled VM libraries, a Linux sandbox on x86_64 Linux, arm64 Linux or Apple silicon can keep its memory: its processes, open files and anything in `tmpfs` carry on where they were. On ARM, hibernation and fork need a kernel GICv3. [Native macOS guests](/guide/macos#pause-and-hibernate) support pause and hibernation on Apple silicon. Only Linux guests can fork.
 
 ```sh
 kumoba pause "$id"       # freeze the VM; its memory stays in RAM
@@ -93,14 +93,14 @@ kumoba fork "$id" --count 3   # Linux only, three copies
 
 A paused sandbox keeps its running slot and its RAM. A hibernated one frees both. On Linux its saved memory takes about as much disk as the guest has written to its RAM. On macOS you need APFS and the same Mac for restore. `kumoba stop` discards saved memory.
 
-On x86_64 Linux, a fork pauses the sandbox for a moment, then starts each copy with its own disk. Each child gets fresh entropy. If the original had a machine ID, the agent replaces it in each child. The child does not inherit secrets configured through kumobad.
+A local fork of a Linux guest pauses the sandbox for a moment, then starts each copy with its own disk. Each child gets fresh entropy. If the original had a machine ID, the agent replaces it in each child. The child does not inherit secrets configured through kumobad.
 
-On x86_64 Linux, kumoba assigns a new VM generation ID to each restored guest and forked child. It signals the guest kernel to reseed its random number generator. Pausing and resuming keeps the same ID.
+The bundled ARM kernel has no VMGenID driver. On x86_64 Linux, each restore from hibernation and each fork changes the VM generation ID and signals the guest kernel to reseed its random number generator. Pausing and resuming keeps the same ID.
 
 > [!WARNING]
 > A fork copies everything already in process memory, including keys, TLS sessions and the state of random number and UUID generators. Processes can run before the kernel handles the signal. Fork before starting sensitive applications, or stop them before forking and restart them separately in each child. If you keep them running, arrange for them to reseed their generators, rotate keys that must be unique and establish new sessions before using them.
 
-If you use the Rust API to mount host folders, each child shares those folders with the parent and siblings. **Writes to a writable folder affect the host and every copy.** Use read-only mounts for shared inputs and keep private output on the sandbox disk. Stop applications that rely on exclusive access before you fork.
+Only x86_64 Linux supports hibernation and fork with host folders. If you use the Rust API to mount host folders, each child shares those folders with the parent and siblings. **Writes to a writable folder affect the host and every copy.** Use read-only mounts for shared inputs and keep private output on the sandbox disk. Stop applications that rely on exclusive access before you fork.
 
 On x86_64 Linux, use an unprivileged worker, the patched libkrun, Landlock ABI 3 or later and a filesystem that records creation times. Set `SandboxConfig.mounts` or call `set_mounts` while stopped. Choose separate canonical host directories outside the runtime store and targets below `/workspace`. The HTTP API does not accept host paths.
 

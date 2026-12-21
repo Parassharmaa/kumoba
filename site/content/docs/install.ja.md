@@ -17,16 +17,16 @@ description: インストーラー、バージョン指定、リリースのtarb
 | TypeScript SDK | `npm install kumoba` |
 | Rustライブラリ | `cargo add kumoba` |
 
-Nix flakeはLinux向けにパッチ済みlibkrunとlibkrunfwを同梱し、macOS向けに署名済み`kumoba-worker`と`kumoba-view-host`を含みます（macOSでは引き続きHomebrewのlibkrunとlibkrunfwが必要です）。
+リリースとNix flakeにはパッチ済みのlibkrun、libkrun_init、libkrunfwが含まれます。macOS版には署名済みの`kumoba-worker`と`kumoba-view-host`も含まれます。
 
 ## 動作要件
 
 | ホスト | 必要なもの |
 | --- | --- |
-| macOS 14以降、Apple silicon | `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd` |
+| macOS 14以降、Apple silicon | `brew install zstd` |
 | Linux、x86_64またはarm64、glibc 2.28以降（RHEL 8、Ubuntu 20.04以降） | `/dev/kvm`への書き込み権限と`zstd`が必要です。kumobaが必要とするlibkrunのビルドはリリースに含まれています。 |
 
-Macでlibkrun 2を使う場合は、`libkrun.2.dylib`と同じディレクトリに`libkrun_init.0.dylib`を置き、libkrunfw 6を使います。既存のlibkrun 1.xとlibkrunfw 5の組み合わせも引き続き使えます。
+Macでlibkrun 2を使う場合は、`libkrun.2.dylib`と同じディレクトリに`libkrun_init.0.dylib`を置き、libkrunfw 6を使います。既存のlibkrun 1.xとlibkrunfw 5の組み合わせも通常の起動に使えます。ARMでLinuxサンドボックスを休止またはフォークするには、カーネルのGICv3に対応したホストと同梱のライブラリが必要です。Apple siliconではmacOS 15以降が必要です。
 
 > [!WARNING]
 > Linuxホストをアップグレードする前に、休止中のサンドボックスを再開して作業内容をディスクに保存してください。メモリ形式やlibkrunのバージョンが変わると、既存のディスクから起動します。実行中のプロセスやメモリ上だけにあるファイルは失われます。

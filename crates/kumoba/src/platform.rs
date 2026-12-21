@@ -107,6 +107,24 @@ fn mac_firmware_name(library: &Path) -> &'static str {
     }
 }
 impl RuntimeConfig {
+    // Only the worker loads the library. Reject known legacy paths here as
+    // well, even when an unrelated libkrun_init is installed beside them.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn uses_legacy_krun(&self) -> bool {
+        fn legacy_name(path: &Path) -> bool {
+            path.file_name().is_some_and(|name| {
+                let name = name.as_encoded_bytes();
+                name.starts_with(b"libkrun.1.") || name.starts_with(b"libkrunfw.5.")
+            })
+        }
+        [&self.library, &self.firmware].into_iter().any(|path| {
+            legacy_name(path)
+                || path
+                    .canonicalize()
+                    .is_ok_and(|resolved| legacy_name(&resolved))
+        })
+    }
+
     pub fn for_host(worker: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Result<Self> {
         let platform = HostPlatform::current()?;
         let (libraries, firmware) = platform.libraries();

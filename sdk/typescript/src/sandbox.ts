@@ -135,7 +135,7 @@ export class Sandbox implements AsyncDisposable {
 
   /**
    * Freeze the VM's vCPUs. Its processes and memory stay in RAM, and `resume()`, or any
-   * command or file call, picks up where it left off. Supports Linux guests on x86_64 Linux
+   * command or file call, picks up where it left off. Supports Linux guests on x86_64 Linux, arm64 Linux or Apple silicon
    * and macOS guests on Apple silicon.
    */
   async pause(options: CallOptions = {}): Promise<void> {
@@ -154,7 +154,8 @@ export class Sandbox implements AsyncDisposable {
   /**
    * Save the VM's memory next to its disk and stop it, freeing its RAM. `resume()` or
    * `start()` restores it with every process where it was; `stop()` discards the saved memory.
-   * Supports Linux guests on x86_64 Linux and macOS guests on Apple silicon with APFS.
+   * Supports Linux guests on x86_64 Linux, arm64 Linux or Apple silicon.
+   * ARM Linux guests need a kernel GICv3. Native macOS guests need Apple silicon and APFS.
    * Restore a macOS guest on the same Mac. A failed restore keeps its save for retry.
    */
   async hibernate(options: CallOptions = {}): Promise<void> {
@@ -167,7 +168,7 @@ export class Sandbox implements AsyncDisposable {
    * Copy this started sandbox, memory and disk, into `count` new started sandboxes (1 by
    * default, up to 16) that carry on from the same moment, each with its own disk, random
    * seed and machine id. They keep its network policy and labels, not its secrets.
-   * Needs an x86_64 Linux host.
+   * Needs a Linux guest, Kumoba’s patched libkrun and, on ARM, a kernel GICv3.
    */
   async fork(options: ForkOptions = {}): Promise<Sandbox[]> {
     const summaries = await withDeadline(options, (signal) =>

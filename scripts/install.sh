@@ -104,7 +104,7 @@ fi
 
 say ""
 say "kumoba $version is installed in $home"
-if [[ "$platform" == macos-* && ! -f /opt/homebrew/opt/libkrun/lib/libkrun.1.dylib && ! -f /opt/homebrew/opt/libkrun/lib/libkrun.2.dylib ]]; then
+if [[ "$platform" == macos-* && ! -f "$home/lib/libkrun.2.dylib" && ! -f /opt/homebrew/opt/libkrun/lib/libkrun.1.dylib && ! -f /opt/homebrew/opt/libkrun/lib/libkrun.2.dylib ]]; then
   say ""
   say "libkrun is missing. Install it with Homebrew first:"
   say "  brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw"

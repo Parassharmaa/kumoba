@@ -287,6 +287,9 @@ async fn read(
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
 
+// The bundled ARM kernel uses DT and disables CONFIG_VIRT_DRIVERS.
+// The ACPI generation ID and its reserved page are x86_64-only.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 // Only add_vmfork_randomness emits this notice. The fork agent's entropy
 // ioctls cannot satisfy this check. The GED handler runs asynchronously.
 async fn expect_vm_reseeds(
@@ -305,6 +308,7 @@ async fn expect_vm_reseeds(
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn saved_generation(
     state: &std::path::Path,
     sandbox: &kumoba::Sandbox,
@@ -341,7 +345,9 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     let installed_init = runtime_config
         .library
         .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
-    let library = libs.path().join("libkrun.so.2");
+    let library = libs
+        .path()
+        .join(runtime_config.library.file_name().unwrap());
     std::fs::copy(&runtime_config.library, &library)?;
     std::os::unix::fs::symlink(&installed_init, &init)?;
     runtime_config.library = library;
@@ -375,15 +381,22 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     sandbox.resume().await?;
     eprintln!("resume took {:?}", timer.elapsed());
     assert!(!sandbox.is_paused());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     expect_vm_reseeds(&mut sandbox, 0).await?;
     let counted = number(&read(&mut sandbox, &alive).await?);
     assert!(counted > 0.0);
 
+    assert_eq!(
+        read(&mut sandbox, "cat /sys/devices/system/cpu/online").await?,
+        "0-1"
+    );
     let uptime = number(&read(&mut sandbox, "cat /proc/uptime").await?);
     let timer = std::time::Instant::now();
     sandbox.hibernate().await?;
     eprintln!("hibernate took {:?}", timer.elapsed());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let mut generations = std::collections::BTreeSet::new();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     generations.insert(saved_generation(state.path(), &sandbox)?);
     let saved = std::fs::read_dir(
         state
@@ -417,6 +430,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     assert_eq!(sandbox.take_restore_error(), None);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
     tokio::time::sleep(Duration::from_millis(500)).await;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     expect_vm_reseeds(&mut sandbox, 1).await?;
     let after = number(&read(&mut sandbox, &alive).await?);
     assert!(
@@ -427,6 +441,11 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     assert!(
         restored_uptime >= uptime,
         "the guest booted again: uptime {uptime} then {restored_uptime}"
+    );
+    #[cfg(target_arch = "aarch64")]
+    assert!(
+        restored_uptime - uptime < 2.0,
+        "virtual counter included the two seconds spent hibernated"
     );
     let guest_clock = number(&read(&mut sandbox, "date +%s").await?);
     let host_clock = std::time::SystemTime::now()
@@ -448,6 +467,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     for cycle in 1..=CYCLES {
         eprintln!("memory cycle {cycle}: hibernating");
         sandbox.hibernate().await?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert!(generations.insert(saved_generation(state.path(), &sandbox)?));
         eprintln!("memory cycle {cycle}: restoring");
         sandbox.resume().await?;
@@ -463,6 +483,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
             panic!("restore {cycle} fell back to a cold boot: {error}\n{log}");
         }
         assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         expect_vm_reseeds(&mut sandbox, cycle + 1).await?;
         let again = number(&read(&mut sandbox, &alive).await?);
         assert!(
@@ -477,12 +498,14 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     eprintln!("fork into 2 took {:?}", timer.elapsed());
     assert_eq!(children.len(), 2);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     expect_vm_reseeds(&mut sandbox, CYCLES + 1).await?;
     let parent_id = read(&mut sandbox, "cat /etc/machine-id").await?;
     let mut identities = std::collections::BTreeSet::new();
     for (index, child) in children.iter_mut().enumerate() {
         assert_eq!(read(child, "cat /mnt/ram/marker").await?, "parent");
         assert_eq!(read(child, "cat /root/after").await?, "written");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         expect_vm_reseeds(child, CYCLES + 2).await?;
         let child_count = number(&read(child, &alive).await?);
         assert!(child_count >= counted);
@@ -515,43 +538,85 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
 
     for child in &mut children {
         child.hibernate().await?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert!(generations.insert(saved_generation(state.path(), child)?));
     }
     sandbox.hibernate().await?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     assert!(generations.insert(saved_generation(state.path(), &sandbox)?));
     let image = state
         .path()
         .join("sandboxes")
         .join(sandbox.id().to_string())
         .join("memory/memory.img");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&image)?
-        .set_len(4096)?;
-    sandbox.resume().await?;
-    assert!(sandbox.take_restore_error().is_some());
-    assert!(!sandbox.is_hibernated());
-    assert_eq!(
-        read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
-        "gone"
-    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Failed ARM restore must never silently replace live state with a
+        // disk boot. Repair each damaged input and resume the very same VM.
+        for file in ["memory.img", "manifest.json", "vmstate.json"] {
+            let path = image.with_file_name(file);
+            let original = image.with_file_name("original");
+            std::fs::rename(&path, &original)?;
+            if file == "manifest.json" {
+                let mut header: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&original)?)?;
+                assert_eq!(header["manifest_version"], 3);
+                assert_eq!(header["libkrun_version"], "2.0.0");
+                header["manifest_version"] = 1.into();
+                header["libkrun_version"] = "1.19.8".into();
+                std::fs::write(&path, serde_json::to_vec(&header)?)?;
+            } else if file == "vmstate.json" {
+                let mut state: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&original)?)?;
+                state["vcpus"][1] = serde_json::json!([123, 125]);
+                std::fs::write(&path, serde_json::to_vec(&state)?)?;
+            } else {
+                std::fs::File::create(&path)?.set_len(4096)?;
+            }
+            let error = sandbox.resume().await.unwrap_err();
+            assert!(
+                error.to_string().contains("saved memory retained"),
+                "{error}"
+            );
+            assert!(sandbox.is_hibernated());
+            std::fs::rename(original, &path)?;
+        }
+        sandbox.resume().await?;
+        assert_eq!(sandbox.take_restore_error(), None);
+        assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+        assert!(number(&read(&mut sandbox, &alive).await?) > after);
+    }
 
-    // A libkrun 1.x hibernation must never be decoded as 2.0 VM state.
-    read(&mut sandbox, "echo retained > /root/upgrade && sync").await?;
-    sandbox.hibernate().await?;
-    let manifest = image.with_file_name("manifest.json");
-    let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-    assert_eq!(header["manifest_version"], 3);
-    assert_eq!(header["libkrun_version"], "2.0.0");
-    header["manifest_version"] = 1.into();
-    header["libkrun_version"] = "1.19.8".into();
-    std::fs::write(&manifest, serde_json::to_vec(&header)?)?;
-    sandbox.resume().await?;
-    assert!(sandbox.take_restore_error().is_some());
-    assert!(!sandbox.is_hibernated());
-    assert_eq!(read(&mut sandbox, "cat /root/upgrade").await?, "retained");
-    assert!(!image.exists());
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&image)?
+            .set_len(4096)?;
+        sandbox.resume().await?;
+        assert!(sandbox.take_restore_error().is_some());
+        assert!(!sandbox.is_hibernated());
+        assert_eq!(
+            read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
+            "gone"
+        );
 
+        // A libkrun 1.x hibernation must never be decoded as 2.0 VM state.
+        read(&mut sandbox, "echo retained > /root/upgrade && sync").await?;
+        sandbox.hibernate().await?;
+        let manifest = image.with_file_name("manifest.json");
+        let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        assert_eq!(header["manifest_version"], 3);
+        assert_eq!(header["libkrun_version"], "2.0.0");
+        header["manifest_version"] = 1.into();
+        header["libkrun_version"] = "1.19.8".into();
+        std::fs::write(&manifest, serde_json::to_vec(&header)?)?;
+        sandbox.resume().await?;
+        assert!(sandbox.take_restore_error().is_some());
+        assert!(!sandbox.is_hibernated());
+        assert_eq!(read(&mut sandbox, "cat /root/upgrade").await?, "retained");
+        assert!(!image.exists());
+    }
     sandbox.hibernate().await?;
     sandbox.stop().await?;
     assert!(!sandbox.is_hibernated());

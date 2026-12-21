@@ -40,6 +40,7 @@ if [[ "$mode" == patched ]]; then
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0006-vmgenid.patch"
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0009-virtiofs.patch"
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0010-check-restore.patch"
+  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0011-arm-snapshot.patch"
 fi
 libc=$(getconf GNU_LIBC_VERSION | tr ' ' -)
 export CARGO_TARGET_DIR="$cache/target-$mode-$libc"

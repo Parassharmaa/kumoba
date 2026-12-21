@@ -27,7 +27,7 @@ Each sandbox is a real VM that boots in under a second, and the default image co
 
 ## Quick start
 
-You need an Apple silicon Mac with macOS 14 or later, or a Linux machine (x86_64 or arm64) with `/dev/kvm` and `zstd`. On macOS, install libkrun first with `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd`. See [all requirements](https://kumoba.dev/getting-started#before-you-begin).
+You need an Apple silicon Mac with macOS 14 or later, or a Linux machine (x86_64 or arm64) with `/dev/kvm` and `zstd`. On macOS, install `zstd` with `brew install zstd`. The release includes the VM libraries. See [all requirements](https://kumoba.dev/getting-started#before-you-begin).
 
 <!-- #region getting-started -->
 
@@ -45,7 +45,7 @@ kumoba run -- python3 -c 'import platform; print(platform.platform())'
 
 <!-- #endregion getting-started -->
 
-With Nix flakes, you can also run or install `kumobad` and `kumoba` directly (on Linux, the flake bundles the patched libkrun and libkrunfw; on macOS, install them from Homebrew as above):
+With Nix flakes, you can also run or install `kumobad` and `kumoba` directly with the bundled VM libraries.
 
 ```sh
 nix run github:Parassharmaa/kumoba#kumobad       # start the daemon

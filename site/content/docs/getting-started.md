@@ -18,10 +18,10 @@ kumoba needs hardware virtualization: an Apple silicon Mac, or Linux with KVM.
 | Linux, x86_64 or arm64, glibc 2.28 or later (RHEL 8, Ubuntu 20.04 and newer) | Write access to `/dev/kvm`, and `zstd` |
 | Either | About 2 GB of free disk for the `default` image |
 
-1. On macOS, install libkrun:
+1. On macOS, install `zstd`.
 
    ```sh
-   brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd
+   brew install zstd
    ```
 
 2. On Linux, install `zstd`, add your user to the `kvm` group, and log out and in again:
@@ -72,7 +72,6 @@ Install the agent skill with `npx skills add Parassharmaa/kumoba` so a coding ag
 
 | What you see | What to do |
 | --- | --- |
-| The installer says libkrun is missing (macOS) | Install it with Homebrew, as in [Before you begin](#before-you-begin), and run the installer again. See [Troubleshooting](/troubleshooting#the-installer-says-libkrun-is-missing-macos). |
 | `/dev/kvm` is not writable (Linux) | Add your user to the `kvm` group and log in again. See [Troubleshooting](/troubleshooting#devkvm-is-not-writable-linux). |
 | `kumoba: Cannot reach kumobad` | kumobad isn't running. Start it with `kumobad` in another terminal. See [Troubleshooting](/troubleshooting#kumoba-cannot-reach-kumobad). |
 
