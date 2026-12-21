@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import {
-  createWriteStream,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -9,10 +8,8 @@ import {
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { lstat, unlink } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { dirname, join } from "node:path";
-import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import {
   bytesField,
@@ -56,6 +53,7 @@ import {
   readImage,
   readJson,
 } from "./cli-run.js";
+import { saveDownload } from "./download.js";
 import { KumobaError } from "./errors.js";
 import { checkedDownload, Http, shownUrl } from "./http.js";
 import { MCP_HELP, mcpMain } from "./mcp.js";
@@ -383,14 +381,21 @@ async function saveBytes(
     for await (const chunk of download) io.stdout(chunk as Uint8Array);
     return 0;
   }
+  const controller = new AbortController();
+  const interrupt = () => controller.abort(130);
+  const terminate = () => controller.abort(143);
+  process.once("SIGINT", interrupt);
+  process.once("SIGTERM", terminate);
   try {
-    await pipeline(download, createWriteStream(output));
+    await saveDownload(download, output, controller.signal);
   } catch (error) {
-    const partial = await lstat(output).catch(() => undefined);
-    if (partial?.isFile()) await unlink(output).catch(() => undefined);
+    if (controller.signal.aborted) return controller.signal.reason as number;
     if (error instanceof KumobaError) throw error;
     const why = (error as Error).message.split(", ")[0] ?? "";
     throw new Exit(2, "cli_error", `cannot write ${saidPath(output)}: ${why}`);
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
   }
   return 0;
 }

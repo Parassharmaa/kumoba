@@ -1,8 +1,9 @@
 import {
   chmodSync,
-  existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -12,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Io, main, screenshotPath, writeImage } from "../src/cli.js";
 import {
   type CommandSpec,
@@ -293,14 +294,68 @@ describe("kumoba CLI", () => {
     try {
       fake.downloadCut = { bytes: 3, finish: "abort" };
       expect(await main(["read-file", sandbox.id, "path=/tmp/a.bin", "-o", file], io())).toBe(1);
-      expect(existsSync(file)).toBe(false);
+      expect(readdirSync(directory)).toEqual([]);
+      writeFileSync(file, "previous", { mode: 0o600 });
+      for (const finish of ["end", "abort"] as const) {
+        fake.downloadCut = { bytes: 3, finish };
+        expect(await main(["read-file", sandbox.id, "path=/tmp/a.bin", "-o", file], io())).toBe(1);
+        expect(readFileSync(file, "utf8")).toBe("previous");
+        expect(readdirSync(directory)).toEqual(["a.bin"]);
+      }
       fake.downloadCut = undefined;
       expect(await main(["read-file", sandbox.id, "path=/tmp/a.bin", "-o", file], io())).toBe(0);
       expect(readFileSync(file)).toEqual(Buffer.alloc(10, 1));
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(readdirSync(directory)).toEqual(["a.bin"]);
       fake.downloadCut = { bytes: 3, finish: "hang" };
       const missing = join(directory, "no-such-dir", "a.bin");
       expect(await main(["read-file", sandbox.id, "path=/tmp/a.bin", "-o", missing], io())).toBe(2);
       expect(err.join("")).toContain(`kumoba: cannot write ${missing}: `);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up an interrupted read-file without touching the previous copy", async () => {
+    const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create();
+    await sandbox.files.write("/tmp/a.bin", "0123456789");
+    const directory = mkdtempSync(join(tmpdir(), "kumoba-cli-"));
+    const file = join(directory, "out");
+    try {
+      writeFileSync(file, "previous");
+      fake.downloadCut = { bytes: 3, finish: "hang" };
+      const listeners = process.listeners("SIGINT");
+      const result = main(["read-file", sandbox.id, "path=/tmp/a.bin", "-o", file], io());
+      await vi.waitFor(() => expect(readdirSync(directory)).toHaveLength(2));
+      expect(readFileSync(file, "utf8")).toBe("previous");
+      // Invoke only the CLI's handler, leaving the test runner's listeners alone.
+      const interrupt = process.listeners("SIGINT").find((fn) => !listeners.includes(fn));
+      if (!interrupt) throw new Error("no interrupt handler");
+      interrupt("SIGINT");
+      expect(await result).toBe(130);
+      expect(process.listeners("SIGINT")).toEqual(listeners);
+      expect(readdirSync(directory)).toEqual(["out"]);
+      expect(readFileSync(file, "utf8")).toBe("previous");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a symlink for read-file and writes a new regular file", async () => {
+    const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create();
+    await sandbox.files.write("/tmp/a.bin", "xyz");
+    const directory = mkdtempSync(join(tmpdir(), "kumoba-cli-"));
+    const file = join(directory, "out");
+    const link = join(directory, "link");
+    try {
+      symlinkSync(file, link);
+      const args = ["read-file", sandbox.id, "path=/tmp/a.bin", "-o"];
+      expect(await main([...args, link], io())).toBe(2);
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(readdirSync(directory)).toEqual(["link"]);
+      expect(await main([...args, file], io())).toBe(0);
+      expect(readFileSync(file, "utf8")).toBe("xyz");
+      expect(readdirSync(directory).sort()).toEqual(["link", "out"]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
