@@ -81,17 +81,17 @@ Pass the `nextCursor` it prints as `--cursor` to see only what happened since. A
 
 ## Pause, hibernate and fork
 
-On an x86_64 Linux host a sandbox can keep its memory: its processes, open files and anything in `tmpfs` carry on where they were.
+Linux guests on x86_64 Linux and [macOS guests on Apple silicon](/guide/macos#pause-and-hibernate) can keep their processes and open files in memory. Only x86_64 Linux hosts support fork.
 
 ```sh
 kumoba pause "$id"       # freeze the VM; its memory stays in RAM
 kumoba resume "$id"      # carry on; any command resumes it too
 kumoba hibernate "$id"   # save its memory next to the disk and stop it
 kumoba resume "$id"      # restore it, every process where it was
-kumoba fork "$id" --count 3   # three new sandboxes that carry on from this moment
+kumoba fork "$id" --count 3   # Linux only, three copies
 ```
 
-A paused sandbox keeps its running slot and its RAM. A hibernated one frees both, and its saved memory takes about as much disk as the guest has written to its RAM; `kumoba stop` discards it. A fork pauses the sandbox for a moment, then starts each copy with its own disk, random seed and machine id, without the original's secrets. Restored and forked guests see their network connections reset and reconnect. [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork) has the details.
+A paused sandbox keeps its running slot and its RAM. A hibernated one frees both. On Linux its saved memory takes about as much disk as the guest has written to its RAM. On macOS you need APFS and the same Mac for restore. `kumoba stop` discards saved memory. A fork pauses the sandbox for a moment, then starts each copy with its own disk, random seed and machine id, without the original's secrets. Restored and forked guests see their network connections reset and reconnect. [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork) has the details.
 
 To move a stopped sandbox to another host, export it there and import it:
 

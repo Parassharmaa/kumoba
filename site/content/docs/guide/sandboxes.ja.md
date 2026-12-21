@@ -61,6 +61,10 @@ kumoba read-file "$id" --path /workspace/out.png -o out.png
 
 `content=@file`を指定するとローカルファイルを読み込みます。省略すると`write-file`は標準入力から読み込みます。親ディレクトリがなければ`--user`として作成し、`--user`を省略するとrootで作成するので、`--path /workspace/src/app/main.py`も事前の`mkdir`なしで書き込めます。`--user`を指定したファイル操作は、補助グループも含めて`exec --user`と同じ権限を持ちます。作成されるディレクトリの所有者、グループ、モードと制限は[Files](/http-api#files)を参照してください。
 
+## 一時停止と休止
+
+x86_64のLinuxホストのLinuxゲストと[Appleシリコン搭載MacのmacOSゲスト](/ja/guide/macos)では、`kumoba pause`で一時停止し、`kumoba resume`で再開できます。`kumoba hibernate`でメモリをディスクに保存すると、メモリと実行枠が解放されます。`resume`または`start`で復元し、`stop`で保存データを破棄します。macOSではAPFSが必要で、復元先は同じMacに限られます。`kumoba fork`はx86_64のLinuxホストでのみ使えます。
+
 ## 停止・再起動・削除する
 
 ```sh

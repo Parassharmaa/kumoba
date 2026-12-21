@@ -19,12 +19,12 @@ use objc2_virtualization::{
     VZVirtioEntropyDeviceConfiguration, VZVirtioNetworkDeviceConfiguration,
     VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
     VZVirtioSocketListener, VZVirtioSocketListenerDelegate, VZVirtualMachine,
-    VZVirtualMachineConfiguration, VZVirtualMachineDelegate,
+    VZVirtualMachineConfiguration, VZVirtualMachineDelegate, VZVirtualMachineState as State,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::Read,
+    io::{BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::net::{UnixListener, UnixStream},
@@ -309,7 +309,7 @@ pub struct Vm {
     pub queue: DispatchRetained<DispatchQueue>,
     pub machine: Shared<Retained<VZVirtualMachine>>,
     _delegate: Shared<Retained<Delegate>>,
-    _listener: Shared<Option<Retained<VZVirtioSocketListener>>>,
+    listener: Shared<Option<Retained<VZVirtioSocketListener>>>,
 }
 
 type Completion = block2::DynBlock<dyn Fn(*mut NSError)>;
@@ -352,7 +352,7 @@ impl Vm {
             queue,
             machine: Shared(machine),
             _delegate: Shared(delegate),
-            _listener: Shared(listener),
+            listener: Shared(listener),
         }
     }
 
@@ -400,6 +400,10 @@ impl Vm {
         let machine = Shared(self.machine.0.clone());
         self.queue.exec_async(move || {
             let machine = machine;
+            if unsafe { machine.0.state() } != State::Running {
+                let _ = sender.send(Err("the virtual machine is not running".into()));
+                return;
+            }
             let Some(device) = (unsafe { socket_device(&machine.0) }) else {
                 let _ = sender.send(Err("the virtual machine has no socket device".into()));
                 return;
@@ -432,6 +436,60 @@ impl Vm {
 
     pub fn start(&self) -> Result<(), VmError> {
         self.call(|machine, done| unsafe { machine.startWithCompletionHandler(done) })
+    }
+
+    fn pause(&self) -> Result<(), Failure> {
+        if self.on_queue(|vm| unsafe { vm.state() == State::Paused }) {
+            return Ok(());
+        }
+        if !self.on_queue(|vm| unsafe { vm.canPause() }) {
+            return Err("the virtual machine cannot pause in its current state".into());
+        }
+        crate::macos_screen::before_pause(self);
+        self.call(|vm, done| unsafe { vm.pauseWithCompletionHandler(done) })?;
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), VmError> {
+        if self.on_queue(|vm| unsafe { vm.state() == State::Running }) {
+            return Ok(());
+        }
+        if !self.on_queue(|vm| unsafe { vm.canResume() }) {
+            return Err(VmError {
+                message: "the virtual machine cannot resume in its current state".into(),
+                limit: false,
+            });
+        }
+        self.call(|vm, done| unsafe { vm.resumeWithCompletionHandler(done) })
+    }
+
+    fn restore(&self, path: PathBuf) -> Result<(), VmError> {
+        self.call(move |vm, done| unsafe {
+            vm.restoreMachineStateFromURL_completionHandler(&url(&path), done);
+        })?;
+        // Restore leaves the machine paused. Bind the host's egress listener
+        // to the restored device before guest processes can reconnect.
+        if let Some(listener) = self.listener.0.clone() {
+            self.on_queue(move |vm| unsafe {
+                let device = socket_device(vm).ok_or_else(|| VmError {
+                    message: "restored virtual machine has no socket device".into(),
+                    limit: false,
+                })?;
+                device.setSocketListener_forPort(&listener, EGRESS_PORT);
+                Ok::<(), VmError>(())
+            })?;
+        }
+        self.resume()
+    }
+
+    fn save(&self, path: PathBuf) -> Result<(), Failure> {
+        if !self.on_queue(|vm| unsafe { vm.state() == State::Paused }) {
+            return Err("pause the virtual machine before saving it".into());
+        }
+        self.call(move |vm, done| unsafe {
+            vm.saveMachineStateToURL_completionHandler(&url(&path), done);
+        })?;
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<(), VmError> {
@@ -479,26 +537,109 @@ pub fn serve_agent(vm: &std::sync::Arc<Vm>, socket: &Path) -> Result<(), Failure
 
 fn own_identifier(directory: &Path) -> Result<String, Failure> {
     let path = directory.join("identifier");
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        return Ok(existing);
+    match std::fs::read_to_string(&path) {
+        Ok(existing) => return Ok(existing),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     let identifier = encode(&*unsafe { VZMacMachineIdentifier::new().dataRepresentation() });
     let temporary = directory.join(".identifier");
     std::fs::write(&temporary, &identifier)?;
+    File::open(&temporary)?.sync_all()?;
     std::fs::rename(&temporary, &path)?;
     Ok(identifier)
 }
 
+// One request per connection, serialized even when the caller goes away during
+// a save. A late completion must never acknowledge the next lifecycle command.
+fn serve_control(
+    vm: &std::sync::Arc<Vm>,
+    socket: &Path,
+    directory: &Path,
+    unsupported: Option<String>,
+) -> Result<(), Failure> {
+    let listener = UnixListener::bind(socket)?;
+    let vm = vm.clone();
+    let directory = directory.to_owned();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+            let mut line = String::new();
+            if BufReader::new(&stream)
+                .take(128)
+                .read_line(&mut line)
+                .is_err()
+            {
+                continue;
+            }
+            let Some(command) = line.strip_suffix('\n') else {
+                continue;
+            };
+            let result = match command {
+                "pause" => vm.pause(),
+                "resume" => vm.resume().map_err(Failure::from),
+                "check" => unsupported
+                    .as_ref()
+                    .map_or(Ok(()), |error| Err(error.clone().into())),
+                _ => match command.strip_prefix("save ") {
+                    Some(name) if valid_staging(name) && unsupported.is_none() => {
+                        vm.save(directory.join(name).join("state.vzvmsave"))
+                    }
+                    _ => Err("invalid macOS worker command".into()),
+                },
+            };
+            let reply = match result {
+                Ok(()) => "ok".to_string(),
+                Err(error) => format!("error {}", error.to_string().replace(['\n', '\r'], " ")),
+            };
+            let _ = writeln!(stream, "{reply}");
+        }
+    });
+    Ok(())
+}
+
+fn valid_staging(name: &str) -> bool {
+    name.strip_prefix(".saving-").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
 pub fn run(config: &WorkerConfig, directory: &Path) -> Result<(), Failure> {
+    let directory = match &config.restore {
+        Some(memory) if memory == directory => {
+            memory.parent().ok_or("missing machine directory")?
+        }
+        Some(_) => return Err("invalid macOS restore directory".into()),
+        None => directory,
+    };
     let mut machine = Machine::load(directory)?;
-    machine.machine_identifier = own_identifier(directory)?;
+    machine.machine_identifier = if config.restore.is_some() {
+        std::fs::read_to_string(directory.join("identifier"))?
+    } else {
+        own_identifier(directory)?
+    };
+    let configuration = configuration(&machine, directory, &config.disk, None)?;
+    // Failure here must not prevent a cold boot or an in-memory pause.
+    let unsupported = unsafe { configuration.validateSaveRestoreSupportWithError() }
+        .err()
+        .map(|error| {
+            format!(
+                "this macOS configuration cannot save or restore: {}",
+                ns_error(&error).message
+            )
+        });
     let (events, receiver) = mpsc::channel();
-    let vm = Vm::new(
-        configuration(&machine, directory, &config.disk, None)?,
-        events.clone(),
-        config.egress_socket.clone(),
-    );
-    match vm.start() {
+    let vm = Vm::new(configuration, events.clone(), config.egress_socket.clone());
+    let started = match &config.restore {
+        Some(memory) => {
+            if let Some(error) = &unsupported {
+                return Err(error.clone().into());
+            }
+            vm.restore(memory.join("state.vzvmsave"))
+        }
+        None => vm.start(),
+    };
+    match started {
         Ok(()) => {}
         Err(error) if error.limit => {
             eprintln!("kumoba-worker: {}", error.message);
@@ -507,8 +648,14 @@ pub fn run(config: &WorkerConfig, directory: &Path) -> Result<(), Failure> {
         Err(error) => return Err(error.into()),
     }
     let vm = std::sync::Arc::new(vm);
-    serve_agent(&vm, &config.socket)?;
+    serve_control(
+        &vm,
+        &config.socket.with_file_name("machine.sock"),
+        directory,
+        unsupported,
+    )?;
     crate::macos_screen::serve(&vm, &config.socket.with_file_name(SCREEN_SOCKET))?;
+    serve_agent(&vm, &config.socket)?;
     watch_owner(events);
     std::thread::spawn(move || match receiver.recv() {
         Ok(Event::Stopped(None)) => std::process::exit(0),
@@ -527,6 +674,21 @@ pub fn run(config: &WorkerConfig, directory: &Path) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_targets_are_private_staging_directories() {
+        assert!(valid_staging(".saving-aB1234"));
+        for name in [
+            "",
+            "memory",
+            ".saving-",
+            ".saving-../memory",
+            ".saving-a/b",
+            "/tmp",
+        ] {
+            assert!(!valid_staging(name));
+        }
+    }
 
     #[test]
     fn a_full_bridge_cap_refuses_only_its_own_kind() {

@@ -321,6 +321,7 @@ impl Service {
             if self.observe(&entry, &mut sandbox)? != State::Running {
                 return Err(ApiError::not_started(id));
             }
+            sandbox.check_fork_support()?;
             if sandbox.is_paused() {
                 sandbox.resume().await?;
                 self.record_memory(&entry, EventKind::Resumed);
@@ -419,6 +420,7 @@ impl Service {
         {
             let mut sandbox = entry.sandbox.lock().await;
             let changed = self.observe(&entry, &mut sandbox)? != State::Stopped
+                || sandbox.is_hibernated()
                 || crate::model::stop_marker(&entry.meta()) != stopped_at_ms
                 || entry.operations.load(Ordering::SeqCst) > 0;
             if changed {

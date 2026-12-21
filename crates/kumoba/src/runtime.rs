@@ -367,7 +367,11 @@ fn machine_shape(directory: &Path) -> Result<MachineShape> {
     )?)?)
 }
 
-#[derive(Serialize, Deserialize)]
+// Older runtimes clear saved memory before boot and fall back to a cold
+// boot. They must reject a native save instead of consuming it as libkrun.
+pub(crate) const MACOS_SAVED: u32 = 4;
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub version: u32,
     pub id: SandboxId,
@@ -397,7 +401,7 @@ pub(crate) enum Disk {
 }
 
 impl Disk {
-    fn manifest_version(self) -> u32 {
+    pub(crate) fn manifest_version(self) -> u32 {
         match self {
             Disk::Raw => 2,
             Disk::Layer => 3,
@@ -738,12 +742,21 @@ impl Runtime {
         let lock = locked(&directory.join("disk.lock"))?;
         let manifest: Manifest =
             serde_json::from_reader(File::open(directory.join("manifest.json"))?)?;
-        if manifest.id != id || !matches!(manifest.version, 2 | 3) {
+        if manifest.id != id || !matches!(manifest.version, 2 | 3 | MACOS_SAVED) {
             return Err(Error::InvalidInput(
                 "incompatible sandbox manifest; protocol v2 requires a rebuilt image".into(),
             ));
         }
-        if manifest.version != manifest.disk.manifest_version() {
+        if manifest.version == MACOS_SAVED {
+            if manifest.disk != Disk::Raw
+                || !is_machine(&directory)
+                || !matches!(&manifest.memory, Some(memory) if !memory.fork && memory.directory == directory.join(crate::session::MEMORY_DIR))
+            {
+                return Err(Error::InvalidInput("incompatible macOS saved state".into()));
+            }
+        } else if manifest.version != manifest.disk.manifest_version()
+            || (manifest.memory.is_some() && is_machine(&directory))
+        {
             return Err(Error::InvalidInput(
                 "the sandbox manifest does not match its disk".into(),
             ));
@@ -799,7 +812,7 @@ impl Runtime {
                 "a fork makes 1 to {MAX_FORKS} sandboxes"
             )));
         }
-        parent.memory_supported("forking")?;
+        parent.check_fork_support()?;
         if !parent.config().mounts.is_empty() {
             return Err(Error::InvalidInput(
                 "forking a sandbox with host mounts is not supported yet".into(),
@@ -972,13 +985,18 @@ pub(crate) fn snapshot(
 }
 
 pub(crate) fn save_manifest(directory: &Path, manifest: &Manifest) -> Result<()> {
+    persist_manifest(directory, manifest)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn persist_manifest(directory: &Path, manifest: &Manifest) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer(&mut temp, manifest)?;
     temp.flush()?;
     temp.as_file().sync_all()?;
     temp.persist(directory.join("manifest.json"))
         .map_err(|e| e.error)?;
-    File::open(directory)?.sync_all()?;
     Ok(())
 }
 fn private_dir(path: &Path) -> Result<()> {

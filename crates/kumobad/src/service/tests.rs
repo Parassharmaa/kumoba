@@ -2351,3 +2351,55 @@ async fn deleting_a_running_sandbox_records_its_stop_then_its_deletion() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_restarted_daemon_keeps_native_memory_out_of_moves_and_cold_boots() {
+    let daemon = crate::testing::Daemon::new();
+    let runtime = daemon.runtime().await;
+    let image = tempfile::tempdir().unwrap();
+    for name in ["root.raw", "aux.img"] {
+        std::fs::write(image.path().join(name), name).unwrap();
+    }
+    std::fs::write(
+        image.path().join("machine.json"),
+        br#"{"cpus":1,"memory_mib":512}"#,
+    )
+    .unwrap();
+    let sandbox = runtime
+        .create(SandboxConfig::new(image.path()))
+        .await
+        .unwrap();
+    let id = sandbox.id().to_string();
+    drop(sandbox);
+    let dir = daemon
+        .state_dir()
+        .join("sandboxes")
+        .join(&id)
+        .canonicalize()
+        .unwrap();
+    let path = dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["version"] = 4.into();
+    manifest["memory"] = serde_json::json!({"directory":dir.join("memory")});
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let mut adopted = meta(0, None);
+    adopted.id = id.clone();
+    std::fs::create_dir_all(daemon.meta_dir()).unwrap();
+    std::fs::write(
+        daemon.meta_dir().join(format!("{id}.json")),
+        serde_json::to_vec(&adopted).unwrap(),
+    )
+    .unwrap();
+    let service = daemon.service(runtime).await;
+    let entry = service.entry(&id).await.unwrap();
+    {
+        let _lock = entry.sandbox.lock().await;
+        assert!(service.summary(&entry).unwrap().hibernated);
+    }
+    assert!(service.export(&id).await.is_err());
+    assert!(service.delete_unchanged(&id, 0).await.is_err());
+    assert!(service.resume(&id).await.is_err());
+    assert!(service.summary(&entry).unwrap().hibernated);
+    assert!(!dir.join("worker.log").exists());
+}

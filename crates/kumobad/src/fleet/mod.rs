@@ -584,6 +584,11 @@ async fn relocate(
     if summary["state"] != "stopped" {
         return Err(format!("{from} is not stopped; stop it and move it again"));
     }
+    if summary["hibernated"] == true {
+        return Err(format!(
+            "{from} is hibernated; its saved memory cannot move to another host"
+        ));
+    }
     let marker = summary["stoppedAtMs"].as_u64().unwrap_or(0);
     let key = format!("{from}@{marker}");
     let candidates = match target {

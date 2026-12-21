@@ -1,0 +1,327 @@
+// Exercise the actual runtime, child supervision, admission, APFS clones and
+// worker sockets. No guest, entitlement, or installation media required.
+use super::*;
+use crate::{Runtime, RuntimeConfig, SandboxConfig};
+use kumoba_protocol::{Request, VERSION, WorkerConfig};
+use tokio::{io::AsyncReadExt, net::UnixListener};
+
+struct Fixture {
+    root: tempfile::TempDir,
+    runtime: Runtime,
+    control: UnixListener,
+    agent: UnixListener,
+}
+
+async fn next_boot(root: &Path) -> WorkerConfig {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let path = root.join("worker.boot");
+        loop {
+            if let Ok(data) = fs::read(&path)
+                && let Ok(config) = serde_json::from_slice(&data)
+            {
+                fs::remove_file(path).unwrap();
+                return config;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn clock(agent: &UnixListener, hello: bool, reply: Response) {
+    let (mut stream, _) = agent.accept().await.unwrap();
+    if hello {
+        assert!(matches!(
+            receive(&mut stream).await.unwrap(),
+            Request::Hello
+        ));
+        send(
+            &mut stream,
+            &Response::Hello {
+                version: VERSION,
+                arch: "aarch64".into(),
+                os: "macos".into(),
+                desktop: false,
+                desktop_startup_timeout: false,
+                shell: true,
+                clock: true,
+                upload: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 1);
+    }
+    assert!(matches!(
+        receive(&mut stream).await.unwrap(),
+        Request::SetClock { .. }
+    ));
+    send(&mut stream, &reply).await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), 1);
+}
+
+async fn running() -> (Fixture, Sandbox) {
+    let root = tempfile::tempdir().unwrap();
+    let worker = root.path().join("worker");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+read -r config
+printf '%s' "$config" > "$0.boot"
+exec /bin/cat > /dev/null
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let image = root.path().join("image");
+    fs::create_dir(&image).unwrap();
+    fs::write(
+        image.join("machine.json"),
+        br#"{"cpus":4,"memory_mib":256}"#,
+    )
+    .unwrap();
+    for name in STORAGE {
+        fs::write(image.join(name), name).unwrap();
+    }
+    let runtime = Runtime::open(RuntimeConfig::new(
+        &worker,
+        &worker,
+        &worker,
+        root.path().join("state"),
+    ))
+    .await
+    .unwrap();
+    let mut sandbox = runtime.create(SandboxConfig::new(image)).await.unwrap();
+    fs::write(sandbox.directory.join("identifier"), "identity").unwrap();
+    let (started, (control, agent)) = tokio::join!(sandbox.start(), async {
+        let config = next_boot(root.path()).await;
+        assert!(config.restore.is_none());
+        let control = UnixListener::bind(config.socket.with_file_name("machine.sock")).unwrap();
+        let agent = UnixListener::bind(config.socket).unwrap();
+        clock(&agent, true, Response::Ok).await;
+        (control, agent)
+    });
+    started.unwrap();
+    (
+        Fixture {
+            root,
+            runtime,
+            control,
+            agent,
+        },
+        sandbox,
+    )
+}
+
+impl Fixture {
+    async fn request(&self, expected: &str) -> (UnixStream, String) {
+        let (mut stream, _) = self.control.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut stream)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let (command, arg) = line
+            .trim_end()
+            .split_once(' ')
+            .unwrap_or((line.trim_end(), ""));
+        assert_eq!(command, expected);
+        (stream, arg.to_string())
+    }
+
+    async fn ok(&self, command: &str) {
+        self.request(command)
+            .await
+            .0
+            .write_all(b"ok\n")
+            .await
+            .unwrap();
+    }
+
+    async fn save(&self, directory: &Path) -> UnixStream {
+        self.ok("check").await;
+        self.ok("pause").await;
+        let (stream, staging) = self.request("save").await;
+        fs::write(
+            directory.join(staging).join("state.vzvmsave"),
+            b"machine state",
+        )
+        .unwrap();
+        stream
+    }
+
+    async fn resume(&self) {
+        self.ok("resume").await;
+        clock(&self.agent, false, Response::Ok).await;
+    }
+}
+
+#[tokio::test]
+async fn unsupported_save_and_fork_leave_the_machine_alone() {
+    let (host, mut sandbox) = running().await;
+    let (result, ()) = tokio::join!(sandbox.hibernate(), async {
+        host.request("check")
+            .await
+            .0
+            .write_all(b"error unsupported device\n")
+            .await
+            .unwrap();
+    });
+    assert!(matches!(result, Err(Error::InvalidInput(_))));
+    assert!(!sandbox.is_paused());
+    let (result, ()) = tokio::join!(sandbox.pause(), host.ok("pause"));
+    result.unwrap();
+    assert!(matches!(
+        host.runtime.fork(&mut sandbox, 1).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(sandbox.is_paused());
+    let (result, ()) = tokio::join!(sandbox.hibernate(), async {
+        host.ok("check").await;
+        host.request("save")
+            .await
+            .0
+            .write_all(b"error save failed\n")
+            .await
+            .unwrap();
+    });
+    assert!(result.is_err());
+    assert!(sandbox.is_paused());
+    assert!(sandbox.screen_socket().is_some());
+}
+
+#[tokio::test]
+async fn failed_and_cancelled_saves_leave_a_resumable_worker() {
+    let (host, mut sandbox) = running().await;
+    let dir = sandbox.directory.clone();
+    let (result, ()) = tokio::join!(sandbox.hibernate(), async {
+        host.save(&dir)
+            .await
+            .write_all(b"error disk full\n")
+            .await
+            .unwrap();
+        host.resume().await;
+    });
+    assert!(matches!(result, Err(Error::Memory(_))));
+    assert!(!sandbox.is_paused());
+    let mut late = tokio::select! {
+        stream = host.save(&dir) => stream,
+        result = sandbox.hibernate() => panic!("save returned early: {result:?}"),
+    };
+    assert!(sandbox.is_paused());
+    let _ = late.write_all(b"ok\n").await;
+    let (result, ()) = tokio::join!(sandbox.resume(), host.resume());
+    result.unwrap();
+    assert!(!sandbox.is_paused());
+    assert_eq!(sandbox.state().unwrap(), State::Running);
+    assert!(!dir.join(MEMORY_DIR).exists());
+    assert!(
+        !fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".saving-"))
+    );
+}
+
+#[tokio::test]
+async fn native_restore_keeps_a_matching_disk_and_auxiliary_storage_until_ready() {
+    let (host, mut sandbox) = running().await;
+    let dir = sandbox.directory.clone();
+    let memory = dir.join(MEMORY_DIR);
+    let (saved, ()) = tokio::join!(sandbox.hibernate(), async {
+        host.save(&dir).await.write_all(b"ok\n").await.unwrap();
+    });
+    saved.unwrap();
+    assert_eq!(host.runtime.capacity().macos_running, 0);
+    assert!(sandbox.screen_socket().is_none());
+    let id = sandbox.id();
+    drop(sandbox);
+    let mut sandbox = host.runtime.get(id).await.unwrap();
+    assert!(sandbox.is_hibernated());
+    assert!(sandbox.export(Default::default()).await.is_err());
+    tokio::select! {
+        config = next_boot(host.root.path()) => {
+            assert_eq!(config.restore.as_ref(), Some(&memory));
+            assert_eq!(config.machine, config.restore);
+            fs::write(config.disk, "partial restore").unwrap();
+        }
+        result = sandbox.resume() => panic!("restore returned early: {result:?}"),
+    }
+    let attempt = |reply| async {
+        let config = next_boot(host.root.path()).await;
+        assert_eq!(config.restore.as_ref(), Some(&memory));
+        assert_eq!(config.version, 3);
+        for name in STORAGE {
+            let path = dir.join(name);
+            assert_eq!(fs::read_to_string(&path).unwrap(), name);
+            fs::write(path, "after resume").unwrap();
+        }
+        let agent = UnixListener::bind(config.socket).unwrap();
+        clock(&agent, true, reply).await;
+    };
+    let (failed, ()) = tokio::join!(sandbox.start(), attempt(Response::Error("clock".into())));
+    assert!(failed.is_err());
+    assert!(sandbox.is_hibernated());
+    assert_eq!(
+        fs::read(memory.join("state.vzvmsave")).unwrap(),
+        b"machine state"
+    );
+    assert_eq!(host.runtime.capacity().macos_running, 0);
+    let (resumed, ()) = tokio::join!(sandbox.resume(), attempt(Response::Ok));
+    resumed.unwrap();
+    assert!(!memory.exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("root.raw")).unwrap(),
+        "after resume"
+    );
+    assert_eq!(sandbox.state().unwrap(), State::Running);
+    assert_eq!(host.runtime.capacity().macos_running, 1);
+    sandbox.force_stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_manifest_commit_does_not_retire_the_original() {
+    let (host, mut sandbox) = running().await;
+    let dir = sandbox.directory.clone();
+    let manifest = dir.join("manifest.json");
+    let (result, ()) = tokio::join!(sandbox.hibernate(), async {
+        let mut saving = host.save(&dir).await;
+        fs::rename(&manifest, dir.join("original")).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        saving.write_all(b"ok\n").await.unwrap();
+        host.resume().await;
+    });
+    assert!(result.is_err());
+    assert!(sandbox.manifest.memory.is_none());
+    assert!(!dir.join(MEMORY_DIR).exists());
+    assert!(!sandbox.is_paused());
+    assert_eq!(sandbox.state().unwrap(), State::Running);
+    assert_eq!(host.runtime.capacity().macos_running, 1);
+}
+
+#[tokio::test]
+async fn only_explicit_stop_discards_a_save_with_a_missing_identity() {
+    let (host, mut sandbox) = running().await;
+    let dir = sandbox.directory.clone();
+    let memory = dir.join(MEMORY_DIR);
+    let (saved, ()) = tokio::join!(sandbox.hibernate(), async {
+        host.save(&dir).await.write_all(b"ok\n").await.unwrap();
+    });
+    saved.unwrap();
+    fs::remove_file(dir.join("identifier")).unwrap();
+    assert!(sandbox.resume().await.is_err());
+    assert!(!dir.join("identifier").exists());
+    assert!(sandbox.is_hibernated());
+    assert!(memory.join("state.vzvmsave").exists());
+    fs::write(dir.join("root.raw"), "partial restore").unwrap();
+    sandbox.stop().await.unwrap();
+    assert!(!memory.exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("root.raw")).unwrap(),
+        "root.raw"
+    );
+    let id = sandbox.id();
+    drop(sandbox);
+    assert!(!host.runtime.get(id).await.unwrap().is_hibernated());
+}

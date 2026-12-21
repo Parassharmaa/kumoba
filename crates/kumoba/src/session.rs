@@ -1,3 +1,4 @@
+mod macos;
 use crate::{
     BootFailure, Command, Error, ExecOutput, ExecSummary, GuestPath, Network, Result, SandboxId,
     State, StopOutcome, Termination,
@@ -257,6 +258,9 @@ impl Sandbox {
         let Some(memory) = self.manifest.memory.clone() else {
             return self.boot_with(reservation, None).await;
         };
+        if self.manifest.version == crate::runtime::MACOS_SAVED {
+            return self.restore_native(reservation).await;
+        }
         let restored = self
             .boot_with(reservation, Some(memory.directory.clone()))
             .await;
@@ -285,6 +289,10 @@ impl Sandbox {
         Ok(())
     }
     fn discard_memory(&mut self) -> Result<()> {
+        if self.manifest.version == crate::runtime::MACOS_SAVED {
+            self.reset_native_storage()?;
+            return self.consume_native();
+        }
         let Some(memory) = self.manifest.memory.take() else {
             return Ok(());
         };
@@ -313,10 +321,20 @@ impl Sandbox {
             _ => Err(Error::Protocol("unexpected identity response".into())),
         }
     }
-    pub(crate) fn memory_supported(&self, operation: &str) -> Result<()> {
+    pub fn check_fork_support(&self) -> Result<()> {
         if crate::runtime::is_machine(&self.directory) {
+            return Err(Error::InvalidInput("forking macOS sandboxes is unsupported: kumoba cannot safely duplicate a Mac identity".into()));
+        }
+        self.memory_supported("forking")
+    }
+
+    fn memory_supported(&self, operation: &str) -> Result<()> {
+        if crate::runtime::is_machine(&self.directory) {
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                return Ok(());
+            }
             return Err(Error::InvalidInput(format!(
-                "{operation} macOS sandboxes is not supported yet"
+                "{operation} macOS sandboxes needs an Apple silicon Mac"
             )));
         }
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -374,6 +392,9 @@ impl Sandbox {
         if self.is_paused() {
             return Ok(());
         }
+        if crate::runtime::is_machine(&self.directory) {
+            return self.native_vm()?.pause_native().await;
+        }
         self.control("pause").await?;
         if let Phase::Running(vm) = &mut self.phase {
             vm.paused = true;
@@ -381,7 +402,7 @@ impl Sandbox {
         Ok(())
     }
     pub async fn resume(&mut self) -> Result<()> {
-        if self.is_hibernated() {
+        if self.is_hibernated() || self.manifest.version == crate::runtime::MACOS_SAVED {
             return self.boot(None).await;
         }
         if self.state()? != State::Running {
@@ -389,6 +410,9 @@ impl Sandbox {
         }
         if !self.is_paused() {
             return Ok(());
+        }
+        if crate::runtime::is_machine(&self.directory) {
+            return self.native_vm()?.resume_native().await;
         }
         self.control("resume").await?;
         if let Phase::Running(vm) = &mut self.phase {
@@ -405,6 +429,9 @@ impl Sandbox {
         }
         if self.state()? != State::Running {
             return Err(Error::NotRunning);
+        }
+        if crate::runtime::is_machine(&self.directory) {
+            return self.hibernate_native().await;
         }
         let directory = self.directory.join(MEMORY_DIR);
         if directory.exists() {
@@ -460,6 +487,9 @@ impl Sandbox {
             self.force_stop().await?;
         }
         let machine = crate::runtime::is_machine(&self.directory).then(|| self.directory.clone());
+        if self.manifest.version == crate::runtime::MACOS_SAVED && machine.is_none() {
+            return Err(Error::Memory("missing macOS machine configuration".into()));
+        }
         if machine.is_some() && !self.manifest.config.mounts.is_empty() {
             return Err(Error::InvalidInput(
                 "host mounts are not supported in macOS sandboxes yet".into(),
@@ -514,6 +544,10 @@ impl Sandbox {
             tokio::task::spawn_blocking(move || crate::layer::repair(&layer, &base)).await??;
         }
         let egress = broker.policy();
+        let native_restore = machine_vm && restore.is_some();
+        if native_restore {
+            self.reset_native_storage()?;
+        }
         let worker = WorkerConfig {
             version: VERSION,
             library: self.inner.config.library.clone(),
@@ -526,15 +560,23 @@ impl Sandbox {
             memory_mib: self.manifest.config.memory_mib,
             lock_fd: self.lock.as_raw_fd(),
             mounts: self.manifest.config.mounts.clone(),
-            machine,
+            // An older worker ignores restore for a Mac. Give it a directory
+            // without machine.json so it cannot accidentally cold-boot.
+            machine: if native_restore {
+                restore.clone()
+            } else {
+                machine
+            },
             disk_format,
             restore,
         };
-        if worker.restore.is_some() {
-            self.manifest.memory = None;
+        if !native_restore {
+            if worker.restore.is_some() {
+                self.manifest.memory = None;
+            }
+            self.manifest.clean = false;
+            save_manifest(&self.directory, &self.manifest)?;
         }
-        self.manifest.clean = false;
-        save_manifest(&self.directory, &self.manifest)?;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -664,7 +706,7 @@ impl Sandbox {
                     })) =
                         tokio::time::timeout(Duration::from_millis(300), receive(&mut socket)).await
                 {
-                    if machine_vm && (version != VERSION || !clock) {
+                    if machine_vm && (version != VERSION || !clock || os != "macos") {
                         return Err(Error::Protocol(OUTDATED_MACOS_AGENT.into()));
                     }
                     if version != VERSION {
@@ -862,18 +904,7 @@ impl Sandbox {
     }
 
     async fn set_guest_clock(&mut self) -> Result<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| Error::Boot(e.to_string()))?;
-        let unix_micros = u64::try_from(now.as_micros()).map_err(|e| Error::Boot(e.to_string()))?;
-        match self
-            .rpc(Request::SetClock { unix_micros }, Duration::from_secs(10))
-            .await?
-        {
-            Response::Ok => Ok(()),
-            Response::Error(e) => Err(Error::Boot(format!("could not set the guest clock: {e}"))),
-            _ => Err(Error::Protocol("unexpected clock response".into())),
-        }
+        clock_reply(self.rpc(clock_request()?, Duration::from_secs(10)).await?)
     }
 
     async fn install_trust(&mut self, certificate: &str) -> Result<()> {
@@ -935,7 +966,7 @@ impl Sandbox {
         let Phase::Running(vm) = &mut self.phase else {
             return Err(Error::NotRunning);
         };
-        if vm.tainted {
+        if vm.tainted || vm.paused {
             return Err(Error::NotRunning);
         }
         let mut guard = CancelGuard { vm, armed: true };
@@ -1073,7 +1104,7 @@ impl Sandbox {
         let Phase::Running(vm) = &self.phase else {
             return Err(Error::NotRunning);
         };
-        if vm.tainted {
+        if vm.tainted || vm.paused {
             return Err(Error::NotRunning);
         }
         Ok(crate::agent::Agent::new(
@@ -1102,7 +1133,7 @@ impl Sandbox {
             let Phase::Running(vm) = &mut self.phase else {
                 return Err(Error::NotRunning);
             };
-            if vm.tainted {
+            if vm.tainted || vm.paused {
                 return Err(Error::NotRunning);
             }
             let result = vm
@@ -1183,7 +1214,7 @@ impl Sandbox {
         let Phase::Running(vm) = &self.phase else {
             return Err(Error::NotRunning);
         };
-        if vm.tainted {
+        if vm.tainted || vm.paused {
             return Err(Error::NotRunning);
         }
         connect_guest(&vm.socket, port).await
@@ -1229,6 +1260,9 @@ impl Sandbox {
             vm.wait().await?;
         }
         self.end_run();
+        if self.manifest.version == crate::runtime::MACOS_SAVED {
+            return Ok(());
+        }
         self.manifest.clean = false;
         save_manifest(&self.directory, &self.manifest)?;
         Ok(())
@@ -1341,6 +1375,22 @@ impl Sandbox {
             File::open(trash.parent().unwrap())?.sync_all()?;
         }
         crate::runtime::remove_trash(&trash)
+    }
+}
+
+fn clock_request() -> Result<Request> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| Error::Boot(e.to_string()))?;
+    let unix_micros = u64::try_from(now.as_micros()).map_err(|e| Error::Boot(e.to_string()))?;
+    Ok(Request::SetClock { unix_micros })
+}
+
+fn clock_reply(reply: Response) -> Result<()> {
+    match reply {
+        Response::Ok => Ok(()),
+        Response::Error(e) => Err(Error::Boot(format!("could not set the guest clock: {e}"))),
+        _ => Err(Error::Protocol("unexpected clock response".into())),
     }
 }
 

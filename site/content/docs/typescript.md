@@ -79,7 +79,7 @@ await sandbox.start();
 await sandbox.delete();
 ```
 
-On an x86_64 Linux host a sandbox can keep its memory. `pause()` freezes it with its memory in RAM, and `resume()` or any command carries on. `hibernate()` saves its memory next to its disk and stops it, and `resume()` restores every process where it was. `fork({ count: 3 })` returns three new started sandboxes that carry on from this moment, each with its own disk and identity. `info.paused`, `info.hibernated` and `info.forkedFrom` show which is which. See [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork).
+Linux guests on x86_64 Linux and [macOS guests on Apple silicon](/guide/macos#pause-and-hibernate) can keep their memory. `pause()` freezes it with its memory in RAM, and `resume()` or any command carries on. `hibernate()` saves its memory next to its disk and stops it, and `resume()` restores every process where it was. On x86_64 Linux only, `fork({ count: 3 })` returns three new started sandboxes that carry on from this moment, each with its own disk and identity. `info.paused`, `info.hibernated` and `info.forkedFrom` show which is which. See [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork).
 
 ```ts
 await sandbox.run(["sh", "-c", "python3 setup.py"]);

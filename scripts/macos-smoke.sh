@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs on an Apple silicon Mac against a running kumobad that has the macos image
 # (kumobad macos-image). CI runners cannot boot macOS guests, so this is the local check
-# for macOS sandboxes before a release.
+# for macOS sandboxes before a release. Use a logged-in desktop session, APFS,
+# kumoba-view-host and room for a machine save above the daemon disk floor.
 #   scripts/macos-smoke.sh [cli command...]      default: .local/bin/kumoba
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -44,6 +45,46 @@ check shell-pipe "$(printf 'echo shell-ok\nexit 3\n' | "${cli[@]}" shell "$id" 2
 check shell-status "$(set +e; printf 'exit 3\n' | "${cli[@]}" shell "$id" > /dev/null 2>&1; echo $?)" 3
 python3 scripts/shell-pty-test.py "$id" "${cli[@]}"
 
+# The boot session UUID and a detached process distinguish restore from a cold boot.
+state=${KUMOBAD_STATE_DIR:-${KUMOBA_HOME:-$HOME/.kumoba}/state}
+saved="$state/runtime/sandboxes/$id/memory/state.vzvmsave"
+boot_id=$("${cli[@]}" exec "$id" -- /usr/sbin/sysctl -n kern.bootsessionuuid)
+test -n "$boot_id"
+pid=$("${cli[@]}" exec "$id" -- python3 -c '
+import subprocess as s
+print(s.Popen(["/bin/sleep", "1800"], start_new_session=True,
+              stdin=s.DEVNULL, stdout=s.DEVNULL, stderr=s.DEVNULL).pid)')
+flag() { "${cli[@]}" get "$id" --json | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], False))' "$1"; }
+"${cli[@]}" pause "$id" -q >/dev/null
+check paused "$(flag paused)" True
+check fork-refused "$(status "${cli[@]}" fork "$id")" 1
+check still-paused "$(flag paused)" True
+"${cli[@]}" resume "$id" -q >/dev/null
+check resumed "$(flag paused)" False
+"${cli[@]}" pause "$id" -q >/dev/null
+check auto-resume "$("${cli[@]}" exec "$id" -- echo awake)" awake
+for wake in resume start; do
+  if [[ "$wake" == start ]]; then "${cli[@]}" pause "$id" -q >/dev/null; fi
+  began=$(now)
+  "${cli[@]}" hibernate "$id" -q >/dev/null
+  elapsed=$(seconds "$began" "$(now)")
+  check hibernated "$(flag hibernated)" True
+  test -s "$saved"
+  printf 'time macos hibernate %ss, saved state %s bytes\n' "$elapsed" "$(stat -f %z "$saved")"
+  began=$(now)
+  "${cli[@]}" "$wake" "$id" -q >/dev/null
+  printf 'time macos restore via %s %ss\n' "$wake" "$(seconds "$began" "$(now)")"
+  check restored "$(flag hibernated)" False
+  test ! -e "$saved"
+  check same-boot "$("${cli[@]}" exec "$id" -- /usr/sbin/sysctl -n kern.bootsessionuuid)" "$boot_id"
+  "${cli[@]}" exec "$id" -- /bin/kill -0 "$pid"
+  drift=$(( $("${cli[@]}" exec "$id" -- date -u +%s) - $(date -u +%s) ))
+  check restored-clock "$(( drift < 2 && drift > -2 ))" 1
+  check restored-egress "$("${cli[@]}" exec "$id" -- curl -sS -o /dev/null -w '%{http_code}' https://example.com)" 200
+  check restored-policy "$(status "${cli[@]}" exec "$id" -- curl -sS -o /dev/null https://github.com)" 56
+  "${cli[@]}" desktop "$id" --json > "$scratch/view"
+done
+
 second=$("${cli[@]}" create --image macos -q)
 ids+=("$second")
 began=$(now)
@@ -58,7 +99,7 @@ check third-reason "$(grep -c 'capacity' "$scratch/err")" 1
 began=$(now)
 check stop "$(status "${cli[@]}" stop "$second" -q)" 0
 printf 'time macos stop %ss\n' "$(seconds "$began" "$(now)")"
-check clean-stop "$(grep -o '"clean":true' "${KUMOBA_HOME:-$HOME/.kumoba}/state/runtime/sandboxes/$second/manifest.json")" '"clean":true'
+check clean-stop "$(grep -o '"clean":true' "$state/runtime/sandboxes/$second/manifest.json")" '"clean":true'
 began=$(now)
 "${cli[@]}" start "$second" -q > /dev/null
 printf 'time macos restart %ss\n' "$(seconds "$began" "$(now)")"

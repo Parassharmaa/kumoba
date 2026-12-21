@@ -118,6 +118,11 @@ pub(super) fn listed_idle(summary: &Summary, now_ms: u64, idle_ms: u64) -> bool 
 
 impl Entry {
     pub(super) fn new(meta: Meta, sandbox: Sandbox, stopped_at_ms: u64) -> Arc<Self> {
+        let memory = if sandbox.is_hibernated() {
+            MEMORY_HIBERNATED
+        } else {
+            MEMORY_LIVE
+        };
         let stopped_disk_bytes = AtomicU64::new(sandbox.disk_bytes().unwrap_or(0));
         Arc::new(Self {
             meta: std::sync::Mutex::new(meta),
@@ -134,7 +139,7 @@ impl Entry {
             deleted: AtomicBool::new(false),
             stop_intent: std::sync::Mutex::new(None),
             stopped_disk_bytes,
-            memory: std::sync::atomic::AtomicU8::new(MEMORY_LIVE),
+            memory: std::sync::atomic::AtomicU8::new(memory),
         })
     }
 

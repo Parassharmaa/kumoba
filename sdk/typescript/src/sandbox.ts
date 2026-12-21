@@ -135,7 +135,8 @@ export class Sandbox implements AsyncDisposable {
 
   /**
    * Freeze the VM's vCPUs. Its processes and memory stay in RAM, and `resume()`, or any
-   * command or file call, picks up where it left off. Needs an x86_64 Linux host.
+   * command or file call, picks up where it left off. Supports Linux guests on x86_64 Linux
+   * and macOS guests on Apple silicon.
    */
   async pause(options: CallOptions = {}): Promise<void> {
     this.current = toInfo(
@@ -153,7 +154,8 @@ export class Sandbox implements AsyncDisposable {
   /**
    * Save the VM's memory next to its disk and stop it, freeing its RAM. `resume()` or
    * `start()` restores it with every process where it was; `stop()` discards the saved memory.
-   * Needs an x86_64 Linux host.
+   * Supports Linux guests on x86_64 Linux and macOS guests on Apple silicon with APFS.
+   * Restore a macOS guest on the same Mac. A failed restore keeps its save for retry.
    */
   async hibernate(options: CallOptions = {}): Promise<void> {
     this.current = toInfo(
