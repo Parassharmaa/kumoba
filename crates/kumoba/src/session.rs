@@ -1243,10 +1243,18 @@ impl Sandbox {
             self.discard_memory()?;
             return Ok(StopOutcome::AlreadyStopped);
         }
-        if self.needs_resume() {
-            self.resume().await?;
+        let native = crate::runtime::is_machine(&self.directory);
+        if self.needs_resume()
+            && let Err(error) = self.resume().await
+        {
+            if !native {
+                return Err(error);
+            }
+            // A failed clock exchange must not pin the native VM's slot.
+            self.force_stop().await?;
+            return Ok(StopOutcome::Forced);
         }
-        let grace = if crate::runtime::is_machine(&self.directory) {
+        let grace = if native {
             self.inner.config.stop_timeout.max(MACOS_STOP_TIMEOUT)
         } else {
             self.inner.config.stop_timeout

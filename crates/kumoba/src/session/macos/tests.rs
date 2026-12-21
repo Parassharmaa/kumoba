@@ -368,6 +368,32 @@ async fn failed_or_cancelled_clock_does_not_hide_a_running_machine() {
     assert!(sandbox.is_paused());
 }
 
+#[tokio::test]
+async fn persistent_clock_failure_cannot_prevent_stop_or_delete() {
+    for delete in [false, true] {
+        let (host, mut sandbox) = running().await;
+        let (paused, ()) = tokio::join!(sandbox.pause(), host.ok("pause"));
+        paused.unwrap();
+        let failed_clock = || clock(&host.agent, false, Response::Error("clock failed".into()));
+        let (resumed, ()) = tokio::join!(sandbox.resume(), async {
+            host.ok("resume").await;
+            failed_clock().await;
+        });
+        assert!(resumed.is_err());
+        assert_eq!(host.runtime.capacity().macos_running, 1);
+        if delete {
+            let (deleted, ()) = tokio::join!(sandbox.delete(), failed_clock());
+            deleted.unwrap();
+            assert!(!sandbox.directory.exists());
+        } else {
+            let (stopped, ()) = tokio::join!(sandbox.stop(), failed_clock());
+            assert!(matches!(stopped.unwrap(), crate::StopOutcome::Forced));
+            assert_eq!(sandbox.state().unwrap(), State::Stopped);
+        }
+        assert_eq!(host.runtime.capacity().macos_running, 0);
+    }
+}
+
 async fn hibernated() -> (Fixture, Sandbox) {
     let (host, mut sandbox) = running().await;
     let dir = sandbox.directory.clone();
@@ -384,14 +410,19 @@ async fn adoption_sweeps_only_unreferenced_native_directories_under_lock() {
     let id = sandbox.id();
     let dir = sandbox.directory.clone();
     let memory = dir.join(MEMORY_DIR);
+    let restore = dir.join(".restoring-abc123");
+    fs::create_dir(&restore).unwrap();
+    fs::write(restore.join("root.raw"), b"abandoned clone").unwrap();
     let staging = dir.join(".saving-abc123");
     fs::create_dir(&staging).unwrap();
     fs::write(staging.join("partial"), b"partial").unwrap();
     assert!(matches!(host.runtime.get(id).await, Err(Error::InUse)));
     assert!(staging.exists());
+    assert!(restore.exists());
     drop(sandbox);
     sandbox = host.runtime.get(id).await.unwrap();
     assert!(!staging.exists());
+    assert!(!restore.exists());
     assert!(sandbox.is_hibernated());
     assert!(memory.join("state.vzvmsave").exists());
     sandbox.stop().await.unwrap();

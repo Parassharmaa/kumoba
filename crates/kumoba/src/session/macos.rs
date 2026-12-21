@@ -18,6 +18,8 @@ use tokio::{
 };
 
 const NEEDS_CLONES: &str = "hibernating macOS requires file cloning on the state volume (APFS)";
+const SAVING: &str = ".saving-";
+const RESTORING: &str = ".restoring-";
 const STORAGE: [&str; 2] = ["root.raw", "aux.img"];
 
 fn clone_storage(from: &Path, to: &Path) -> Result<()> {
@@ -130,7 +132,7 @@ impl Sandbox {
             self.cleanup_native_saves()?;
         }
         let staging = tempfile::Builder::new()
-            .prefix(".saving-")
+            .prefix(SAVING)
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&self.directory)?;
         let claim = self
@@ -209,7 +211,10 @@ impl Sandbox {
 
     pub(super) fn reset_native_storage(&self) -> Result<()> {
         let memory = self.directory.join(MEMORY_DIR);
-        let staging = tempfile::tempdir_in(&self.directory)?;
+        let staging = tempfile::Builder::new()
+            .prefix(RESTORING)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&self.directory)?;
         clone_storage(&memory, staging.path())?;
         for name in STORAGE {
             fs::rename(staging.path().join(name), self.directory.join(name))?;
@@ -226,7 +231,7 @@ impl Sandbox {
             let name = entry.file_name();
             let staged = name
                 .to_str()
-                .is_some_and(|name| name.starts_with(".saving-"));
+                .is_some_and(|name| name.starts_with(SAVING) || name.starts_with(RESTORING));
             let orphan = name == MEMORY_DIR && self.manifest.memory.is_none();
             if (orphan || staged) && entry.file_type()?.is_dir() {
                 if orphan {
