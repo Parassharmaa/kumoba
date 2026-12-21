@@ -11,13 +11,21 @@ description = "In-tree Verus-verified Rust VMM for kumoba Linux sandboxes"
 publish = false
 
 [dependencies]
+acpi_tables = "0.2"
 kumoba-protocol.workspace = true
 libc.workspace = true
 libloading.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+virtio-queue = "0.18"
+vm-memory = { version = "0.18", features = ["backend-mmap", "backend-atomic"] }
+vmm-sys-util = "0.15"
 vstd.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
+kvm-ioctls = "0.25"
 
 [package.metadata.verus]
 verify = true

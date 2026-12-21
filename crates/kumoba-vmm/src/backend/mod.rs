@@ -1,6 +1,8 @@
 //! Platform-agnostic hypervisor traits implemented by each host backend
 //! (`kvm_x86_64`, `kvm_aarch64`, and `hvf_aarch64`).
 
+pub mod kvm_x86_64;
+
 use crate::{GuestArch, Result};
 
 /// A contiguous guest physical memory slot registered with the hypervisor.
