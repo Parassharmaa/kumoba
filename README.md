@@ -6,7 +6,7 @@
 
 Each sandbox is a real VM that boots in under a second, and the default image comes with a desktop your agent can see and use. Run it on your laptop, your servers or your cloud.
 
-[Documentation](https://kumoba.dev) · [日本語](https://kumoba.dev/ja) · [Quick start](#quick-start) · [Changelog](CHANGELOG.md)
+[Documentation](https://kumoba.dev) · [日本語](https://kumoba.dev/ja) · [Quick start](#quick-start) · [Enterprise support](https://kumoba.dev/enterprise) · [Changelog](CHANGELOG.md)
 
 [![Release](https://img.shields.io/github/v/release/Parassharmaa/kumoba?sort=semver)](https://github.com/Parassharmaa/kumoba/releases/latest)
 [![CI](https://github.com/Parassharmaa/kumoba/actions/workflows/ci.yml/badge.svg)](https://github.com/Parassharmaa/kumoba/actions/workflows/ci.yml)

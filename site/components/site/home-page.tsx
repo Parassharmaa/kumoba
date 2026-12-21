@@ -98,6 +98,11 @@ export function HomePage({ lang }: { lang: Lang }) {
               {section.title}
             </h2>
             <p className="mt-3 max-w-md text-[17px] leading-relaxed text-pretty text-fd-muted-foreground">{section.body}</p>
+            {section.scene === "anywhere" && (
+              <Link href={localePath(lang, "/enterprise")} className="mt-4 inline-block font-medium text-fd-primary hover:underline">
+                {lang === "ja" ? "法人向けの導入支援と長期サポート" : "Enterprise deployment and long-term support"} →
+              </Link>
+            )}
           </div>
           <div className={`min-w-0 ${index % 2 === 1 ? "md:order-1" : ""}`}>
             <SceneFigure name={section.scene} label={section.alt} labels={copy.sceneLabels} />

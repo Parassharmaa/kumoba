@@ -12,6 +12,8 @@ browser ──(previews)──────> kumobad fleet ──TLS, preview tok
 
 The fleet keeps no table of sandboxes. Each sandbox id names its host, so several fleet processes can serve the same hosts without talking to each other. The only state is the hosts file.
 
+For help deploying on your own servers, see [enterprise support and LTS](/enterprise). For AWS, [estimate monthly costs in Tokyo](/enterprise/aws).
+
 ## Get each host ready
 
 On each machine, `kumobad host init` sets kumobad up to serve the fleet: it makes the host's TLS certificate and a CA for client certificates, turns on the network listeners, and prints a pairing code; [Set up a host for a fleet](/guide/remote-daemon#set-up-a-host-for-a-fleet) has the details. You can also set up TLS yourself, as [Run sandboxes on another machine](/guide/remote-daemon) shows, and add the host with its URL and token below. Optionally give each host labels for placement:

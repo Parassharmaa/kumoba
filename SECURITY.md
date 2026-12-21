@@ -18,4 +18,12 @@ Out of scope: denial of service by a client that holds the bearer token, and att
 
 ## Supported versions
 
-Before 1.0 only the latest release gets security fixes.
+Before 1.0, the latest public release receives community security fixes. Upgrade to that release unless you have a separate maintenance agreement. Report suspected vulnerabilities in any version through the private channel above.
+
+### Long-term support (LTS)
+
+[Enterprise customers](https://kumoba.dev/enterprise#contact) can arrange paid maintenance for an agreed release line, including pre-1.0 versions. Coverage starts under a written agreement that identifies the releases, platforms, components, support hours, response targets, and start and end dates. Installing or pinning a release does not enroll a deployment in LTS.
+
+During the term, we assess reported vulnerabilities against the covered configuration and provide backports, mitigations or a supported upgrade path as agreed. Confirm coverage for VM libraries, firmware and guest images separately. Upstream components have their own maintainers and release schedules.
+
+Before the end date, plan a migration to a supported version or agree on renewal. After the term ends, the public support policy applies. An initial response target does not guarantee a resolution time or service uptime.

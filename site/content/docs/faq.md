@@ -67,4 +67,6 @@ kumoba is alpha. Every release is installed and tested on real VMs, but the API,
 
 ## What does it cost?
 
-kumoba is free and open source under Apache-2.0. You pay only for the machines you run it on. libkrun is Apache-2.0, and libkrunfw ships a GPL-2.0 Linux kernel.
+kumoba is free and open source under Apache-2.0. You pay for your infrastructure. Paid support is optional. libkrun is Apache-2.0, and libkrunfw ships a GPL-2.0 Linux kernel.
+
+For help deploying on your own servers, see [enterprise support and LTS](/enterprise). For AWS, [estimate monthly costs in Tokyo](/enterprise/aws).

@@ -15,6 +15,7 @@ Version ${version}, alpha, Apache-2.0. Source: ${repoUrl}
 - Computer use: \`kumoba screenshot\`, \`kumoba ui-tree\`, \`kumoba click\`, \`kumoba type\` and \`kumoba key\` drive the sandbox desktop from any agent with a shell, while a person watches it live in the browser.
 - Safety: per-sandbox egress allowlists, secrets the guest never sees (the host swaps a placeholder for the real value on the way out) and a log of every connection.
 - Platforms: Apple silicon Macs with macOS 14 or later, and Linux on x86_64 or arm64 with /dev/kvm. macOS sandboxes need an Apple silicon Mac with macOS 27 or later.
+- Paid deployment pilots, upgrade help and long-term support by agreement: ${siteUrl}/enterprise. Model self-hosted infrastructure costs: ${siteUrl}/enterprise/aws.
 - Every docs page below is plain Markdown at its URL. The whole documentation as one file: ${siteUrl}/llms-full.txt
 `;
 

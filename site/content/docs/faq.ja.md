@@ -67,4 +67,6 @@ kumobaはアルファ版です。すべてのリリースを実際のVMにイン
 
 ## 費用はかかりますか？
 
-kumobaは無料のオープンソースで、ライセンスはApache-2.0です。費用は動かすマシンの分だけです。libkrunはApache-2.0で、libkrunfwにはGPL-2.0のLinuxカーネルが含まれます。
+kumobaは無料のオープンソースで、ライセンスはApache-2.0です。インフラの費用は利用者が負担します。有償サポートの利用は任意です。libkrunはApache-2.0で、libkrunfwにはGPL-2.0のLinuxカーネルが含まれます。
+
+自社のAWSやオンプレミスでの導入には、[法人向けの導入支援と長期サポート](/ja/enterprise)を利用できます。[東京リージョンの費用を試算](/ja/enterprise/aws)できます。
