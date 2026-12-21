@@ -30,3 +30,11 @@ test("draft keeps newlines, plus addresses and query-like text in the body", () 
   assert.deepEqual([...uri.searchParams.keys()], ["subject", "body"]);
   assert.equal(uri.searchParams.get("body"), "QA+bot@example.org\r\n日本語 #1 &bcc=other@example.org");
 });
+
+test("custom unit prices cover the selected machine, volumes, throughput and monitoring", () => {
+  const machine = { ...hosts[0], rate: 1 };
+  const bill = estimate(machine, 1, 3, 1, 22, { gp3: 0.1, throughput: 0.04, metrics: 1 });
+  assert.equal(bill.compute, 730);
+  assert.equal(bill.storage, 23);
+  assert.equal(bill.total, 776);
+});

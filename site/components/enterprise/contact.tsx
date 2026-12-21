@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { Lang } from "@/lib/i18n";
 import { contact, draft } from "./model.mjs";
+import { landing } from "@/components/site/landing";
 import s from "./enterprise.module.css";
 
 export function Contact({ lang }: { lang: Lang }) {
@@ -96,7 +97,7 @@ export function Contact({ lang }: { lang: Lang }) {
             ? "内容はこの端末で下書きになります。送信はメールアプリで行います。認証情報や機密情報は入力しないでください。"
             : "Prepare a draft on this device, then send it in your email app. Leave out credentials and confidential information."}
         </small>
-        <button className={s.primary} type="submit" disabled={!ready}>
+        <button className={landing.primary} type="submit" disabled={!ready}>
           {ja ? "下書きを確認" : "Review draft"} →
         </button>
       </form>
@@ -111,7 +112,7 @@ export function Contact({ lang }: { lang: Lang }) {
             {message}
           </pre>
           <div className={s.links}>
-            <a className={s.primary} href={draft("Kumoba Enterprise — " + message.split("\n")[0], message)}>
+            <a className={landing.primary} href={draft("Kumoba Enterprise — " + message.split("\n")[0], message)}>
               {ja ? "メールを開く" : "Open email app"} ↗
             </a>
             <button

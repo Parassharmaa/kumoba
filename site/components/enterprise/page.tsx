@@ -3,6 +3,10 @@ import type { Metadata } from "next";
 import { i18n, type Lang, localePath } from "@/lib/i18n";
 import { alternates, socialMetadata } from "@/lib/metadata";
 import { repoUrl } from "@/lib/repo";
+import { SceneFigure } from "@/components/home/scene";
+import { SceneMotion } from "@/components/home/scene-motion";
+import { landing } from "@/components/site/landing";
+import { FleetArt } from "./fleet-art";
 import { Architecture } from "./architecture";
 import { Contact } from "./contact";
 import { Calculator } from "./calculator";
@@ -21,8 +25,8 @@ export function enterpriseMetadata(lang: Lang, aws = false): Metadata {
       : "Enterprise deployment and long-term support";
   const description = aws
     ? ja
-      ? "東京リージョンでkumobaを運用する場合のEC2とストレージの月額を試算します。"
-      : "Estimate monthly EC2 and storage costs for a self-hosted Kumoba fleet in Tokyo."
+      ? "kumobaのEC2とストレージの月額を、利用するリージョンの単価で試算できます。"
+      : "Estimate monthly EC2 and storage costs for a self-hosted Kumoba fleet with your own regional rates."
     : ja
       ? "自社のクラウドやオンプレミスでAIエージェント用VMを運用。導入支援、更新、長期サポートをご相談ください。"
       : "Deploy VM sandboxes for AI agents on your own infrastructure. Get help with a pilot, upgrades and long-term maintenance.";
@@ -30,7 +34,12 @@ export function enterpriseMetadata(lang: Lang, aws = false): Metadata {
     title,
     description,
     alternates: { canonical: localePath(lang, path), ...alternates(path, i18n.languages) },
-    ...socialMetadata(lang, title, description, path),
+    ...socialMetadata(lang, title, description, path, {
+      url: "/enterprise-fleet.jpg",
+      width: 1200,
+      height: 630,
+      alt: ja ? "VMを接続するkumobaフリート" : "Kumoba fleet connecting virtual machines",
+    }),
   };
 }
 
@@ -83,30 +92,36 @@ export function EnterprisePage({ lang }: { lang: Lang }) {
   const ja = lang === "ja";
   const url = (path: string) => localePath(lang, path);
   return (
-    <main className={s.page}>
-      <section className={s.hero}>
-        <div>
-          <p className={s.eyebrow}>{ja ? "法人向けサポート" : "Enterprise support"}</p>
-          <h1>
+    <div className={`${landing.page} ${s.page}`}>
+      <section className={landing.hero}>
+        <div className="min-w-0">
+          <a href="#support" className={landing.badge}>
+            <span aria-hidden="true" className={landing.dot} />
+            {ja ? "法人向けサポート" : "Enterprise support"}
+          </a>
+          <h1 className={landing.title}>
             {ja
               ? "自社環境で動かす、AIエージェントのためのVM。"
               : "Run agent sandboxes on your infrastructure."}
           </h1>
-          <p className={s.lead}>
+          <p className={landing.lead}>
             {ja
               ? "AWSやオンプレミスでコードの実行やブラウザテストを行えます。ネットワークとデータはお客様が管理し、kumobaの開発者が導入や更新を支援します。"
               : "Give coding and browser agents an isolated VM in your AWS account or on your own servers. You control the network and storage. Kumoba maintainers help you deploy and upgrade."}
           </p>
-          <div className={s.links}>
-            <a className={s.primary} href="#contact">
-              {ja ? "導入について相談" : "Discuss a pilot"} ↓
+          <div className={landing.actions}>
+            <a className={landing.primary} href="#contact">
+              {ja ? "導入について相談" : "Discuss a pilot"}
             </a>
-            <Link href={url(routes[1])}>{ja ? "AWS費用を試算" : "Estimate AWS costs"} →</Link>
+            <Link className={landing.secondary} href={url(routes[1])}>
+              {ja ? "AWS費用を試算" : "Estimate AWS costs"}
+            </Link>
           </div>
         </div>
-        <Architecture lang={lang} />
+        <FleetArt lang={lang} />
       </section>
-      <section className={s.split}>
+      <Architecture lang={lang} />
+      <section className={s.split} id="support">
         <div>
           <p className={s.eyebrow}>{ja ? "導入と保守" : "Deployment & maintenance"}</p>
           <h2>{ja ? "必要な支援を選ぶ" : "Choose how much help you need"}</h2>
@@ -116,6 +131,13 @@ export function EnterprisePage({ lang }: { lang: Lang }) {
               : "Paid services are quoted by scope. Your team operates the hosts, monitors the fleet and owns incident response."}
           </p>
           <Link href={url("/guide/fleet")}>{ja ? "フリートの構成を見る" : "Read the fleet guide"} →</Link>
+          <SceneFigure
+            name="strata"
+            label={
+              ja ? "カーネル、ゲスト、デスクトップの3層" : "Kernel, guest and desktop layers of a sandbox"
+            }
+            className="mt-8 max-w-md"
+          />
         </div>
         <div>
           {(ja ? offersJa : offers).map(([title, tag, detail]) => (
@@ -162,7 +184,8 @@ export function EnterprisePage({ lang }: { lang: Lang }) {
         </div>
         <Contact lang={lang} />
       </section>
-    </main>
+      <SceneMotion />
+    </div>
   );
 }
 
@@ -170,22 +193,31 @@ export function AwsPage({ lang }: { lang: Lang }) {
   const ja = lang === "ja";
   const back = localePath(lang, routes[0]);
   return (
-    <main className={s.page}>
+    <div className={`${landing.page} ${s.page}`}>
       <div className={s.intro}>
-        <Link href={back}>← {ja ? "法人向けサポート" : "Enterprise support"}</Link>
-        <h1>{ja ? "AWSでの月額を試算" : "Estimate your AWS bill"}</h1>
-        <p className={s.lead}>
-          {ja
-            ? "東京リージョンのLinuxオンデマンド料金で、1環境あたり2 vCPU、8 GiBのサンドボックスを想定します。"
-            : "Model an x86_64 Linux fleet in Tokyo with 2 vCPUs and 8 GiB of RAM per sandbox. Set your usual load and how often you need extra hosts."}
-        </p>
+        <div>
+          <Link href={back}>← {ja ? "法人向けサポート" : "Enterprise support"}</Link>
+          <h1>{ja ? "AWSでの月額を試算" : "Estimate your AWS bill"}</h1>
+          <p className={s.lead}>
+            {ja
+              ? "Linuxゲスト1台あたり2 vCPU、8 GiBの構成です。料金は入力例です。利用するリージョンの単価に変更できます。"
+              : "Size an x86_64 Linux fleet with 2 vCPUs and 8 GiB of RAM per sandbox. Start with example prices or enter rates for your AWS region."}
+          </p>
+        </div>
+        <div className="hidden lg:block max-w-sm w-full justify-self-center">
+          <SceneFigure
+            name="lattice"
+            label={ja ? "負荷に応じて起動するVM" : "VMs waking up across a fleet as demand changes"}
+            pad={32}
+          />
+        </div>
       </div>
       <Calculator lang={lang} />
       <section className={s.split}>
         <div>
-          <p className={s.eyebrow}>ap-northeast-1 · USD</p>
+          <p className={s.eyebrow}>AWS · USD</p>
           <h2>{ja ? "構成と前提条件" : "What the estimate covers"}</h2>
-          <Link className={s.primary} href={back + "#contact"}>
+          <Link className={landing.primary} href={back + "#contact"}>
             {ja ? "構成を相談" : "Review my workload"} →
           </Link>
         </div>
@@ -213,17 +245,16 @@ export function AwsPage({ lang }: { lang: Lang }) {
               : "This planning estimate assumes an existing network. Add NAT, data transfer, logging, backups, retained volumes, taxes, operator time and support separately. No discounts or spare failover hosts are included."}
           </p>
           <small>
-            {ja ? "料金参照日" : "On-Demand rates"} · 2026-12-19 ·{" "}
-            <a href="https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/ap-northeast-1/index.csv">
-              EC2 (CSV)
-            </a>{" "}
-            · <a href="https://aws.amazon.com/ebs/pricing/">EBS</a> ·{" "}
+            {ja ? "料金の確認" : "Check regional prices"} ·{" "}
+            <a href="https://aws.amazon.com/ec2/pricing/on-demand/">EC2</a> ·{" "}
+            <a href="https://aws.amazon.com/ebs/pricing/">EBS</a> ·{" "}
             <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html">
               KVM
             </a>
           </small>
         </div>
       </section>
-    </main>
+      <SceneMotion />
+    </div>
   );
 }
