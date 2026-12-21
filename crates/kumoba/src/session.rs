@@ -283,6 +283,11 @@ impl Sandbox {
                 self.directory.join("worker.log"),
                 self.directory.join("worker-restore.log"),
             );
+            // A cold boot would lose the mounted guest's state and could
+            // leave a fork looking successful without its copied processes.
+            if !self.config().mounts.is_empty() {
+                return Err(error);
+            }
             return self.boot_with(None, None).await;
         }
         let refreshed = match self.set_guest_clock().await {
@@ -409,11 +414,6 @@ impl Sandbox {
     }
     pub async fn hibernate(&mut self) -> Result<()> {
         self.memory_supported("hibernating")?;
-        if !self.manifest.config.mounts.is_empty() {
-            return Err(Error::InvalidInput(
-                "hibernating a sandbox with host mounts is not supported yet".into(),
-            ));
-        }
         if self.state()? != State::Running {
             return Err(Error::NotRunning);
         }
@@ -436,6 +436,18 @@ impl Sandbox {
         save_manifest(&self.directory, &self.manifest)?;
         Ok(())
     }
+    pub(crate) fn fork_mounts(
+        &self,
+        runtime: &Arc<Inner>,
+    ) -> Result<Vec<kumoba_protocol::MountIdentity>> {
+        if !self.config().mounts.is_empty() && !Arc::ptr_eq(&self.inner, runtime) {
+            return Err(Error::InvalidInput(
+                "cannot transfer host mounts to another runtime".into(),
+            ));
+        }
+        Ok(self.manifest.mount_ids.clone())
+    }
+
     pub(crate) async fn checkpoint(&mut self, directory: &std::path::Path) -> Result<()> {
         let command = directory
             .to_str()
@@ -461,6 +473,10 @@ impl Sandbox {
     ) -> Result<()> {
         self.available()?;
         self.manifest.config.validate()?;
+        if self.manifest.mount_ids != crate::mounts::identities(self.config(), &self.inner.config)?
+        {
+            return Err(Error::InvalidInput("host folder identity changed".into()));
+        }
         self.inner.validate_secrets(&self.manifest.config)?;
         if self.state()? == State::Running {
             if matches!(&self.phase,Phase::Running(vm) if !vm.tainted) {
@@ -535,6 +551,7 @@ impl Sandbox {
             memory_mib: self.manifest.config.memory_mib,
             lock_fd: self.lock.as_raw_fd(),
             mounts: self.manifest.config.mounts.clone(),
+            mount_ids: self.manifest.mount_ids.clone(),
             machine,
             disk_format,
             restore,
@@ -728,7 +745,10 @@ impl Sandbox {
             self.force_stop().await?;
             return Err(error);
         }
-        if let Err(error) = self.mount_host_directories().await {
+        // The restored kernel already has the original mounts and open files.
+        if worker.restore.is_none()
+            && let Err(error) = self.mount_host_directories().await
+        {
             self.force_stop().await?;
             return Err(error);
         }
@@ -755,6 +775,11 @@ impl Sandbox {
         if self.state()? != State::Stopped {
             return Err(Error::Busy);
         }
+        if self.is_hibernated() {
+            return Err(Error::InvalidInput(
+                "resume or stop the sandbox before changing host mounts".into(),
+            ));
+        }
         if !mounts.is_empty() && crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput(
                 "host mounts are not supported in macOS sandboxes yet".into(),
@@ -763,9 +788,12 @@ impl Sandbox {
         let mut next = self.manifest.config.clone();
         next.mounts = mounts;
         next.validate()?;
+        let ids = crate::mounts::identities(&next, &self.inner.config)?;
+        let previous_ids = std::mem::replace(&mut self.manifest.mount_ids, ids);
         let previous = std::mem::replace(&mut self.manifest.config, next);
         if let Err(error) = save_manifest(&self.directory, &self.manifest) {
             self.manifest.config = previous;
+            self.manifest.mount_ids = previous_ids;
             return Err(error);
         }
         Ok(())
@@ -1364,7 +1392,11 @@ impl Sandbox {
             .join(self.id().to_string());
         if !matches!(self.phase, Phase::Deleted) {
             self.available()?;
-            self.stop().await?;
+            // A stopped child may need deletion because the disk is full.
+            // Avoid rewriting its manifest just to discard the checkpoint.
+            if self.state()? == State::Running {
+                self.stop().await?;
+            }
             std::fs::rename(&self.directory, &trash)?;
             self.phase = Phase::Deleted;
             File::open(self.directory.parent().unwrap())?.sync_all()?;
@@ -1463,6 +1495,67 @@ mod tests {
             serde_json::from_reader(File::open(sandbox.directory.join("manifest.json")).unwrap())
                 .unwrap();
         manifest.config.network
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
+    #[tokio::test]
+    async fn unavailable_share_keeps_manifest_and_memory_until_explicit_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let image = root.join("base.raw");
+        let worker = std::env::current_exe().unwrap();
+        std::fs::write(&image, b"disk").unwrap();
+        let mut config = crate::RuntimeConfig::new(&worker, &worker, &worker, root.join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let share = root.join("share");
+        std::fs::create_dir(&share).unwrap();
+        let mount = crate::HostMount {
+            source: share.clone(),
+            target: "/workspace/share".into(),
+            read_only: true,
+        };
+        if cfg!(target_os = "linux") {
+            for source in [root.clone(), root.join("state"), sandbox.directory.clone()] {
+                assert!(
+                    sandbox
+                        .set_mounts(vec![crate::HostMount {
+                            source,
+                            ..mount.clone()
+                        }])
+                        .is_err()
+                );
+            }
+        }
+        sandbox.set_mounts(vec![mount]).unwrap();
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        let ram = directory.join("memory.img");
+        std::fs::write(&ram, b"saved guest").unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory,
+            fork: false,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let manifest = sandbox.directory.join("manifest.json");
+        let before = std::fs::read(&manifest).unwrap();
+        let id = sandbox.id();
+        drop(sandbox);
+        std::fs::remove_dir(&share).unwrap();
+        let mut sandbox = runtime.get(id).await.unwrap();
+        assert!(sandbox.is_hibernated());
+        assert!(sandbox.set_mounts(Vec::new()).is_err());
+        assert!(sandbox.start().await.is_err());
+        assert_eq!(std::fs::read(manifest).unwrap(), before);
+        assert_eq!(std::fs::read(&ram).unwrap(), b"saved guest");
+        sandbox.stop().await.unwrap();
+        assert!(!ram.exists());
+        sandbox.set_mounts(Vec::new()).unwrap();
+        assert!(sandbox.config().mounts.is_empty());
     }
 
     #[tokio::test]

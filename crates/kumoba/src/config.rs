@@ -179,6 +179,10 @@ impl SandboxConfig {
     }
     pub(crate) fn validate(&self) -> Result<()> {
         crate::mounts::validate_host_mounts(&self.mounts)?;
+        self.validate_settings()
+    }
+
+    pub(crate) fn validate_settings(&self) -> Result<()> {
         if !self.secrets.is_empty() && matches!(self.network, Network::Disabled) {
             return Err(Error::InvalidInput(
                 "a sandbox with secrets needs an open or allowlist network; remove its secrets or change its network".into(),
