@@ -7,6 +7,13 @@
       "values": { "id": "sbx-1", "index": 2, "text": "hello", "clear": true, "tabId": "A" }
     },
     {
+      "name": "open a watch-only dashboard",
+      "command": "dashboard",
+      "tokens": ["--watch-only", "--open", "--json"],
+      "values": { "watchOnly": true },
+      "flags": { "open": true, "json": true }
+    },
+    {
       "name": "positionals, flags, key=value pairs and trailing list",
       "command": "exec",
       "tokens": [

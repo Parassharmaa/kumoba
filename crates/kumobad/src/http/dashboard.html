@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desktops · kumoba</title>
+<style nonce="NONCE">
+  :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; color: #edf2fa; background: #0c1016 }
+  body { margin: 0 auto; padding: clamp(12px, 3vw, 40px); max-width: 1800px }
+  header, footer, nav { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+  header { margin-bottom: 24px; border-bottom: 1px solid #29313d; padding-bottom: 18px }
+  h1 { margin: 0 auto 0 0; font-size: 22px; font-weight: 600; letter-spacing: -.03em }
+  h1 span { color: #87e1ca; margin-right: 12px }
+  #status, small, time { color: #a5b1c4; font-size: 13px }
+  main { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,390px),1fr)); gap: 20px }
+  article { background: #161c25; border: 1px solid #303948; border-radius: 12px; overflow: hidden; min-width: 0 }
+  nav, footer { padding: 12px 16px }
+  strong, small { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  b { color: #87e1ca; font-size: 12px; font-weight: 500 }
+  button { font: inherit; font-size: 13px; cursor: pointer; color: inherit; border: 1px solid #455164; background: #232e3d; padding: 6px 12px; border-radius: 7px }
+  button:hover, button:focus-visible { background: #35445a }
+  .active, .active:hover, .active:focus-visible { color: #101419; background: #ffbf85 }
+  iframe { display: block; width: 100%; aspect-ratio: 4/3; max-height: 70vh; border: 0; background: #07090c; pointer-events: none }
+  article:not(.focused) { cursor: zoom-in }
+  .focused iframe { height: 70vh }
+  .focused iframe.control { pointer-events: auto }
+  p { text-align: center; padding: 12vh 0; color: #a5b1c4 }
+</style>
+</head>
+<body>
+<header><h1><span>kumoba</span>Desktops</h1><div id="status" role="status">Connecting…</div></header>
+<main></main>
+<p hidden>No active desktops. Start a stream with <code>kumoba desktop &lt;id&gt;</code>.</p>
+<template>
+  <article>
+    <nav><strong></strong><b></b><button hidden>Take control</button><button>Expand</button></nav>
+    <iframe sandbox="allow-scripts" referrerpolicy="no-referrer" tabindex="-1"></iframe>
+    <footer><small></small><time></time></footer>
+  </article>
+</template>
+<script nonce="NONCE">
+  const mount = location.pathname.slice(0, location.pathname.lastIndexOf("/v1/dashboard/"));
+  const grid = document.querySelector("main");
+  const statusLine = document.querySelector("#status");
+  const empty = document.querySelector("p");
+  const tiles = new Map();
+  let focused = null;
+  let control = false;
+
+  function render() {
+    for (const [id, {card, data}] of tiles) {
+      const selected = focused === id;
+      const interactive = selected && control && !!data.url;
+      card.hidden = focused !== null && !selected;
+      card.classList.toggle("focused", selected);
+      const [toggle, expand] = card.querySelectorAll("button");
+      expand.textContent = selected ? "Back to grid" : "Expand";
+      toggle.hidden = !selected || !data.url;
+      toggle.textContent = interactive ? "Stop control" : "Take control";
+      toggle.classList.toggle("active", interactive);
+      const frame = card.querySelector("iframe");
+      frame.classList.toggle("control", interactive);
+      frame.tabIndex = interactive ? 0 : -1;
+      const src = mount + (interactive ? data.url : data.watchUrl);
+      if (frame.getAttribute("src") !== src) frame.src = src;
+    }
+  }
+
+  function add(data) {
+    const card = document.querySelector("template").content.firstElementChild.cloneNode(true);
+    const [toggle, expand] = card.querySelectorAll("button");
+    card.onclick = event => {
+      if (event.target === toggle) control = !control;
+      else if (!focused || event.target === expand) {
+        focused = focused ? null : data.id;
+        control = false;
+      }
+      render();
+    };
+    grid.append(card);
+    tiles.set(data.id, {card, data});
+  }
+
+  async function refresh() {
+    try {
+      const response = await fetch("state", {cache: "no-store"});
+      if (response.status === 403) {
+        grid.replaceChildren();
+        tiles.clear();
+        empty.hidden = true;
+        statusLine.textContent = "Link expired. Run kumoba dashboard again.";
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const {sandboxes, watchOnly} = await response.json();
+      const starts = new Map(sandboxes.map(s => [s.id, s.startedAtMs]));
+      for (const [id, {card, data}] of tiles) {
+        if (!starts.has(id) || starts.get(id) !== data.startedAtMs) {
+          card.remove();
+          tiles.delete(id);
+          if (focused === id) { focused = null; control = false; }
+        }
+      }
+      for (const data of sandboxes) {
+        if (!tiles.has(data.id)) add(data);
+        const tile = tiles.get(data.id);
+        tile.data = data;
+        const card = tile.card;
+        const name = data.name || data.id;
+        card.querySelector("strong").textContent = name;
+        card.querySelector("iframe").title = name;
+        card.querySelector("b").textContent = "● " + data.state;
+        card.querySelector("small").textContent = data.id + " · " + data.image;
+        card.querySelector("time").textContent = "Active " + new Date(data.lastActivityAtMs).toLocaleTimeString();
+      }
+      render();
+      empty.hidden = tiles.size > 0;
+      statusLine.textContent = tiles.size + " active · " + (watchOnly ? "Watch only" : "Control available");
+    } catch {
+      statusLine.textContent = "Connection interrupted · Retrying…";
+    }
+    setTimeout(refresh, 5000);
+  }
+  refresh();
+</script>
+</body>
+</html>

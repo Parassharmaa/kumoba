@@ -212,6 +212,13 @@ export class Kumoba {
     return withDeadline(options, (signal) => this.api.images(signal));
   }
 
+  /** Links to all active desktops on this daemon, including ones started before expiry. */
+  async dashboard(options: CallOptions & { ttlSeconds?: number; watchOnly?: boolean } = {}) {
+    return withDeadline(options, (signal) =>
+      this.api.dashboard(options.ttlSeconds ?? 3600, options.watchOnly ?? false, signal)
+    );
+  }
+
   async capacity(options: CallOptions = {}): Promise<Capacity> {
     const capacity = await withDeadline(options, (signal) => this.api.capacity(signal));
     this.twoCallCreateUntil = 0;

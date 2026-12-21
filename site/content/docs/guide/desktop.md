@@ -31,6 +31,14 @@ The link expires after one hour. Run the same command again for a new one. Witho
 
 A macOS sandbox has a live view too, opened with the same command. [See the screen](/guide/macos#see-the-screen) lists what differs there.
 
+## Watch several desktops together
+
+After starting the desktops, run `kumoba dashboard --open`. The grid updates every five seconds as watch-capable streams start and stop on this daemon. It skips paused sandboxes, older engines without watch support and noVNC-only desktops. Set the `name` label on a sandbox to give its tile a title.
+
+Select a tile to expand it. Choose **Take control** to send keyboard and mouse input. **Back to grid** returns to watching.
+
+To share a dashboard, run `kumoba dashboard --watch-only --json` and send the returned `url`. In TypeScript, use `await kumoba.dashboard({ watchOnly: true })`. Anyone with this link can see **all** active desktops on the daemon, including ones started later, until the link expires. The default lifetime is one hour. Use `--ttl-seconds 600` for ten minutes.
+
 ## What the live view does
 
 The live view is kumoba's own viewer. It sends the desktop to your browser only when the screen changes, so a still desktop uses no bandwidth and almost no CPU.

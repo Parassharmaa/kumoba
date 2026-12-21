@@ -407,6 +407,20 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         });
         return;
       }
+      if (method === "POST" && url.pathname === "/v1/dashboard") {
+        const { watchOnly, ttlSeconds } = JSON.parse((await body(request)).toString()) as {
+          watchOnly?: boolean;
+          ttlSeconds?: number;
+        };
+        const watch = link(fake, "/v1/dashboard/watch/");
+        send(response, 200, {
+          ...(watchOnly ? watch : link(fake, "/v1/dashboard/control/")),
+          watchUrl: watch.url,
+          watchPath: watch.path,
+          expiresAtMs: (ttlSeconds ?? 3600) * 1000,
+        });
+        return;
+      }
       if (method === "GET" && url.pathname === "/v1/capacity" && !fake.olderDaemon) {
         send(response, 200, {
           running: running(fake),

@@ -394,6 +394,17 @@ fn default_cols() -> u16 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DashboardRequest {
+    #[serde(default = "default_link_ttl")]
+    #[schemars(description = "Seconds the dashboard links stay valid, up to 3600")]
+    pub ttl_seconds: u32,
+    #[serde(default)]
+    #[schemars(description = "Return only a watch-only dashboard, without desktop control")]
+    pub watch_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesktopRequest {
     #[serde(default = "default_link_ttl")]
     #[schemars(description = "Seconds the live view link stays valid, up to 3600")]
