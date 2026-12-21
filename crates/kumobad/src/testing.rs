@@ -75,11 +75,18 @@ async fn serve_guest(dir: PathBuf, bundle: PathBuf) {
                     }
                     return;
                 }
-                if matches!(request, Request::Connect { .. }) {
+                if let Request::Connect { port } = request {
                     if send(&mut stream, &Response::Connected).await.is_ok()
                         && stream.read_u8().await.is_ok()
                     {
-                        hold_open(stream).await;
+                        if port == 6090
+                            && let Ok(mut view) =
+                                tokio::net::UnixStream::connect(dir.join("view.sock")).await
+                        {
+                            let _ = tokio::io::copy_bidirectional(&mut stream, &mut view).await;
+                        } else {
+                            hold_open(stream).await;
+                        }
                     }
                     return;
                 }

@@ -388,7 +388,7 @@ Environment, all optional:
   KUMOBAD_PREVIEW_LISTEN  host:port that serves previews to browsers, on an origin apart
                         from the API (default 127.0.0.1:7789 when nothing else is set). An
                         address other than loopback needs TLS, as KUMOBAD_LISTEN does
-  KUMOBAD_PREVIEW_URL   base URL browsers reach that listener at, for expose and desktop
+  KUMOBAD_PREVIEW_URL   browser base URL for expose, desktop and dashboard
                         links (default http://<preview listen address>, https:// with TLS)
   KUMOBAD_TLS_CERT      PEM certificate chain; with KUMOBAD_TLS_KEY, both TCP listeners
                         speak TLS. The Unix socket stays plain

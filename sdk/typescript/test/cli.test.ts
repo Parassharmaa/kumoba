@@ -306,6 +306,19 @@ describe("kumoba CLI", () => {
     }
   });
 
+  it("opens and prints only a watch dashboard when requested", async () => {
+    const client = new Kumoba({ url: fake.url, token: fake.token });
+    expect((await client.dashboard()).path).toBe("/v1/dashboard/control/");
+    const watch = await client.dashboard({ watchOnly: true, ttlSeconds: 60 });
+    expect(watch.url).toBe(watch.watchUrl);
+    expect(watch.expiresAtMs).toBe(60000);
+    expect(
+      await main(["dashboard", "--watch-only", "--ttl-seconds", "60", "--open", "--json"], io())
+    ).toBe(0);
+    expect(JSON.parse(text())).toEqual(watch);
+    expect(opened).toEqual([watch.watchUrl]);
+  });
+
   it("opens a returned url with --open", async () => {
     const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create({
       image: "test",
