@@ -1,7 +1,8 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Kumoba } from "../src/index.js";
+import { connectViewer } from "../src/view/client.js";
 import { createDecoder } from "../src/view/decoder.js";
 
 const live = process.env.KUMOBA_DESKTOP_LIVE === "1";
@@ -151,7 +152,7 @@ describe.skipIf(!live)("default image desktop", () => {
     expect(frame).toMatchObject({ width: 1024, height: 768, watch: false });
     expect(frame.colours).toBeGreaterThan(8);
 
-    const watching = await sandbox.desktop.liveView({ ttlSeconds: 60, watchOnly: true });
+    const watching = await sandbox.desktop.liveView({ ttlSeconds: 300, watchOnly: true });
     expect(watching.viewer).toBe("stream");
     expect(watching.path).not.toBe(view.path);
     const watched = watching.url ?? "";
@@ -161,6 +162,42 @@ describe.skipIf(!live)("default image desktop", () => {
     expect(await firstFrame(base)).toMatchObject({ width: 1024, watch: false });
     const again = await sandbox.desktop.liveView({ ttlSeconds: 60 });
     expect(await firstFrame(again.url ?? "")).toMatchObject({ watch: false });
+
+    if (process.platform === "linux" && process.arch === "x64") {
+      // Use Node's real WebSocket and the shipped decoder. Only the canvas
+      // and animation callbacks need a DOM in this headless KVM test.
+      const { Window } = await import("happy-dom");
+      const window = new Window();
+      vi.stubGlobal("document", window.document);
+      vi.stubGlobal("ImageData", class {});
+      vi.stubGlobal("requestAnimationFrame", window.requestAnimationFrame.bind(window));
+      vi.stubGlobal("cancelAnimationFrame", window.cancelAnimationFrame.bind(window));
+      const canvas = window.document.createElement("canvas") as unknown as HTMLCanvasElement;
+      const url = new URL("stream", watched);
+      url.protocol = "ws:";
+      const connected = vi.fn();
+      const closed = vi.fn();
+      const viewer = connectViewer(canvas, url, {
+        reconnect: true,
+        onConnect: connected,
+        onClose: closed,
+      });
+      try {
+        await vi.waitFor(() => expect(connected).toHaveBeenCalledOnce(), { timeout: 30_000 });
+        expect(viewer.watchOnly()).toBe(true);
+        await sandbox.hibernate();
+        await vi.waitFor(() => expect(connected).toHaveBeenCalledTimes(2), { timeout: 65_000 });
+        expect(viewer.watchOnly()).toBe(true);
+        expect(closed).not.toHaveBeenCalled();
+        expect((await kumoba.events()).events).toContainEqual(
+          expect.objectContaining({ sandboxId: sandbox.id, type: "resumed", reason: "preview" })
+        );
+      } finally {
+        viewer.close();
+        vi.unstubAllGlobals();
+        await window.happyDOM.close();
+      }
+    }
 
     await sandbox.run("setsid exo-open --launch WebBrowser about:blank >/dev/null 2>&1 &", {
       env: { DISPLAY: ":0" },
