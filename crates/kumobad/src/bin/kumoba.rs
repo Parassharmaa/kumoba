@@ -714,24 +714,34 @@ async fn save_bytes(
         // tempfile's error includes the full path, bypassing said_path redaction.
         .map_err(|error| cannot_write(error.kind().into()))?
         .into_parts();
+    let prepare = async {
+        client::copy_body(response, &mut sink)
+            .await
+            .map_err(|error| match error {
+                CopyError::Read(failure) => failure,
+                CopyError::Write(error) => cannot_write(error),
+            })?;
+        // Keep polling for cancellation while the filesystem finishes the write.
+        let target = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some((_, _, mode)) = previous {
+                sink.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+            }
+            close_download(sink)?;
+            if destination(&target)? != previous {
+                return Err(std::io::Error::other("destination changed during download"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| cannot_write(std::io::Error::other(error)))?
+        .map_err(cannot_write)
+    };
     tokio::select! {
         biased;
         _ = interrupt.recv() => return Ok(130),
         _ = terminate.recv() => return Ok(143),
-        result = client::copy_body(response, &mut sink) => result.map_err(|error| match error {
-            CopyError::Read(failure) => failure,
-            CopyError::Write(error) => cannot_write(error),
-        })?,
-    }
-    if let Some((_, _, mode)) = previous {
-        sink.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
-            .map_err(cannot_write)?;
-    }
-    close_download(sink).map_err(cannot_write)?;
-    if destination(path).map_err(cannot_write)? != previous {
-        return Err(cannot_write(std::io::Error::other(
-            "destination changed during download",
-        )));
+        result = prepare => result?,
     }
     temporary
         .persist(path)

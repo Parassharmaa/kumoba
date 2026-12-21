@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, open, rename, unlink } from "node:fs/promises";
-import { dirname, sep } from "node:path";
+import { dirname, isAbsolute, sep } from "node:path";
 import { addAbortSignal, type Readable } from "node:stream";
 import { abortedError } from "./http.js";
 
@@ -17,8 +17,13 @@ async function destination(path: string) {
   return stat;
 }
 
+export function downloadPath(path: string): string {
+  return isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+}
+
 /** Publish only a complete, closed download. The caller supplies a size-checked stream. */
-export async function saveDownload(download: Readable, path: string, signal?: AbortSignal) {
+export async function saveDownload(download: Readable, output: string, signal?: AbortSignal) {
+  const path = downloadPath(output);
   // The HTTP stream can fail while we open the file. The async iterator rethrows it.
   download.once("error", () => {});
   if (signal) addAbortSignal(signal, download);

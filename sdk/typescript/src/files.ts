@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
 import type { Readable } from "node:stream";
 import type { Api } from "./api.js";
-import { saveDownload } from "./download.js";
+import { downloadPath, saveDownload } from "./download.js";
 import { KumobaError } from "./errors.js";
 import { readBody, withDeadline } from "./http.js";
 import { shellQuote } from "./shell.js";
@@ -80,10 +80,11 @@ export class Files {
 
   /** Replace a local regular file only after the download completes and closes. */
   async download(remotePath: string, localPath: string, options?: FileOptions): Promise<void> {
+    const destination = downloadPath(localPath);
     await withDeadline(options, async (signal) => {
       const user = this.user(options);
       const stream = await this.api.download(this.id, remotePath, user, signal);
-      await saveDownload(stream, localPath, signal);
+      await saveDownload(stream, destination, signal);
     });
   }
 
