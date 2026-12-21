@@ -581,6 +581,16 @@ async fn dispatch(
             ))
         }
         Operation::Delete => {
+            let revision = request
+                .headers()
+                .get(transfer::REVISION)
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map(str::to_owned)
+                        .map_err(|_| ApiError::bad_request("invalid move revision"))
+                })
+                .transpose()?;
             let unchanged = optional_param(&query(&request), "ifStoppedAtMs")
                 .map(|value| {
                     value.parse::<u64>().map_err(|_| {
@@ -590,7 +600,11 @@ async fn dispatch(
                 .transpose()?;
             detached(service, move |service| async move {
                 match unchanged {
-                    Some(stopped_at_ms) => service.delete_unchanged(&id, stopped_at_ms).await,
+                    Some(stopped_at_ms) => {
+                        service
+                            .delete_unchanged(&id, stopped_at_ms, revision.as_deref())
+                            .await
+                    }
                     None => service.delete(&id).await,
                 }
             })

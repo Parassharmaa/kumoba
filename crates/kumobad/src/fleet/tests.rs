@@ -3465,8 +3465,11 @@ async fn a_move_keeps_the_original_when_it_changed_and_finds_a_lost_copy() {
         .create(serde_json::from_str(STOPPED).unwrap(), false)
         .await
         .unwrap();
+    let revision = crate::service::transfer::revision(&created.meta);
     let id = created.meta.id;
-    let key = format!("{}.{id}@0", first.id);
+    let key = format!("disk:{}.{id}@{revision}", first.id);
+    let source = registry.host(&first.id).unwrap();
+    let destination = registry.host(&second.id).unwrap();
     let archive = exported(&first, &id).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let copy = second
@@ -3475,10 +3478,10 @@ async fn a_move_keeps_the_original_when_it_changed_and_finds_a_lost_copy() {
         .await
         .unwrap();
     assert_eq!(
-        super::find_copy(registry, &first.id, &key).await,
+        super::find_copy(std::slice::from_ref(&destination), &source, &id, &key).await,
         Some(format!("{}.{}", second.id, copy.meta.id))
     );
-    let changed = super::settle(registry, &first.id, &id, 1, &second.id, &copy.meta.id).await;
+    let changed = super::settle(&source, &id, 1, &revision, &destination, &json!(copy)).await;
     assert!(changed.unwrap_err().contains("stays on"));
     assert_eq!((first.sandboxes(), second.sandboxes()), (1, 0));
 
@@ -3492,6 +3495,81 @@ async fn a_move_keeps_the_original_when_it_changed_and_finds_a_lost_copy() {
         .unwrap();
     assert_eq!(moved["to"], format!("{}.{}", second.id, copy.meta.id));
     assert_eq!((first.sandboxes(), second.sandboxes()), (0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_move_ignores_memory_receipts_forged_archives_and_other_destinations() {
+    let source = TestHost::new(4, &[]).await;
+    let old = TestHost::new(4, &[]).await;
+    let target = TestHost::new(4, &[]).await;
+    let fleet = TestFleet::new(&[
+        source.new_host(None),
+        old.new_host(None),
+        target.new_host(None),
+    ])
+    .await;
+    let registry = &fleet.fleet.registry;
+    let original = source
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    let id = &original.meta.id;
+    let from = format!("{}.{id}", source.id);
+    let archive = exported(&source, id).await;
+    // A failed memory move followed by stop can keep the stopped marker.
+    // Neither that receipt nor its old unqualified predecessor may authorize deletion.
+    for key in [
+        format!("{from}@0"),
+        format!(
+            "memory:{from}@{}",
+            crate::service::transfer::revision(&original.meta)
+        ),
+    ] {
+        old.service.import(&archive[..], Some(key)).await.unwrap();
+    }
+    let updated = source
+        .service
+        .update(
+            id,
+            serde_json::from_value(json!({"labels":{"team":"updated"},"autoStopMinutes":30}))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .summary;
+    let revision = crate::service::transfer::revision(&updated.meta);
+    let key = format!("disk:{from}@{revision}");
+    let current = exported(&source, id).await;
+    old.service
+        .import(&current[..], Some(key.clone()))
+        .await
+        .unwrap();
+    let forged = target
+        .service
+        .import(&archive[..], Some(key))
+        .await
+        .unwrap();
+    let moved = super::relocate(
+        registry,
+        &source.id,
+        id,
+        Some(&target.id),
+        &mut BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    let (host, local) = super::route::split(moved["to"].as_str().unwrap()).unwrap();
+    assert_eq!(host, target.id);
+    assert_ne!(local, forged.meta.id);
+    assert_eq!(
+        target.service.entry(local).await.unwrap().meta().labels["team"],
+        "updated"
+    );
+    assert_eq!(
+        (source.sandboxes(), old.sandboxes(), target.sandboxes()),
+        (0, 3, 2)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

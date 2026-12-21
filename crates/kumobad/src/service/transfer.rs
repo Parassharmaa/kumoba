@@ -41,7 +41,7 @@ pub(crate) struct Commit {
     pub revision: String,
 }
 
-fn revision(meta: &Meta) -> String {
+pub(crate) fn revision(meta: &Meta) -> String {
     let data = serde_json::to_vec(meta).expect("sandbox metadata serializes");
     Sha256::digest(data)
         .iter()
@@ -203,8 +203,7 @@ impl Service {
                     meta.forked_from = Some(from.clone());
                 } else {
                     meta.imported_at_ms = Some(now);
-                    meta.moved_from =
-                        Some(format!("{from}@{}", crate::model::stop_marker(&parent)));
+                    meta.moved_from = Some(format!("memory:{from}@{}", revision(&parent)));
                 }
                 self.persist(&meta)?;
                 metas.push(meta);

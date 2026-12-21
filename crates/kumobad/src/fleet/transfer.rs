@@ -377,15 +377,39 @@ impl Plan<'_> {
             return Ok(body);
         }
         let child = &children[0];
-        let marker = self.summary["stoppedAtMs"].as_u64().ok_or_else(bad_reply)?;
+        let receipt = format!("memory:{from}@{revision}");
         if child["state"] != "stopped"
             || child["hibernated"] != true
-            || child["movedFrom"] != format!("{from}@{marker}")
+            || child["movedFrom"] != receipt
         {
             return Err(unknown(to, "missing hibernated copy"));
         }
-        // A public import can choose movedFrom. Only this fresh, private
-        // receipt is evidence for deleting the source, never a list result.
+        // A public import can choose movedFrom. Require a fresh private
+        // receipt and confirm that the named copy still exists unchanged.
+        let id = child["id"]
+            .as_str()
+            .and_then(route::split)
+            .ok_or_else(bad_reply)?
+            .1;
+        let (status, mut current) = host
+            .upstream(self.after)?
+            .json(
+                hyper::Method::GET,
+                &format!("/v1/sandboxes/{id}"),
+                None,
+                upstream::READ_TIMEOUT,
+            )
+            .await?;
+        route::tag(to, &mut current, "id");
+        if status != 200
+            || current["hibernated"] != true
+            || current["state"] != "stopped"
+            || super::meta_revision(&current)
+                .ok()
+                .is_none_or(|rev| Some(rev) != super::meta_revision(child).ok())
+        {
+            return Err(unknown(to, "the hibernated copy changed before commit"));
+        }
         let commit = Commit {
             id: self.sandbox.into(),
             revision,

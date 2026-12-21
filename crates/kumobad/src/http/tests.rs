@@ -919,7 +919,7 @@ async fn a_sandbox_changed_after_its_export_is_not_deleted_by_the_move() {
         "{:?}",
         busy.err()
     );
-    let busy = service.delete_unchanged(&id, marker).await;
+    let busy = service.delete_unchanged(&id, marker, None).await;
     assert!(matches!(&busy, Err(error) if error.status() == 409));
     drop((exporting, operation));
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4443,4 +4443,36 @@ async fn a_stale_memory_move_cannot_delete_a_hibernated_source() {
             .unwrap()
             .hibernated
     );
+}
+
+#[tokio::test]
+async fn move_commit_serializes_label_and_timer_updates_in_both_orders() {
+    for change in [
+        r#"{"labels":{"team":"new"}}"#,
+        r#"{"autoStopMinutes":12,"autoDeleteMinutes":40}"#,
+    ] {
+        let daemon = crate::testing::Daemon::new();
+        let (service, id) = create_hibernated(&daemon, 1).await;
+        let entry = service.entry(&id).await.unwrap();
+        let commit = || crate::service::transfer::Commit {
+            id: id.clone(),
+            revision: crate::service::transfer::revision(&entry.meta()),
+        };
+        let stale = commit();
+        service
+            .update(&id, serde_json::from_str(change).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(service.commit_move(stale).await.unwrap_err().status(), 409);
+        let held = entry.sandbox.lock().await;
+        let deletion = service.commit_move(commit());
+        let patch = service.update(&id, serde_json::from_str(change).unwrap());
+        tokio::pin!(deletion, patch);
+        assert!(futures_util::poll!(&mut deletion).is_pending());
+        assert!(futures_util::poll!(&mut patch).is_pending());
+        drop(held);
+        deletion.await.unwrap();
+        assert_eq!(patch.await.unwrap_err().status(), 404);
+        assert!(service.entry(&id).await.is_err());
+    }
 }
