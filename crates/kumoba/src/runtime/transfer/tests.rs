@@ -13,11 +13,12 @@ fn profile() -> Profile {
         worker: "worker".into(),
         firmware: "kernel".into(),
         libkrun: "lib".into(),
+        init: "init".into(),
     }
 }
 
 fn manifest() -> serde_json::Value {
-    json!({"manifest_version":1,"libkrun_version":"test","arch":"x86_64","cpu":profile().cpu,"vcpu_count":1,
+    json!({"manifest_version":2,"libkrun_version":"2.0.0","arch":"x86_64","cpu":profile().cpu,"vcpu_count":1,
         "regions":[{"guest_addr":0,"offset":0,"size":RAM}],"devices":["root","vsock"]})
 }
 
@@ -172,7 +173,9 @@ async fn invalid_incomplete_and_over_capacity_transfers_publish_nothing() {
 
 #[test]
 fn cpu_build_protocol_layout_and_manifest_mismatches_fail_closed() {
-    for field in ["arch", "cpu", "libkrun", "firmware", "worker", "protocol"] {
+    for field in [
+        "arch", "cpu", "libkrun", "init", "firmware", "worker", "protocol",
+    ] {
         let mut changed = json!(profile());
         changed[field] = if field == "protocol" {
             json!(0)
@@ -192,6 +195,9 @@ fn cpu_build_protocol_layout_and_manifest_mismatches_fail_closed() {
     check(manifest()).unwrap();
     for (field, value) in [
         ("manifest_version", json!(0)),
+        ("manifest_version", json!(1)),
+        ("manifest_version", json!(3)),
+        ("libkrun_version", json!("1.19.8")),
         ("libkrun_version", json!("")),
         ("vcpu_count", json!(2)),
         ("devices", json!([])),
@@ -207,5 +213,30 @@ fn cpu_build_protocol_layout_and_manifest_mismatches_fail_closed() {
         let mut data = manifest();
         data[field] = value;
         assert!(check(data).is_err());
+    }
+}
+
+#[test]
+fn upgrading_an_active_producer_does_not_relabel_its_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = RuntimeConfig::new(
+        root.join("worker"),
+        root.join("library"),
+        root.join("firmware"),
+        root.join("state"),
+    );
+    let init = root.join(kumoba_protocol::KRUN_INIT_LIBRARY);
+    let paths = [&config.worker, &config.library, &init, &config.firmware];
+    for path in paths {
+        fs::write(path, b"original").unwrap();
+    }
+    for path in paths {
+        let producer = Producer::stamp(&config).unwrap();
+        producer.check(&config).unwrap();
+        let next = root.join("replacement");
+        fs::write(&next, b"updated").unwrap();
+        fs::rename(next, path).unwrap();
+        assert!(producer.check(&config).is_err());
     }
 }

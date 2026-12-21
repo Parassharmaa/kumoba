@@ -2,3 +2,4 @@ eab15ee324bbd006603af5fbfef4e706d8dff55d6261201e997e71af0f940785  patches/libkru
 2a6e85e82290f0048f278bad1ae54ca2c2f49994125902d81e8745fa0d9f23a6  patches/libkrun-2.0.0/0002-zero-credit-eof.patch
 dec2f53194e76be86bc15cd1c4d94988bac1eb1f0ef771fc5aa1593b5c6903c9  patches/libkrun-2.0.0/0003-snapshot.patch
 61d871298351b792d16613b08d31ca0f232c182aa82909fa4ed9eb101a229689  patches/libkrun-2.0.0/0004-init-workspace.patch
+013eb59488e503fc2eb77ddb71fe7ca70cf98205256a100dba4dc6f5fdb32339  patches/libkrun-2.0.0/0006-check-restore.patch

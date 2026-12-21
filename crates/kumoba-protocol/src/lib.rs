@@ -26,6 +26,8 @@ pub struct HostMount {
 // Host-worker control only. An older worker must reject the first line before
 // it can start a VM with a snapshot that the host still considers reusable.
 pub const PREPARE_RESTORE: &str = "prepare-restore ";
+pub const CHECK_RESTORE: &str = "check-restore\n";
+pub const RESTORE_VALID: &str = "restore-valid";
 pub const RESTORE_READY: &str = "restore-ready";
 pub const COMMIT_RESTORE: &str = "restore\n";
 pub const KRUN_INIT_LIBRARY: &str = if cfg!(target_os = "macos") {

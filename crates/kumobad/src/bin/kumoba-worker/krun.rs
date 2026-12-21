@@ -258,6 +258,7 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
         check!(krun_vmm_builder_ram_mib, vm, config.memory_mib);
         (k.krun_vmm_builder_payload)(vm, payload);
         (k.krun_vmm_builder_devices)(vm, devices);
+        let mut check_only = false;
         if let Some(directory) = &config.restore {
             let c = control
                 .as_ref()
@@ -267,12 +268,26 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
             std::io::stdout().flush()?;
             let mut command = String::new();
             std::io::stdin().lock().read_line(&mut command)?;
-            if command != kumoba_protocol::COMMIT_RESTORE {
-                return Err("restore cancelled before VM start".into());
+            match command.as_str() {
+                kumoba_protocol::CHECK_RESTORE => {
+                    // Resolve before entering build: older libraries must never
+                    // accidentally execute the checkpoint during validation.
+                    let check =
+                        library.get::<unsafe extern "C" fn()>(b"kumoba_check_restore_v2")?;
+                    check();
+                    check_only = true;
+                }
+                kumoba_protocol::COMMIT_RESTORE => {}
+                _ => return Err("restore cancelled before VM start".into()),
             }
             (c.krun_vmm_builder_restore_from)(vm, Slice::path(directory));
         }
         let vmm = create!(krun_vmm_builder_build, vm);
+        if check_only {
+            writeln!(std::io::stdout(), "{}", kumoba_protocol::RESTORE_VALID)?;
+            std::io::stdout().flush()?;
+            std::process::exit(0);
+        }
         // VmmHandle is Send. Transfer its opaque address to the sole control thread.
         let handle = create!(krun_vmm_handle, vmm) as usize;
         std::thread::spawn(move || {

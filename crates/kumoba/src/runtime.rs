@@ -370,7 +370,7 @@ fn machine_shape(directory: &Path) -> Result<MachineShape> {
     )?)?)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub version: u32,
     pub id: SandboxId,

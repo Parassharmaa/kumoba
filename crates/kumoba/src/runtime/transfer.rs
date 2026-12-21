@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     time::Duration,
 };
@@ -19,7 +19,7 @@ use tokio::{
     sync::mpsc,
 };
 
-const MAGIC: &[u8] = b"kumoba-memory\0\x01";
+const MAGIC: &[u8] = b"kumoba-memory\0\x02";
 const MAX_HEADER: usize = 256 * 1024;
 const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_STATE: u64 = 64 << 20;
@@ -27,12 +27,51 @@ const MAX_STATE: u64 = 64 << 20;
 // kernel in addition to the configured RAM. The manifest pins exact offsets.
 const KERNEL_ALLOWANCE: u64 = 256 << 20;
 
+// Record the files before starting a worker. Hash them lazily on transfer
+// only if they still identify the same build. This avoids adding a full
+// firmware read on every ordinary boot and refuses a live package upgrade.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Producer([(u64, u64, i64, i64); 4]);
+
+impl Producer {
+    pub(crate) fn stamp(config: &RuntimeConfig) -> Result<Self> {
+        let identity = |path: &Path| -> io::Result<_> {
+            let file = fs::metadata(path)?;
+            Ok((file.dev(), file.ino(), file.ctime(), file.ctime_nsec()))
+        };
+        Ok(Self([
+            identity(&config.worker)?,
+            identity(&config.library)?,
+            identity(
+                &config
+                    .library
+                    .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY),
+            )?,
+            identity(&config.firmware)?,
+        ]))
+    }
+    pub(crate) fn check(&self, config: &RuntimeConfig) -> Result<()> {
+        if self != &Self::stamp(config)? {
+            return Err(invalid("the worker or VM libraries changed since boot"));
+        }
+        Ok(())
+    }
+    pub(crate) fn profile(&self, config: &RuntimeConfig) -> Result<Profile> {
+        self.check(config)?;
+        let profile = Profile::read(config)?;
+        self.check(config)?;
+        Ok(profile)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     arch: String,
     cpu: String,
     protocol: u32,
     libkrun: String,
+    #[serde(default)]
+    init: String,
     worker: String,
     firmware: String,
 }
@@ -67,6 +106,11 @@ impl Profile {
             // An identical build also pins the snapshot ABI of patched builds
             // that share an upstream version number.
             libkrun: hash_file(&config.library)?,
+            init: hash_file(
+                &config
+                    .library
+                    .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY),
+            )?,
             worker: hash_file(&config.worker)?,
             firmware: hash_file(&config.firmware)?,
         })
@@ -76,6 +120,10 @@ impl Profile {
         for (ok, field) in [
             (self.arch == other.arch, "architecture"),
             (self.cpu == other.cpu, "host CPU"),
+            (
+                !self.init.is_empty() && self.init == other.init,
+                "libkrun_init build",
+            ),
             (self.firmware == other.firmware, "firmware or kernel layout"),
             (self.protocol == other.protocol, "guest protocol"),
             (
@@ -188,8 +236,8 @@ impl Vmm {
         // The exact format, device list and layout are bound to the original
         // manifest digest and producer binary. libkrun checks them again
         // against the actual VM before it maps memory.
-        if self.manifest_version == 0 || self.libkrun_version.is_empty() {
-            return Err(invalid("missing libkrun or manifest version"));
+        if self.manifest_version != 2 || self.libkrun_version != "2.0.0" {
+            return Err(invalid("expected libkrun 2.0.0 snapshot format 2"));
         }
         if self.arch != profile.arch || self.cpu != profile.cpu {
             return Err(invalid("architecture or host CPU"));
@@ -280,6 +328,11 @@ impl Runtime {
     ) -> Result<Outgoing> {
         sandbox.memory_supported("transferring")?;
         let (disk, dir) = sandbox.disk_files();
+        let producer = if fork {
+            Some(sandbox.producer()?)
+        } else {
+            None
+        };
         let (checkpoint, guard, origin) = if fork {
             (Some(self.fork_checkpoint(sandbox).await?), None, None)
         } else {
@@ -305,7 +358,10 @@ impl Runtime {
                 .as_ref()
                 .map_or(dir.as_path(), tempfile::TempDir::path);
             let memory = path.join(MEMORY_DIR);
-            let profile = Profile::read(&inner.config)?;
+            let profile = match producer {
+                Some(producer) => producer.profile(&inner.config)?,
+                None => Profile::read(&inner.config)?,
+            };
             let origin = match origin {
                 Some(origin) => origin,
                 None => Origin::capture(profile.clone(), &memory)?,
@@ -440,9 +496,37 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
         disk_limit: u64,
         count: usize,
     ) -> Result<Vec<Sandbox>> {
+        let producer = Producer::stamp(&runtime.inner.config)?;
         let profile = runtime.transfer_profile().await?;
-        self.install(runtime, config, disk_limit, count, profile)
-            .await
+        let fork = self.fork();
+        let mut copies = self
+            .install(runtime, config, disk_limit, count, profile)
+            .await?;
+        let verify = async {
+            if !fork {
+                let (disk, source) = copies[0].disk_files();
+                let inner = runtime.inner.clone();
+                let scratch = tokio::task::spawn_blocking(move || {
+                    let scratch = tempfile::Builder::new()
+                        .prefix(".creating-")
+                        .permissions(fs::Permissions::from_mode(0o700))
+                        .tempdir_in(inner.config.state_dir.join("sandboxes"))?;
+                    inner.copy_disk_files(disk, &source, scratch.path())?;
+                    Ok::<_, Error>(scratch)
+                })
+                .await??;
+                copies[0].validate_move(scratch.path()).await?;
+            }
+            producer.check(&runtime.inner.config)
+        }
+        .await;
+        if let Err(error) = verify {
+            for copy in &mut copies {
+                let _ = copy.delete().await;
+            }
+            return Err(error);
+        }
+        Ok(copies)
     }
 
     async fn install(
