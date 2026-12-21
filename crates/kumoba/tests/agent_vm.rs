@@ -273,13 +273,58 @@ async fn read(
     sandbox: &mut kumoba::Sandbox,
     script: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let output = sandbox.exec(shell(script)).await?;
+    let output = sandbox.exec(shell(script)).await.map_err(|error| {
+        format!(
+            "guest command {script:?} failed in {}: {error}",
+            sandbox.id()
+        )
+    })?;
     assert_eq!(
         output.termination,
         Termination::Exited(0),
         "{script}: {output:?}"
     );
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
+}
+
+// The bundled ARM kernel uses DT and disables CONFIG_VIRT_DRIVERS.
+// The ACPI generation ID and its reserved page are x86_64-only.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// Only add_vmfork_randomness emits this notice. The fork agent's entropy
+// ioctls cannot satisfy this check. The GED handler runs asynchronously.
+async fn expect_vm_reseeds(
+    sandbox: &mut kumoba::Sandbox,
+    expected: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let script = "dmesg | grep -c 'crng reseeded due to virtual machine fork' || true";
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let count = read(sandbox, script).await?.parse::<usize>()?;
+        if count >= expected || std::time::Instant::now() >= deadline {
+            assert_eq!(count, expected, "VMGenID reseeds in {}", sandbox.id());
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn saved_generation(
+    state: &std::path::Path,
+    sandbox: &kumoba::Sandbox,
+) -> std::io::Result<[u8; 16]> {
+    use std::os::unix::fs::FileExt;
+
+    // The first RAM region starts at GPA and file offset zero. Read the
+    // reserved page below the RSDP without granting the guest /dev/mem access.
+    let image = state
+        .join("sandboxes")
+        .join(sandbox.id().to_string())
+        .join("memory/memory.img");
+    let mut id = [0; 16];
+    std::fs::File::open(image)?.read_exact_at(&mut id, 0xdf000)?;
+    assert_ne!(id, [0; 16]);
+    Ok(id)
 }
 
 fn number(text: &str) -> f64 {
@@ -334,6 +379,8 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     sandbox.resume().await?;
     eprintln!("resume took {:?}", timer.elapsed());
     assert!(!sandbox.is_paused());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    expect_vm_reseeds(&mut sandbox, 0).await?;
     let counted = number(&read(&mut sandbox, &alive).await?);
     assert!(counted > 0.0);
 
@@ -345,6 +392,10 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     let timer = std::time::Instant::now();
     sandbox.hibernate().await?;
     eprintln!("hibernate took {:?}", timer.elapsed());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut generations = std::collections::BTreeSet::new();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    generations.insert(saved_generation(state.path(), &sandbox)?);
     let saved = std::fs::read_dir(
         state
             .path()
@@ -377,6 +428,8 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     assert_eq!(sandbox.take_restore_error(), None);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
     tokio::time::sleep(Duration::from_millis(500)).await;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    expect_vm_reseeds(&mut sandbox, 1).await?;
     let after = number(&read(&mut sandbox, &alive).await?);
     assert!(
         after > counted,
@@ -408,9 +461,13 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .await?,
         "written"
     );
-    for cycle in 1..=10 {
-        eprintln!("restore cycle {cycle}");
+    const CYCLES: usize = 10;
+    for cycle in 1..=CYCLES {
+        eprintln!("memory cycle {cycle}: hibernating");
         sandbox.hibernate().await?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(generations.insert(saved_generation(state.path(), &sandbox)?));
+        eprintln!("memory cycle {cycle}: restoring");
         sandbox.resume().await?;
         if let Some(error) = sandbox.take_restore_error() {
             let log = std::fs::read_to_string(
@@ -424,6 +481,8 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
             panic!("restore {cycle} fell back to a cold boot: {error}\n{log}");
         }
         assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        expect_vm_reseeds(&mut sandbox, cycle + 1).await?;
         let again = number(&read(&mut sandbox, &alive).await?);
         assert!(
             again > counted,
@@ -432,15 +491,20 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     }
 
     let timer = std::time::Instant::now();
+    eprintln!("memory cycles complete, forking into two children");
     let mut children = runtime.fork(&mut sandbox, 2).await?;
     eprintln!("fork into 2 took {:?}", timer.elapsed());
     assert_eq!(children.len(), 2);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    expect_vm_reseeds(&mut sandbox, CYCLES + 1).await?;
     let parent_id = read(&mut sandbox, "cat /etc/machine-id").await?;
     let mut identities = std::collections::BTreeSet::new();
     for (index, child) in children.iter_mut().enumerate() {
         assert_eq!(read(child, "cat /mnt/ram/marker").await?, "parent");
         assert_eq!(read(child, "cat /root/after").await?, "written");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        expect_vm_reseeds(child, CYCLES + 2).await?;
         let child_count = number(&read(child, &alive).await?);
         assert!(child_count >= counted);
         let id = read(child, "cat /etc/machine-id").await?;
@@ -470,7 +534,14 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         "parent\nnone"
     );
 
+    for child in &mut children {
+        child.hibernate().await?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(generations.insert(saved_generation(state.path(), child)?));
+    }
     sandbox.hibernate().await?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert!(generations.insert(saved_generation(state.path(), &sandbox)?));
     let image = state
         .path()
         .join("sandboxes")
@@ -487,7 +558,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
             if file == "manifest.json" {
                 let mut header: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&original)?)?;
-                assert_eq!(header["manifest_version"], 2);
+                assert_eq!(header["manifest_version"], 3);
                 assert_eq!(header["libkrun_version"], "2.0.0");
                 header["manifest_version"] = 1.into();
                 header["libkrun_version"] = "1.19.8".into();
@@ -533,7 +604,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         sandbox.hibernate().await?;
         let manifest = image.with_file_name("manifest.json");
         let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-        assert_eq!(header["manifest_version"], 2);
+        assert_eq!(header["manifest_version"], 3);
         assert_eq!(header["libkrun_version"], "2.0.0");
         header["manifest_version"] = 1.into();
         header["libkrun_version"] = "1.19.8".into();

@@ -1,3 +1,15 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 0541129..2515d92 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -717,6 +717,7 @@ dependencies = [
+ name = "krun-hvf"
+ version = "0.1.0-2.0.0"
+ dependencies = [
++ "cc",
+  "crossbeam-channel",
+  "krun-arch",
+  "libloading",
 diff --git a/bindings/libkrun-via-cdylib/ffier-krun.json b/bindings/libkrun-via-cdylib/ffier-krun.json
 index 5fe1155..8ce7fb4 100644
 --- a/bindings/libkrun-via-cdylib/ffier-krun.json
@@ -476,11 +488,45 @@ index 697787b..bc6066e 100644
          }
          Ok(())
      }
+diff --git a/src/hvf/Cargo.toml b/src/hvf/Cargo.toml
+index dd5e305..e800a85 100644
+--- a/src/hvf/Cargo.toml
++++ b/src/hvf/Cargo.toml
+@@ -13,3 +13,6 @@ libloading = "0.8"
+ log = "0.4.0"
+
+ arch = { package = "krun-arch", version = "=0.1.0-2.0.0", path = "../arch" }
++
++[build-dependencies]
++cc = "1"
+diff --git a/src/hvf/build.rs b/src/hvf/build.rs
+new file mode 100644
+index 0000000..804f60e
+--- /dev/null
++++ b/src/hvf/build.rs
+@@ -0,0 +1,6 @@
++fn main() {
++    if std::env::var("TARGET").unwrap() == "aarch64-apple-darwin" {
++        println!("cargo:rerun-if-changed=src/simd.c");
++        cc::Build::new().file("src/simd.c").compile("krun_hvf_simd");
++    }
++}
 diff --git a/src/hvf/src/lib.rs b/src/hvf/src/lib.rs
-index ec066fb..c5c502e 100644
+index ec066fb..8ec8090 100644
 --- a/src/hvf/src/lib.rs
 +++ b/src/hvf/src/lib.rs
-@@ -121,6 +121,7 @@ pub enum Error {
+@@ -32,6 +32,10 @@ use log::debug;
+
+ unsafe extern "C" {
+     pub fn mach_absolute_time() -> u64;
++    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++    fn krun_hvf_get_q(cpu: hv_vcpu_t, reg: u32, bytes: *mut u8) -> hv_return_t;
++    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++    fn krun_hvf_set_q(cpu: hv_vcpu_t, reg: u32, bytes: *const u8) -> hv_return_t;
+ }
+
+ const HV_EXIT_REASON_CANCELED: hv_exit_reason_t = 0;
+@@ -121,6 +125,7 @@ pub enum Error {
      VcpuReadRegister,
      VcpuReadSystemRegister,
      VcpuRequestExit,
@@ -488,7 +534,7 @@ index ec066fb..c5c502e 100644
      VcpuRun,
      VcpuSetPendingIrq,
      VcpuSetRegister,
-@@ -154,6 +155,9 @@ impl Display for Error {
+@@ -154,6 +159,9 @@ impl Display for Error {
              VcpuReadRegister => write!(f, "Error reading HVF vCPU register"),
              VcpuReadSystemRegister => write!(f, "Error reading HVF vCPU system register"),
              VcpuRequestExit => write!(f, "Error requesting HVF vCPU exit"),
@@ -498,7 +544,7 @@ index ec066fb..c5c502e 100644
              VcpuRun => write!(f, "Error running HVF vCPU"),
              VcpuSetPendingIrq => write!(f, "Error setting HVF vCPU pending irq"),
              VcpuSetRegister => write!(f, "Error setting HVF vCPU register"),
-@@ -211,6 +215,38 @@ pub fn vcpu_set_pending_irq(
+@@ -211,6 +219,38 @@ pub fn vcpu_set_pending_irq(
      }
  }
 
@@ -537,7 +583,7 @@ index ec066fb..c5c502e 100644
  pub fn vcpu_set_vtimer_mask(vcpuid: u64, masked: bool) -> Result<(), Error> {
      let ret = unsafe { hv_vcpu_set_vtimer_mask(vcpuid, masked) };
 
-@@ -379,13 +415,125 @@ pub struct HvfVcpu<'a> {
+@@ -379,13 +419,125 @@ pub struct HvfVcpu<'a> {
      mmio_buf: [u8; 8],
      pending_mmio_read: Option<MmioRead>,
      pending_advance_pc: bool,
@@ -664,7 +710,7 @@ index ec066fb..c5c502e 100644
  impl HvfVcpu<'_> {
      pub fn new(mpidr: u64, nested_enabled: bool) -> Result<Self, Error> {
          let mut vcpuid: hv_vcpu_t = 0;
-@@ -429,7 +577,7 @@ impl HvfVcpu<'_> {
+@@ -429,7 +581,7 @@ impl HvfVcpu<'_> {
              mmio_buf: [0; 8],
              pending_mmio_read: None,
              pending_advance_pc: false,
@@ -673,7 +719,7 @@ index ec066fb..c5c502e 100644
              nested_enabled,
              vtimer_offset: Cell::new(0),
          })
-@@ -620,8 +768,136 @@ impl HvfVcpu<'_> {
+@@ -620,8 +772,134 @@ impl HvfVcpu<'_> {
          Ok(())
      }
 
@@ -723,12 +769,12 @@ index ec066fb..c5c502e 100644
 +            .collect::<Result<Vec<_>, Error>>()?;
 +        let simd = (0u32..32)
 +            .map(|q| {
-+                let mut val: hv_simd_fp_uchar16_t = 0;
-+                let ret = unsafe { hv_vcpu_get_simd_fp_reg(self.vcpuid, q, &mut val) };
++                let mut val = [0u8; 16];
++                let ret = unsafe { krun_hvf_get_q(self.vcpuid, q, val.as_mut_ptr()) };
 +                if ret != HV_SUCCESS {
 +                    Err(Error::VcpuReadRegister)
 +                } else {
-+                    Ok(val)
++                    Ok(u128::from_le_bytes(val))
 +                }
 +            })
 +            .collect::<Result<Vec<_>, _>>()?;
@@ -795,9 +841,7 @@ index ec066fb..c5c502e 100644
 +        self.write_reg(hv_reg_t_HV_REG_FPCR, state.fpcr)?;
 +        self.write_reg(hv_reg_t_HV_REG_FPSR, state.fpsr)?;
 +        for (q, &val) in state.simd.iter().enumerate() {
-+            let ret = unsafe {
-+                hv_vcpu_set_simd_fp_reg(self.vcpuid, q as u32, val as hv_simd_fp_uchar16_t)
-+            };
++            let ret = unsafe { krun_hvf_set_q(self.vcpuid, q as u32, val.to_le_bytes().as_ptr()) };
 +            if ret != HV_SUCCESS {
 +                return Err(Error::VcpuSetRegister);
 +            }
@@ -811,7 +855,7 @@ index ec066fb..c5c502e 100644
              return;
          }
 
-@@ -633,7 +909,7 @@ impl HvfVcpu<'_> {
+@@ -633,7 +911,7 @@ impl HvfVcpu<'_> {
          vcpu_list.set_vtimer_irq(self.vcpuid);
          if !irq_state {
              vcpu_set_vtimer_mask(self.vcpuid, false).unwrap();
@@ -820,7 +864,7 @@ index ec066fb..c5c502e 100644
          }
      }
 
-@@ -667,29 +943,7 @@ impl HvfVcpu<'_> {
+@@ -667,29 +945,7 @@ impl HvfVcpu<'_> {
      pub fn run(&mut self, vcpu_list: Arc<dyn Vcpus>) -> Result<VcpuExit<'_>, Error> {
          let pending_irq = vcpu_list.has_pending_irq(self.vcpuid);
 
@@ -851,7 +895,7 @@ index ec066fb..c5c502e 100644
          if pending_irq {
              vcpu_set_pending_irq(self.vcpuid, InterruptType::Irq, true)?;
          }
-@@ -702,7 +956,7 @@ impl HvfVcpu<'_> {
+@@ -702,7 +958,7 @@ impl HvfVcpu<'_> {
          match self.vcpu_exit.reason {
              HV_EXIT_REASON_EXCEPTION => { /* This is the main one, handle below. */ }
              HV_EXIT_REASON_VTIMER_ACTIVATED => {
@@ -860,7 +904,7 @@ index ec066fb..c5c502e 100644
                  return Ok(VcpuExit::VtimerActivated);
              }
              HV_EXIT_REASON_CANCELED => return Ok(VcpuExit::Canceled),
-@@ -827,15 +1081,11 @@ impl HvfVcpu<'_> {
+@@ -827,15 +1083,11 @@ impl HvfVcpu<'_> {
 
                  // Also CNTV_CVAL & CNTV_CVAL_EL0
                  let cval = self.read_sys_reg(hv_sys_reg_t_HV_SYS_REG_CNTV_CVAL_EL0)?;
@@ -881,8 +925,37 @@ index ec066fb..c5c502e 100644
                  if now > cval {
                      return Ok(VcpuExit::WaitForEventExpired);
                  }
+diff --git a/src/hvf/src/simd.c b/src/hvf/src/simd.c
+new file mode 100644
+index 0000000..523e0e1
+--- /dev/null
++++ b/src/hvf/src/simd.c
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: Apache-2.0
++#include <Hypervisor/Hypervisor.h>
++#include <string.h>
++
++_Static_assert(sizeof(hv_simd_fp_uchar16_t) == 16, "unexpected HVF SIMD width");
++
++// Apple's setter takes an ext_vector_type in v0. Rust's u128 has the same
++// size but a different calling convention. Keep the vector inside C.
++hv_return_t krun_hvf_set_q(hv_vcpu_t cpu, uint32_t reg, const uint8_t *bytes)
++{
++    hv_simd_fp_uchar16_t value;
++    memcpy(&value, bytes, sizeof(value));
++    return hv_vcpu_set_simd_fp_reg(cpu, (hv_simd_fp_reg_t)reg, value);
++}
++
++hv_return_t krun_hvf_get_q(hv_vcpu_t cpu, uint32_t reg, uint8_t *bytes)
++{
++    hv_simd_fp_uchar16_t value;
++    hv_return_t ret = hv_vcpu_get_simd_fp_reg(cpu, (hv_simd_fp_reg_t)reg, &value);
++    if (ret == HV_SUCCESS)
++        memcpy(bytes, &value, sizeof(value));
++    return ret;
++}
 diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
-index 6a8dda2..3f05b03 100644
+index 6a8dda2..446478a 100644
 --- a/src/libkrun/src/api/vmm_builder.rs
 +++ b/src/libkrun/src/api/vmm_builder.rs
 @@ -365,7 +365,7 @@ impl VmmHandle {
@@ -965,12 +1038,12 @@ index 6a8dda2..3f05b03 100644
 +// start vCPUs immediately in build(), before the host commits its manifest.
 +#[cfg(all(target_arch = "aarch64", unix, feature = "blk", feature = "ffi"))]
 +#[unsafe(no_mangle)]
-+pub extern "C" fn krun_kumoba_arm_parked_restore_v1() {}
++pub extern "C" fn krun_kumoba_arm_parked_restore_v2() {}
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index f4e4b64..89e6eb4 100644
+index de9ed96..5a773b9 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
-@@ -1444,7 +1444,9 @@ pub fn build_microvm(
+@@ -1455,7 +1455,9 @@ pub fn build_microvm(
          .map_err(StartMicrovmError::Internal)?;
 
      let mut vmm = Vmm {
@@ -979,9 +1052,9 @@ index f4e4b64..89e6eb4 100644
 +        intc: Some(intc.clone()),
 +        #[cfg(unix)]
          devices_paused: false,
-         guest_memory,
-         shm_manager,
-@@ -1651,9 +1653,20 @@ pub fn build_microvm(
+         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))]
+         vmgenid_enabled: vm_resources.acpi_enabled && !cfg!(feature = "tee"),
+@@ -1664,9 +1666,20 @@ pub fn build_microvm(
          println!("Starting TEE/microVM.");
      }
 
@@ -991,7 +1064,7 @@ index f4e4b64..89e6eb4 100644
 +    for vcpu in &mut vcpus {
 +        vcpu.set_intc(intc.clone());
 +    }
-     if let Some(dir) = restore_from {
+     if let Some(ref dir) = restore_from {
 -        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))]
 +        #[cfg(all(
 +            unix,
@@ -1002,19 +1075,19 @@ index f4e4b64..89e6eb4 100644
 +            #[cfg(target_arch = "x86_64")]
              if vmm.pci_device_manager.is_some()
                  || vm_resources.split_irqchip
-                 || cfg!(feature = "tee")
-@@ -1662,7 +1675,32 @@ pub fn build_microvm(
-                     "requires MMIO and in-kernel irqchip without TEE".into(),
+                 || !vmm.vmgenid_enabled
+@@ -1675,7 +1688,32 @@ pub fn build_microvm(
+                     "requires ACPI, MMIO and in-kernel irqchip without TEE".into(),
                  ));
              }
--            apply_restore(&vmm, &vcpus, &dir)?;
+-            apply_restore(&vmm, &vcpus, dir)?;
 +            #[cfg(target_os = "macos")]
 +            if vm_resources.nested_enabled {
 +                return Err(StartMicrovmError::Restore(
 +                    "nested HVF is unsupported".into(),
 +                ));
 +            }
-+            let _state = apply_restore(&mut vmm, &vcpus, &dir)?;
++            let _state = apply_restore(&mut vmm, &vcpus, dir)?;
 +            #[cfg(target_arch = "aarch64")]
 +            {
 +                vmm.devices_paused = true;
@@ -1037,7 +1110,7 @@ index f4e4b64..89e6eb4 100644
              for device in vmm.mmio_device_manager.snapshottables() {
                  let mut device = device.lock().unwrap();
                  device.resume().map_err(|e| {
-@@ -1673,14 +1711,20 @@ pub fn build_microvm(
+@@ -1686,9 +1724,13 @@ pub fn build_microvm(
                  })?;
              }
          }
@@ -1053,6 +1126,10 @@ index f4e4b64..89e6eb4 100644
              dir.display()
          )));
      }
+@@ -1704,8 +1746,10 @@ pub fn build_microvm(
+         })
+         .map_err(StartMicrovmError::VmGenId)?;
+     }
 -    vmm.start_vcpus(vcpus)
 -        .map_err(StartMicrovmError::Internal)?;
 +    if !vcpus.is_empty() {
@@ -1062,7 +1139,7 @@ index f4e4b64..89e6eb4 100644
 
      // Clippy thinks we don't need Arc<Mutex<...
      // but we don't want to change the event_manager interface
-@@ -3312,13 +3356,18 @@ pub mod tests {
+@@ -3337,13 +3381,18 @@ pub mod tests {
      }
  }
 
@@ -1084,7 +1161,7 @@ index f4e4b64..89e6eb4 100644
      use super::vstate::VmState;
 
      let restore = |e: String| StartMicrovmError::Restore(e);
-@@ -3335,20 +3384,25 @@ fn apply_restore(
+@@ -3360,20 +3409,25 @@ fn apply_restore(
          &manifest.regions,
      )
      .map_err(|e| restore(e.to_string()))?;
@@ -1122,13 +1199,15 @@ index f4e4b64..89e6eb4 100644
      for (device, saved) in vmm
          .mmio_device_manager
          .snapshottables()
-@@ -3370,5 +3424,5 @@ fn apply_restore(
+@@ -3395,7 +3449,7 @@ fn apply_restore(
              })
              .map_err(|e| restore(format!("cannot restore device {}: {e:?}", saved.id)))?;
      }
 -    Ok(())
 +    Ok(state)
  }
+
+ #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
 diff --git a/src/libkrun/src/vmm/device_manager/hvf/mmio.rs b/src/libkrun/src/vmm/device_manager/hvf/mmio.rs
 index 6e26990..8c3d41c 100644
 --- a/src/libkrun/src/vmm/device_manager/hvf/mmio.rs
@@ -1522,7 +1601,7 @@ index 8807939..052ade3 100644
 
  /// Wrapper over Vcpu that hides the underlying interactions with the Vcpu thread.
 diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
-index da35a5f..4a1215c 100644
+index d6f66f5..be2c545 100644
 --- a/src/libkrun/src/vmm/mod.rs
 +++ b/src/libkrun/src/vmm/mod.rs
 @@ -24,10 +24,19 @@ pub mod vmm_config;
@@ -1555,9 +1634,9 @@ index da35a5f..4a1215c 100644
 +    intc: Option<IrqChip>,
 +    #[cfg(unix)]
      pub(crate) devices_paused: bool,
-     // Guest VM core resources.
-     pub(crate) guest_memory: GuestMemoryMmap,
-@@ -237,7 +248,6 @@ enum VcpuRunState {
+     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))]
+     pub(crate) vmgenid_enabled: bool,
+@@ -239,7 +250,6 @@ enum VcpuRunState {
  pub enum VmCtl {
      Pause,
      Resume,
@@ -1565,7 +1644,7 @@ index da35a5f..4a1215c 100644
      Sync(
          Option<std::path::PathBuf>,
          bool,
-@@ -261,6 +271,12 @@ impl Vmm {
+@@ -263,6 +273,12 @@ impl Vmm {
                  .push(vcpu.start_threaded().map_err(Error::VcpuHandle)?);
          }
 
@@ -1578,7 +1657,7 @@ index da35a5f..4a1215c 100644
          // The vcpus start off in the `Paused` state, let them run.
          self.resume_vcpus()?;
 
-@@ -309,10 +325,19 @@ impl Vmm {
+@@ -311,10 +327,19 @@ impl Vmm {
      /// Idempotent: pausing an already-paused VM is a no-op.
      #[cfg(target_os = "macos")]
      pub fn pause(&mut self) -> std::result::Result<(), String> {
@@ -1599,7 +1678,7 @@ index da35a5f..4a1215c 100644
          for h in &self.vcpus_handles {
              h.send_event(VcpuEvent::Pause)
                  .map_err(|e| format!("vcpu pause event: {e:?}"))?;
-@@ -343,6 +368,15 @@ impl Vmm {
+@@ -345,6 +370,15 @@ impl Vmm {
          if !self.paused {
              return Ok(());
          }
@@ -1615,7 +1694,7 @@ index da35a5f..4a1215c 100644
          let paused_ticks = unsafe { hvf::mach_absolute_time() }.saturating_sub(self.paused_at);
          for h in &self.vcpus_handles {
              h.send_event(VcpuEvent::Resume(paused_ticks))
-@@ -363,19 +397,30 @@ impl Vmm {
+@@ -365,19 +399,30 @@ impl Vmm {
          Ok(())
      }
 
@@ -1651,7 +1730,7 @@ index da35a5f..4a1215c 100644
                  None => vm.pause(),
              },
              Self::resume,
-@@ -482,7 +527,11 @@ impl Vmm {
+@@ -484,7 +529,11 @@ impl Vmm {
              .collect()
      }
 
@@ -1664,7 +1743,7 @@ index da35a5f..4a1215c 100644
      pub fn snapshot_manifest(&self, vcpu_count: u8) -> snapshot::Manifest {
          snapshot::Manifest {
              manifest_version: snapshot::MANIFEST_VERSION,
-@@ -500,11 +549,20 @@ impl Vmm {
+@@ -502,14 +551,24 @@ impl Vmm {
          }
      }
 
@@ -1676,6 +1755,10 @@ index da35a5f..4a1215c 100644
 +    ))]
      pub fn snapshot(&mut self, dir: &std::path::Path) -> std::result::Result<(), String> {
 +        #[cfg(target_arch = "x86_64")]
+         if !self.vmgenid_enabled {
+             return Err("snapshots require ACPI VM generation ID".into());
+         }
++        #[cfg(target_arch = "x86_64")]
          if self.pci_device_manager.is_some() {
              return Err("snapshots require MMIO devices".into());
          }
@@ -1686,7 +1769,7 @@ index da35a5f..4a1215c 100644
          self.pause()?;
          if !self.devices_paused {
              let devices = self.mmio_device_manager.snapshottables().to_vec();
-@@ -532,20 +590,26 @@ impl Vmm {
+@@ -537,20 +596,26 @@ impl Vmm {
              }
              self.devices_paused = true;
          }
@@ -1727,7 +1810,7 @@ index da35a5f..4a1215c 100644
          let mut devices = Vec::new();
          for device in self.mmio_device_manager.snapshottables() {
              let device = device.lock().unwrap();
-@@ -754,12 +818,11 @@ impl Subscriber for Vmm {
+@@ -759,12 +824,11 @@ impl Subscriber for Vmm {
                  let res = match req {
                      VmCtl::Pause => self.pause(),
                      VmCtl::Resume => self.resume(),
@@ -1742,10 +1825,10 @@ index da35a5f..4a1215c 100644
                                  vm.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
                              })
 diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
-index b54e800..8631af8 100644
+index db87787..30d1f5e 100644
 --- a/src/libkrun/src/vmm/snapshot.rs
 +++ b/src/libkrun/src/vmm/snapshot.rs
-@@ -73,24 +73,45 @@ pub struct Vmstate {
+@@ -74,24 +74,45 @@ pub struct Vmstate {
  }
 
  pub fn host_cpu() -> String {
@@ -1807,7 +1890,7 @@ index b54e800..8631af8 100644
  }
 
  impl Manifest {
-@@ -214,13 +235,15 @@ pub fn map_memory(
+@@ -241,13 +262,15 @@ pub fn map_memory(
          let aligned = (host as u64).is_multiple_of(page)
              && saved.size.is_multiple_of(page)
              && saved.offset.is_multiple_of(page);
@@ -1825,7 +1908,7 @@ index b54e800..8631af8 100644
                      file.as_raw_fd(),
                      saved.offset as libc::off_t,
                  )
-@@ -406,3 +429,17 @@ mod tests {
+@@ -537,3 +560,17 @@ mod tests {
          fs::remove_dir_all(&dir).unwrap();
      }
  }
@@ -2255,7 +2338,7 @@ index 0000000..c8f080c
 +    }
 +}
 diff --git a/src/libkrun/src/vmm/tests.rs b/src/libkrun/src/vmm/tests.rs
-index 4c82b6b..458737d 100644
+index 4c82b6b..ad0645a 100644
 --- a/src/libkrun/src/vmm/tests.rs
 +++ b/src/libkrun/src/vmm/tests.rs
 @@ -68,6 +68,8 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
@@ -2275,3 +2358,39 @@ index 4c82b6b..458737d 100644
          VmCtl::Pause => vmm.pause().unwrap(),
          VmCtl::Resume => vmm.resume().unwrap(),
      }
+@@ -111,3 +114,35 @@ fn test_resume_handles_terminal_responses() {
+         VmCtl::Resume,
+     );
+ }
++
++#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
++#[test]
++#[ignore = "requires an entitled process and Hypervisor.framework"]
++fn snapshot_simd_round_trip() {
++    use hvf::{
++        HvfVm,
++        bindings::{HV_SUCCESS, hv_vcpu_destroy, hv_vm_destroy},
++    };
++    let mut info = ArchMemoryInfo::default();
++    let _vm = HvfVm::new(&mut info, false).unwrap();
++    let _gic = devices::legacy::HvfGicV3::new(1).unwrap();
++    let mut cpu = HvfVcpu::new(0, false).unwrap();
++    cpu.set_initial_state(info.ipa_size, 0, 0).unwrap();
++    let mut saved = cpu.save_state().unwrap();
++    assert_eq!(saved.simd.len(), 32);
++    for (q, value) in saved.simd.iter_mut().enumerate() {
++        *value = u128::from_le_bytes(std::array::from_fn(|lane| {
++            ((q * 17 + lane) % 255 + 1) as u8
++        }));
++    }
++    cpu.restore_state(&saved, 0).unwrap();
++    let captured = cpu.save_state().unwrap();
++    assert_eq!(captured.simd, saved.simd);
++    saved.simd.fill(0);
++    cpu.restore_state(&saved, 0).unwrap();
++    assert_eq!(cpu.save_state().unwrap().simd, saved.simd);
++    cpu.restore_state(&captured, 0).unwrap();
++    assert_eq!(cpu.save_state().unwrap().simd, captured.simd);
++    assert_eq!(unsafe { hv_vcpu_destroy(cpu.id()) }, HV_SUCCESS);
++    assert_eq!(unsafe { hv_vm_destroy() }, HV_SUCCESS);
++}

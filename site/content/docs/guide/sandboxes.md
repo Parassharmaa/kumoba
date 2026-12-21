@@ -91,7 +91,12 @@ kumoba resume "$id"      # restore it, every process where it was
 kumoba fork "$id" --count 3   # three new sandboxes that carry on from this moment
 ```
 
-A paused sandbox keeps its running slot and its RAM. A hibernated one frees both, and its saved memory takes about as much disk as the guest has written to its RAM; `kumoba stop` discards it. A fork pauses the sandbox for a moment, then starts each copy with its own disk, random seed and machine id, without the original's secrets.
+A paused sandbox keeps its running slot and its RAM. A hibernated one frees both, and its saved memory takes about as much disk as the guest has written to its RAM; `kumoba stop` discards it. A fork pauses the sandbox for a moment, then starts each copy with its own disk. Each child gets fresh entropy. If the original had a machine ID, the agent replaces it in each child. The child does not inherit secrets configured through kumobad.
+
+The bundled ARM kernel has no VMGenID driver. On x86_64 Linux, each restore from hibernation and each fork changes the VM generation ID and signals the guest kernel to reseed its random number generator. Pausing and resuming keeps the same ID.
+
+> [!WARNING]
+> A fork copies everything already in process memory, including keys, TLS sessions and the state of random number and UUID generators. Processes can run before the kernel handles the signal. Fork before starting sensitive applications, or stop them before forking and restart them separately in each child. If you keep them running, arrange for them to reseed their generators, rotate keys that must be unique and establish new sessions before using them.
 
 A pause keeps connections open unless a peer times out. After a restore, or in a forked child, listening sockets survive but clients must reconnect. The parent keeps its connections. Check the outcome of interrupted commands and transfers before trying again. Close any live views before hibernating if you want the sandbox to stay asleep. A reconnect through a preview link can wake it. [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork) has the details.
 

@@ -91,10 +91,12 @@ check browser-field "$("${cli[@]}" browser snapshot --json)" "$marker"
 check browser-control "$("${cli[@]}" ui-tree --limit 500)" 'entry "Address and search bar"'
 python3 -I "$(dirname "$0")/mcp-smoke.py" --desktop "${cli[@]}"
 if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then
-  memory_marker="memory-$$"
-  "${cli[@]}" exec "$id" --user kumoba -- sh -c "echo $memory_marker > /dev/shm/desktop-memory"
+  echo "desktop snapshot timings (2048 MiB, 2 vCPUs, browser open, ${cli[0]})"
   timed() { local started; started=$(date +%s%N); "$@"; echo "$(( ($(date +%s%N) - started) / 1000000 ))" > "$scratch/ms"; }
   restore_cycle() {
+    # Change a RAM-only value each time to catch a stale private mapping.
+    memory_marker="memory-$$-$1"
+    "${cli[@]}" exec "$id" --user kumoba -- sh -c "echo $memory_marker > /dev/shm/desktop-memory"
     timed "${cli[@]}" hibernate "$id" > "$scratch/hibernated"
     check "hibernate-$1" "$(cat "$scratch/hibernated")" '"hibernated":true'
     saved=""
@@ -111,6 +113,7 @@ if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then
   }
   for cycle in 1 2 3 4; do restore_cycle "$cycle"; done
   check resume-browser "$("${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
+  check resume-browser-field "$("${cli[@]}" browser snapshot --json)" "$marker"
   check resume-screenshot "$("${cli[@]}" screenshot --settle -o "$scratch/resumed.png")" "1024x768"
   check resume-click "$("${cli[@]}" click "$x" "$y" --json)" "\"x\":$x"
   check resume-live-view "$("${cli[@]}" desktop --user kumoba --json)" '"painted":true'
@@ -119,6 +122,9 @@ if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then
   echo "desktop fork took $(cat "$scratch/ms") ms"
   child=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sandboxes"][0]["id"])' "$scratch/forked")
   exact fork-memory "$("${cli[@]}" exec "$child" -- cat /dev/shm/desktop-memory)" "$memory_marker"
+  "${cli[@]}" exec "$child" --user kumoba -- sh -c 'echo child > /dev/shm/desktop-memory'
+  exact fork-child-write "$("${cli[@]}" exec "$child" -- cat /dev/shm/desktop-memory)" child
+  exact fork-parent-memory "$("${cli[@]}" exec "$id" -- cat /dev/shm/desktop-memory)" "$memory_marker"
   check fork-browser "$(KUMOBA_SANDBOX=$child "${cli[@]}" ui-tree --limit 500)" 'link "kumoba smoke link"'
   check fork-screenshot "$(KUMOBA_SANDBOX=$child "${cli[@]}" screenshot --settle -o "$scratch/child.png")" "1024x768"
   check fork-live-view "$(KUMOBA_SANDBOX=$child "${cli[@]}" desktop --user kumoba --json)" '"painted":true'

@@ -87,7 +87,7 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             bash scripts/prepare-linux-host.sh
             source .local/linux-host.env
-            nm -D "$KUMOBAD_LIBKRUN" | grep -F ' krun_kumoba_arm_parked_restore_v1'
+            nm -D "$KUMOBAD_LIBKRUN" | grep -F ' krun_kumoba_arm_parked_restore_v2'
           else
             brew install e2fsprogs
             rustup toolchain install 1.99.0 --profile minimal --component rustfmt

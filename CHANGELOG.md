@@ -6,6 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
+- On x86_64 Linux, hibernate and fork now batch adjacent nonzero memory pages into fewer writes while keeping zero pages sparse.
 - Linux packages now include libkrun 2.0.0, libkrun_init and libkrunfw 6.1.1. Resume hibernated sandboxes and save work to disk before upgrading. Older memory snapshots start from the existing disk and lose RAM-only state. Existing macOS installations with libkrun 1.x and libkrunfw 5 remain supported.
 - The TypeScript MCP server avoids repeatedly copying the start of command output and files that arrive in small chunks.
 - Paging through sandbox events and access logs now reuses recent file offsets, so fetching the next page or polling for new events avoids rereading the hour from the start.
@@ -15,6 +16,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 - Pause, hibernate and fork Linux sandboxes on arm64 Linux with KVM or Apple silicon with Hypervisor.framework. Hibernation and fork require a kernel GICv3. Mac releases now include the patched VM libraries.
 - The TypeScript SDK names missing fleet hosts on list, event and access-log pages. Use `kumoba.accessLogPage()` to resume a partial read or catch `AccessLogIncompleteError` from `kumoba.accessLog()`.
+- On x86_64 Linux, each restore from hibernation and each forked child gets a fresh VM generation ID so the guest kernel can reseed its random number generator. Running applications still need to refresh their own random state, keys and sessions.
 - Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. The default image's `kumoba-browse` now uses a dedicated profile with loopback debugging enabled.
 - Live views reconnect after a transport reset. The CLI and TypeScript SDK retry interrupted reads once after a confirmed restore. The access log marks connections cut off by hibernation as `reset`.
 - Desktop screenshots and UI trees now return a `stateId`. Use it to reject input when the observation has changed, or send up to 32 ordered inputs together with `kumoba actions`, the HTTP API, MCP or the TypeScript SDK.

@@ -90,6 +90,8 @@
               ./patches/libkrun-2.0.0/0002-zero-credit-eof.patch
               ./patches/libkrun-2.0.0/0003-snapshot.patch
               ./patches/libkrun-2.0.0/0004-init-workspace.patch
+              ./patches/libkrun-2.0.0/0005-sparse-writes.patch
+              ./patches/libkrun-2.0.0/0006-vmgenid.patch
               ./patches/libkrun-2.0.0/0007-arm-snapshot.patch
             ];
 
@@ -99,7 +101,7 @@
               paths = [
                 (rustPlatform.fetchCargoVendor {
                   inherit (finalAttrs) src patches;
-                  hash = "sha256-V5tp/7v5f1ofyY4wP/I3WwamVcNwrHNoqke70PyLrsU=";
+                  hash = "sha256-l6K2XEdAg+JDX7bJUh8C/X79GYFIYS7UuWw4F2jpwRc=";
                 })
                 (rustPlatform.fetchCargoVendor {
                   inherit (finalAttrs) src patches;
@@ -125,6 +127,7 @@
 
             buildPhase = ''
               runHook preBuild
+              touch init/init-binary/src/lib.rs
               cargo build -p libkrun --release --locked --offline --features blk,ffi
               ${lib.optionalString stdenv.isDarwin ''
                 RUSTFLAGS="-C linker=rust-lld" cargo build --locked --offline --release \

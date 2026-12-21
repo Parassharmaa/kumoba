@@ -86,6 +86,7 @@ bindings!(Krun {
     krun_vsock_device_add_unix_port(Handle, u32, Slice, bool);
     krun_vmm_builder_new() -> Handle;
     krun_vmm_builder_vcpus(Handle, u8, ErrorOut) -> Status;
+    krun_vmm_builder_acpi(Handle, bool, ErrorOut) -> Status;
     krun_vmm_builder_ram_mib(Handle, u32, ErrorOut) -> Status;
     krun_vmm_builder_payload(Handle, Handle);
     krun_vmm_builder_devices(Handle, Handle);
@@ -165,7 +166,7 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
     #[cfg(target_arch = "aarch64")]
     let control = control.filter(|_| unsafe {
         library
-            .get::<unsafe extern "C" fn()>(b"krun_kumoba_arm_parked_restore_v1")
+            .get::<unsafe extern "C" fn()>(b"krun_kumoba_arm_parked_restore_v2")
             .is_ok()
     });
     if !config.mounts.is_empty() {
@@ -274,6 +275,11 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
 
         let vm = (k.krun_vmm_builder_new)();
         check!(krun_vmm_builder_vcpus, vm, config.vcpus);
+        // VMGenID needs ACPI from the first boot. Guests with host mounts
+        // cannot snapshot and keep the full set of virtio interrupt lines.
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) && config.mounts.is_empty() {
+            check!(krun_vmm_builder_acpi, vm, true);
+        }
         check!(krun_vmm_builder_ram_mib, vm, config.memory_mib);
         (k.krun_vmm_builder_payload)(vm, payload);
         (k.krun_vmm_builder_devices)(vm, devices);

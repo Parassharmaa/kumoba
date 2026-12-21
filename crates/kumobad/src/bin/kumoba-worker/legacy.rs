@@ -6,47 +6,10 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
-type Command = unsafe extern "C" fn(u32) -> i32;
-type PathCommand = unsafe extern "C" fn(u32, *const c_char) -> i32;
+const UNSUPPORTED: &str = "memory operations require Kumoba's patched libkrun 2";
 
-struct Control {
-    pause: Option<Command>,
-    resume: Option<Command>,
-    snapshot: Option<PathCommand>,
-    restore: Option<PathCommand>,
-}
-
-impl Control {
-    fn load(library: &Library) -> Self {
-        unsafe {
-            Self {
-                pause: library.get::<Command>(b"krun_vm_pause\0").ok().map(|f| *f),
-                resume: library.get::<Command>(b"krun_vm_resume\0").ok().map(|f| *f),
-                snapshot: library
-                    .get::<PathCommand>(b"krun_vm_snapshot\0")
-                    .ok()
-                    .map(|f| *f),
-                restore: library
-                    .get::<PathCommand>(b"krun_set_restore\0")
-                    .ok()
-                    .map(|f| *f),
-            }
-        }
-    }
-
-    fn run(&self, ctx: u32, line: &str) -> Result<(), String> {
-        let unsupported = || "this libkrun cannot pause or snapshot a sandbox".to_string();
-        let result = match line.split_once(' ') {
-            None if line == "pause" => unsafe { self.pause.ok_or_else(unsupported)?(ctx) },
-            None if line == "resume" => unsafe { self.resume.ok_or_else(unsupported)?(ctx) },
-            Some(("snapshot", directory)) => {
-                let directory = CString::new(directory).map_err(|e| e.to_string())?;
-                unsafe { self.snapshot.ok_or_else(unsupported)?(ctx, directory.as_ptr()) }
-            }
-            _ => return Err(format!("unknown command {line:?}")),
-        };
-        check(line, result).map(|_| ()).map_err(|e| e.to_string())
-    }
+fn reject_control(_: &str) -> Result<(), String> {
+    Err(UNSUPPORTED.into())
 }
 
 fn check(call: &str, result: i32) -> Result<u32, Failure> {
@@ -55,10 +18,14 @@ fn check(call: &str, result: i32) -> Result<u32, Failure> {
 }
 
 pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
+    // Legacy krun_start_enter cannot build a parked VM. Never open the
+    // disk, configure a restore path or acknowledge PREPARE_RESTORE here.
+    if config.restore.is_some() {
+        return Err(UNSUPPORTED.into());
+    }
     if !config.mounts.is_empty() {
         super::confinement::apply(config)?;
     }
-    let control = Control::load(&library);
     let disk = CString::new(config.disk.as_os_str().as_bytes())?;
     let socket = CString::new(config.socket.as_os_str().as_bytes())?;
     let console = CString::new(config.console.as_os_str().as_bytes())?;
@@ -174,16 +141,29 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
                 env.as_ptr(),
             ),
         )?;
-        if let Some(directory) = &config.restore {
-            let restore = control
-                .restore
-                .ok_or("this libkrun cannot restore a sandbox's memory")?;
-            let directory = CString::new(directory.as_os_str().as_bytes())?;
-            check("restore", restore(ctx, directory.as_ptr()))?;
-        }
         let start = library.get::<unsafe extern "C" fn(u32) -> i32>(b"krun_start_enter\0")?;
-        std::thread::spawn(move || serve(|line| control.run(ctx, line)));
+        std::thread::spawn(|| serve(reject_control));
         check("start", start(ctx))?;
     }
     Err("libkrun returned without running a guest".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_rejects_control_and_restore_before_symbol_lookup() {
+        for command in ["pause", "resume", "snapshot /tmp/checkpoint"] {
+            assert_eq!(reject_control(command).unwrap_err(), UNSUPPORTED);
+        }
+        let config: WorkerConfig = serde_json::from_value(serde_json::json!({
+            "version": kumoba_protocol::VERSION,
+            "library":"renamed.dylib","firmware":"fw","socket":"socket","disk":"disk",
+            "console":"console","vcpus":2,"memory_mib":512,"lock_fd":3,"restore":"saved"
+        }))
+        .unwrap();
+        let library = libloading::os::unix::Library::this().into();
+        assert_eq!(run(&config, library).unwrap_err().to_string(), UNSUPPORTED);
+    }
 }

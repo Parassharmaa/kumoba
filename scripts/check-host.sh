@@ -90,7 +90,7 @@ if [[ "$arch" == arm64 || "$arch" == aarch64 ]]; then
   if [[ -n "${KUMOBAD_LIBKRUN:-}" ]] && command -v nm >/dev/null; then
     flags=-D
     [[ "$os" == Darwin ]] && flags=-gU
-    if ! nm "$flags" "$KUMOBAD_LIBKRUN" 2>/dev/null | grep -F 'krun_kumoba_arm_parked_restore_v1' >/dev/null; then
+    if ! nm "$flags" "$KUMOBAD_LIBKRUN" 2>/dev/null | grep -F 'krun_kumoba_arm_parked_restore_v2' >/dev/null; then
       warn "snapshots: the selected libkrun lacks Kumoba's ARM restore API"
     fi
   fi

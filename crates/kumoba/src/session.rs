@@ -268,6 +268,7 @@ impl Sandbox {
                 init.display()
             )));
         }
+        self.memory_supported("restoring")?;
         let restored = self
             .boot_with(reservation, Some(memory.directory.clone()))
             .await;
@@ -335,6 +336,12 @@ impl Sandbox {
         if crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput(format!(
                 "{operation} macOS sandboxes is not supported yet"
+            )));
+        }
+        #[cfg(target_os = "macos")]
+        if self.inner.config.uses_legacy_krun() {
+            return Err(Error::InvalidInput(format!(
+                "{operation} a sandbox requires Kumoba's patched libkrun 2, not legacy libkrun"
             )));
         }
         if cfg!(target_arch = "aarch64")
@@ -1477,6 +1484,53 @@ mod tests {
             serde_json::from_reader(File::open(sandbox.directory.join("manifest.json")).unwrap())
                 .unwrap();
         manifest.config.network
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn legacy_library_beside_init_cannot_consume_saved_memory() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let library = dir.join("libkrun.dylib");
+        let legacy = dir.join("libkrun.1.19.6.dylib");
+        std::fs::write(&legacy, b"legacy").unwrap();
+        std::os::unix::fs::symlink(&legacy, &library).unwrap();
+        std::fs::write(dir.join(kumoba_protocol::KRUN_INIT_LIBRARY), b"stub").unwrap();
+        let image = dir.join("base.raw");
+        std::fs::write(&image, b"disk").unwrap();
+        let mut config =
+            crate::RuntimeConfig::new("/usr/bin/false", &library, &image, dir.join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        for operation in ["pausing", "hibernating", "forking"] {
+            assert!(matches!(
+                sandbox.memory_supported(operation),
+                Err(Error::InvalidInput(_))
+            ));
+        }
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        let ram = directory.join("memory.img");
+        std::fs::write(&ram, b"saved guest").unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory,
+            fork: false,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let manifest = sandbox.directory.join("manifest.json");
+        let before = std::fs::read(&manifest).unwrap();
+        assert!(matches!(
+            sandbox.resume().await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(sandbox.is_hibernated());
+        assert_eq!(std::fs::read(manifest).unwrap(), before);
+        assert_eq!(std::fs::read(ram).unwrap(), b"saved guest");
+        assert!(!sandbox.directory.join("worker.log").exists());
     }
 
     #[tokio::test]
