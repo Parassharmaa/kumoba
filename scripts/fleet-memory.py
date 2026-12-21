@@ -115,7 +115,9 @@ def test(stack, root):
                 KUMOBAD_MAX_RUNNING="1",
             ),
         )
-        api.call("POST", "/internal/memory/receive", {}, 403)
+        # These probes are rejected from headers alone. A separate body write
+        # could race with the server closing the connection after its reply.
+        api.call("POST", "/internal/memory/receive", status=403)
         assert (
             fleet("add", "--url", f"unix://{api.path}", "--token-file", str(api.token))[
                 "added"
@@ -124,7 +126,7 @@ def test(stack, root):
         )
     launch(stack, sock, env, "fleet")
     api = Api(sock, token)
-    api.call("POST", "/internal/memory/receive", {}, 404)
+    api.call("POST", "/internal/memory/receive", status=404)
     parent = api.call(
         "POST",
         "/v1/sandboxes",
