@@ -7,6 +7,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 ### Changed
 
 - Linux packages now include libkrun 2.0.0, libkrun_init and libkrunfw 6.1.1. Resume hibernated sandboxes and save work to disk before upgrading. Older memory snapshots start from the existing disk and lose RAM-only state. Existing macOS installations with libkrun 1.x and libkrunfw 5 remain supported.
+- The TypeScript MCP server avoids repeatedly copying the start of command output and files that arrive in small chunks.
 - Paging through sandbox events and access logs now reuses recent file offsets, so fetching the next page or polling for new events avoids rereading the hour from the start.
 
 ### Added
@@ -18,7 +19,9 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Fixed
 
+- When you resume `GET /v1/events` with a fleet cursor, the response now names each removed host once in `removedHosts` and drops it from the next cursor.
 - Both CLIs' `read-file -o FILE` and the TypeScript SDK's `files.download()` now keep your previous file intact if a download fails or you cancel it.
+- The npm CLI no longer leaves your terminal in raw mode when `kumoba shell` receives an exit or invalid frame with the HTTP upgrade response.
 
 ## [0.21.0] - 2026-12-15
 
