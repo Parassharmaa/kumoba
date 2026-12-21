@@ -1,4 +1,4 @@
 eab15ee324bbd006603af5fbfef4e706d8dff55d6261201e997e71af0f940785  patches/libkrun-2.0.0/0001-close-regressions.patch
 2a6e85e82290f0048f278bad1ae54ca2c2f49994125902d81e8745fa0d9f23a6  patches/libkrun-2.0.0/0002-zero-credit-eof.patch
-7c487f9058489d57f67c1f2f47287ee9610620c474c44c305e9add76d5b00e57  patches/libkrun-2.0.0/0003-snapshot.patch
+f33df92b75985fe628f5a39640d8333799011869cd569d935df7b26a485dfa3e  patches/libkrun-2.0.0/0003-snapshot.patch
 61d871298351b792d16613b08d31ca0f232c182aa82909fa4ed9eb101a229689  patches/libkrun-2.0.0/0004-init-workspace.patch

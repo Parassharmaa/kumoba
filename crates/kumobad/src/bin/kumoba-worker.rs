@@ -111,8 +111,10 @@ fn run() -> Result<(), Failure> {
         .lock()
         .take(64 * 1024)
         .read_line(&mut line)?;
-    let config: WorkerConfig = serde_json::from_str(&line)?;
-    if config.version != VERSION
+    let prepared = line.strip_prefix(kumoba_protocol::PREPARE_RESTORE);
+    let config: WorkerConfig = serde_json::from_str(prepared.unwrap_or(&line))?;
+    if prepared.is_some() != config.restore.is_some()
+        || config.version != VERSION
         || !SANDBOX_VCPUS.contains(&config.vcpus)
         || !SANDBOX_MEMORY_MIB.contains(&config.memory_mib)
         || config.lock_fd < 3

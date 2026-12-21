@@ -7,6 +7,7 @@ use libloading::Library;
 use std::{
     ffi::c_void,
     fs::OpenOptions,
+    io::{BufRead, Write},
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::Path,
     ptr,
@@ -140,11 +141,9 @@ impl Control {
 }
 
 pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
-    let init_path = config.library.with_file_name(if cfg!(target_os = "macos") {
-        "libkrun_init.0.dylib"
-    } else {
-        "libkrun_init.so.0"
-    });
+    let init_path = config
+        .library
+        .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
     let init_library = unsafe { Library::new(&init_path) }
         .map_err(|e| format!("libkrun 2 requires {}: {e}", init_path.display()))?;
     let init = Init::load(&init_library)?;
@@ -263,6 +262,14 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
             let c = control
                 .as_ref()
                 .ok_or("restore requires Kumoba's patched libkrun")?;
+            // Until the host durably consumes its snapshot, no VM may use the disk.
+            writeln!(std::io::stdout(), "{}", kumoba_protocol::RESTORE_READY)?;
+            std::io::stdout().flush()?;
+            let mut command = String::new();
+            std::io::stdin().lock().read_line(&mut command)?;
+            if command != kumoba_protocol::COMMIT_RESTORE {
+                return Err("restore cancelled before VM start".into());
+            }
             (c.krun_vmm_builder_restore_from)(vm, Slice::path(directory));
         }
         let vmm = create!(krun_vmm_builder_build, vm);

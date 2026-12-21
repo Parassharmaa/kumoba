@@ -294,6 +294,16 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let mut runtime_config = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), state.path())?;
+    // Isolate the two libraries so this test can remove init without touching other VMs.
+    let libs = tempfile::tempdir()?;
+    let init = libs.path().join(kumoba_protocol::KRUN_INIT_LIBRARY);
+    let installed_init = runtime_config
+        .library
+        .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
+    let library = libs.path().join("libkrun.so.2");
+    std::fs::copy(&runtime_config.library, &library)?;
+    std::os::unix::fs::symlink(&installed_init, &init)?;
+    runtime_config.library = library;
     runtime_config.max_running = 3;
     let runtime = Runtime::open(runtime_config).await?;
     let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
@@ -347,6 +357,12 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         sandbox.snapshot().await,
         Err(kumoba::Error::InvalidInput(_))
     ));
+    std::fs::remove_file(&init)?;
+    let error = sandbox.resume().await.unwrap_err();
+    assert!(error.to_string().contains("libkrun_init"), "{error}");
+    assert!(sandbox.is_hibernated());
+    assert_eq!(sandbox.take_restore_error(), None);
+    std::os::unix::fs::symlink(&installed_init, &init)?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let timer = std::time::Instant::now();
     sandbox.resume().await?;

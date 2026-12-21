@@ -163,7 +163,7 @@ index 4e049f4..62699be 100644
  crossbeam-channel = ">=0.5.15"
  ffier = { workspace = true, optional = true }
 diff --git a/src/devices/src/lib.rs b/src/devices/src/lib.rs
-index 4188cc4..5011b84 100644
+index 4188cc4..336c957 100644
 --- a/src/devices/src/lib.rs
 +++ b/src/devices/src/lib.rs
 @@ -19,11 +19,13 @@ pub mod display;
@@ -180,11 +180,13 @@ index 4188cc4..5011b84 100644
 
  #[derive(Debug)]
  pub enum Error {
-@@ -37,6 +39,8 @@ pub enum Error {
+@@ -37,6 +39,10 @@ pub enum Error {
      IoError(io::Error),
      NoAvailBuffers,
      SpuriousEvent,
-+    /// Snapshot save/restore failed, or is unsupported by this device.
++    /// The device has not changed state and does not support quiescence.
++    PauseUnsupported(String),
++    /// Snapshot save/restore failed.
 +    Snapshot(String),
  }
 
@@ -1140,7 +1142,7 @@ index dab522f..b5ccd2c 100644
                              _ => {
                                  log::warn!(
 diff --git a/src/devices/src/virtio/mmio.rs b/src/devices/src/virtio/mmio.rs
-index 3a8933b..4540644 100644
+index 3a8933b..697787b 100644
 --- a/src/devices/src/virtio/mmio.rs
 +++ b/src/devices/src/virtio/mmio.rs
 @@ -13,6 +13,7 @@ use super::device::{InterruptHandler, InterruptType, VirtioTransportState};
@@ -1199,10 +1201,10 @@ index 3a8933b..4540644 100644
 +        if !self.locked_device().is_activated() {
 +            return Ok(());
 +        }
-+        let queues = self
-+            .locked_device()
-+            .pause()
-+            .map_err(|e| crate::Error::Snapshot(format!("{}: {e}", self.name)))?;
++        let queues = self.locked_device().pause().map_err(|e| match e {
++            PauseError::Unsupported(_) => crate::Error::PauseUnsupported(e.to_string()),
++            PauseError::Failed(_) => crate::Error::Snapshot(e.to_string()),
++        })?;
 +        self.paused_queues = Some(queues);
 +        Ok(())
 +    }
@@ -1938,6 +1940,109 @@ index fd4d12f..a663cfb 100644
              .map_err(Error::BusError)?;
          let ret = (self.mmio_base, irq);
          self.device_info.push((
+diff --git a/src/libkrun/src/vmm/linux/mod.rs b/src/libkrun/src/vmm/linux/mod.rs
+index b447ad9..6b635fb 100644
+--- a/src/libkrun/src/vmm/linux/mod.rs
++++ b/src/libkrun/src/vmm/linux/mod.rs
+@@ -1,3 +1,4 @@
++pub(super) mod pause;
+ #[cfg(feature = "tee")]
+ pub mod tee;
+
+diff --git a/src/libkrun/src/vmm/linux/pause.rs b/src/libkrun/src/vmm/linux/pause.rs
+new file mode 100644
+index 0000000..afeff19
+--- /dev/null
++++ b/src/libkrun/src/vmm/linux/pause.rs
+@@ -0,0 +1,88 @@
++//! Transaction boundary for synchronous KVM pause and snapshot requests.
++
++pub(crate) enum PauseFailure {
++    Rejected(String),
++    RollbackFailed { request: String, resume: String },
++}
++
++// A timeout does not cancel messages already queued on the vCPUs. A later
++// resume must reach every vCPU, including those still running at timeout.
++pub(crate) fn pause_or_snapshot<T>(
++    vm: &mut T,
++    was_paused: bool,
++    request: impl FnOnce(&mut T) -> Result<(), String>,
++    resume: impl FnOnce(&mut T) -> Result<(), String>,
++) -> Result<(), PauseFailure> {
++    let Err(request) = request(vm) else {
++        return Ok(());
++    };
++    if !was_paused && let Err(resume) = resume(vm) {
++        return Err(PauseFailure::RollbackFailed { request, resume });
++    }
++    Err(PauseFailure::Rejected(request))
++}
++
++#[cfg(test)]
++mod snapshot_pause_tests {
++    use super::*;
++
++    #[test]
++    fn partial_pause_is_rolled_back_before_reporting_timeout() {
++        let mut paused = [false; 2];
++        let result = pause_or_snapshot(
++            &mut paused,
++            false,
++            |cpus| {
++                cpus[0] = true;
++                Err("timeout".into())
++            },
++            |cpus| {
++                assert_eq!(*cpus, [true, false]);
++                cpus.fill(false);
++                Ok(())
++            },
++        );
++        assert!(matches!(result, Err(PauseFailure::Rejected(e)) if e == "timeout"));
++        assert_eq!(paused, [false; 2]);
++    }
++
++    #[test]
++    fn failed_snapshot_preserves_a_preexisting_pause() {
++        for was_paused in [false, true] {
++            let mut paused = was_paused;
++            let result = pause_or_snapshot(
++                &mut paused,
++                was_paused,
++                |paused| {
++                    *paused = true;
++                    Err("capture failed".into())
++                },
++                |paused| {
++                    *paused = false;
++                    Ok(())
++                },
++            );
++            assert!(matches!(result, Err(PauseFailure::Rejected(_))));
++            assert_eq!(paused, was_paused);
++        }
++    }
++
++    #[test]
++    fn lost_resume_acknowledgement_is_fatal() {
++        let result = pause_or_snapshot(
++            &mut (),
++            false,
++            |_| Err("timeout".into()),
++            |_| Err("disconnected".into()),
++        );
++        assert!(
++            matches!(result, Err(PauseFailure::RollbackFailed { request, resume })
++            if request == "timeout" && resume == "disconnected")
++        );
++    }
++
++    #[test]
++    fn success_never_resumes() {
++        assert!(pause_or_snapshot(&mut (), false, |_| Ok(()), |_| panic!()).is_ok());
++    }
++}
 diff --git a/src/libkrun/src/vmm/linux/vstate.rs b/src/libkrun/src/vmm/linux/vstate.rs
 index c006459..691ec61 100644
 --- a/src/libkrun/src/vmm/linux/vstate.rs
@@ -2488,7 +2593,7 @@ index c006459..691ec61 100644
 
  #[derive(Debug, Eq, PartialEq)]
 diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
-index f8652c4..d3811fb 100644
+index f8652c4..9393fd0 100644
 --- a/src/libkrun/src/vmm/mod.rs
 +++ b/src/libkrun/src/vmm/mod.rs
 @@ -27,6 +27,8 @@ mod linux;
@@ -2522,7 +2627,41 @@ index f8652c4..d3811fb 100644
  }
 
  impl Vmm {
-@@ -392,6 +402,15 @@ impl Vmm {
+@@ -353,6 +363,33 @@ impl Vmm {
+         Ok(())
+     }
+
++    #[cfg(target_os = "linux")]
++    fn sync_pause(&mut self, path: Option<&std::path::Path>) -> std::result::Result<(), String> {
++        use linux::pause::{PauseFailure, pause_or_snapshot};
++
++        let was_paused = self.vcpu_run_state == VcpuRunState::Paused;
++        let result = pause_or_snapshot(
++            self,
++            was_paused,
++            |vm| match path {
++                #[cfg(all(target_arch = "x86_64", feature = "blk"))]
++                Some(dir) => vm.snapshot(dir),
++                #[cfg(not(all(target_arch = "x86_64", feature = "blk")))]
++                Some(_) => Err("snapshots require x86_64 Linux and blk".into()),
++                None => vm.pause(),
++            },
++            Self::resume,
++        );
++        match result {
++            Ok(()) => Ok(()),
++            Err(PauseFailure::Rejected(error)) => Err(error),
++            Err(PauseFailure::RollbackFailed { request, resume }) => {
++                error!("pause or snapshot failed: {request}; rollback failed: {resume}");
++                self.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
++            }
++        }
++    }
++
+     #[cfg(target_os = "linux")]
+     pub fn pause(&mut self) -> std::result::Result<(), String> {
+         if self.vcpu_run_state == VcpuRunState::Paused {
+@@ -392,6 +429,15 @@ impl Vmm {
          if self.vcpu_run_state == VcpuRunState::Running {
              return Ok(());
          }
@@ -2538,7 +2677,7 @@ index f8652c4..d3811fb 100644
          #[cfg(target_arch = "x86_64")]
          if let Some(clock) = self.paused_clock {
              self.vm
-@@ -436,6 +455,87 @@ impl Vmm {
+@@ -436,6 +482,92 @@ impl Vmm {
              .collect()
      }
 
@@ -2569,17 +2708,22 @@ index f8652c4..d3811fb 100644
 +        if !self.devices_paused {
 +            let devices = self.mmio_device_manager.snapshottables().to_vec();
 +            for (index, device) in devices.iter().enumerate() {
-+                let paused = {
-+                    let mut device = device.lock().unwrap();
-+                    device
-+                        .pause()
-+                        .map_err(|e| format!("cannot pause device {}: {e:?}", device.id()))
-+                };
-+                if let Err(error) = paused {
++                let mut device = device.lock().unwrap();
++                if let Err(cause) = device.pause() {
++                    let error = format!("cannot pause device {}: {cause:?}", device.id());
++                    drop(device);
++                    // A failed worker may have relinquished its queues without
++                    // returning them. Only an explicit refusal is safe to undo.
++                    if !matches!(cause, devices::Error::PauseUnsupported(_)) {
++                        error!("{error}");
++                        self.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
++                    }
 +                    for earlier in &devices[..index] {
 +                        let mut earlier = earlier.lock().unwrap();
 +                        if let Err(e) = earlier.resume() {
 +                            error!("cannot resume device {}: {e:?}", earlier.id());
++                            drop(earlier);
++                            self.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
 +                        }
 +                    }
 +                    return Err(error);
@@ -2626,19 +2770,16 @@ index f8652c4..d3811fb 100644
      /// Configures the system for boot.
      #[allow(clippy::too_many_arguments)]
      pub fn configure_system(
-@@ -622,6 +722,19 @@ impl Subscriber for Vmm {
+@@ -622,6 +754,16 @@ impl Subscriber for Vmm {
                  let res = match req {
                      VmCtl::Pause => self.pause(),
                      VmCtl::Resume => self.resume(),
 +                    #[cfg(target_os = "linux")]
 +                    VmCtl::Sync(ref path, pause, ref reply) => {
-+                        let result = match path {
-+                            #[cfg(all(target_arch = "x86_64", feature = "blk"))]
-+                            Some(dir) => self.snapshot(dir),
-+                            #[cfg(not(all(target_arch = "x86_64", feature = "blk")))]
-+                            Some(_) => Err("snapshots require x86_64 Linux and blk".into()),
-+                            None if pause => self.pause(),
-+                            None => self.resume(),
++                        let result = if pause || path.is_some() {
++                            self.sync_pause(path.as_deref())
++                        } else {
++                            self.resume()
 +                        };
 +                        let _ = reply.send(result);
 +                        continue;
