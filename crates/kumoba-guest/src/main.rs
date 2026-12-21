@@ -1,5 +1,9 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod agent;
+#[cfg(any(target_os = "linux", test))]
+mod cmdline;
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(target_os = "macos")]
@@ -14,6 +18,8 @@ mod files;
 #[cfg(any(target_os = "linux", test))]
 mod hosts;
 #[cfg(target_os = "linux")]
+mod init;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -25,9 +31,12 @@ mod shutdown;
 mod tunnel;
 
 #[cfg(target_os = "linux")]
-#[tokio::main]
-async fn main() -> std::io::Result<()> {
-    linux::run().await
+fn main() -> std::io::Result<()> {
+    init::maybe_bootstrap_pid1()?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(linux::run())
 }
 
 #[cfg(target_os = "macos")]
