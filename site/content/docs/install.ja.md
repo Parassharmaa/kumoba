@@ -26,6 +26,11 @@ Nix flakeはLinux向けにパッチ済みlibkrunとlibkrunfwを同梱し、macOS
 | macOS 14以降、Apple silicon | `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd` |
 | Linux、x86_64またはarm64、glibc 2.28以降（RHEL 8、Ubuntu 20.04以降） | `/dev/kvm`への書き込み権限と`zstd`が必要です。kumobaが必要とするlibkrunのビルドはリリースに含まれています。 |
 
+Macでlibkrun 2を使う場合は、`libkrun.2.dylib`と同じディレクトリに`libkrun_init.0.dylib`を置き、libkrunfw 6を使います。既存のlibkrun 1.xとlibkrunfw 5の組み合わせも引き続き使えます。
+
+> [!WARNING]
+> Linuxホストをアップグレードする前に、休止中のサンドボックスを再開して作業内容をディスクに保存してください。メモリ形式やlibkrunのバージョンが変わると、既存のディスクから起動します。実行中のプロセスやメモリ上だけにあるファイルは失われます。
+
 `default`イメージには約2 GBの空きディスク容量が必要です。リポジトリの`scripts/check-host.sh`はホストを確認し、メモリ容量から実行できるサンドボックス数の目安を表示します。
 
 ## cargo install後にワーカーへ署名する（macOS）

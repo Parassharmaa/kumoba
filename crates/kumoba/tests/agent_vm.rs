@@ -282,6 +282,42 @@ async fn read(
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
 
+// Only add_vmfork_randomness emits this notice. The fork agent's entropy
+// ioctls cannot satisfy this check. The GED handler runs asynchronously.
+async fn expect_vm_reseeds(
+    sandbox: &mut kumoba::Sandbox,
+    expected: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let script = "dmesg | grep -c 'crng reseeded due to virtual machine fork' || true";
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let count = read(sandbox, script).await?.parse::<usize>()?;
+        if count >= expected || std::time::Instant::now() >= deadline {
+            assert_eq!(count, expected, "VMGenID reseeds in {}", sandbox.id());
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn saved_generation(
+    state: &std::path::Path,
+    sandbox: &kumoba::Sandbox,
+) -> std::io::Result<[u8; 16]> {
+    use std::os::unix::fs::FileExt;
+
+    // The first RAM region starts at GPA and file offset zero. Read the
+    // reserved page below the RSDP without granting the guest /dev/mem access.
+    let image = state
+        .join("sandboxes")
+        .join(sandbox.id().to_string())
+        .join("memory/memory.img");
+    let mut id = [0; 16];
+    std::fs::File::open(image)?.read_exact_at(&mut id, 0xdf000)?;
+    assert_ne!(id, [0; 16]);
+    Ok(id)
+}
+
 fn number(text: &str) -> f64 {
     text.split_whitespace().next().unwrap().parse().unwrap()
 }
@@ -294,6 +330,16 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let mut runtime_config = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), state.path())?;
+    // Isolate the two libraries so this test can remove init without touching other VMs.
+    let libs = tempfile::tempdir()?;
+    let init = libs.path().join(kumoba_protocol::KRUN_INIT_LIBRARY);
+    let installed_init = runtime_config
+        .library
+        .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
+    let library = libs.path().join("libkrun.so.2");
+    std::fs::copy(&runtime_config.library, &library)?;
+    std::os::unix::fs::symlink(&installed_init, &init)?;
+    runtime_config.library = library;
     runtime_config.max_running = 3;
     let runtime = Runtime::open(runtime_config).await?;
     let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
@@ -322,6 +368,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     sandbox.resume().await?;
     eprintln!("resume took {:?}", timer.elapsed());
     assert!(!sandbox.is_paused());
+    expect_vm_reseeds(&mut sandbox, 0).await?;
     let counted = number(&read(&mut sandbox, &alive).await?);
     assert!(counted > 0.0);
 
@@ -329,6 +376,8 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     let timer = std::time::Instant::now();
     sandbox.hibernate().await?;
     eprintln!("hibernate took {:?}", timer.elapsed());
+    let mut generations = std::collections::BTreeSet::new();
+    generations.insert(saved_generation(state.path(), &sandbox)?);
     let saved = std::fs::read_dir(
         state
             .path()
@@ -347,6 +396,12 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         sandbox.snapshot().await,
         Err(kumoba::Error::InvalidInput(_))
     ));
+    std::fs::remove_file(&init)?;
+    let error = sandbox.resume().await.unwrap_err();
+    assert!(error.to_string().contains("libkrun_init"), "{error}");
+    assert!(sandbox.is_hibernated());
+    assert_eq!(sandbox.take_restore_error(), None);
+    std::os::unix::fs::symlink(&installed_init, &init)?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let timer = std::time::Instant::now();
     sandbox.resume().await?;
@@ -355,6 +410,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     assert_eq!(sandbox.take_restore_error(), None);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
     tokio::time::sleep(Duration::from_millis(500)).await;
+    expect_vm_reseeds(&mut sandbox, 1).await?;
     let after = number(&read(&mut sandbox, &alive).await?);
     assert!(
         after > counted,
@@ -381,8 +437,10 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .await?,
         "written"
     );
-    for cycle in 1..=10 {
+    const CYCLES: usize = 10;
+    for cycle in 1..=CYCLES {
         sandbox.hibernate().await?;
+        assert!(generations.insert(saved_generation(state.path(), &sandbox)?));
         sandbox.resume().await?;
         if let Some(error) = sandbox.take_restore_error() {
             let log = std::fs::read_to_string(
@@ -396,6 +454,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
             panic!("restore {cycle} fell back to a cold boot: {error}\n{log}");
         }
         assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+        expect_vm_reseeds(&mut sandbox, cycle + 1).await?;
         let again = number(&read(&mut sandbox, &alive).await?);
         assert!(
             again > counted,
@@ -408,11 +467,13 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     eprintln!("fork into 2 took {:?}", timer.elapsed());
     assert_eq!(children.len(), 2);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+    expect_vm_reseeds(&mut sandbox, CYCLES + 1).await?;
     let parent_id = read(&mut sandbox, "cat /etc/machine-id").await?;
     let mut identities = std::collections::BTreeSet::new();
     for (index, child) in children.iter_mut().enumerate() {
         assert_eq!(read(child, "cat /mnt/ram/marker").await?, "parent");
         assert_eq!(read(child, "cat /root/after").await?, "written");
+        expect_vm_reseeds(child, CYCLES + 2).await?;
         let child_count = number(&read(child, &alive).await?);
         assert!(child_count >= counted);
         let id = read(child, "cat /etc/machine-id").await?;
@@ -442,7 +503,12 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         "parent\nnone"
     );
 
+    for child in &mut children {
+        child.hibernate().await?;
+        assert!(generations.insert(saved_generation(state.path(), child)?));
+    }
     sandbox.hibernate().await?;
+    assert!(generations.insert(saved_generation(state.path(), &sandbox)?));
     let image = state
         .path()
         .join("sandboxes")
@@ -459,6 +525,22 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
         "gone"
     );
+
+    // A libkrun 1.x hibernation must never be decoded as 2.0 VM state.
+    read(&mut sandbox, "echo retained > /root/upgrade && sync").await?;
+    sandbox.hibernate().await?;
+    let manifest = image.with_file_name("manifest.json");
+    let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+    assert_eq!(header["manifest_version"], 3);
+    assert_eq!(header["libkrun_version"], "2.0.0");
+    header["manifest_version"] = 1.into();
+    header["libkrun_version"] = "1.19.8".into();
+    std::fs::write(&manifest, serde_json::to_vec(&header)?)?;
+    sandbox.resume().await?;
+    assert!(sandbox.take_restore_error().is_some());
+    assert!(!sandbox.is_hibernated());
+    assert_eq!(read(&mut sandbox, "cat /root/upgrade").await?, "retained");
+    assert!(!image.exists());
 
     sandbox.hibernate().await?;
     sandbox.stop().await?;
