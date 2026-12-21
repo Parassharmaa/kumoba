@@ -7,6 +7,8 @@
 | macOS 14 or later, Apple silicon | `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw e2fsprogs rustup` |
 | Linux, x86_64 or arm64 | `/dev/kvm`, Rust 1.99, and `scripts/prepare-linux-host.sh`, which builds the patched libkrun |
 
+The [Linux patch series](patches/libkrun-2.0.0/README.md) targets libkrun 2.0.0. Its separate libkrun_init library must sit beside libkrun, and libkrunfw must provide ABI 6. Existing Apple silicon installations with libkrun 1.x and libkrunfw 5 can keep using the original worker bindings.
+
 With Nix flakes enabled, `nix develop` provides the pinned Rust toolchain (with the musl guest target), Node.js, lint tools, and on Linux the patched libkrun and libkrunfw already exported as `KUMOBAD_LIBKRUN` and `KUMOBAD_LIBKRUNFW`.
 
 ```sh

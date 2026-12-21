@@ -10,7 +10,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/host-env.sh
 [[ "$host_os" == linux ]] || { echo 'Linux only' >&2; exit 2; }
-rustup toolchain install 1.99.0 --profile minimal >/dev/null
+# The libkrun init bindings run rustfmt while generating their Rust client.
+rustup toolchain install 1.99.0 --profile minimal --component rustfmt >/dev/null
 rustup target add --toolchain 1.99.0 "$guest_target" >/dev/null
 docker build -q -t "$linux_build_image" images/linux-build >/dev/null
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
