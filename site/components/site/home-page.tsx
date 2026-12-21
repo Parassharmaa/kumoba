@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { landing } from "./landing";
 import { Code } from "@/components/home/code";
 import { InlineCode } from "@/components/home/inline-code";
 import { SceneFigure } from "@/components/home/scene";
@@ -38,27 +39,27 @@ export function homeMetadata(lang: Lang): Metadata {
 export function HomePage({ lang }: { lang: Lang }) {
   const copy = homeCopy[lang];
   return (
-    <main className="k-home mx-auto w-full max-w-(--fd-layout-width) px-4 sm:px-8 lg:px-12">
+    <div className={landing.page}>
       <JsonLd data={softwareData(lang)} />
-      <section className="k-hero relative grid gap-8 pt-10 pb-14 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] lg:items-center lg:gap-12 lg:pt-20 lg:pb-24">
+      <section className={landing.hero}>
         <div className="min-w-0">
           <Link
             href="/changelog"
-            className="inline-flex min-h-8 items-center gap-2 rounded-full border bg-fd-background px-3 font-mono text-[13px] text-fd-muted-foreground transition-colors hover:border-fd-primary hover:text-fd-foreground"
+            className={landing.badge}
           >
-            <span aria-hidden="true" className="size-1.5 rounded-full bg-fd-primary shadow-[0_0_0_3px_color-mix(in_oklab,var(--color-fd-primary)_20%,transparent)]" />
+            <span aria-hidden="true" className={landing.dot} />
             {release} · {copy.badge}
           </Link>
-          <h1 className="k-title mt-5 text-[clamp(2.4rem,1.5rem+4vw,4.25rem)] leading-[1.04] font-bold tracking-[-0.04em] text-balance">{copy.heading}</h1>
-          <p className="mt-5 max-w-xl text-lg leading-relaxed text-pretty text-fd-muted-foreground">{copy.tagline}</p>
+          <h1 className={landing.title}>{copy.heading}</h1>
+          <p className={landing.lead}>{copy.tagline}</p>
           <div className="mt-7 max-w-xl">
             <Code code={installCommand} lang="sh" />
           </div>
-          <div className="mt-6 flex flex-wrap gap-3">
-            <Link href={copy.primary.url} className="k-button inline-flex min-h-11 items-center rounded-xl bg-fd-primary px-5 text-[15px] font-semibold text-fd-primary-foreground">
+          <div className={landing.actions}>
+            <Link href={copy.primary.url} className={landing.primary}>
               {copy.primary.text}
             </Link>
-            <Link href={copy.secondary.url} className="k-button inline-flex min-h-11 items-center rounded-xl border bg-fd-background px-5 text-[15px] font-semibold">
+            <Link href={copy.secondary.url} className={landing.secondary}>
               {copy.secondary.text}
             </Link>
             <a href={repoUrl} className="k-button inline-flex min-h-11 items-center gap-2 rounded-xl border bg-fd-background px-5 text-[15px] font-semibold">
@@ -165,6 +166,6 @@ export function HomePage({ lang }: { lang: Lang }) {
         <p className="mt-1">kumoba contributors</p>
       </footer>
       <SceneMotion />
-    </main>
+    </div>
   );
 }

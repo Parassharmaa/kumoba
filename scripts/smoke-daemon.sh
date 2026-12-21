@@ -17,6 +17,29 @@ api() { curl -sS --fail-with-body --unix-socket "$socket" -H "authorization: Bea
 activity() { api "http://d/v1/sandboxes/$id" | python3 -c 'import json,sys; print(json.load(sys.stdin)["lastActivityAtMs"])'; }
 check() { if [[ "$2" != *"$3"* ]]; then printf 'FAIL %s: %s\n' "$1" "$2" >&2; cat "$work/daemon.log" >&2; exit 1; fi; printf 'ok   %s\n' "$1"; }
 
+# CONNECT exercises the allowlist. A failed wget can just mean an unsupported
+# HTTP method. Decode each stdout frame before checking the response status.
+check_network_denied() {
+  local name=$1 sandbox=$2 result logged
+  result=$(api -X POST "http://d/v1/sandboxes/$sandbox/exec" -H 'content-type: application/json' \
+    -d '{"argv":["/bin/sh","-c","printf '"'"'CONNECT example.com:443 HTTP/1.1\\r\\n\\r\\n'"'"' | nc -w 3 127.0.0.1 3128"],"timeoutMs":15000}')
+  python3 -c '
+import base64, json, sys
+events = [json.loads(line) for line in sys.stdin]
+out = b"".join(base64.b64decode(e["data"], validate=True) for e in events if e["type"] == "stdout")
+if not events or events[-1].get("exitCode") != 0 or not out.startswith(b"HTTP/1.1 403 Forbidden\r\n"):
+    sys.exit(f"FAIL {sys.argv[1]}-enforced: {events!r}")
+' "$name" <<< "$result"
+  echo "ok   $name-enforced"
+  sleep 0.5
+  logged=$(api "http://d/v1/access-log?sinceMs=0&untilMs=9999999999999" | python3 -c '
+import json, sys
+print(any(e["sandboxId"] == sys.argv[1] and e["host"] == "example.com" and
+          e["port"] == 443 and e["decision"] == "denied" for e in json.load(sys.stdin)["entries"]))
+' "$sandbox")
+  check "$name-logged" "$logged" True
+}
+
 check unauthorized "$(curl -sS --unix-socket "$socket" http://d/v1/sandboxes)" unauthorized
 created=$(api -X POST http://d/v1/sandboxes -H 'content-type: application/json' \
   -d '{"image":"test","labels":{"org":"o1","session":"s1"},"cpu":2,"memoryMib":512,"autoStopMinutes":15,"network":{"mode":"blocked"}}')
@@ -73,10 +96,7 @@ check access-log-denied "$access" '"decision":"denied"'
 check access-log-labels "$access" '"team":"o1"'
 check access-log-sandbox "$access" "\"sandboxId\":\"$open_id\""
 check network-live-update "$(api -X PATCH "http://d/v1/sandboxes/$open_id" -H 'content-type: application/json' -d '{"network":{"mode":"allowlist","hosts":["pypi.org"]}}')" '"state":"started"'
-check network-live-enforced "$(api -X POST "http://d/v1/sandboxes/$open_id/exec" -H 'content-type: application/json' \
-  -d '{"argv":["/bin/sh","-c","printf '"'"'CONNECT example.com:443 HTTP/1.1\\r\\n\\r\\n'"'"' | nc -w 3 127.0.0.1 3128"],"timeoutMs":15000}')" "$(printf 'HTTP/1.1 403' | base64)"
-sleep 0.5
-check network-live-logged "$(api "http://d/v1/access-log?sinceMs=0&untilMs=9999999999999" | python3 -c 'import json,sys; print(any(e["host"] == "example.com" and e["port"] == 443 and e["decision"] == "denied" for e in json.load(sys.stdin)["entries"]))')" True
+check_network_denied network-live "$open_id"
 api -X DELETE "http://d/v1/sandboxes/$open_id" >/dev/null
 
 mem_id=$(api -X POST http://d/v1/sandboxes -H 'content-type: application/json' \
@@ -144,8 +164,7 @@ check restart-list "$(api "http://d/v1/sandboxes?label=keep:yes")" "$keep_id"
 check network-update "$(api -X PATCH "http://d/v1/sandboxes/$keep_id" -H 'content-type: application/json' -d '{"network":{"mode":"allowlist","hosts":["pypi.org","*.github.com"]}}')" '"mode":"allowlist"'
 api -X POST "http://d/v1/sandboxes/$keep_id/start" >/dev/null
 check network-applied "$(api "http://d/v1/sandboxes/$keep_id")" '"hosts":["pypi.org","*.github.com"]'
-check network-enforced "$(api -X POST "http://d/v1/sandboxes/$keep_id/exec" -H 'content-type: application/json' \
-  -d '{"argv":["/bin/sh","-c","wget -T 3 -q -O - http://example.com/ 2>&1 || echo blocked"],"timeoutMs":15000}')" "$(printf 'blocked' | base64 | cut -c1-8)"
+check_network_denied network "$keep_id"
 check restart-disk "$(api -X POST "http://d/v1/sandboxes/$keep_id/exec" -H 'content-type: application/json' \
   -d '{"argv":["/bin/cat","/workspace/restart.txt"],"timeoutMs":10000}')" "$(printf 'survived\n' | base64)"
 api -X DELETE "http://d/v1/sandboxes/$keep_id" >/dev/null

@@ -26,10 +26,10 @@ export function summarize(text: string | undefined, fallback: string): string {
 
 export const ogImage = { url: "/og.png", width: 1200, height: 630, alt: "kumoba: fast sandboxes for AI agents" };
 
-export function socialMetadata(lang: Lang, title: string, description: string, path: string): Pick<Metadata, "openGraph" | "twitter"> {
+export function socialMetadata(lang: Lang, title: string, description: string, path: string, image = ogImage): Pick<Metadata, "openGraph" | "twitter"> {
   const url = localePath(lang, path);
   return {
-    openGraph: { type: "website", siteName: "kumoba", title, description, url, locale: lang === "ja" ? "ja_JP" : "en_US", images: [ogImage] },
-    twitter: { card: "summary_large_image", title, description, images: [ogImage.url] },
+    openGraph: { type: "website", siteName: "kumoba", title, description, url, locale: lang === "ja" ? "ja_JP" : "en_US", images: [image] },
+    twitter: { card: "summary_large_image", title, description, images: [image.url] },
   };
 }

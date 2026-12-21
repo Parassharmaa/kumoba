@@ -2,6 +2,8 @@
 
 import { useState } from "react";
 import type { Lang } from "@/lib/i18n";
+import { ArtworkDefs, Grid, Rack, Trace } from "./fleet-art";
+import motion from "./motion.module.css";
 import styles from "./enterprise.module.css";
 
 const paths = [
@@ -22,23 +24,82 @@ const paths = [
   ],
 ];
 
-function Rack({ x, y, active }: { x: number; y: number; active: boolean }) {
+function Terminal({ browser }: { browser: boolean }) {
   return (
-    <g
-      transform={`translate(${x} ${y})`}
-      stroke={active ? "var(--k-accent)" : "var(--k-muted)"}
-      strokeWidth="1.2"
-      strokeLinejoin="round"
-    >
-      {[0, 1, 2].map((i) => (
-        <g key={i} transform={`translate(0 ${-i * 23})`}>
-          <path d="M-56 0 0 28 56 0 0 -28Z" fill={active && i === 2 ? "var(--k-glow)" : "var(--k-top)"} />
-          <path d="M-56 0 0 28V45L-56 17Z" fill="var(--k-left)" />
-          <path d="M56 0 0 28V45L56 17Z" fill="var(--k-right)" />
-          <path d="M-46 13l17 8.5 M13 30l4 -2 M21 26l4 -2" strokeWidth="3" />
-        </g>
-      ))}
+    <g transform="translate(103 205)">
+      <path d="M-74 0 0 36 74 0V7L0 43-74 7Z" fill="var(--k-right)" stroke="var(--k-muted)" />
+      <path d="M-74 0 0 -36 74 0 0 36Z" fill="var(--k-top)" stroke="var(--k-muted)" />
+      <g transform="matrix(1 .5 -1 .5 0 -29)" fill="var(--k-muted)">
+        {[0, 1, 2].map((i) => (
+          <rect key={i} x="3" y={i * 9} width="54" height="6" rx="1" />
+        ))}
+        <rect x="18" y="32" width="25" height="16" rx="3" fill="var(--k-left)" />
+      </g>
+      <g transform="matrix(1 .5 0 1 -4 -38)">
+        <rect y="-76" width="82" height="78" rx="6" fill="#06383b" stroke="var(--k-accent)" strokeWidth="2" />
+        {[10, 17, 24].map((x) => (
+          <circle key={x} cx={x} cy="-66" r="2" fill="#5eead4" />
+        ))}
+        {browser ? (
+          <>
+            <rect x="7" y="-56" width="68" height="50" rx="2" fill="var(--k-top)" />
+            <path d="M13-13V-36H23V-13ZM30-13V-29H40V-13ZM47-13V-46H57V-13Z" fill="var(--k-accent)" />
+          </>
+        ) : (
+          <path d="M11 -47l9 7-9 7 M27-32h15 M11-17h45" stroke="#5eead4" strokeWidth="3" fill="none" />
+        )}
+      </g>
     </g>
+  );
+}
+
+function Network({ route, ja }: { route: number; ja: boolean }) {
+  const egress = route === 2;
+  const endpoint = egress ? "NAT" : route === 1 ? "Browser" : "App";
+  const relay = egress ? "Proxy" : route === 1 ? "Preview" : "Fleet API";
+  return (
+    <svg
+      className={motion.art}
+      viewBox="0 0 560 310"
+      role="img"
+      aria-label={egress ? "VM → Proxy → NAT" : endpoint + " → " + relay + " → VM"}
+    >
+      <ArtworkDefs id="network" />
+      <Grid id="network" />
+      <Trace key={route} d={egress ? "M453 211L280 124L106 211" : "M106 211L280 124L453 211"} />
+      <g transform="translate(280 124) scale(.76)">
+        <use href="#network-plate" />
+        <use href="#network-blade" y="-34" />
+        <path d="M-28-35 0-49 28-35 0-21Z" fill="none" stroke="#80fae7" strokeWidth="3" />
+        <circle cy="-35" r="5" fill="#80fae7" />
+      </g>
+      {egress ? (
+        <g transform="translate(105 211)">
+          <use href="#network-plate" transform="scale(.72)" />
+          <g transform="translate(0 -61)" stroke="var(--k-accent)" strokeWidth="2">
+            <circle r="47" fill="var(--k-top)" />
+            <ellipse rx="21" ry="47" fill="none" />
+            <path d="M-47 0H47 M-40-24H40 M-40 24H40" />
+          </g>
+        </g>
+      ) : (
+        <Terminal browser={route === 1} />
+      )}
+      <g transform="translate(454 211) scale(.81)">
+        <Rack id="network" />
+      </g>
+      <g fontFamily="var(--font-mono)" fontSize="16" fill="var(--k-muted)" textAnchor="middle">
+        <text x="105" y="289">
+          {endpoint}
+        </text>
+        <text x="280" y="38">
+          {relay}
+        </text>
+        <text x="454" y="289">
+          {ja ? "ゲストVM" : "Guest VM"}
+        </text>
+      </g>
+    </svg>
   );
 }
 
@@ -46,100 +107,20 @@ export function Architecture({ lang }: { lang: Lang }) {
   const [route, setRoute] = useState(0);
   const ja = lang === "ja";
   const labels = ja ? ["エージェントAPI", "ライブビュー", "外部通信"] : paths.map((p) => p[0]);
-  const lines = [
-    "M44 42H128V92H250V165L111 235",
-    "M456 42H372V92H250V165V235",
-    "M389 235V165L458 130V90H475V42",
-  ];
   return (
-    <figure className={styles.map}>
-      <svg
-        viewBox="0 0 500 316"
-        role="img"
-        aria-label={
-          ja ? "自社ネットワーク内のフリートと3台のVMホスト" : "Fleet and three VM hosts inside your network"
-        }
-      >
-        <rect
-          x="10"
-          y="65"
-          width="480"
-          height="241"
-          rx="18"
-          stroke="var(--k-muted)"
-          strokeDasharray="4 5"
-          fill="var(--k-top)"
-          fillOpacity=".24"
-        />
-        <g fill="var(--k-muted)" fontSize="14" fontFamily="var(--font-mono)">
-          <text x="44" y="30" textAnchor="middle">
-            App
-          </text>
-          <text x="475" y="30" textAnchor="end">
-            {route === 2 ? "NAT" : "Browser"}
-          </text>
-          <text x="28" y="100">
-            {ja ? "自社環境" : "VPC / LAN"}
-          </text>
-        </g>
-        <g stroke="var(--k-line)" strokeWidth="2" fill="none">
-          <path d="M111 235 250 165 389 235 M250 122V235" />
-          {lines.map(
-            (d, i) => (i === 0 || i === route || (route === 0 && i === 1)) && <path key={d} d={d} />,
-          )}
-          <path d={lines[route]} stroke="var(--k-accent)" strokeWidth="3" />
-          <path
-            d={lines[route]}
-            className={styles.flow}
-            stroke="var(--k-glow)"
-            strokeWidth="4"
-            strokeDasharray="5 24"
-          />
-        </g>
-        <rect
-          x="178"
-          y="88"
-          width="144"
-          height="46"
-          rx="8"
-          fill="var(--color-fd-background)"
-          stroke="var(--k-accent)"
-          strokeWidth="1.5"
-        />
-        <text
-          x="250"
-          y="116"
-          textAnchor="middle"
-          fill="var(--k-fg)"
-          fontSize="16"
-          fontFamily="var(--font-mono)"
-        >
-          kumobad fleet
-        </text>
-        {[111, 250, 389].map((x, i) => (
-          <g key={x}>
-            <Rack x={x} y={225} active={route === i} />
-            <text
-              x={x}
-              y="293"
-              textAnchor="middle"
-              fill="var(--k-fg)"
-              fontSize="14"
-              fontFamily="var(--font-mono)"
-            >
-              KVM 0{i + 1}
-            </text>
-          </g>
-        ))}
-      </svg>
-      <div className={styles.tabs} role="group" aria-label={ja ? "通信経路" : "Trace a connection"}>
-        {labels.map((label, i) => (
-          <button type="button" key={i} aria-pressed={route === i} onClick={() => setRoute(i)}>
-            {label}
-          </button>
-        ))}
-      </div>
-      <figcaption aria-live="polite">{paths[route][ja ? 2 : 1]}</figcaption>
+    <figure className={styles.network}>
+      <Network route={route} ja={ja} />
+      <figcaption>
+        <h2>{ja ? "通信経路を確認する" : "Follow a connection"}</h2>
+        <div className={styles.tabs} role="group" aria-label={ja ? "通信経路" : "Connection type"}>
+          {labels.map((label, i) => (
+            <button key={i} type="button" aria-pressed={route === i} onClick={() => setRoute(i)}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <p aria-live="polite">{paths[route][ja ? 2 : 1]}</p>
+      </figcaption>
     </figure>
   );
 }

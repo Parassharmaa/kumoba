@@ -1,0 +1,54 @@
+.art {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.packet {
+  stroke-dashoffset: -57;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .packet {
+    animation: send 2.4s linear infinite;
+  }
+  .lift {
+    animation: float 4.8s ease-in-out infinite;
+  }
+  .light {
+    animation: light 4.8s ease-in-out infinite;
+  }
+  .art > g:nth-child(odd) .lift {
+    animation-delay: -1.2s;
+  }
+  .art > g:nth-child(even) .lift {
+    animation-delay: -2.4s;
+  }
+  .art > g:last-child .lift {
+    animation-delay: 0s;
+  }
+}
+@keyframes send {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+@keyframes float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-14px);
+  }
+}
+@keyframes light {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}

@@ -5,7 +5,7 @@ description: kumobaとE2B、Daytona、microsandbox、Docker、Firecracker、Lume
 
 kumobaは、各サンドボックスを独自のカーネルを持つVMとして、自分で動かすマシン(Apple silicon MacかKVMが使えるLinuxサーバー)の上でアカウントなしに動かします。defaultイメージにはLinuxデスクトップが入っていて、エージェントは普通のCLIコマンドでそれを操作し、人はその様子をブラウザで見られます。
 
-自社のAWSやオンプレミスでの導入には、[法人向けの導入支援と長期サポート](/ja/enterprise)を利用できます。[東京リージョンの費用を試算](/ja/enterprise/aws)できます。
+自社のAWSやオンプレミスでの導入には、[法人向けの導入支援と長期サポート](/ja/enterprise)を利用できます。[AWSの月額費用を試算](/ja/enterprise/aws)できます。
 
 ## 一覧
 

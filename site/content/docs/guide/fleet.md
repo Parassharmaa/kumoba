@@ -12,7 +12,7 @@ browser ──(previews)──────> kumobad fleet ──TLS, preview tok
 
 The fleet keeps no table of sandboxes. Each sandbox id names its host, so several fleet processes can serve the same hosts without talking to each other. The only state is the hosts file.
 
-For help deploying on your own servers, see [enterprise support and LTS](/enterprise). For AWS, [estimate monthly costs in Tokyo](/enterprise/aws).
+For help deploying on your own servers, see [enterprise support and LTS](/enterprise). For AWS, [estimate monthly costs](/enterprise/aws).
 
 ## Get each host ready
 
