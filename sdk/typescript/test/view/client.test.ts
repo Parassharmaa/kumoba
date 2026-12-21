@@ -231,6 +231,59 @@ describe("viewer stream", () => {
     expect(socket.readyState).toBe(FakeSocket.CLOSED);
   });
 
+  it("reconnects the same URL with a fresh decoder and no queued input", async () => {
+    const { client, socket, handlers } = await liveClient(events(), { reconnect: true });
+    socket.receive(frame(1));
+    paint();
+    client.key(key("keydown", { key: "a", code: "KeyA" }));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    socket.drop();
+    client.paste("discarded");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fake.sockets).toHaveLength(2);
+    const next = fake.sockets[1] as FakeSocket;
+    expect(next.url).toBe(socket.url);
+    client.typeText("before the new frame");
+    next.receive(hello());
+    next.receive(frame(1));
+    paint();
+    client.releaseHeldInput();
+    expect(next.input()).toEqual([]);
+    expect(acked(next)).toEqual([1]);
+    expect(handlers.onConnect).toHaveBeenCalledTimes(2);
+    expect(handlers.onClose).not.toHaveBeenCalled();
+    next.drop();
+    client.close();
+    await vi.runAllTimersAsync();
+    expect(fake.sockets).toHaveLength(2);
+  });
+
+  it("bounds retries and stops on an engine refusal or the original deadline", async () => {
+    vi.useFakeTimers();
+    for (const stop of ["exhaust", "deadline", "refusal"]) {
+      const handlers = events();
+      const offset = fake.sockets.length;
+      const viewer = connectViewer(document.createElement("canvas"), "wss://example.com/stream", {
+        ...handlers,
+        reconnect: true,
+        firstFrameTimeoutMs: stop === "deadline" ? 800 : 60_000,
+      });
+      if (stop === "exhaust") {
+        for (let i = 0; i < 6; i++) {
+          fake.sockets.at(-1)?.drop();
+          await vi.advanceTimersByTimeAsync(500 * 2 ** i);
+        }
+      }
+      fake.sockets.at(-1)?.drop(stop === "refusal" ? 1011 : 1006);
+      await vi.runAllTimersAsync();
+      expect(fake.sockets.length - offset).toBe(
+        stop === "exhaust" ? 7 : stop === "deadline" ? 2 : 1
+      );
+      expect(handlers.onClose).toHaveBeenCalledOnce();
+      viewer.close();
+    }
+  });
+
   it("tells a closed stream apart from one that never connected", async () => {
     const first = await liveClient();
     first.socket.drop();

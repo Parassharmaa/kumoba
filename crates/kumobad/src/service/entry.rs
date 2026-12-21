@@ -26,6 +26,7 @@ pub struct Entry {
     pub meta: std::sync::Mutex<Meta>,
     pub desktop: Mutex<Option<crate::desktop::Observation>>,
     pub desktop_epoch: AtomicU64,
+    pub(super) restored: tokio::sync::watch::Sender<()>,
     pub sandbox: Mutex<Sandbox>,
     pub(super) activity_ms: AtomicU64,
     pub(super) stopped_at_ms: AtomicU64,
@@ -123,6 +124,7 @@ impl Entry {
             meta: std::sync::Mutex::new(meta),
             desktop: Mutex::new(None),
             desktop_epoch: AtomicU64::new(0),
+            restored: tokio::sync::watch::channel(()).0,
             sandbox: Mutex::new(sandbox),
             activity_ms: AtomicU64::new(now_ms()),
             stopped_at_ms: AtomicU64::new(stopped_at_ms),
@@ -141,6 +143,40 @@ impl Entry {
     pub(super) fn note_stopped_disk(&self, sandbox: &Sandbox) {
         self.stopped_disk_bytes
             .store(sandbox.disk_bytes().unwrap_or(0), Ordering::SeqCst);
+    }
+
+    // Subscribe before the read so even a restore that finishes before the
+    // old agent reports EOF counts. Never wake a stopped sandbox for a retry.
+    pub async fn guest_read<T>(&self, read: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
+        let mut restored = self.restored.subscribe();
+        let error = match read.await {
+            Err(
+                error @ ApiError::Sandbox(
+                    kumoba::Error::NotRunning
+                    | kumoba::Error::OutcomeUnknown(_)
+                    | kumoba::Error::Io(_),
+                ),
+            ) => error,
+            other => return other,
+        };
+        let resumed = async {
+            // Hibernation holds the lock through the worker exit. Release it
+            // before waiting so another request can restore this sandbox.
+            let hibernated = self.sandbox.lock().await.is_hibernated();
+            restored.has_changed().unwrap_or(false)
+                || (hibernated && restored.changed().await.is_ok())
+        };
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(5), resumed).await,
+            Ok(true)
+        ) {
+            return Err(ApiError::Reasoned {
+                status: 503,
+                reason: "sandbox_restored",
+                message: "the sandbox was restored during the read; retry the request".into(),
+            });
+        }
+        Err(error)
     }
 
     pub async fn upload_slot(&self) -> SemaphorePermit<'_> {

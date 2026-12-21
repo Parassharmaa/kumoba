@@ -281,6 +281,20 @@ describe("kumoba CLI", () => {
     expect(text()).toBe("from stdin");
   });
 
+  it("reopens read-file after restore but never reopens a partial download", async () => {
+    const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create();
+    fake.sandboxes.get(sandbox.id)?.files.set("/tmp/a", Buffer.from("abcdef"));
+    let reads = 0;
+    fake.restored = (_, path) => path.endsWith("/files") && ++reads === 1;
+    const args = ["read-file", sandbox.id, "path=/tmp/a"];
+    expect(await main(args, io())).toBe(0);
+    expect(text()).toBe("abcdef");
+    expect(reads).toBe(2);
+    fake.downloadCut = { bytes: 3, finish: "abort" };
+    expect(await main(args, io())).toBe(1);
+    expect(reads).toBe(3);
+  });
+
   it("fails read-file when the download ends before the declared size", async () => {
     const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create({
       image: "test",

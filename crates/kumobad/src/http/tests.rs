@@ -4008,6 +4008,41 @@ async fn create_hibernated(
 }
 
 #[tokio::test]
+async fn a_reset_read_waits_for_this_sandbox_to_restore_and_ignores_past_resumes() {
+    let daemon = crate::testing::Daemon::with_guest();
+    let (service, id) = create_hibernated(&daemon, 2).await;
+    let entry = service.entry(&id).await.unwrap();
+    let reset = || async {
+        Err::<(), _>(crate::service::ApiError::Sandbox(
+            kumoba::Error::OutcomeUnknown("unexpected end of file".into()),
+        ))
+    };
+    let (mut sender, _connection) = connect(service.clone()).await;
+    let (read, resumed) = tokio::join!(
+        biased;
+        entry.guest_read(reset()),
+        reply(&mut sender, json_request("POST", &format!("/v1/sandboxes/{id}/resume"), "")),
+    );
+    assert_eq!(resumed.0, 200);
+    let error = read.unwrap_err();
+    assert_eq!(
+        (error.status(), error.reason()),
+        (503, Some("sandbox_restored"))
+    );
+    let previous = entry.guest_read(reset()).await.unwrap_err();
+    assert_eq!(previous.reason(), Some("outcome_unknown"));
+    let (_, _, events) = reply(&mut sender, json_request("GET", "/v1/events", "")).await;
+    let kinds: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["sandboxId"] == id)
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert!(kinds.ends_with(&["started", "resumed"]), "{events}");
+}
+
+#[tokio::test]
 async fn a_preview_request_restores_a_hibernated_sandbox_and_records_the_reason() {
     let daemon = crate::testing::Daemon::with_guest();
     let (service, id) = create_hibernated(&daemon, 2).await;
