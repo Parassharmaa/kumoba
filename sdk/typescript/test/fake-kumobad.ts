@@ -87,6 +87,7 @@ export type FakeKumobad = {
   previewUrl: string | null | undefined;
   token: string;
   sandboxes: Map<string, FakeSandbox>;
+  fleetRead?: (url: URL) => unknown;
   accessEntries: FakeAccessEntry[];
   accessPageSize: number;
   events: FakeEvent[];
@@ -284,6 +285,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         response.on("close", () => {
           fake.stalledClosed += 1;
         });
+        return;
+      }
+      if (method === "GET" && fake.fleetRead) {
+        send(response, 200, fake.fleetRead(url));
         return;
       }
       const sandbox = parts[2] ? fake.sandboxes.get(parts[2]) : undefined;

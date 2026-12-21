@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Api, type CreateRequest, toInfo } from "./api.js";
-import { KumobaError } from "./errors.js";
+import { AccessLogIncompleteError, KumobaError } from "./errors.js";
 import {
   CLEANUP_TIMEOUT_MS,
   deadline,
@@ -18,6 +18,7 @@ import { collectRun, execRequest, Sandbox, type SandboxContext } from "./sandbox
 import type {
   AccessEntry,
   AccessLogOptions,
+  AccessLogPage,
   CallOptions,
   Capacity,
   CreateOptions,
@@ -36,7 +37,12 @@ import type {
 export type OneShotOptions = RunOptions &
   Pick<CreateOptions, "image" | "cpu" | "memoryMib" | "labels" | "network" | "waitMs">;
 
-export type ListPage = { sandboxes: Sandbox[]; truncated: boolean };
+export type ListPage = {
+  sandboxes: Sandbox[];
+  truncated: boolean;
+  /** Fleet hosts that did not answer. Their sandboxes are missing from this page. */
+  unavailableHosts?: string[] | undefined;
+};
 
 export type KumobaOptions = {
   /**
@@ -341,12 +347,24 @@ export class Kumoba {
    * Sandboxes whose labels include every entry of `labels`, newest first. Without
    * `limit` it returns every match, or throws a `KumobaError` with code
    * `list_truncated` if the daemon still cut the list. With `limit` it returns at
-   * most that many and does not say whether more matched; use `listPage` for that.
+   * most that many. Either way, a missing fleet host raises `list_truncated`.
+   * Use `listPage` for partial results.
    */
   async list(options: ListOptions = {}): Promise<Sandbox[]> {
-    if (options.limit !== undefined) return (await this.listPage(options)).sandboxes;
-    const page = await this.listPage({ ...options, limit: Number.MAX_SAFE_INTEGER });
-    if (page.truncated) {
+    const page = await this.listPage({
+      ...options,
+      limit: options.limit ?? Number.MAX_SAFE_INTEGER,
+    });
+    if (page.unavailableHosts?.length) {
+      throw new KumobaError(
+        "Some fleet hosts did not answer. Use listPage() for partial results.",
+        {
+          code: "list_truncated",
+          unavailableHosts: page.unavailableHosts,
+        }
+      );
+    }
+    if (options.limit === undefined && page.truncated) {
       throw new KumobaError(
         `kumobad returned ${String(page.sandboxes.length)} sandboxes and said more matched; use listPage() to read a bounded page`,
         { code: "list_truncated" }
@@ -363,7 +381,7 @@ export class Kumoba {
     if (options.idleForMs !== undefined && !options.idle) {
       throw new KumobaError("idleForMs needs idle: true", { code: "invalid_request" });
     }
-    const { sandboxes, truncated } = await withDeadline(options, (signal) =>
+    const { sandboxes, ...status } = await withDeadline(options, (signal) =>
       this.api.list(
         options.labels ?? {},
         options.limit,
@@ -373,37 +391,69 @@ export class Kumoba {
     );
     return {
       sandboxes: sandboxes.map((summary) => new Sandbox(this.context(undefined), toInfo(summary))),
-      truncated,
+      ...status,
+    };
+  }
+
+  /** One page in each host's recorded order. Resume with `nextCursor`, `since` and `until`. */
+  async accessLogPage(options: AccessLogOptions = {}): Promise<AccessLogPage> {
+    if (options.cursor !== undefined && (!options.cursor || !options.since || !options.until)) {
+      throw new KumobaError(
+        "Resume with a nonempty cursor and the original since and until dates",
+        {
+          code: "invalid_request",
+        }
+      );
+    }
+    const untilMs = options.until?.getTime() ?? Date.now();
+    const sinceMs = options.since?.getTime() ?? untilMs - 2 * 3_600_000;
+    const { cursor, limit = 10_000 } = options;
+    const page = await withDeadline(options, (signal) =>
+      this.api.accessLog({ sinceMs, untilMs, limit, ...(cursor ? { cursor } : {}) }, signal)
+    );
+    return {
+      ...page,
+      entries: page.entries.map(({ startedAtMs, completedAtMs, dropped, ...rest }) => ({
+        ...rest,
+        startedAt: new Date(startedAtMs),
+        completedAt: new Date(completedAtMs),
+        ...(dropped === undefined ? {} : { dropped }),
+      })),
+      nextCursor: page.nextCursor ?? null,
+      since: new Date(sinceMs),
+      until: new Date(untilMs),
     };
   }
 
   /**
-   * Every proxied connection attempt across all sandboxes in a time window, oldest
-   * first. kumobad keeps 72 hours; pages past `limit` are fetched automatically.
+   * Every proxied connection attempt in a time window, in each host's recorded order.
+   * Fetches pages automatically. After yielding a partial fleet page, throws
+   * `AccessLogIncompleteError` with the host IDs, cursor and time window.
    */
   async *accessLog(options: AccessLogOptions = {}): AsyncGenerator<AccessEntry, void, undefined> {
-    const untilMs = (options.until ?? new Date()).getTime();
-    const sinceMs = (options.since ?? new Date(untilMs - 2 * 3_600_000)).getTime();
-    const limit = options.limit ?? 10_000;
     const { signal, clear } = deadline(options);
     try {
-      let cursor: string | undefined;
+      const query = { ...options, signal, timeoutMs: undefined };
       for (;;) {
-        const page = await this.api.accessLog(
-          { sinceMs, untilMs, limit, ...(cursor ? { cursor } : {}) },
-          signal
-        );
-        for (const entry of page.entries) {
-          const { startedAtMs, completedAtMs, dropped, ...rest } = entry;
-          yield {
-            ...rest,
-            startedAt: new Date(startedAtMs),
-            completedAt: new Date(completedAtMs),
-            ...(dropped === undefined ? {} : { dropped }),
-          };
+        const page = await this.accessLogPage(query);
+        yield* page.entries;
+        if (
+          page.unavailableHosts?.length ||
+          page.removedHosts?.length ||
+          (!page.truncated && page.nextCursor)
+        ) {
+          throw new AccessLogIncompleteError(page);
         }
-        if (!page.truncated || !page.nextCursor) return;
-        cursor = page.nextCursor;
+        if (!page.truncated) return;
+        if (!page.nextCursor || page.nextCursor === query.cursor) {
+          throw new KumobaError("Truncated access log did not advance its cursor", {
+            code: "protocol",
+            status: 502,
+          });
+        }
+        query.cursor = page.nextCursor;
+        query.since = page.since;
+        query.until = page.until;
       }
     } finally {
       clear();
@@ -411,7 +461,7 @@ export class Kumoba {
   }
 
   /**
-   * One page of sandbox lifecycle events across every sandbox, oldest first. kumobad keeps
+   * One page of sandbox lifecycle events in each host's recorded order. kumobad keeps
    * 72 hours, deleted sandboxes included. Poll with the returned `nextCursor` to follow
    * new events; cursors stay valid across daemon restarts.
    */
@@ -420,6 +470,7 @@ export class Kumoba {
       this.api.events({ cursor: options.cursor, limit: options.limit }, signal)
     );
     return {
+      ...page,
       events: page.events.map(
         ({ atMs, reason, dropped, secrets, previousMode, mode, revoked, ...rest }) => ({
           ...rest,
@@ -432,8 +483,6 @@ export class Kumoba {
           ...(revoked === undefined ? {} : { revoked }),
         })
       ),
-      truncated: page.truncated,
-      nextCursor: page.nextCursor,
       reset: page.reset ?? false,
       gap: page.gap ?? false,
     };

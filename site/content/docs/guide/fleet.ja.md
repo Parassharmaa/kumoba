@@ -170,3 +170,5 @@ scrape_configs:
 - `GET /v1/capacity`はホストの合計と、`hosts`にホストごとの値を返します。`GET /v1/sandboxes`、`GET /v1/events`、`GET /v1/access-log`はすべてのホストをまとめ、応えなかったホストを`unavailableHosts`に示します。イベントフィードとアクセスログはホストごとに、各ホストの記録順で返され、1つのカーソルが全ホストの位置を持ちます。
 - `POST /v1/sandboxes/prune-stopped`は`host`で1つのホストだけをpruneします。省くとすべてのホストでpruneし、pruneしなかったホストを`failedHosts`に示します。
 - `GET /v1/info`、`POST /v1/drain`、`DELETE /v1/drain`は400を返します。ホストは`GET /v1/fleet/hosts`で読み、`kumobad fleet drain`でドレインします。
+
+[TypeScript SDK](/typescript#find-sandboxes-and-read-the-access-log)（英語）では、`listPage()`、`events()`、`accessLogPage()`の`unavailableHosts`を確認します。応答しないホストがあると、アクセスログの`truncated`が`false`でも`nextCursor`が返ることがあります。`nextCursor`を`since`、`until`と一緒に保存し、ホストの復旧後に同じ期間を指定して、保存した値を`cursor`に渡します。

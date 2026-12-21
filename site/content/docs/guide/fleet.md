@@ -170,3 +170,5 @@ The fleet answers kumobad's API with these differences; the [HTTP API](/http-api
 - `GET /v1/capacity` sums the hosts and lists them under `hosts`; `GET /v1/sandboxes`, `GET /v1/events` and `GET /v1/access-log` merge all hosts and name those that did not answer in `unavailableHosts`. The event feed and the access log come host by host, each in its host's recorded order, with one cursor that holds every host's position.
 - `POST /v1/sandboxes/prune-stopped` takes `host` to prune one host; without it every host prunes, and the reply names the hosts that did not in `failedHosts`.
 - `GET /v1/info`, `POST /v1/drain` and `DELETE /v1/drain` answer 400: read hosts with `GET /v1/fleet/hosts` and drain them with `kumobad fleet drain`.
+
+In the [TypeScript SDK](/typescript#find-sandboxes-and-read-the-access-log), check `unavailableHosts` on `listPage()`, `events()` and `accessLogPage()`. When a host is offline, the access log can return `truncated: false` and still have a `nextCursor`. Save it with `since` and `until` and pass it as `cursor` with the same window once the host recovers.
