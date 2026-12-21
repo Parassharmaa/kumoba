@@ -114,6 +114,21 @@ exec /bin/cat > /dev/null
 }
 
 impl Fixture {
+    // A forked test worker may retain the descriptor until exec. Only
+    // wait after the original sandbox handle has been dropped.
+    async fn reopen(&self, id: crate::SandboxId) -> Sandbox {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match self.runtime.get(id).await {
+                    Err(Error::InUse) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    result => return result.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("sandbox disk lock was not released")
+    }
+
     async fn request(&self, expected: &str) -> (UnixStream, String) {
         let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), self.control.accept())
             .await
@@ -239,7 +254,7 @@ async fn native_restore_keeps_a_matching_disk_and_auxiliary_storage_until_ready(
     assert!(sandbox.screen_socket().is_none());
     let id = sandbox.id();
     drop(sandbox);
-    let mut sandbox = host.runtime.get(id).await.unwrap();
+    let mut sandbox = host.reopen(id).await;
     assert!(sandbox.is_hibernated());
     assert!(sandbox.export(Default::default()).await.is_err());
     tokio::select! {
@@ -332,7 +347,7 @@ async fn only_explicit_stop_discards_a_save_with_a_missing_identity() {
     );
     let id = sandbox.id();
     drop(sandbox);
-    assert!(!host.runtime.get(id).await.unwrap().is_hibernated());
+    assert!(!host.reopen(id).await.is_hibernated());
 }
 
 #[tokio::test]
@@ -420,7 +435,7 @@ async fn adoption_sweeps_only_unreferenced_native_directories_under_lock() {
     assert!(staging.exists());
     assert!(restore.exists());
     drop(sandbox);
-    sandbox = host.runtime.get(id).await.unwrap();
+    sandbox = host.reopen(id).await;
     assert!(!staging.exists());
     assert!(!restore.exists());
     assert!(sandbox.is_hibernated());
@@ -432,7 +447,7 @@ async fn adoption_sweeps_only_unreferenced_native_directories_under_lock() {
     fs::create_dir(&staging).unwrap();
     fs::create_dir(dir.join("keep")).unwrap();
     std::os::unix::fs::symlink(dir.join("keep"), dir.join(".saving-link")).unwrap();
-    let adopted = host.runtime.get(id).await.unwrap();
+    let adopted = host.reopen(id).await;
     assert!(!adopted.is_hibernated());
     assert!(!memory.exists());
     assert!(!staging.exists());
@@ -462,7 +477,7 @@ async fn failed_sync_after_consume_keeps_the_guest_running_and_defers_reclamatio
     sandbox.force_stop().await.unwrap();
     let id = sandbox.id();
     drop(sandbox);
-    let adopted = host.runtime.get(id).await.unwrap();
+    let adopted = host.reopen(id).await;
     assert!(!adopted.is_hibernated());
     assert!(!memory.exists());
 }
