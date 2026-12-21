@@ -1533,6 +1533,16 @@ describe("idle sandboxes", () => {
     expect(fake.listIdle.length).toBe(asked);
   });
 
+  it("never serializes a non-finite timer as a request to clear retention", async () => {
+    const sandbox = await kumoba.create({ autoDeleteMinutes: 30 });
+    for (const autoDeleteMinutes of [NaN, Infinity, -Infinity]) {
+      await expect(sandbox.update({ autoDeleteMinutes })).rejects.toMatchObject({
+        code: "invalid_request",
+      });
+    }
+    expect((await sandbox.refresh()).autoDeleteMinutes).toBe(30);
+  });
+
   it("keeps an omitted deletion timer and clears it with null when enabling hibernation", async () => {
     const sandbox = await kumoba.create({ autoDeleteMinutes: 0 });
     expect((await sandbox.update({ labels: {} })).autoDeleteMinutes).toBe(0);

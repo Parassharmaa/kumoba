@@ -803,7 +803,11 @@ impl Service {
                 || request.auto_stop_minutes.is_some()
                 || request.auto_delete_minutes.is_some()
             {
-                Some(entry.sandbox.lock().await)
+                let mut sandbox = entry.sandbox.lock().await;
+                if sandbox.state()? == State::Deleted {
+                    return Err(ApiError::sandbox_not_found(id));
+                }
+                Some(sandbox)
             } else {
                 None
             };

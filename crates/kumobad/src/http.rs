@@ -573,10 +573,14 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             .await?;
             Ok(json_response(200, json!({"deleted": true})))
         }
-        Operation::Start => Ok(json_response(
-            200,
-            serde_json::to_value(service.start(&id).await?).unwrap(),
-        )),
+        Operation::Start => {
+            let summary = detached(
+                service,
+                move |service| async move { service.start(&id).await },
+            )
+            .await?;
+            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+        }
         Operation::Stop => {
             let idle_ms = millis_param(&query(&request), "ifIdleForMs")?;
             let summary = detached(service, move |service| async move {

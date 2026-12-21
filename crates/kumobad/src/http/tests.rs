@@ -4036,7 +4036,13 @@ async fn create_hibernated(
 }
 
 #[tokio::test]
-async fn disconnect_during_automatic_restore_finishes_boot_without_an_open_operation() {
+async fn disconnect_during_restore_finishes_boot_without_an_open_operation() {
+    for action in ["exec", "start", "resume"] {
+        disconnect_during_restore(action).await;
+    }
+}
+
+async fn disconnect_during_restore(action: &str) {
     let daemon = crate::testing::Daemon::with_deferred_guest();
     let (service, id) = create_hibernated(&daemon, 1).await;
     let (server, mut client) = UnixStream::pair().unwrap();
@@ -4051,9 +4057,13 @@ async fn disconnect_during_automatic_restore_finishes_boot_without_an_open_opera
         super::Listener::Api,
         crate::listen::Limits::default(),
     );
-    let body = r#"{"argv":["/bin/true"]}"#;
+    let body = if action == "exec" {
+        r#"{"argv":["/bin/true"]}"#
+    } else {
+        ""
+    };
     let request = format!(
-        "POST /v1/sandboxes/{id}/exec HTTP/1.1\r\nHost: d\r\nAuthorization: Bearer token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /v1/sandboxes/{id}/{action} HTTP/1.1\r\nHost: d\r\nAuthorization: Bearer token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     client.write_all(request.as_bytes()).await.unwrap();

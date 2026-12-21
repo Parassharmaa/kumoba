@@ -431,6 +431,11 @@ export class Api {
     },
     signal?: AbortSignal
   ): Promise<Updated> {
+    if (patch.autoDeleteMinutes != null && !Number.isFinite(patch.autoDeleteMinutes)) {
+      throw new KumobaError("autoDeleteMinutes must be a finite number or null", {
+        code: "invalid_request",
+      });
+    }
     return this.http.json(updatedSchema, {
       method: "PATCH",
       path: sandboxPath(id),

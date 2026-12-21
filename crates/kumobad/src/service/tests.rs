@@ -2358,6 +2358,28 @@ async fn a_shutdown_records_a_stop_for_every_running_sandbox() {
 }
 
 #[tokio::test]
+async fn a_timer_update_queued_behind_deletion_cannot_recreate_metadata() {
+    let daemon = crate::testing::Daemon::new();
+    let service = daemon.service(daemon.runtime().await).await;
+    let id = created(&service, BLOCKED).await;
+    let entry = service.entry(&id).await.unwrap();
+    let held = entry.sandbox.lock().await;
+    let request = serde_json::from_str(r#"{"autoDeleteMinutes":null}"#).unwrap();
+    let delete = service.delete(&id);
+    let patch = service.update(&id, request);
+    tokio::pin!(delete, patch);
+    assert!(futures_util::poll!(&mut delete).is_pending());
+    assert!(futures_util::poll!(&mut patch).is_pending());
+    drop(held);
+    delete.await.unwrap();
+    let Err(error) = patch.await else {
+        panic!("updated a deleted sandbox")
+    };
+    assert_eq!(error.status(), 404);
+    assert!(!service.meta_path(&id).exists());
+}
+
+#[tokio::test]
 async fn racing_deletes_record_one_deletion() {
     let daemon = crate::testing::Daemon::new();
     let service = daemon.service(daemon.runtime().await).await;
