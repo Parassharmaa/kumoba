@@ -79,6 +79,8 @@ await sandbox.start();
 await sandbox.delete();
 ```
 
+On a [fleet with memory transfers enabled](/guide/fleet#fork-or-move-with-memory), use `sandbox.fork({ host: "auto" })` to fork onto another compatible host or pass a host ID. Omit `host` to stay on the parent host.
+
 On an x86_64 Linux host a sandbox can keep its memory. `pause()` freezes it with its memory in RAM, and `resume()` or any command carries on. `hibernate()` saves its memory next to its disk and stops it, and `resume()` restores every process where it was. `fork({ count: 3 })` returns three new started sandboxes that carry on from this moment, each with its own disk and identity. `info.paused`, `info.hibernated` and `info.forkedFrom` show which is which. See [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork).
 
 ```ts

@@ -1,0 +1,35 @@
+--- a/src/libkrun/src/vmm/builder.rs
++++ b/src/libkrun/src/vmm/builder.rs
+@@ -781,6 +781,18 @@
+     Ok((regions, 0u64))
+ }
+-
++
++// Kumoba uses a dedicated, single-VM worker to check a moved checkpoint.
++// This switch is irreversible in that process. The worker resolves this
++// symbol before asking the builder to restore, so older builds fail closed.
++#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))]
++static CHECK_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))]
++#[unsafe(no_mangle)]
++pub extern "C" fn kumoba_check_restore_v2() {
++    CHECK_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
++}
++
+ /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
+ pub fn build_microvm(
+     restore_from: Option<std::path::PathBuf>,
+@@ -1677,6 +1689,12 @@
+                 ));
+             }
+             apply_restore(&vmm, &vcpus, dir)?;
++            if CHECK_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
++                // All CPU, KVM and device state was accepted. Leave devices
++                // paused and never create the threads that enter KVM_RUN.
++                #[allow(clippy::arc_with_non_send_sync)]
++                return Ok(Arc::new(Mutex::new(vmm)));
++            }
+             // No worker can replay a pending disk or folder write until the host
+             // durably consumes the snapshot. All restored descriptors are pinned.
+             if _restore_barrier {

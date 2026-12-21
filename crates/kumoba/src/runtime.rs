@@ -1,3 +1,4 @@
+pub mod transfer;
 use crate::admission::{Admission, Need, Slot};
 use crate::{DiskMode, Error, Result, RuntimeConfig, Sandbox, SandboxConfig, SandboxId};
 use fs2::FileExt;
@@ -104,6 +105,8 @@ impl Inner {
             memory: Some(SavedMemory {
                 directory: memory,
                 fork: true,
+                origin: None,
+                transferred: false,
             }),
         };
         save_manifest(staging.path(), &manifest)?;
@@ -374,7 +377,7 @@ fn machine_shape(directory: &Path) -> Result<MachineShape> {
     )?)?)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub version: u32,
     pub id: SandboxId,
@@ -393,6 +396,10 @@ pub(crate) struct SavedMemory {
     pub directory: PathBuf,
     #[serde(default)]
     pub fork: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<transfer::Origin>,
+    #[serde(default)]
+    pub transferred: bool,
 }
 
 pub const MAX_FORKS: usize = 16;
@@ -762,6 +769,13 @@ impl Runtime {
         // A missing share must not prevent opening the sandbox to inspect,
         // stop or delete it. Boot checks all paths before consuming memory.
         manifest.config.validate_settings()?;
+        if manifest
+            .memory
+            .as_ref()
+            .is_some_and(|memory| memory.transferred)
+        {
+            transfer::rollback(&directory, manifest.disk)?;
+        }
         Ok(Sandbox::new(self.inner.clone(), directory, manifest, lock))
     }
 
@@ -812,8 +826,68 @@ impl Runtime {
                 "a fork makes 1 to {MAX_FORKS} sandboxes"
             )));
         }
-        parent.memory_supported("forking")?;
         let mount_ids = parent.fork_mounts(&self.inner)?;
+        let checkpoint = self.fork_checkpoint(parent).await?;
+        let (disk, _) = parent.disk_files();
+        let mut config = parent.config().clone();
+        config.secrets.clear();
+        // Local forks keep the parent's access modes and pinned root identities.
+        self.restore_forks(
+            checkpoint.path(),
+            disk,
+            config,
+            (0..count).map(|_| None).collect(),
+            None,
+            mount_ids,
+        )
+        .await
+    }
+
+    async fn restore_forks(
+        &self,
+        source: &Path,
+        disk: Disk,
+        config: SandboxConfig,
+        slots: Vec<Option<Reservation>>,
+        expected: Option<&transfer::Producer>,
+        mount_ids: Vec<kumoba_protocol::MountIdentity>,
+    ) -> Result<Vec<Sandbox>> {
+        let mut children = Vec::with_capacity(slots.len());
+        let result = async {
+            for _ in 0..slots.len() {
+                let inner = self.inner.clone();
+                let shape = config.clone();
+                let mount_ids = mount_ids.clone();
+                let source = source.to_owned();
+                let child = tokio::task::spawn_blocking(move || {
+                    inner.create_fork(
+                        shape,
+                        disk,
+                        &source,
+                        source.join(crate::session::MEMORY_DIR),
+                        mount_ids,
+                    )
+                })
+                .await??;
+                children.push(child);
+            }
+            for (child, slot) in children.iter_mut().zip(slots) {
+                child.boot(slot, expected).await?;
+            }
+            Ok::<_, Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            for mut child in children {
+                let _ = child.delete().await;
+            }
+            return Err(error);
+        }
+        Ok(children)
+    }
+
+    async fn fork_checkpoint(&self, parent: &mut Sandbox) -> Result<tempfile::TempDir> {
+        parent.memory_supported("forking")?;
         if parent.state()? != crate::State::Running {
             return Err(Error::NotRunning);
         }
@@ -840,51 +914,7 @@ impl Runtime {
         }
         copied?;
         resumed?;
-        let mut config = parent.config().clone();
-        config.secrets.clear();
-        // Host folders are live grants. Each child keeps the same access
-        // mode and root identity. Only the sandbox disk is copied.
-        self.restore_forks(checkpoint.path(), disk, config, count, mount_ids)
-            .await
-    }
-
-    async fn restore_forks(
-        &self,
-        source: &Path,
-        disk: Disk,
-        config: SandboxConfig,
-        count: usize,
-        mount_ids: Vec<kumoba_protocol::MountIdentity>,
-    ) -> Result<Vec<Sandbox>> {
-        let memory = source.join(crate::session::MEMORY_DIR);
-        let mut children = Vec::with_capacity(count);
-        let result = async {
-            for _ in 0..count {
-                let inner = self.inner.clone();
-                let config = config.clone();
-                let source = source.to_path_buf();
-                let memory = memory.clone();
-                let mount_ids = mount_ids.clone();
-                let child = tokio::task::spawn_blocking(move || {
-                    inner.create_fork(config, disk, &source, memory, mount_ids)
-                })
-                .await
-                .map_err(|e| Error::Memory(e.to_string()))??;
-                children.push(child);
-            }
-            for child in &mut children {
-                child.start().await?;
-            }
-            Ok::<_, Error>(())
-        }
-        .await;
-        if let Err(error) = result {
-            for mut child in children {
-                let _ = child.delete().await;
-            }
-            return Err(error);
-        }
-        Ok(children)
+        Ok(checkpoint)
     }
 
     pub fn open_snapshot(&self, path: impl AsRef<Path>) -> Result<Snapshot> {
@@ -1105,7 +1135,7 @@ mod tests {
             read_only: true,
         });
         let result = runtime
-            .restore_forks(&root, Disk::Raw, config, 2, Vec::new())
+            .restore_forks(&root, Disk::Raw, config, vec![None, None], None, Vec::new())
             .await;
         assert!(matches!(result, Err(Error::DiskFull { .. })));
         assert!(runtime.list().await.unwrap().is_empty());

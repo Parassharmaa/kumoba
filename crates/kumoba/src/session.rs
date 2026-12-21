@@ -60,7 +60,7 @@ impl Export {
 pub struct Sandbox {
     inner: Arc<Inner>,
     directory: PathBuf,
-    manifest: Manifest,
+    pub(crate) manifest: Manifest,
     lock: File,
     phase: Phase,
     copying: Arc<AtomicBool>,
@@ -74,6 +74,7 @@ enum Phase {
     Deleted,
 }
 struct Running {
+    producer: Option<crate::transfer::Producer>,
     owner: Option<ChildStdin>,
     control: Option<Lines<BufReader<ChildStdout>>>,
     paused: bool,
@@ -162,7 +163,7 @@ impl Drop for CancelGuard<'_> {
         }
     }
 }
-struct CopyGuard(Arc<AtomicBool>);
+pub(crate) struct CopyGuard(Arc<AtomicBool>);
 impl Drop for CopyGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -239,10 +240,10 @@ impl Sandbox {
         Ok(())
     }
     pub async fn start(&mut self) -> Result<()> {
-        self.boot(None).await
+        self.boot(None, None).await
     }
     pub async fn start_reserved(&mut self, reservation: Reservation) -> Result<()> {
-        self.boot(Some(reservation)).await
+        self.boot(Some(reservation), None).await
     }
     pub fn is_paused(&self) -> bool {
         matches!(&self.phase, Phase::Running(vm) if vm.paused && !vm.tainted)
@@ -253,9 +254,13 @@ impl Sandbox {
     pub fn take_restore_error(&mut self) -> Option<String> {
         self.restore_error.take()
     }
-    async fn boot(&mut self, reservation: Option<Reservation>) -> Result<()> {
+    pub(crate) async fn boot(
+        &mut self,
+        reservation: Option<Reservation>,
+        expected: Option<&crate::transfer::Producer>,
+    ) -> Result<()> {
         let Some(memory) = self.manifest.memory.clone() else {
-            return self.boot_with(reservation, None).await;
+            return self.boot_with(reservation, None, None).await;
         };
         let init = self
             .inner
@@ -268,8 +273,23 @@ impl Sandbox {
                 init.display()
             )));
         }
+        if memory.transferred {
+            let origin = memory.origin.clone().ok_or(Error::Integrity)?;
+            let config = self.inner.config.clone();
+            let directory = memory.directory.clone();
+            let shape = self.config().clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                let stamp = crate::transfer::Producer::stamp(&config)?;
+                origin.verify(stamp.profile(&config)?, &directory, &shape)?;
+                Ok::<_, Error>(stamp)
+            })
+            .await??;
+            return self
+                .restore_transferred(reservation, memory.directory, &verified, save_manifest)
+                .await;
+        }
         let restored = self
-            .boot_with(reservation, Some(memory.directory.clone()))
+            .boot_with(reservation, Some(memory.directory.clone()), expected)
             .await;
         if self.manifest.memory.is_some() {
             return restored;
@@ -285,10 +305,10 @@ impl Sandbox {
             );
             // A cold boot would lose the mounted guest's state and could
             // leave a fork looking successful without its copied processes.
-            if !self.config().mounts.is_empty() {
+            if memory.fork || !self.config().mounts.is_empty() {
                 return Err(error);
             }
-            return self.boot_with(None, None).await;
+            return self.boot_with(None, None, None).await;
         }
         let refreshed = match self.set_guest_clock().await {
             Ok(()) if memory.fork => self.new_identity().await,
@@ -300,13 +320,71 @@ impl Sandbox {
         }
         Ok(())
     }
+    async fn restore_transferred(
+        &mut self,
+        reservation: Option<Reservation>,
+        directory: PathBuf,
+        verified: &crate::transfer::Producer,
+        save: fn(&std::path::Path, &Manifest) -> Result<()>,
+    ) -> Result<()> {
+        let result = async {
+            self.boot_with(reservation, Some(directory), Some(verified))
+                .await?;
+            self.set_guest_clock().await?;
+            self.discard_with(save)
+        }
+        .await;
+        if let Err(error) = result {
+            self.restore_error = Some(error.to_string());
+            // The pre-restore manifest remains authoritative. Don't call force_stop:
+            // it persists a dirty manifest and can fail before we roll the disk back.
+            if let Phase::Running(vm) = &mut self.phase {
+                vm.request_kill();
+                vm.wait().await?;
+            }
+            self.end_run();
+            crate::transfer::rollback(&self.directory, self.manifest.disk)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn discard_memory(&mut self) -> Result<()> {
-        let Some(memory) = self.manifest.memory.take() else {
+        self.discard_with(save_manifest)
+    }
+
+    fn discard_with(
+        &mut self,
+        save: impl FnOnce(&std::path::Path, &Manifest) -> Result<()>,
+    ) -> Result<()> {
+        let Some(memory) = &self.manifest.memory else {
             return Ok(());
         };
-        save_manifest(&self.directory, &self.manifest)?;
-        if !memory.fork && memory.directory == self.directory.join(MEMORY_DIR) {
-            let _ = std::fs::remove_dir_all(&memory.directory);
+        let remove = !memory.fork && memory.directory == self.directory.join(MEMORY_DIR);
+        let next = Manifest {
+            memory: None,
+            clean: self.manifest.clean && !matches!(self.phase, Phase::Running(_)),
+            ..self.manifest.clone()
+        };
+        if memory.transferred && remove {
+            // A directory sync can fail *after* the atomic manifest replacement.
+            // Keep the old inode available without allocating another file on
+            // the error path, even if the filesystem is completely full.
+            let original = self.directory.join("manifest.json");
+            let hold = tempfile::tempdir_in(&memory.directory)?;
+            let previous = hold.path().join("previous");
+            std::fs::hard_link(&original, &previous)?;
+            if let Err(error) = save(&self.directory, &next) {
+                std::fs::rename(previous, original)?;
+                File::open(&self.directory)?.sync_all()?;
+                return Err(error);
+            }
+        } else {
+            save(&self.directory, &next)?;
+        }
+        self.manifest = next;
+        if remove {
+            let _ = std::fs::remove_dir_all(self.directory.join(MEMORY_DIR));
         }
         Ok(())
     }
@@ -398,7 +476,7 @@ impl Sandbox {
     }
     pub async fn resume(&mut self) -> Result<()> {
         if self.is_hibernated() {
-            return self.boot(None).await;
+            return self.boot(None, None).await;
         }
         if self.state()? != State::Running {
             return Err(Error::NotRunning);
@@ -421,6 +499,7 @@ impl Sandbox {
         if directory.exists() {
             std::fs::remove_dir_all(&directory)?;
         }
+        let producer = self.producer().ok();
         self.checkpoint(&directory).await?;
         if let Phase::Running(vm) = &mut self.phase {
             vm.egress.hibernating();
@@ -429,9 +508,22 @@ impl Sandbox {
         }
         self.end_run();
         self.manifest.clean = true;
+        let config = self.inner.config.clone();
+        let path = directory.clone();
+        let origin = tokio::task::spawn_blocking(move || {
+            crate::transfer::Origin::capture(
+                producer.ok_or(Error::Integrity)?.profile(&config)?,
+                &path,
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
         self.manifest.memory = Some(crate::runtime::SavedMemory {
             directory,
             fork: false,
+            origin,
+            transferred: false,
         });
         save_manifest(&self.directory, &self.manifest)?;
         Ok(())
@@ -463,13 +555,122 @@ impl Sandbox {
         }
         Ok(())
     }
+    pub(crate) fn producer(&self) -> Result<crate::transfer::Producer> {
+        let Phase::Running(vm) = &self.phase else {
+            return Err(Error::NotRunning);
+        };
+        vm.producer
+            .clone()
+            .ok_or_else(|| Error::Memory("missing worker or library identity at boot".into()))
+    }
+    pub(crate) fn hold_disk(&self) -> Result<(CopyGuard, File)> {
+        self.available()?;
+        let lock = self.lock.try_clone()?;
+        self.copying.store(true, Ordering::Release);
+        Ok((CopyGuard(self.copying.clone()), lock))
+    }
     pub(crate) fn disk_files(&self) -> (crate::runtime::Disk, PathBuf) {
         (self.manifest.disk, self.directory.clone())
     }
+    fn worker_process(&self) -> Result<tokio::process::Command> {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(self.directory.join("worker.log"))?;
+        let mut process = tokio::process::Command::new(&self.inner.config.worker);
+        process
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .process_group(0)
+            .kill_on_drop(true);
+        let fd = self.lock.as_raw_fd();
+        #[cfg(target_os = "macos")]
+        process.env(
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            self.inner.config.firmware.parent().unwrap(),
+        );
+        #[cfg(target_os = "linux")]
+        process.env(
+            "LD_LIBRARY_PATH",
+            self.inner.config.firmware.parent().unwrap(),
+        );
+        unsafe {
+            process.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(process)
+    }
+
+    // The receiver runs the real restore path on disposable disk files, up to
+    // (but excluding) device resume and KVM_RUN. Readiness alone only says the
+    // worker loaded its libraries. Never send COMMIT_RESTORE in this path.
+    pub(crate) async fn validate_move(&self, scratch: &std::path::Path) -> Result<()> {
+        let sockets = tempfile::tempdir()?;
+        let (disk, disk_format) = self.manifest.disk.worker(scratch);
+        let worker = WorkerConfig {
+            version: VERSION,
+            library: self.inner.config.library.clone(),
+            firmware: self.inner.config.firmware.clone(),
+            disk,
+            socket: sockets.path().join("agent.sock"),
+            egress_socket: Some(sockets.path().join("egress.sock")),
+            console: "/dev/null".into(),
+            vcpus: self.config().vcpus,
+            memory_mib: self.config().memory_mib,
+            lock_fd: self.lock.as_raw_fd(),
+            mounts: Vec::new(),
+            mount_ids: Vec::new(),
+            machine: None,
+            disk_format,
+            restore: Some(self.directory.join(MEMORY_DIR)),
+        };
+        let mut child = self.worker_process()?.spawn()?;
+        let mut owner = child.stdin.take().unwrap();
+        let mut control = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut config = serde_json::to_vec(&worker)?;
+        config.push(b'\n');
+        let accepted = tokio::time::timeout(self.inner.config.boot_timeout, async {
+            owner
+                .write_all(kumoba_protocol::PREPARE_RESTORE.as_bytes())
+                .await?;
+            owner.write_all(&config).await?;
+            owner.flush().await?;
+            if control.next_line().await?.as_deref() != Some(kumoba_protocol::RESTORE_READY) {
+                return Ok::<_, std::io::Error>(false);
+            }
+            owner
+                .write_all(kumoba_protocol::CHECK_RESTORE.as_bytes())
+                .await?;
+            owner.flush().await?;
+            Ok(
+                control.next_line().await?.as_deref() == Some(kumoba_protocol::RESTORE_VALID)
+                    && child.wait().await?.success(),
+            )
+        })
+        .await;
+        if !matches!(accepted, Ok(Ok(true))) {
+            let _ = child.kill().await;
+            return Err(Error::BootFailed(BootFailure::with_log(
+                "destination VMM rejected the checkpoint",
+                self.directory.join("worker.log"),
+            )));
+        }
+        Ok(())
+    }
+
     async fn boot_with(
         &mut self,
         reservation: Option<Reservation>,
         restore: Option<PathBuf>,
+        expected: Option<&crate::transfer::Producer>,
     ) -> Result<()> {
         self.available()?;
         self.manifest.config.validate()?;
@@ -558,38 +759,10 @@ impl Sandbox {
         };
         let mut encoded = serde_json::to_vec(&worker)?;
         encoded.push(b'\n');
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(self.directory.join("worker.log"))?;
-        let mut process = tokio::process::Command::new(&self.inner.config.worker);
-        process
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(log)
-            .process_group(0)
-            .kill_on_drop(true);
-        let fd = self.lock.as_raw_fd();
-        #[cfg(target_os = "macos")]
-        process.env(
-            "DYLD_FALLBACK_LIBRARY_PATH",
-            self.inner.config.firmware.parent().unwrap(),
-        );
-        #[cfg(target_os = "linux")]
-        process.env(
-            "LD_LIBRARY_PATH",
-            self.inner.config.firmware.parent().unwrap(),
-        );
-        unsafe {
-            process.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        let mut process = self.worker_process()?;
+        let producer = crate::transfer::Producer::stamp(&self.inner.config).ok();
+        if expected.is_some() && expected != producer.as_ref() {
+            return Err(Error::Integrity);
         }
         let mut child = process.spawn()?;
         let mut owner = child.stdin.take().unwrap();
@@ -608,20 +781,41 @@ impl Sandbox {
             .await;
             if !matches!(prepared, Ok(Ok(Some(ref line))) if line == kumoba_protocol::RESTORE_READY)
             {
+                // The worker inherited disk.lock. Reap it before allowing
+                // immediate adoption of the still-retryable checkpoint.
+                let _ = child.start_kill();
+                child.wait().await?;
                 return Err(Error::BootFailed(BootFailure::with_log(
                     "worker could not prepare restore; saved memory retained",
                     self.directory.join("worker.log"),
                 )));
             }
+            // A package upgrade during preparation must not let a different
+            // worker consume the checkpoint or execute a remote fork.
+            if let Some(verified) = expected
+                && let Err(error) = verified.check(&self.inner.config)
+            {
+                let _ = child.start_kill();
+                child.wait().await?;
+                return Err(error);
+            }
             encoded = kumoba_protocol::COMMIT_RESTORE.as_bytes().to_vec();
         }
-        let memory = self.manifest.memory.take();
-        let clean = self.manifest.clean;
-        self.manifest.clean = false;
-        if let Err(error) = save_manifest(&self.directory, &self.manifest) {
-            self.manifest.memory = memory;
-            self.manifest.clean = clean;
-            return Err(error);
+        if self.manifest.memory.as_ref().is_some_and(|m| m.transferred) {
+            // Keep the durable memory reference intact through the worker's
+            // restore and guest initialization. Only then can we consume it.
+            let inner = self.inner.clone();
+            let (disk, directory) = self.disk_files();
+            tokio::task::spawn_blocking(move || inner.backup(&directory, disk)).await??;
+        } else {
+            let memory = self.manifest.memory.take();
+            let clean = self.manifest.clean;
+            self.manifest.clean = false;
+            if let Err(error) = save_manifest(&self.directory, &self.manifest) {
+                self.manifest.memory = memory;
+                self.manifest.clean = clean;
+                return Err(error);
+            }
         }
         let (kill, mut kill_rx) = oneshot::channel();
         let (exit_tx, exit) = watch::channel(None);
@@ -653,6 +847,7 @@ impl Sandbox {
             drop(inner);
         });
         self.phase = Phase::Running(Box::new(Running {
+            producer,
             owner: Some(owner),
             control: Some(control),
             paused: false,
@@ -1457,6 +1652,7 @@ mod tests {
         let (exit_tx, exit) = watch::channel(None);
         Fake {
             vm: Running {
+                producer: None,
                 control: None,
                 paused: false,
                 owner: None,
@@ -1495,6 +1691,21 @@ mod tests {
             serde_json::from_reader(File::open(sandbox.directory.join("manifest.json")).unwrap())
                 .unwrap();
         manifest.config.network
+    }
+
+    async fn reopen_checkpoint(runtime: &crate::Runtime, id: SandboxId) -> Sandbox {
+        // Parallel worker tests can briefly inherit an open lock until exec.
+        // Only retry contention after the original sandbox has been dropped.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match runtime.get(id).await {
+                    Err(Error::InUse) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    result => return result.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("checkpoint stayed locked after dropping its owner")
     }
 
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
@@ -1539,14 +1750,24 @@ mod tests {
         sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
             directory,
             fork: false,
+            origin: None,
+            transferred: false,
         });
         save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
         let manifest = sandbox.directory.join("manifest.json");
         let before = std::fs::read(&manifest).unwrap();
+        for fork in [false, true] {
+            let result = runtime
+                .send_memory(&mut sandbox, fork, None, serde_json::Value::Null)
+                .await;
+            assert!(
+                matches!(result, Err(Error::InvalidInput(reason)) if reason.contains("cannot transfer host mounts"))
+            );
+        }
         let id = sandbox.id();
         drop(sandbox);
         std::fs::remove_dir(&share).unwrap();
-        let mut sandbox = runtime.get(id).await.unwrap();
+        let mut sandbox = reopen_checkpoint(&runtime, id).await;
         assert!(sandbox.is_hibernated());
         assert!(sandbox.set_mounts(Vec::new()).is_err());
         assert!(sandbox.start().await.is_err());
@@ -1585,6 +1806,8 @@ mod tests {
         sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
             directory,
             fork: false,
+            origin: None,
+            transferred: false,
         });
         sandbox.manifest.clean = true;
         save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
@@ -1617,7 +1840,230 @@ mod tests {
         assert_eq!(std::fs::read(&ram).unwrap(), b"saved guest");
         let id = sandbox.id();
         drop(sandbox);
-        assert!(runtime.get(id).await.unwrap().is_hibernated());
+        assert!(reopen_checkpoint(&runtime, id).await.is_hibernated());
+    }
+
+    #[tokio::test]
+    async fn checking_a_move_requires_vmm_acceptance_and_never_commits_a_boot() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = state.path().join("worker");
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"original").unwrap();
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+IFS= read -r config
+echo restore-ready
+IFS= read -r command
+printf '%s' "$command" > "$0.command"
+if [ -f "$0.accept" ]; then echo restore-valid; fi
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        assert!(sandbox.validate_move(state.path()).await.is_err());
+        assert_eq!(
+            std::fs::read(worker.with_extension("command")).unwrap(),
+            b"check-restore"
+        );
+        std::fs::write(worker.with_extension("accept"), b"").unwrap();
+        sandbox.validate_move(state.path()).await.unwrap();
+        assert_eq!(
+            std::fs::read(worker.with_extension("command")).unwrap(),
+            b"check-restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_replacement_during_preparation_cannot_commit_a_restore() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        let worker = state.path().join("worker");
+        let init = state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY);
+        std::fs::write(&image, b"disk").unwrap();
+        std::fs::write(&init, b"original").unwrap();
+        std::fs::write(
+            &worker,
+            format!(
+                r#"#!/bin/sh
+IFS= read -r config
+printf replaced > "$0.replacement"
+/bin/mv "$0.replacement" "{}"
+echo restore-ready
+IFS= read -r command || exit 1
+echo "$command" > "$0.committed"
+exit 125
+"#,
+                init.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory: directory.clone(),
+            fork: false,
+            transferred: true,
+            origin: None,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let stamp = crate::transfer::Producer::stamp(&sandbox.inner.config).unwrap();
+        let error = sandbox
+            .restore_transferred(None, directory, &stamp, save_manifest)
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(init).unwrap(), b"replaced");
+        assert!(!worker.with_extension("committed").exists(), "{error}");
+        assert!(sandbox.is_hibernated());
+    }
+
+    #[tokio::test]
+    async fn moved_restore_rolls_back_after_worker_commit_and_keeps_memory_on_enospc() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = state.path().join("worker");
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"original").unwrap();
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+IFS= read -r config
+echo restore-ready
+IFS= read -r command
+[ "$command" = restore ] || exit 1
+disk=${config#*\"disk\":\"}
+disk=${disk%%\"*}
+printf modified > "$disk"
+echo committed >&2
+if [ -f "$0.ready" ]; then
+    printf '%s' "${config#prepare-restore }" > "$0.config"
+    IFS= read -r wait_for_host
+fi
+exit 125
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("memory.img"), b"RAM").unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory: directory.clone(),
+            fork: false,
+            transferred: true,
+            origin: None,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let before = std::fs::read(sandbox.directory.join("manifest.json")).unwrap();
+        std::fs::write(
+            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
+            b"init",
+        )
+        .unwrap();
+        let stamp = crate::transfer::Producer::stamp(&sandbox.inner.config).unwrap();
+        let error = sandbox
+            .restore_transferred(None, directory.clone(), &stamp, save_manifest)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("committed"), "{error}");
+        assert_eq!(
+            std::fs::read(sandbox.directory.join("root.raw")).unwrap(),
+            b"original"
+        );
+        // Now let the worker reach Hello and SetClock and inject ENOSPC at
+        // the final directory sync, after replacing the manifest.
+        std::fs::write(worker.with_extension("ready"), b"").unwrap();
+        let peer = tokio::spawn(async move {
+            let path = worker.with_extension("config");
+            let config: WorkerConfig = loop {
+                if let Ok(bytes) = std::fs::read(&path)
+                    && let Ok(config) = serde_json::from_slice(&bytes)
+                {
+                    break config;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let listener = tokio::net::UnixListener::bind(config.socket).unwrap();
+            let (mut agent, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                receive::<_, Request>(&mut agent).await.unwrap(),
+                Request::Hello
+            ));
+            send(
+                &mut agent,
+                &Response::Hello {
+                    version: VERSION,
+                    arch: "x86_64".into(),
+                    desktop: false,
+                    desktop_startup_timeout: false,
+                    shell: false,
+                    os: "linux".into(),
+                    clock: true,
+                    upload: false,
+                },
+            )
+            .await
+            .unwrap();
+            agent.read_u8().await.unwrap();
+            assert!(matches!(
+                receive::<_, Request>(&mut agent).await.unwrap(),
+                Request::SetClock { .. }
+            ));
+            send(&mut agent, &Response::Ok).await.unwrap();
+            agent.read_u8().await.unwrap();
+        });
+        let error = sandbox
+            .restore_transferred(None, directory.clone(), &stamp, |dir, next| {
+                assert!(next.memory.is_none());
+                assert_eq!(std::fs::read(dir.join("root.raw")).unwrap(), b"modified");
+                save_manifest(dir, next)?;
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error,Error::Io(ref io) if io.raw_os_error()==Some(libc::ENOSPC)),
+            "{error}"
+        );
+        peer.await.unwrap();
+        assert_eq!(
+            std::fs::read(sandbox.directory.join("root.raw")).unwrap(),
+            b"original"
+        );
+        assert!(sandbox.is_hibernated());
+        assert_eq!(
+            std::fs::read(sandbox.directory.join("manifest.json")).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read(directory.join("memory.img")).unwrap(), b"RAM");
+        let id = sandbox.id();
+        drop(sandbox);
+        assert!(reopen_checkpoint(&runtime, id).await.is_hibernated());
     }
 
     #[tokio::test]
@@ -1664,6 +2110,8 @@ exit 125
         sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
             directory: sandbox.directory.clone(),
             fork: false,
+            origin: None,
+            transferred: false,
         });
         assert!(sandbox.start().await.is_err());
         assert!(sandbox.take_restore_error().is_some());

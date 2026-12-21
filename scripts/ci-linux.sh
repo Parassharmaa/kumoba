@@ -13,3 +13,4 @@ runner_variable="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<<"$host_triple")_
 env "$runner_variable=sudo -E" cargo test --locked -p kumoba-guest --bins -- --ignored
 bash scripts/test-vm.sh
 bash scripts/smoke-daemon.sh
+if [[ "$image_arch" == x86_64 ]]; then python3 -I scripts/fleet-memory.py; fi

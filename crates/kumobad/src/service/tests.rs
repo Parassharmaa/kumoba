@@ -2306,6 +2306,24 @@ async fn a_shutdown_records_a_stop_for_every_running_sandbox() {
 }
 
 #[tokio::test]
+async fn a_second_move_commit_sees_a_deleted_source_as_missing() {
+    let daemon = crate::testing::Daemon::new();
+    let service = daemon.service(daemon.runtime().await).await;
+    let id = created(&service, BLOCKED).await;
+    let entry = service.entry(&id).await.unwrap();
+    let revision = transfer::revision(&entry.meta());
+    let lock = entry.sandbox.lock().await;
+    let first = service.delete_unchanged(&id, 0, Some(&revision));
+    let second = service.delete_unchanged(&id, 0, Some(&revision));
+    tokio::pin!(first, second);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    drop(lock);
+    first.await.unwrap();
+    assert_eq!(second.await.unwrap_err().status(), 404);
+}
+
+#[tokio::test]
 async fn racing_deletes_record_one_deletion() {
     let daemon = crate::testing::Daemon::new();
     let service = daemon.service(daemon.runtime().await).await;

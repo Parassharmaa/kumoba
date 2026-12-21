@@ -95,6 +95,7 @@
                   ./patches/libkrun-2.0.0/0005-sparse-writes.patch
                   ./patches/libkrun-2.0.0/0006-vmgenid.patch
                   ./patches/libkrun-2.0.0/0009-virtiofs.patch
+                  ./patches/libkrun-2.0.0/0010-check-restore.patch
                 ];
 
                 # krun-init is a separate musl workspace with its own lockfile.

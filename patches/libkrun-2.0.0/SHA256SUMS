@@ -5,3 +5,4 @@ dec2f53194e76be86bc15cd1c4d94988bac1eb1f0ef771fc5aa1593b5c6903c9  patches/libkru
 3cf80bb742ef974f88204f02e3e3b03d6059ae20b139e40551614a9085dd97d1  patches/libkrun-2.0.0/0005-sparse-writes.patch
 141fd87ddcbfc45931490b7d4d35d55e258a5f80021e7637f6f1ddb59f9bb26a  patches/libkrun-2.0.0/0006-vmgenid.patch
 e9bfc0354261e41a5c092fb438b3ed1b679b94fbedb1de349f1a80033097c159  patches/libkrun-2.0.0/0009-virtiofs.patch
+118e1d444cb0f3c06bb1f08119ab6106d33713adf458f97d74bf9079d2892af7  patches/libkrun-2.0.0/0010-check-restore.patch

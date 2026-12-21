@@ -900,6 +900,35 @@ async fn an_import_keeps_the_clocks_and_refuses_forged_settings() {
 }
 
 #[tokio::test]
+async fn disk_move_revision_is_mandatory_when_requested_and_needs_a_stop_marker() {
+    let daemon = crate::testing::Daemon::new();
+    let service = daemon.service(daemon.runtime().await).await;
+    let created = service
+        .create(
+            serde_json::from_str(r#"{"image":"default"}"#).unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    let id = &created.meta.id;
+    let revision = crate::service::transfer::revision(&created.meta);
+    let (mut sender, _connection) = connect(service.clone()).await;
+    for (query, expected) in [
+        (format!("ifRevision={revision}"), 400),
+        ("ifStoppedAtMs=0&ifRevision=stale".to_owned(), 409),
+        (format!("ifStoppedAtMs=0&ifRevision={revision}"), 200),
+    ] {
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("DELETE", &format!("/v1/sandboxes/{id}?{query}"), ""),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+        assert_eq!(service.entry(id).await.is_ok(), expected != 200);
+    }
+}
+
+#[tokio::test]
 async fn a_sandbox_changed_after_its_export_is_not_deleted_by_the_move() {
     let daemon = crate::testing::Daemon::new();
     let service = daemon.service(daemon.runtime().await).await;
@@ -919,7 +948,7 @@ async fn a_sandbox_changed_after_its_export_is_not_deleted_by_the_move() {
         "{:?}",
         busy.err()
     );
-    let busy = service.delete_unchanged(&id, marker).await;
+    let busy = service.delete_unchanged(&id, marker, None).await;
     assert!(matches!(&busy, Err(error) if error.status() == 409));
     drop((exporting, operation));
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4410,5 +4439,69 @@ async fn dashboard_lists_only_active_watchable_streams_with_scoped_links() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_public_client_cannot_upload_vmm_state_or_request_a_remote_fork() {
+    for endpoint in ["send", "receive", "commit", "probe"] {
+        let path = format!("/internal/memory/{endpoint}");
+        let request = json_request("POST", &path, "{}");
+        assert_eq!(api_error(request).await.0, 404);
+    }
+    let request = json_request("POST", "/v1/sandboxes/example/fork", r#"{"host":"beta"}"#);
+    let (status, body) = api_error(request).await;
+    assert_eq!(status, 400);
+    assert!(body["message"].as_str().unwrap().contains("fleet"));
+}
+
+#[tokio::test]
+async fn a_stale_memory_move_cannot_delete_a_hibernated_source() {
+    let daemon = crate::testing::Daemon::new();
+    let (service, id) = create_hibernated(&daemon, 1).await;
+    let result = service
+        .commit_move(crate::service::transfer::Commit {
+            id: id.clone(),
+            revision: "stale".to_string(),
+        })
+        .await;
+    assert_eq!(result.unwrap_err().status(), 409);
+    assert!(
+        service
+            .summary(&service.entry(&id).await.unwrap())
+            .unwrap()
+            .hibernated
+    );
+}
+
+#[tokio::test]
+async fn move_commit_serializes_label_and_timer_updates_in_both_orders() {
+    for change in [
+        r#"{"labels":{"team":"new"}}"#,
+        r#"{"autoStopMinutes":12,"autoDeleteMinutes":40}"#,
+    ] {
+        let daemon = crate::testing::Daemon::new();
+        let (service, id) = create_hibernated(&daemon, 1).await;
+        let entry = service.entry(&id).await.unwrap();
+        let commit = || crate::service::transfer::Commit {
+            id: id.clone(),
+            revision: crate::service::transfer::revision(&entry.meta()),
+        };
+        let stale = commit();
+        service
+            .update(&id, serde_json::from_str(change).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(service.commit_move(stale).await.unwrap_err().status(), 409);
+        let held = entry.sandbox.lock().await;
+        let deletion = service.commit_move(commit());
+        let patch = service.update(&id, serde_json::from_str(change).unwrap());
+        tokio::pin!(deletion, patch);
+        assert!(futures_util::poll!(&mut deletion).is_pending());
+        assert!(futures_util::poll!(&mut patch).is_pending());
+        drop(held);
+        deletion.await.unwrap();
+        assert_eq!(patch.await.unwrap_err().status(), 404);
+        assert!(service.entry(&id).await.is_err());
     }
 }
