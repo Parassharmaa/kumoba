@@ -684,6 +684,9 @@ async fn save_bytes(
     response: hyper::Response<hyper::body::Incoming>,
     output: Option<&str>,
 ) -> Result<i32, Failure> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::signal::unix::{SignalKind, signal};
+
     let Some(file) = output else {
         return match client::copy_body(response, &mut std::io::stdout()).await {
             Ok(()) | Err(CopyError::Write(_)) => Ok(0),
@@ -697,21 +700,84 @@ async fn save_bytes(
             format!("cannot write {}: {error}", args::said_path(file)),
         )
     };
-    let mut sink = std::fs::File::create(file).map_err(cannot_write)?;
-    let result = client::copy_body(response, &mut sink).await;
-    drop(sink);
-    match result {
-        Ok(()) => Ok(0),
-        Err(error) => {
-            if std::fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_file()) {
-                let _ = std::fs::remove_file(file);
-            }
-            Err(match error {
+    let path = std::path::Path::new(file);
+    let previous = destination(path).map_err(cannot_write)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(cannot_write)?;
+    let mut terminate = signal(SignalKind::terminate()).map_err(cannot_write)?;
+    let mut builder = tempfile::Builder::new();
+    if previous.is_none() {
+        // As with File::create, the umask determines the final permissions.
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let (mut sink, temporary) = builder
+        .tempfile_in(path.parent().unwrap_or_else(|| std::path::Path::new(".")))
+        // tempfile's error includes the full path, bypassing said_path redaction.
+        .map_err(|error| cannot_write(error.kind().into()))?
+        .into_parts();
+    let prepare = async {
+        client::copy_body(response, &mut sink)
+            .await
+            .map_err(|error| match error {
                 CopyError::Read(failure) => failure,
                 CopyError::Write(error) => cannot_write(error),
-            })
-        }
+            })?;
+        // Keep polling for cancellation while the filesystem finishes the write.
+        let target = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some((_, _, mode)) = previous {
+                sink.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+            }
+            close_download(sink)?;
+            if destination(&target)? != previous {
+                return Err(std::io::Error::other("destination changed during download"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| cannot_write(std::io::Error::other(error)))?
+        .map_err(cannot_write)
+    };
+    tokio::select! {
+        biased;
+        _ = interrupt.recv() => return Ok(130),
+        _ = terminate.recv() => return Ok(143),
+        result = prepare => result?,
     }
+    temporary
+        .persist(path)
+        .map_err(|error| cannot_write(error.error))?;
+    Ok(0)
+}
+
+fn destination(path: &std::path::Path) -> std::io::Result<Option<(u64, u64, u32)>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    if metadata.permissions().readonly() {
+        return Err(std::io::Error::other("file is read-only"));
+    }
+    // Rename checks the directory's permissions alone. Also require write access to the file.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    Ok(Some((metadata.dev(), metadata.ino(), metadata.mode())))
+}
+
+fn close_download(file: std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    // File::drop discards close errors. Transfer ownership and close exactly once.
+    if unsafe { libc::close(file.into_raw_fd()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 const IMAGE_LIMIT: usize = 64 << 20;
@@ -1185,6 +1251,10 @@ mod tests {
                             "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{{"
                         );
                         let _ = stream.write_all(head.as_bytes()).await;
+                        if case["stall"] == true {
+                            use tokio::io::AsyncReadExt;
+                            let _ = stream.read_u8().await;
+                        }
                         return;
                     }
                     let _ = stream.set_zero_linger();
@@ -1331,6 +1401,102 @@ mod tests {
             }
             other => other.clone(),
         }
+    }
+
+    async fn read_to(file: &std::path::Path, case: Value) -> i32 {
+        let catalog = serde_json::from_str(&read_fixture("commands.json")).unwrap();
+        let args = [
+            "read-file",
+            "sbx-1",
+            "--path",
+            "/tmp/a",
+            "-o",
+            file.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        attempt(&catalog, &case, args, false).await.0
+    }
+
+    #[tokio::test]
+    async fn read_file_only_replaces_the_destination_after_a_complete_download() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out");
+        let short = serde_json::json!({"response": {
+            "status": 200, "headers": {"x-file-size": "10"}, "body": "xyz"
+        }});
+        assert_eq!(read_to(&file, short.clone()).await, 1);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        std::fs::write(&file, "previous").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        for case in [
+            short,
+            serde_json::json!({"hangup": "cut", "response": {"status": 200}}),
+        ] {
+            assert_eq!(read_to(&file, case).await, 1);
+            assert_eq!(std::fs::read(&file).unwrap(), b"previous");
+            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        }
+        let complete = serde_json::json!({"response": {"status": 200, "body": "xyz"}});
+        assert_eq!(read_to(&file, complete.clone()).await, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"xyz");
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        let new = dir.path().join("new");
+        assert_eq!(read_to(&new, complete).await, 0);
+        assert_eq!(std::fs::read(new).unwrap(), b"xyz");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_read_file_drops_only_the_temporary_file() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out");
+        std::fs::write(&file, "previous").unwrap();
+        let stalled =
+            serde_json::json!({"hangup": "cut", "stall": true, "response": {"status": 200}});
+        tokio::select! {
+            status = read_to(&file, stalled) => panic!("unexpected exit {status}"),
+            () = async {
+                while dir.path().read_dir().unwrap().count() != 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(std::fs::read(&file).unwrap(), b"previous");
+            } => {}
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("download did not start"),
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        assert_eq!(std::fs::read(file).unwrap(), b"previous");
+    }
+
+    #[tokio::test]
+    async fn read_file_refuses_symlinks_special_files_and_read_only_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out");
+        let link = dir.path().join("link");
+        let fifo = dir.path().join("fifo");
+        std::fs::write(&file, "previous").unwrap();
+        symlink(&file, &link).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let complete = serde_json::json!({"response": {"status": 200, "body": "xyz"}});
+        assert_eq!(read_to(&link, complete.clone()).await, 2);
+        assert!(link.is_symlink());
+        assert_eq!(read_to(&fifo, complete.clone()).await, 2);
+        assert!(!fifo.is_file());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(read_to(&file, complete).await, 2);
+        assert_eq!(std::fs::read(file).unwrap(), b"previous");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 3);
     }
 
     #[tokio::test]

@@ -1,9 +1,10 @@
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    collections::VecDeque,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     ops::ControlFlow,
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::PathBuf,
     sync::Mutex,
     time::Duration,
@@ -58,10 +59,26 @@ struct Writer {
     newest: u64,
 }
 
+// Keep recent page boundaries and occasional intermediate offsets across all
+// hours. Eviction and restart just mean counting lines from an earlier point.
+const MAX_CHECKPOINTS: usize = 512;
+const CHECKPOINT_INTERVAL: u64 = 1024;
+
+struct Checkpoint {
+    hour: u64,
+    dev: u64,
+    ino: u64,
+    next_line: u64,
+    offset: u64,
+}
+
 pub struct HourlyLog {
     dir: PathBuf,
     durability: Durability,
     writer: Mutex<Writer>,
+    checkpoints: Mutex<VecDeque<Checkpoint>>,
+    #[cfg(test)]
+    bytes_read: std::sync::atomic::AtomicU64,
 }
 
 fn terminate(file: &File) -> std::io::Result<()> {
@@ -83,6 +100,9 @@ impl HourlyLog {
         let log = Self {
             dir,
             durability,
+            checkpoints: Mutex::default(),
+            #[cfg(test)]
+            bytes_read: Default::default(),
             writer: Mutex::new(Writer {
                 open: None,
                 newest: 0,
@@ -157,6 +177,51 @@ impl HourlyLog {
         Ok(hours)
     }
 
+    fn checkpoints(&self) -> std::sync::MutexGuard<'_, VecDeque<Checkpoint>> {
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn resume(&self, file: &File, hour: u64, target: u64) -> std::io::Result<(u64, u64)> {
+        if target == 0 {
+            return Ok((0, 0));
+        }
+        let mut points = self.checkpoints();
+        let meta = file.metadata()?;
+        let same_file =
+            |p: &Checkpoint| p.hour == hour && p.dev == meta.dev() && p.ino == meta.ino();
+        // Our files are append-only. If one shrank, discard its whole index.
+        if points.iter().any(|p| same_file(p) && p.offset > meta.len()) {
+            points.retain(|p| !same_file(p));
+        }
+        Ok(points
+            .iter()
+            .filter(|p| same_file(p) && p.next_line <= target)
+            .max_by_key(|p| p.next_line)
+            .map_or((0, 0), |p| (p.next_line, p.offset)))
+    }
+
+    fn remember(&self, file: &File, hour: u64, next_line: u64, offset: u64) {
+        let mut points = self.checkpoints();
+        // Check while holding the lock so a reader finishing after prune
+        // cannot put offsets for the unlinked file back in the cache.
+        let Ok(meta) = file.metadata() else { return };
+        if meta.nlink() == 0 || offset > meta.len() {
+            return;
+        }
+        if points.len() == MAX_CHECKPOINTS {
+            points.pop_front();
+        }
+        points.push_back(Checkpoint {
+            hour,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            next_line,
+            offset,
+        });
+    }
+
     pub fn visit<T: DeserializeOwned>(
         &self,
         cursor: Option<Cursor>,
@@ -167,25 +232,49 @@ impl HourlyLog {
             if !wanted_hour(hour) || cursor.is_some_and(|cursor| hour < cursor.hour) {
                 continue;
             }
-            let file = match File::open(self.file_for(hour)) {
+            let mut file = match File::open(self.file_for(hour)) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
+            let target = cursor
+                .filter(|c| c.hour == hour)
+                .map_or(0, |c| c.line.saturating_add(1));
+            let (start, mut offset) = self.resume(&file, hour, target)?;
+            if offset != 0 {
+                file.seek(SeekFrom::Start(offset))?;
+            }
             let mut reader = BufReader::new(file);
             let mut line = Vec::new();
-            for index in 0.. {
+            let mut index = start;
+            // The offset always points to the start of the next unconsumed
+            // line, including a partial tail or the next page's lookahead.
+            let stopped = loop {
                 line.clear();
-                if reader.read_until(b'\n', &mut line)? == 0 || line.last() != Some(&b'\n') {
-                    break;
+                let bytes = reader.read_until(b'\n', &mut line)? as u64;
+                #[cfg(test)]
+                self.bytes_read
+                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                if line.last() != Some(&b'\n') {
+                    break false;
                 }
-                if cursor.is_some_and(|cursor| hour == cursor.hour && index <= cursor.line) {
-                    continue;
+                if index >= target {
+                    let item = serde_json::from_slice::<T>(&line).ok();
+                    if visit(Cursor { hour, line: index }, item).is_break() {
+                        break true;
+                    }
                 }
-                let item = serde_json::from_slice::<T>(&line).ok();
-                if visit(Cursor { hour, line: index }, item).is_break() {
-                    return Ok(());
+                offset += bytes;
+                index += 1;
+                if index.is_multiple_of(CHECKPOINT_INTERVAL) {
+                    self.remember(reader.get_ref(), hour, index, offset);
                 }
+            };
+            if index != start && !index.is_multiple_of(CHECKPOINT_INTERVAL) {
+                self.remember(reader.get_ref(), hour, index, offset);
+            }
+            if stopped {
+                return Ok(());
             }
         }
         Ok(())
@@ -246,6 +335,7 @@ impl HourlyLog {
         let mut removed = 0;
         for hour in self.expired(now_ms, retention)? {
             std::fs::remove_file(self.file_for(hour))?;
+            self.checkpoints().retain(|p| p.hour != hour);
             removed += 1;
         }
         let mut writer = self.lock();
@@ -267,6 +357,102 @@ mod tests {
     fn lines(log: &HourlyLog, cursor: Option<Cursor>) -> (Vec<u64>, Option<Cursor>) {
         let scan = log.scan::<u64>(cursor, 100, |_| true, |_| true).unwrap();
         (scan.items, scan.last)
+    }
+
+    #[test]
+    fn paging_reads_each_line_once_except_for_lookahead_and_idle_polls_read_nothing() {
+        use std::sync::atomic::Ordering;
+
+        const ROWS: usize = 80_000;
+        const PAGE: usize = 500;
+        let dir = tempfile::tempdir().unwrap();
+        let log = HourlyLog::open(dir.path().join("log"), Durability::Buffered).unwrap();
+        let row = format!("\"{}\"\n", "x".repeat(253));
+        std::fs::write(log.file_for(HOUR_MS), row.repeat(ROWS)).unwrap();
+
+        let page = |cursor| {
+            log.scan::<serde::de::IgnoredAny>(cursor, PAGE, |_| true, |_| true)
+                .unwrap()
+        };
+        let mut cursor = None;
+        for end in (PAGE..=ROWS).step_by(PAGE) {
+            let scan = page(cursor);
+            assert_eq!(scan.items.len(), PAGE);
+            assert_eq!(scan.truncated, end < ROWS);
+            assert_eq!(scan.last.unwrap().line, end as u64 - 1);
+            cursor = scan.last;
+        }
+        let drained = log.bytes_read.load(Ordering::Relaxed);
+        assert_eq!(drained, ((ROWS + ROWS / PAGE - 1) * row.len()) as u64);
+        for _ in 0..20 {
+            let scan = page(cursor);
+            assert!(scan.items.is_empty());
+            assert_eq!(scan.last, cursor);
+        }
+        assert_eq!(log.bytes_read.load(Ordering::Relaxed), drained);
+    }
+
+    #[test]
+    fn old_cursors_still_work_after_checkpoint_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = HourlyLog::open(dir.path().join("log"), Durability::Buffered).unwrap();
+        std::fs::write(log.file_for(HOUR_MS), "1\n".repeat(MAX_CHECKPOINTS + 2)).unwrap();
+        let mut cursor = None;
+        for _ in 0..MAX_CHECKPOINTS + 2 {
+            cursor = log.scan::<u64>(cursor, 1, |_| true, |_| true).unwrap().last;
+        }
+        assert_eq!(log.checkpoints().len(), MAX_CHECKPOINTS);
+        let first = Cursor {
+            hour: HOUR_MS,
+            line: 0,
+        };
+        let next = log.scan::<u64>(Some(first), 1, |_| true, |_| true).unwrap();
+        assert_eq!(next.last.unwrap().line, 1);
+    }
+
+    #[test]
+    fn a_partial_tail_resumes_at_its_start_after_filtered_and_malformed_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = HourlyLog::open(dir.path().join("log"), Durability::Buffered).unwrap();
+        let path = log.file_for(HOUR_MS);
+        std::fs::write(&path, b"1\nbad\n22\n333\n4").unwrap();
+        let first = log.scan::<u64>(None, 1, |_| true, |n| n % 2 == 1).unwrap();
+        assert_eq!(first.items, [1]);
+        assert_eq!(first.last.unwrap().line, 2);
+        let (rest, last) = lines(&log, first.last);
+        assert_eq!(rest, [333]);
+        assert_eq!(last.unwrap().line, 3);
+        assert_eq!(lines(&log, last), (vec![], last));
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"4\n")
+            .unwrap();
+        assert_eq!(lines(&log, last).0, [44]);
+    }
+
+    #[test]
+    fn pruning_during_a_visit_cannot_repopulate_the_index_for_a_recreated_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = HourlyLog::open(dir.path().join("log"), Durability::Buffered).unwrap();
+        log.append(HOUR_MS, &111).unwrap();
+        log.append(HOUR_MS, &222).unwrap();
+        let first = log.scan::<u64>(None, 1, |_| true, |_| true).unwrap();
+        log.visit::<u64>(
+            first.last,
+            |_| true,
+            |_, item| {
+                assert_eq!(item, Some(222));
+                log.prune(2 * HOUR_MS, Duration::ZERO).unwrap();
+                log.append(HOUR_MS, &1).unwrap();
+                log.append(HOUR_MS, &23456).unwrap();
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        assert!(log.checkpoints().is_empty());
+        assert_eq!(lines(&log, first.last).0, [23456]);
     }
 
     #[test]
