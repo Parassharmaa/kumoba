@@ -32,31 +32,33 @@ impl Service {
             .collect();
         let now = now_ms();
         for (id, entry) in entries {
-            let meta = entry.meta();
-            let Ok(Some(state)) = self.try_observe(&entry) else {
+            let Ok(mut sandbox) = entry.sandbox.try_lock() else {
                 continue;
             };
-            match reap_action(state, &meta, entry.snapshot(), now) {
+            let Ok(state) = self.observe(&entry, &mut sandbox) else {
+                continue;
+            };
+            match reap_action(state, &entry.meta(), entry.snapshot(), now) {
                 Some(ReapAction::Stop) => {
-                    let Ok(mut sandbox) = entry.sandbox.try_lock() else {
-                        continue;
-                    };
-                    if matches!(self.observe(&entry, &mut sandbox), Ok(State::Running))
-                        && reap_action(State::Running, &meta, entry.snapshot(), now_ms())
-                            == Some(ReapAction::Stop)
-                    {
-                        let result = self.halt(&entry, &mut sandbox, StopReason::AutoStop).await;
-                        log("auto_stop", &id, result.err().map(ApiError::from));
-                    }
+                    let result = self.halt(&entry, &mut sandbox, StopReason::AutoStop).await;
+                    log("auto_stop", &id, result.err().map(ApiError::from));
+                    continue;
+                }
+                Some(ReapAction::Hibernate) => {
+                    let result = self.hibernate_locked(&entry, &mut sandbox).await;
+                    log("auto_hibernate", &id, result.err());
                     continue;
                 }
                 Some(ReapAction::Delete) => {}
                 None => continue,
             }
             let stopped_at = entry.stopped_at_ms.load(Ordering::SeqCst);
+            drop(sandbox);
             if let Some(result) = self
                 .delete_if_stopped(&id, &entry, None, |entry| {
                     entry.stopped_at_ms.load(Ordering::SeqCst) == stopped_at
+                        && reap_action(State::Stopped, &entry.meta(), entry.snapshot(), now)
+                            == Some(ReapAction::Delete)
                 })
                 .await
             {

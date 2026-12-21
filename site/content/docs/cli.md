@@ -165,7 +165,7 @@ kumobad itself reports a request body it cannot read without quoting a value fro
 | `conflict` (`no_matching_host`) | From a fleet: no available host that serves the image has every placement label the call asked for | Change or drop `--placement`; `kumobad fleet list` on the fleet shows each host's labels |
 | `conflict` | The sandbox is in the wrong state for the call | `kumoba get <id>` shows its state |
 | `draining` | The host is draining: its operator stopped it from creating sandboxes, and with `--strict` from starting them | The host was drained on purpose; create the sandbox on another host, or wait or ask its operator |
-| `not_idle` | A stop with `--if-idle-for-ms` found the sandbox in use, so it kept running | Retry later, or `kumoba stop <id>` stops it anyway |
+| `not_idle` | A stop or hibernate with `--if-idle-for-ms` found the sandbox in use, so it kept running | Retry after the sandbox becomes idle |
 | `capacity` | Every running slot is in use | Retry after the `Retry-After` seconds, or `kumoba capacity` shows the slots in use |
 | `exceeds_host_memory` | The sandbox asks for more memory than the host's whole memory budget | Ask for less with `--memory-mib`; `kumoba capacity` shows the budget |
 | `disk_full` | The host is short of free disk for this sandbox | `kumoba prune-stopped --older-than-ms 0 --dry-run` lists stopped sandboxes to delete |

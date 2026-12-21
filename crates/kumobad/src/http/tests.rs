@@ -2551,7 +2551,7 @@ async fn stop_if_idle(
 }
 
 #[tokio::test]
-async fn a_conditional_stop_leaves_a_sandbox_with_an_open_operation_running() {
+async fn conditional_stop_and_hibernate_leave_an_open_preview_running() {
     let daemon = crate::testing::Daemon::with_guest();
     let service = daemon.service(daemon.runtime().await).await;
     let (mut sender, _connection) = connect(service.clone()).await;
@@ -2583,6 +2583,20 @@ async fn a_conditional_stop_leaves_a_sandbox_with_an_open_operation_running() {
     let mut stream = response.into_body();
     let _ = stream.frame().await;
 
+    let (status, _, refused) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            &format!("/v1/sandboxes/{busy}/hibernate?ifIdleForMs=0"),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["error"].as_str()),
+        (409, Some("not_idle")),
+        "{refused}"
+    );
     let (status, refused) = stop_if_idle(&mut sender, &busy, "ifIdleForMs=0").await;
     assert_eq!(
         (status, refused["error"].as_str()),
@@ -2638,7 +2652,7 @@ async fn a_conditional_stop_leaves_a_sandbox_with_an_open_operation_running() {
 }
 
 #[tokio::test]
-async fn an_exec_begun_after_an_idle_listing_survives_a_conditional_stop() {
+async fn an_exec_begun_after_an_idle_listing_survives_conditional_stop_and_hibernate() {
     let daemon = crate::testing::Daemon::with_guest();
     let service = daemon.service(daemon.runtime().await).await;
     let (mut sender, _connection) = connect(service.clone()).await;
@@ -2664,6 +2678,20 @@ async fn an_exec_begun_after_an_idle_listing_survives_a_conditional_stop() {
         "{first:?}"
     );
 
+    let (status, _, refused) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            &format!("/v1/sandboxes/{id}/hibernate?ifIdleForMs=0"),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["error"].as_str()),
+        (409, Some("not_idle")),
+        "{refused}"
+    );
     let (status, refused) = stop_if_idle(&mut sender, &id, "ifIdleForMs=0").await;
     assert_eq!(
         (status, refused["error"].as_str()),
@@ -4005,6 +4033,46 @@ async fn create_hibernated(
     }
     mark_hibernated(&daemon.state_dir(), &id);
     (daemon.service(runtime).await, id)
+}
+
+#[tokio::test]
+async fn concurrent_commands_restore_once_and_leave_plain_stopped_sandboxes_alone() {
+    let daemon = crate::testing::Daemon::with_guest();
+    let (service, id) = create_hibernated(&daemon, 1).await;
+    service.set_drain(crate::service::Drain::On { strict: true });
+    let Err(error) = service.running_agent(&id, None, false).await else {
+        panic!("strict drain allowed a restore");
+    };
+    assert_eq!(error.code(), "draining");
+    service.set_drain(crate::service::Drain::Off);
+    let command = || service.running_agent(&id, Some(kumoba::Command::new("/bin/true")), false);
+    let (first, second) = tokio::try_join!(command(), command()).unwrap();
+    let summary = service.summary(first.0.entry()).unwrap();
+    assert_eq!(summary.active_operations, 2);
+    assert_eq!(summary.state, "started");
+    assert!(!summary.hibernated);
+    assert!(summary.meta.stopped_at_ms.is_none());
+    assert_eq!(
+        service.hibernate(&id, Some(0)).await.unwrap_err().code(),
+        "not_idle"
+    );
+    drop((first, second));
+    let (mut sender, _connection) = connect(service.clone()).await;
+    let (_, _, page) = reply(&mut sender, json_request("GET", "/v1/events", "")).await;
+    assert_eq!(
+        page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "started")
+            .count(),
+        1
+    );
+    service.stop(&id).await.unwrap();
+    let Err(error) = command().await else {
+        panic!("command booted a stopped sandbox")
+    };
+    assert_eq!(error.reason(), Some("not_started"));
 }
 
 #[tokio::test]

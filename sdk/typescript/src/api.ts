@@ -27,6 +27,7 @@ const summarySchema = z.object({
   cpu: z.number(),
   memoryMib: z.number(),
   autoStopMinutes: z.number(),
+  autoHibernateMinutes: z.number().default(0),
   autoDeleteMinutes: z.number().nullable(),
   network: networkSchema,
   createdAtMs: z.number(),
@@ -231,6 +232,7 @@ export type CreateRequest = {
   cpu: number;
   memoryMib: number;
   autoStopMinutes: number;
+  autoHibernateMinutes?: number;
   autoDeleteMinutes: number | null;
   network: Network;
   start?: boolean;
@@ -292,6 +294,12 @@ function wholeNumber(name: string, value: number): string {
     });
   }
   return String(value);
+}
+
+function idleQuery(ifIdleForMs?: number) {
+  return ifIdleForMs === undefined
+    ? undefined
+    : new URLSearchParams({ ifIdleForMs: wholeNumber("ifIdleForMs", ifIdleForMs) });
 }
 
 function sandboxPath(id: string, suffix = "", query?: URLSearchParams): string {
@@ -405,6 +413,7 @@ export class Api {
     patch: {
       labels?: Record<string, string>;
       autoStopMinutes?: number;
+      autoHibernateMinutes?: number;
       network?: Network;
       dropUnreachableSecrets?: boolean;
     },
@@ -433,13 +442,9 @@ export class Api {
       ifIdleForMs,
     }: { signal?: AbortSignal | undefined; ifIdleForMs?: number | undefined } = {}
   ): Promise<Summary> {
-    const query =
-      ifIdleForMs === undefined
-        ? undefined
-        : new URLSearchParams({ ifIdleForMs: wholeNumber("ifIdleForMs", ifIdleForMs) });
     return this.http.json(summarySchema, {
       method: "POST",
-      path: sandboxPath(id, "/stop", query),
+      path: sandboxPath(id, "/stop", idleQuery(ifIdleForMs)),
       signal,
     });
   }
@@ -460,10 +465,10 @@ export class Api {
     });
   }
 
-  async hibernate(id: string, signal?: AbortSignal): Promise<Summary> {
+  async hibernate(id: string, signal?: AbortSignal, ifIdleForMs?: number): Promise<Summary> {
     return this.http.json(summarySchema, {
       method: "POST",
-      path: sandboxPath(id, "/hibernate"),
+      path: sandboxPath(id, "/hibernate", idleQuery(ifIdleForMs)),
       signal,
     });
   }

@@ -29,6 +29,7 @@ impl Service {
             cpu: sandbox.config().vcpus,
             memory_mib: sandbox.config().memory_mib,
             auto_stop_minutes: request.auto_stop_minutes,
+            auto_hibernate_minutes: request.auto_hibernate_minutes,
             auto_delete_minutes: request.auto_delete_minutes,
             network: request.network,
             created_at_ms: now_ms(),
@@ -114,6 +115,7 @@ impl Service {
                         "the archive's sandbox settings are unreadable: {error}"
                     ))
                 })?;
+        super::check_auto_hibernate(archived.auto_hibernate_minutes)?;
         check_label_keys(&archived.labels).map_err(ApiError::bad_request)?;
         if archived.image.is_empty()
             || archived.image.len() > MAX_IMAGE_NAME
@@ -133,6 +135,7 @@ impl Service {
             cpu: sandbox.config().vcpus,
             memory_mib: sandbox.config().memory_mib,
             auto_stop_minutes: archived.auto_stop_minutes,
+            auto_hibernate_minutes: archived.auto_hibernate_minutes,
             auto_delete_minutes: archived.auto_delete_minutes,
             network: archived.network,
             created_at_ms: archived.created_at_ms.unwrap_or(now).min(now),
@@ -197,42 +200,54 @@ impl Service {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            if self.observe(&entry, &mut sandbox)? != State::Running {
-                self.admit_lifecycle()?;
-                if reservation.is_none() && self.drain().is_strict() {
-                    return Err(ApiError::draining(
-                        "kumobad is draining strictly and starts no stopped sandboxes",
-                    ));
-                }
-                let config = sandbox.config();
-                if matches!(config.network, Network::Disabled) && !config.secrets.is_empty() {
-                    return Err(ApiError::bad_request(
-                        "the sandbox's network is blocked and it has secrets, so it can't start; open its network, or remove its secrets, for example with a network update that adds dropUnreachableSecrets",
-                    ));
-                }
-                let boot = self.metrics.boot();
-                let booted = match reservation {
-                    Some(reservation) => sandbox.start_reserved(reservation).await,
-                    None => sandbox.start().await,
-                };
-                boot.ended(&booted);
-                if let Some(error) = sandbox.take_restore_error() {
-                    log("restore_failed", id, Some(ApiError::Status(500, error)));
-                }
-                booted?;
-            }
-            if !entry.meta.lock().expect("meta lock").running() {
-                self.record_start(&entry);
-            }
-            entry.stopped_at_ms.store(0, Ordering::SeqCst);
-            entry.touch();
-            self.observe(&entry, &mut sandbox)?;
-            if self.shutting_down.load(Ordering::SeqCst) {
-                let _ = self.halt(&entry, &mut sandbox, StopReason::Shutdown).await;
-                self.admit_lifecycle()?;
-            }
+            self.boot_locked(id, &entry, &mut sandbox, reservation)
+                .await?;
         }
         self.summary(&entry)
+    }
+
+    pub(super) async fn boot_locked(
+        &self,
+        id: &str,
+        entry: &Entry,
+        sandbox: &mut Sandbox,
+        reservation: Option<Reservation>,
+    ) -> ApiResult<()> {
+        if self.observe(entry, sandbox)? != State::Running {
+            self.admit_lifecycle()?;
+            if reservation.is_none() && self.drain().is_strict() {
+                return Err(ApiError::draining(
+                    "kumobad is draining strictly and starts no stopped sandboxes",
+                ));
+            }
+            let config = sandbox.config();
+            if matches!(config.network, Network::Disabled) && !config.secrets.is_empty() {
+                return Err(ApiError::bad_request(
+                    "the sandbox's network is blocked and it has secrets, so it can't start; open its network, or remove its secrets, for example with a network update that adds dropUnreachableSecrets",
+                ));
+            }
+            let boot = self.metrics.boot();
+            let booted = match reservation {
+                Some(reservation) => sandbox.start_reserved(reservation).await,
+                None => sandbox.start().await,
+            };
+            boot.ended(&booted);
+            if let Some(error) = sandbox.take_restore_error() {
+                log("restore_failed", id, Some(ApiError::Status(500, error)));
+            }
+            booted?;
+        }
+        if !entry.meta.lock().expect("meta lock").running() {
+            self.record_start(entry);
+        }
+        entry.stopped_at_ms.store(0, Ordering::SeqCst);
+        entry.touch();
+        self.observe(entry, sandbox)?;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            let _ = self.halt(entry, sandbox, StopReason::Shutdown).await;
+            self.admit_lifecycle()?;
+        }
+        Ok(())
     }
 
     pub async fn stop(&self, id: &str) -> ApiResult<Summary> {
@@ -287,23 +302,37 @@ impl Service {
         self.summary(&entry)
     }
 
-    pub async fn hibernate(&self, id: &str) -> ApiResult<Summary> {
+    pub async fn hibernate(&self, id: &str, idle_ms: Option<u64>) -> ApiResult<Summary> {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
             if self.observe(&entry, &mut sandbox)? != State::Running {
                 return Err(ApiError::not_started(id));
             }
-            entry.intend(Some(StopReason::Hibernated));
-            if let Err(error) = sandbox.hibernate().await {
-                if matches!(self.observe(&entry, &mut sandbox), Ok(State::Running)) {
-                    entry.intend(None);
-                }
-                return Err(error.into());
+            if let Some(ms) = idle_ms
+                && !idle_for(entry.snapshot(), now_ms(), ms)
+            {
+                return Err(ApiError::not_idle(ms));
             }
-            self.stopped(&entry, &mut sandbox, StopReason::Hibernated)?;
+            self.hibernate_locked(&entry, &mut sandbox).await?;
         }
         self.summary(&entry)
+    }
+
+    pub(super) async fn hibernate_locked(
+        &self,
+        entry: &Entry,
+        sandbox: &mut Sandbox,
+    ) -> ApiResult<()> {
+        entry.intend(Some(StopReason::Hibernated));
+        if let Err(error) = sandbox.hibernate().await {
+            if matches!(self.observe(entry, sandbox), Ok(State::Running)) {
+                entry.intend(None);
+            }
+            return Err(error.into());
+        }
+        self.stopped(entry, sandbox, StopReason::Hibernated)?;
+        Ok(())
     }
 
     pub async fn fork(
@@ -346,6 +375,7 @@ impl Service {
                 cpu: child.config().vcpus,
                 memory_mib: child.config().memory_mib,
                 auto_stop_minutes: parent.auto_stop_minutes,
+                auto_hibernate_minutes: parent.auto_hibernate_minutes,
                 auto_delete_minutes: parent.auto_delete_minutes,
                 network: parent.network.clone(),
                 created_at_ms: now_ms(),

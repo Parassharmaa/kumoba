@@ -1,6 +1,24 @@
 {
   "parseCases": [
     {
+      "name": "create with auto-hibernation",
+      "command": "create",
+      "tokens": ["--image", "test", "--auto-hibernate-minutes", "5"],
+      "values": { "image": "test", "autoHibernateMinutes": 5 }
+    },
+    {
+      "name": "disable auto-hibernation",
+      "command": "update",
+      "tokens": ["s1", "--auto-hibernate-minutes", "0"],
+      "values": { "id": "s1", "autoHibernateMinutes": 0 }
+    },
+    {
+      "name": "hibernate when idle",
+      "command": "hibernate",
+      "tokens": ["s1", "--if-idle-for-ms", "1000"],
+      "values": { "id": "s1", "ifIdleForMs": 1000 }
+    },
+    {
       "name": "type into an indexed Chromium element",
       "command": "browser-type",
       "tokens": ["sbx-1", "2", "hello", "--clear", "--tab-id", "A"],

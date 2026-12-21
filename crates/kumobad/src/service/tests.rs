@@ -991,6 +991,7 @@ fn meta(auto_stop_minutes: u32, auto_delete_minutes: Option<u32>) -> Meta {
         cpu: 1,
         memory_mib: 512,
         auto_stop_minutes,
+        auto_hibernate_minutes: 0,
         auto_delete_minutes,
         network: crate::model::NetworkSpec::default(),
         created_at_ms: 0,
@@ -1077,6 +1078,7 @@ async fn booting_service(root: &std::path::Path, boot_timeout: Duration) -> (Arc
                 cpu: 1,
                 memory_mib: 512,
                 auto_stop_minutes: 1,
+                auto_hibernate_minutes: 0,
                 auto_delete_minutes: Some(1),
                 network: crate::model::NetworkSpec::default(),
                 start: false,
@@ -1339,6 +1341,56 @@ fn running_sandboxes_stop_only_when_idle_past_their_limit() {
         reap_action(State::Running, &m, snapshot(10 * MINUTE, 0, 0), 24 * MINUTE),
         None
     );
+}
+
+#[test]
+fn auto_hibernation_overrides_auto_stop_until_disabled_and_keeps_the_delete_clock() {
+    let mut m = meta(1, Some(3));
+    let update = serde_json::from_str(r#"{"autoHibernateMinutes":2}"#).unwrap();
+    apply_update(&mut m, &update);
+    let archived = crate::model::Archived::of(&m);
+    assert_eq!(archived.auto_hibernate_minutes, 2);
+    let reap = |m: &Meta, active, now| reap_action(State::Running, m, snapshot(10, 0, active), now);
+    assert_eq!(reap(&m, 0, 2 * MINUTE + 9), None);
+    assert_eq!(reap(&m, 1, 10 * MINUTE), None);
+    assert_eq!(reap(&m, 0, 2 * MINUTE + 10), Some(ReapAction::Hibernate));
+    let stopped = snapshot(10, 2 * MINUTE + 10, 0);
+    assert_eq!(
+        reap_action(State::Stopped, &m, stopped, 5 * MINUTE + 9),
+        None
+    );
+    assert_eq!(
+        reap_action(State::Stopped, &m, stopped, 5 * MINUTE + 10),
+        Some(ReapAction::Delete)
+    );
+    apply_update(
+        &mut m,
+        &serde_json::from_str(r#"{"autoHibernateMinutes":0}"#).unwrap(),
+    );
+    assert_eq!(reap(&m, 0, MINUTE + 10), Some(ReapAction::Stop));
+}
+
+#[tokio::test]
+async fn hibernate_rechecks_activity_after_waiting_for_the_sandbox() {
+    let daemon = crate::testing::Daemon::with_guest();
+    let service = daemon.service(daemon.runtime().await).await;
+    let id = created(&service, BLOCKED).await;
+    service.start(&id).await.unwrap();
+    let entry = service.entry(&id).await.unwrap();
+    let lock = entry.sandbox.lock().await;
+    entry.activity_ms.store(0, Ordering::SeqCst);
+    let hibernate = service.hibernate(&id, Some(MINUTE));
+    tokio::pin!(hibernate);
+    tokio::select! {
+        biased;
+        result = &mut hibernate => panic!("hibernate did not wait: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    let operation = entry.begin(false);
+    drop(operation);
+    drop(lock);
+    assert_eq!(hibernate.await.unwrap_err().code(), "not_idle");
+    assert_eq!(service.summary(&entry).unwrap().state, "started");
 }
 
 #[test]

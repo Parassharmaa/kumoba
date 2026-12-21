@@ -47,6 +47,11 @@ pub struct CreateRequest {
     #[schemars(description = "Stop after this many idle minutes; 0 never stops")]
     pub auto_stop_minutes: u32,
     #[serde(default)]
+    #[schemars(
+        description = "Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0"
+    )]
+    pub auto_hibernate_minutes: u32,
+    #[serde(default)]
     #[schemars(description = "Delete this many minutes after stopping")]
     pub auto_delete_minutes: Option<u32>,
     #[serde(default)]
@@ -110,6 +115,11 @@ pub struct UpdateRequest {
     #[schemars(description = "Stop after this many idle minutes; 0 never stops")]
     pub auto_stop_minutes: Option<u32>,
     #[serde(default)]
+    #[schemars(
+        description = "Hibernate after this many idle minutes on x86_64 Linux. Overrides auto-stop until set to 0"
+    )]
+    pub auto_hibernate_minutes: Option<u32>,
+    #[serde(default)]
     #[schemars(description = "Delete this many minutes after stopping; null keeps it")]
     pub auto_delete_minutes: Option<Option<u32>>,
 }
@@ -132,6 +142,8 @@ pub struct Meta {
     pub cpu: u8,
     pub memory_mib: u32,
     pub auto_stop_minutes: u32,
+    #[serde(default)]
+    pub auto_hibernate_minutes: u32,
     pub auto_delete_minutes: Option<u32>,
     pub network: NetworkSpec,
     pub created_at_ms: u64,
@@ -167,6 +179,8 @@ pub struct Archived {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub auto_stop_minutes: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub auto_hibernate_minutes: u32,
     #[serde(default)]
     pub auto_delete_minutes: Option<u32>,
     #[serde(default)]
@@ -179,12 +193,17 @@ pub struct Archived {
     pub stopped_at_ms: Option<u64>,
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 impl Archived {
     pub fn of(meta: &Meta) -> Self {
         Self {
             image: meta.image.clone(),
             labels: meta.labels.clone(),
             auto_stop_minutes: meta.auto_stop_minutes,
+            auto_hibernate_minutes: meta.auto_hibernate_minutes,
             auto_delete_minutes: meta.auto_delete_minutes,
             network: meta.network.clone(),
             created_at_ms: Some(meta.created_at_ms),
@@ -293,6 +312,7 @@ impl RunRequest {
                 cpu: self.cpu,
                 memory_mib: self.memory_mib,
                 auto_stop_minutes: 0,
+                auto_hibernate_minutes: 0,
                 auto_delete_minutes: None,
                 network: self.network,
                 start: true,

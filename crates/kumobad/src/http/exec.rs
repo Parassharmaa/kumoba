@@ -38,15 +38,7 @@ pub(super) async fn shell(
     if let Some(user) = body.user {
         command = command.user(user);
     }
-    let entry = service.entry(&id).await?;
-    if !service.supports_shell(&entry).await {
-        return Err(ApiError::Status(
-            422,
-            "this sandbox's image has no shell support; boot it from an image of kumoba 0.3 or later"
-                .into(),
-        ));
-    }
-    let (operation, agent, command) = service.running_agent(&id, Some(command), false).await?;
+    let (operation, agent, command) = service.running_agent(&id, Some(command), true).await?;
     let (mut sender, mut receiver) = agent
         .shell(
             command.expect("prepared command"),

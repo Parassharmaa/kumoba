@@ -714,6 +714,7 @@ impl Service {
 
     fn sandbox_config(&self, request: &CreateRequest) -> ApiResult<SandboxConfig> {
         check_label_keys(&request.labels).map_err(ApiError::bad_request)?;
+        check_auto_hibernate(request.auto_hibernate_minutes)?;
         let mut config = SandboxConfig::new(self.image_path(&request.image)?);
         config.vcpus = request.cpu;
         config.memory_mib = request.memory_mib;
@@ -793,7 +794,19 @@ impl Service {
             ));
         }
         let entry = self.entry(id).await?;
+        if let Some(minutes) = request.auto_hibernate_minutes {
+            check_auto_hibernate(minutes)?;
+        }
         let Some(network) = &request.network else {
+            // Serialize timer changes with the reaper's final decision and checkpoint.
+            let _sandbox = if request.auto_hibernate_minutes.is_some()
+                || request.auto_stop_minutes.is_some()
+                || request.auto_delete_minutes.is_some()
+            {
+                Some(entry.sandbox.lock().await)
+            } else {
+                None
+            };
             let mut meta = entry.meta.lock().expect("meta lock");
             let mut next = meta.clone();
             apply_update(&mut next, &request);
@@ -873,6 +886,15 @@ impl Service {
     }
 }
 
+fn check_auto_hibernate(minutes: u32) -> ApiResult<()> {
+    if minutes > 0 && !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(ApiError::bad_request(
+            "autoHibernateMinutes needs an x86_64 Linux host",
+        ));
+    }
+    Ok(())
+}
+
 fn apply_update(meta: &mut Meta, request: &UpdateRequest) {
     if let Some(labels) = &request.labels {
         meta.labels.clone_from(labels);
@@ -882,6 +904,9 @@ fn apply_update(meta: &mut Meta, request: &UpdateRequest) {
     }
     if let Some(minutes) = request.auto_stop_minutes {
         meta.auto_stop_minutes = minutes;
+    }
+    if let Some(minutes) = request.auto_hibernate_minutes {
+        meta.auto_hibernate_minutes = minutes;
     }
     if let Some(minutes) = request.auto_delete_minutes {
         meta.auto_delete_minutes = minutes;

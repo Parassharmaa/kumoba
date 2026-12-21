@@ -54,6 +54,7 @@ pub struct EntrySnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReapAction {
     Stop,
+    Hibernate,
     Delete,
 }
 
@@ -68,6 +69,10 @@ pub fn reap_action(
         return None;
     }
     match state {
+        State::Running if meta.auto_hibernate_minutes > 0 => {
+            idle_for(snapshot, now_ms, minutes(meta.auto_hibernate_minutes))
+                .then_some(ReapAction::Hibernate)
+        }
         State::Running => (meta.auto_stop_minutes > 0
             && idle_for(snapshot, now_ms, minutes(meta.auto_stop_minutes)))
         .then_some(ReapAction::Stop),

@@ -382,6 +382,78 @@ async fn the_fleet_takes_its_own_token_and_not_a_hosts() {
     }
 }
 
+#[tokio::test]
+async fn fleet_forwards_auto_hibernation_settings_and_the_idle_guard() {
+    let host = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[host.new_host(None)]).await;
+    let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image":"default", "autoHibernateMinutes": 2}),
+        )
+        .await;
+    let created = if supported {
+        assert_eq!(status, 200, "{created}");
+        assert_eq!(created["autoHibernateMinutes"], 2);
+        created
+    } else {
+        assert_eq!(status, 400, "{created}");
+        assert!(
+            created["message"]
+                .as_str()
+                .unwrap()
+                .contains("x86_64 Linux")
+        );
+        assert_eq!(host.sandboxes(), 0);
+        fleet
+            .call("POST", "/v1/sandboxes", json!({"image":"default"}))
+            .await
+            .2
+    };
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/v1/sandboxes/{id}");
+    let (status, _, updated) = fleet
+        .call("PATCH", &path, json!({"autoHibernateMinutes": 3}))
+        .await;
+    if supported {
+        assert_eq!(status, 200, "{updated}");
+        assert_eq!(updated["autoHibernateMinutes"], 3);
+        assert_eq!(updated["id"], id);
+    } else {
+        assert_eq!(status, 400, "{updated}");
+    }
+    let (status, _, disabled) = fleet
+        .call("PATCH", &path, json!({"autoHibernateMinutes": 0}))
+        .await;
+    assert_eq!(status, 200, "{disabled}");
+    assert_eq!(disabled["autoHibernateMinutes"], 0);
+    let (status, _, invalid) = fleet
+        .call(
+            "POST",
+            &format!("{path}/hibernate?ifIdleForMs=-1"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 400, "{invalid}");
+    assert!(
+        invalid["message"]
+            .as_str()
+            .unwrap()
+            .contains("whole number")
+    );
+    let (status, _, stopped) = fleet
+        .call(
+            "POST",
+            &format!("{path}/hibernate?ifIdleForMs=0"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 409, "{stopped}");
+    assert_eq!(stopped["reason"], "not_started");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_at_its_limit_sends_a_create_with_start_to_the_next() {
     let first = TestHost::new(2, &[]).await;

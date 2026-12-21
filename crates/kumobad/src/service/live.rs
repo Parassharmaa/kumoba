@@ -1,4 +1,4 @@
-use super::{ApiError, ApiResult, Entry, OperationGuard, Service, log};
+use super::{ApiError, ApiResult, OperationGuard, Service, log};
 use crate::events::{EventKind, ResumeReason, StopReason};
 use kumoba::{Network, State};
 use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
@@ -32,10 +32,6 @@ pub(super) async fn screen_answers(screen: &std::path::Path) -> Result<(), Strin
 }
 
 impl Service {
-    pub async fn supports_shell(&self, entry: &Entry) -> bool {
-        entry.sandbox.lock().await.supports_shell()
-    }
-
     pub async fn live_socket(&self, id: &str) -> ApiResult<Option<PathBuf>> {
         let entry = self.entry(id).await?;
         let sandbox = entry.sandbox.lock().await;
@@ -116,17 +112,29 @@ impl Service {
     }
 
     pub async fn operation(&self, id: &str) -> ApiResult<OperationGuard> {
-        Ok(self.entry(id).await?.begin(false))
+        let entry = self.entry(id).await?;
+        let _sandbox = entry.sandbox.lock().await;
+        Ok(entry.begin(false))
     }
 
     pub async fn running_agent(
         &self,
         id: &str,
         command: Option<kumoba::Command>,
-        preview: bool,
+        shell: bool,
     ) -> ApiResult<(OperationGuard, kumoba::Agent, Option<kumoba::Command>)> {
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
+        if sandbox.is_hibernated() {
+            // Keep the lock through admission so no stop or reaper can slip in after restore.
+            self.boot_locked(id, &entry, &mut sandbox, None).await?;
+        }
+        if shell && !sandbox.supports_shell() {
+            return Err(ApiError::Status(
+                422,
+                "this sandbox's image has no shell support; boot it from an image of kumoba 0.3 or later".into(),
+            ));
+        }
         if sandbox.is_paused() {
             sandbox.resume().await?;
             self.observe(&entry, &mut sandbox)?;
@@ -137,7 +145,7 @@ impl Service {
             .map(|command| sandbox.prepare_command(command))
             .transpose()?;
         let agent = sandbox.agent()?;
-        let operation = entry.begin(preview);
+        let operation = entry.begin(false);
         drop(sandbox);
         Ok((operation, agent, prepared))
     }
