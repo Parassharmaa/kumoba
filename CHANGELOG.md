@@ -4,25 +4,32 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Before upgrading
+
+- **Resume hibernated Linux sandboxes with the old runtime and save work to disk before stopping the daemon.** An incompatible local snapshot from an earlier release can boot from its disk and lose running processes and RAM-only files. The guest protocol stays at v3. The memory snapshot format changes independently.
+- Update the daemon, worker and VM libraries together. The Linux and macOS archives include patched libkrun 2.0.0, libkrun_init and libkrunfw 6.1.1. If you construct `kumoba_protocol::WorkerConfig` in Rust, supply the new `mount_ids` field. See the [upgrade guide](https://kumoba.dev/guide/upgrade).
+- Check fleet error handling. Even a bounded SDK `list()` can throw `list_truncated` if a host is unavailable. `accessLog()` can yield entries before throwing `AccessLogIncompleteError`. Resume with the cursor and both original dates.
+- Downloads to a file need a writable parent directory. Existing destinations must be writable regular files. Both CLIs and the SDK reject symlinks and special files.
+
 ### Changed
 
 - On x86_64 Linux, hibernate and fork now batch adjacent nonzero memory pages into fewer writes while keeping zero pages sparse.
-- Linux packages now include libkrun 2.0.0, libkrun_init and libkrunfw 6.1.1. Resume hibernated sandboxes and save work to disk before upgrading. Older memory snapshots start from the existing disk and lose RAM-only state. Existing macOS installations with libkrun 1.x and libkrunfw 5 remain supported.
+- A command, shell or file request now restores a hibernated sandbox on demand, even after manual hibernation. Restore needs a free running slot. Use `stop` to discard saved memory deliberately.
 - The TypeScript MCP server avoids repeatedly copying the start of command output and files that arrive in small chunks.
 - Paging through sandbox events and access logs now reuses recent file offsets, so fetching the next page or polling for new events avoids rereading the hour from the start.
 - Listing a directory that exceeds the 8 MiB response limit now tells you to list a smaller directory instead of closing the connection without a reply.
 
 ### Added
 
-- On x86_64 Linux, set `autoHibernateMinutes` or `--auto-hibernate-minutes` to save an idle sandbox's memory and free its running slot. The next command restores its processes. Manual hibernation also accepts `ifIdleForMs` to protect open operations.
-- Pause, hibernate and fork Linux sandboxes on arm64 Linux with KVM or Apple silicon with Hypervisor.framework. Hibernation and fork require a kernel GICv3. Mac releases now include the patched VM libraries.
+- On x86_64 Linux, set `autoHibernateMinutes` or `--auto-hibernate-minutes` to save an idle sandbox's memory and free its running slot. A positive value overrides auto-stop. Auto-delete counts from hibernation and can remove the disk and saved memory. Manual hibernation also accepts `ifIdleForMs` to protect open operations.
+- Pause, hibernate and fork Linux sandboxes on arm64 Linux with KVM or Apple silicon with Hypervisor.framework. Hibernation and fork require a kernel GICv3. On Apple silicon, use macOS 15 or later for Linux hibernation and fork. Existing libkrun 1.x installations still support ordinary boots.
 - On x86_64 Linux with Landlock, sandboxes created through the Rust API can hibernate and fork with host folders and open files. Children share the same folders and access modes. If a saved file or folder is missing or replaced, you can put the original back and retry the restore.
 - The TypeScript SDK names missing fleet hosts on list, event and access-log pages. Use `kumoba.accessLogPage()` to resume a partial read or catch `AccessLogIncompleteError` from `kumoba.accessLog()`.
 - On x86_64 Linux, each restore from hibernation and each forked child gets a fresh VM generation ID so the guest kernel can reseed its random number generator. Running applications still need to refresh their own random state, keys and sessions.
-- Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. The default image's `kumoba-browse` now uses a dedicated profile with loopback debugging enabled.
-- Live views reconnect after a transport reset. The CLI and TypeScript SDK retry interrupted reads once after a confirmed restore. The access log marks connections cut off by hibernation as `reset`.
-- Pause and resume macOS sandboxes on Apple silicon. On APFS, `kumoba hibernate` saves the VM for `resume` or `start` on the same Mac. A failed restore keeps the save for retry. See [macOS sandboxes](https://kumoba.dev/guide/macos).
-- Desktop screenshots and UI trees now return a `stateId`. Use it to reject input when the observation has changed, or send up to 32 ordered inputs together with `kumoba actions`, the HTTP API, MCP or the TypeScript SDK.
+- Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. Use the updated default image. Its `kumoba-browse` helper now uses a dedicated profile with loopback debugging, so you may need to sign in again.
+- Live views reconnect after a transport reset. The CLI and TypeScript SDK retry eligible reads once after a confirmed restore, before response data arrives. They never replay commands, input or partial transfers. The access log marks connections cut off by hibernation as `reset`.
+- Pause and resume macOS sandboxes on Apple silicon. On APFS, `kumoba hibernate` saves the VM for `resume` or `start` on the same Mac. A failed restore keeps the save for retry. Native macOS guests cannot fork. See [macOS sandboxes](https://kumoba.dev/guide/macos).
+- Desktop screenshots and UI trees now return a `stateId`. Pass the latest token within 30 seconds to guard one input or batch. On `stale_state`, observe again. Send up to 32 ordered inputs together with `kumoba actions`, the HTTP API, MCP or the TypeScript SDK.
 - Trusted x86_64 Linux fleets can fork a running sandbox onto another compatible host with `kumoba fork --host` or `sandbox.fork({ host })`, and move hibernated sandboxes with their processes and memory using `kumobad fleet move`.
 - `kumoba dashboard --open` shows active desktops on one daemon in a live grid. Expand a tile to take control, or share a watch-only dashboard with `kumoba dashboard --watch-only`. The TypeScript SDK exposes `kumoba.dashboard()`.
 

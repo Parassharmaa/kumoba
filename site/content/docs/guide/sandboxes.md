@@ -85,7 +85,13 @@ Pass the `nextCursor` it prints as `--cursor` to see only what happened since. A
 
 ## Pause, hibernate and fork
 
-With the bundled VM libraries, a Linux sandbox on x86_64 Linux, arm64 Linux or Apple silicon can keep its memory: its processes, open files and anything in `tmpfs` carry on where they were. On ARM, hibernation and fork need a kernel GICv3. [Native macOS guests](/guide/macos#pause-and-hibernate) support pause and hibernation on Apple silicon. Only Linux guests can fork.
+Hibernation saves running processes, open files and `tmpfs` alongside the disk. A command, shell or file request can restore a manually hibernated guest too. Restoring it uses a running slot.
+
+| Guest and host | What you can do |
+| --- | --- |
+| Linux on x86_64 Linux with KVM | Pause, hibernate, fork and enable automatic hibernation. [Trusted fleets](/guide/fleet#fork-or-move-with-memory) can move or fork memory between compatible hosts. |
+| Linux on arm64 Linux with KVM or Apple silicon with Hypervisor.framework | Pause, hibernate and fork locally with the bundled libraries. Hibernation and fork require a kernel GICv3. On Apple silicon they require macOS 15 or later. |
+| [macOS on Apple silicon](/guide/macos#pause-and-hibernate) | Pause and resume. Hibernate on APFS if the VM supports saving, then restore on the same Mac. Forking would duplicate the Mac’s identity and is disabled. |
 
 ```sh
 kumoba pause "$id"       # freeze the VM; its memory stays in RAM
@@ -95,7 +101,9 @@ kumoba resume "$id"      # restore it, every process where it was
 kumoba fork "$id" --count 3   # Linux only, three copies
 ```
 
-A paused sandbox keeps its running slot and its RAM. A hibernated one frees both. On Linux its saved memory takes about as much disk as the guest has written to its RAM. On macOS you need APFS and the same Mac for restore. `kumoba stop` discards saved memory.
+A paused sandbox keeps its running slot and RAM. A hibernated one frees both. For a Linux guest, allow about as much disk space as the guest has written to RAM. **`kumoba stop` discards saved memory.** [Save your work before upgrading](/guide/upgrade).
+
+Kumoba skips zero pages and groups adjacent writes. In a 2 GiB, two-vCPU x86_64 KVM desktop test with Chromium open, median hibernation time fell from [8.41 seconds before batching](https://github.com/Parassharmaa/kumoba/actions/runs/50730087830/job/156541749828) to [3.98 seconds after batching](https://github.com/Parassharmaa/kumoba/actions/runs/50730137926/job/156541907077). Median restore time went from 272 to 232 ms and fork time from 7.37 to 4.06 seconds. Each build ran eight hibernations and restores and two forks. Your timings depend on storage and how much memory the guest has used.
 
 A local fork of a Linux guest pauses the sandbox for a moment, then starts each copy with its own disk. Each child gets fresh entropy. If the original had a machine ID, the agent replaces it in each child. The child does not inherit secrets configured through kumobad.
 
@@ -112,7 +120,7 @@ Keep the original folders and files in place. A restore reopens guest-held files
 
 A pause keeps connections open unless a peer times out. After a restore, or in a forked child, listening sockets survive but clients must reconnect. The parent keeps its connections. Check the outcome of interrupted commands and transfers before trying again. Close any live views before hibernating if you want the sandbox to stay asleep. A reconnect through a preview link can wake it. [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork) has the details.
 
-To move a stopped sandbox to another host, export it there and import it:
+To keep running processes during a move, use a [fleet memory transfer](/guide/fleet#fork-or-move-with-memory). To move only the disk and settings, stop the sandbox, export it on the source and import it on the destination.
 
 ```sh
 kumoba export "$id" -o sandbox.kumoba

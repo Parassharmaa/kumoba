@@ -138,6 +138,16 @@ console.log(view.url, view.viewer);
 
 `liveView()` returns a link to the [live view](/guide/desktop) and which viewer it opens: `stream`, kumoba's own, or `vnc`, the noVNC bridge that older images have, whose link is its ready-to-open `vnc.html` page. It asks kumobad, which starts the desktop when it isn't running. `liveView({ watchOnly: true })` returns a link that only watches: kumobad starts the desktop for it, and the engine ignores the page's keyboard, mouse and clipboard. When the sandbox has no such link, with the noVNC viewer, an image from 0.7.1 or earlier, or an older kumobad, it throws a `KumobaError` with code `upgrade_required` rather than return a link that controls the desktop. On a macOS sandbox `start()` and `liveView()` are the `desktop` methods that work: kumobad reads the screen on the host, and there is no desktop helper inside macOS for the others.
 
+### Guard desktop input and control Chromium
+
+Use `sandbox.desktop.screenshotWithState()` for PNG bytes and a `stateId`, or `sandbox.desktop.uiTree()` for elements and a token. Pass the token in the options to one input call or [an ordered batch](/guide/desktop#check-the-screen-before-sending-input) with `sandbox.desktop.actions()`. The latest token expires after 30 seconds or one input request. Observe again on `stale_state`. If a batch reports an error, check `executed` before continuing. Earlier actions remain in effect.
+
+Use `sandbox.browser.tabs()` and `sandbox.browser.snapshot()` to inspect [Chromium](/guide/desktop#control-chromium-by-element) before calling `click()` or `type()` on `sandbox.browser`. For a [grid of active desktops](/guide/desktop#watch-several-desktops-together) on a single daemon, use `kumoba.dashboard({ watchOnly: true })`. The link lets the recipient watch all desktops that appear while it is valid.
+
+### Recover after hibernation
+
+A live view retries a lost connection and drops input from the disconnected session. After a confirmed restore the SDK retries eligible file, directory, screenshot and UI tree reads once within the original deadline, before receiving data. The default `desktop.screenshot()` runs a guest helper and can retry only the file read. Commands, desktop input and partial transfers are never replayed. An established proxied connection cut off by hibernation appears as `reset` in the access log.
+
 ## Find sandboxes and read the access log
 
 ```ts

@@ -27,6 +27,9 @@ Each sandbox is a real VM that boots in under a second, and the default image co
 
 ## Quick start
 
+> [!WARNING]
+> Already using kumoba? [Resume hibernated guests and save your work](https://kumoba.dev/guide/upgrade) before replacing the runtime. Older Linux memory snapshots can lose RAM-only state when the guest boots from disk.
+
 You need an Apple silicon Mac with macOS 14 or later, or a Linux machine (x86_64 or arm64) with `/dev/kvm` and `zstd`. On macOS, install `zstd` with `brew install zstd`. The release includes the VM libraries. See [all requirements](https://kumoba.dev/getting-started#before-you-begin).
 
 <!-- #region getting-started -->
