@@ -10,6 +10,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- Trusted x86_64 Linux fleets can fork a running sandbox onto another compatible host with `kumoba fork --host` or `sandbox.fork({ host })`, and move hibernated sandboxes with their processes and memory using `kumobad fleet move`.
+
 - The TypeScript SDK names missing fleet hosts on list, event and access-log pages. Use `kumoba.accessLogPage()` to resume a partial read or catch `AccessLogIncompleteError` from `kumoba.accessLog()`.
 - Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. The default image's `kumoba-browse` now uses a dedicated profile with loopback debugging enabled.
 - Desktop screenshots and UI trees now return a `stateId`. Use it to reject input when the observation has changed, or send up to 32 ordered inputs together with `kumoba actions`, the HTTP API, MCP or the TypeScript SDK.
