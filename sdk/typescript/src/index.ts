@@ -3,6 +3,8 @@ export {
   DESKTOP_STREAM_PORT,
   DESKTOP_VNC_PORT,
   Desktop,
+  type DesktopAction,
+  type DesktopInputOptions,
   type DesktopProcess,
   type DesktopStarted,
   type DesktopStartOptions,

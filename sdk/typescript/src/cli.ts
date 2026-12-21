@@ -250,9 +250,9 @@ function commandHelp(io: Io, spec: CommandSpec): void {
   }
   const output =
     spec.output === "bytes" && spec.render === "image"
-      ? "the path and size of the image it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json prints them as JSON, -o - writes the image to stdout"
+      ? "the path and size of the image it saves, into -o FILE or a new file in $KUMOBA_HOME/screenshots; --json includes stateId, -o - writes the image to stdout"
       : spec.render === "elements"
-        ? "one line per element: its role, its name and the point to click; --json prints JSON"
+        ? "one line per element: its role, its name and the point to click; --json includes stateId"
         : spec.output === "terminal"
           ? "an interactive terminal; it exits with the shell's status"
           : spec.output === "events"
@@ -424,7 +424,7 @@ async function saveImage(
   parsed: Parsed,
   id: string | undefined
 ): Promise<number> {
-  const { bytes: png, format, width, height } = await readImage(response);
+  const { bytes: png, format, width, height, stateId } = await readImage(response);
   const path = parsed.output ?? screenshotPath(home(io.env, io.home), id, Date.now(), format);
   try {
     writeImage(path, png, parsed.output === undefined);
@@ -433,7 +433,7 @@ async function saveImage(
     throw new Exit(2, "cli_error", `cannot write ${saidPath(path)}: ${why}`);
   }
   if (parsed.json) {
-    io.stdout(`${JSON.stringify({ path, format, width, height, bytes: png.length })}\n`);
+    io.stdout(`${JSON.stringify({ path, format, width, height, bytes: png.length, stateId })}\n`);
   } else if (parsed.quiet) io.stdout(`${path}\n`);
   else io.stdout(`${path} ${String(width)}x${String(height)}\n`);
   return 0;

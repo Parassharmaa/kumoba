@@ -352,6 +352,7 @@ describe("kumoba CLI", () => {
         width: 1024,
         height: 768,
         bytes: fakePng(1024, 768).length,
+        stateId: "frame",
       });
       out = [];
       expect(await main(["screenshot", id, "-o", "-"], io())).toBe(0);

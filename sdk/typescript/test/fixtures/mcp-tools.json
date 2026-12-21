@@ -806,7 +806,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing. Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width and height.",
+      "description": "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing. Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width, height and stateId.",
       "inputSchema": {
         "properties": {
           "format": {
@@ -839,6 +839,574 @@
       "annotations": {
         "readOnlyHint": false
       },
+      "description": "Run one desktop action given as a JSON object with a kind.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "button": {
+                    "default": "left",
+                    "description": "Mouse button to click",
+                    "enum": ["left", "middle", "right"],
+                    "type": "string"
+                  },
+                  "double": {
+                    "default": false,
+                    "description": "Click twice, as a double-click",
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "click",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  },
+                  "x": {
+                    "description": "Pixels from the left edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "y": {
+                    "description": "Pixels from the top edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "x", "y"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "button": {
+                    "enum": ["left", "middle", "right"],
+                    "type": "string"
+                  },
+                  "down": {
+                    "description": "Press at the current pointer position when true, release when false.",
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "button",
+                    "type": "string"
+                  },
+                  "user": {
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "button", "down"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "move",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  },
+                  "x": {
+                    "description": "Pixels from the left edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "y": {
+                    "description": "Pixels from the top edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "x", "y"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "hover",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  },
+                  "x": {
+                    "description": "Pixels from the left edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "y": {
+                    "description": "Pixels from the top edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "x", "y"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "button": {
+                    "default": "left",
+                    "description": "Mouse button to hold",
+                    "enum": ["left", "middle", "right"],
+                    "type": "string"
+                  },
+                  "fromX": {
+                    "description": "Where the drag starts, pixels from the left edge",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "fromY": {
+                    "description": "Where the drag starts, pixels from the top edge",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "drag",
+                    "type": "string"
+                  },
+                  "toX": {
+                    "description": "Where the drag ends, pixels from the left edge",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "toY": {
+                    "description": "Where the drag ends, pixels from the top edge",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "fromX", "fromY", "toX", "toY"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "amount": {
+                    "default": 3,
+                    "description": "Wheel steps, 1 to 50",
+                    "format": "uint8",
+                    "maximum": 50,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "direction": {
+                    "description": "Which way to scroll",
+                    "enum": ["up", "down"],
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "scroll",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  },
+                  "x": {
+                    "description": "Pixels from the left edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "y": {
+                    "description": "Pixels from the top edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "x", "y", "direction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "type",
+                    "type": "string"
+                  },
+                  "text": {
+                    "description": "Text to type at the focused field, up to 10000 characters; a newline presses Return",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "text"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "key": {
+                    "description": "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "key",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "key"],
+                "type": "object"
+              }
+            ],
+            "type": "object"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "action"],
+        "type": "object"
+      },
+      "name": "action"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Run 1 to 32 desktop actions in order as a JSON array, stopping on error.",
+      "inputSchema": {
+        "properties": {
+          "actions": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "button": {
+                      "default": "left",
+                      "description": "Mouse button to click",
+                      "enum": ["left", "middle", "right"],
+                      "type": "string"
+                    },
+                    "double": {
+                      "default": false,
+                      "description": "Click twice, as a double-click",
+                      "type": "boolean"
+                    },
+                    "kind": {
+                      "const": "click",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    },
+                    "x": {
+                      "description": "Pixels from the left edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "y": {
+                      "description": "Pixels from the top edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": ["kind", "x", "y"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "button": {
+                      "enum": ["left", "middle", "right"],
+                      "type": "string"
+                    },
+                    "down": {
+                      "description": "Press at the current pointer position when true, release when false.",
+                      "type": "boolean"
+                    },
+                    "kind": {
+                      "const": "button",
+                      "type": "string"
+                    },
+                    "user": {
+                      "type": ["string", "null"]
+                    }
+                  },
+                  "required": ["kind", "button", "down"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "move",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    },
+                    "x": {
+                      "description": "Pixels from the left edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "y": {
+                      "description": "Pixels from the top edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": ["kind", "x", "y"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "hover",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    },
+                    "x": {
+                      "description": "Pixels from the left edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "y": {
+                      "description": "Pixels from the top edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": ["kind", "x", "y"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "button": {
+                      "default": "left",
+                      "description": "Mouse button to hold",
+                      "enum": ["left", "middle", "right"],
+                      "type": "string"
+                    },
+                    "fromX": {
+                      "description": "Where the drag starts, pixels from the left edge",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "fromY": {
+                      "description": "Where the drag starts, pixels from the top edge",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "kind": {
+                      "const": "drag",
+                      "type": "string"
+                    },
+                    "toX": {
+                      "description": "Where the drag ends, pixels from the left edge",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "toY": {
+                      "description": "Where the drag ends, pixels from the top edge",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    }
+                  },
+                  "required": ["kind", "fromX", "fromY", "toX", "toY"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "amount": {
+                      "default": 3,
+                      "description": "Wheel steps, 1 to 50",
+                      "format": "uint8",
+                      "maximum": 50,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "direction": {
+                      "description": "Which way to scroll",
+                      "enum": ["up", "down"],
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "scroll",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    },
+                    "x": {
+                      "description": "Pixels from the left edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "y": {
+                      "description": "Pixels from the top edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": ["kind", "x", "y", "direction"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "type",
+                      "type": "string"
+                    },
+                    "text": {
+                      "description": "Text to type at the focused field, up to 10000 characters; a newline presses Return",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    }
+                  },
+                  "required": ["kind", "text"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "description": "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t",
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "key",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    }
+                  },
+                  "required": ["kind", "key"],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "actions"],
+        "type": "object"
+      },
+      "name": "actions"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
       "description": "Click at a point on the desktop; button and double pick other clicks.",
       "inputSchema": {
         "properties": {
@@ -856,6 +1424,10 @@
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
           },
           "user": {
             "default": null,
@@ -892,6 +1464,10 @@
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
           },
           "user": {
             "default": null,
@@ -949,6 +1525,10 @@
             "description": "Sandbox id",
             "type": "string"
           },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          },
           "toX": {
             "description": "Where the drag ends, pixels from the left edge",
             "format": "uint16",
@@ -998,6 +1578,10 @@
             "description": "Sandbox id",
             "type": "string"
           },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          },
           "user": {
             "default": null,
             "description": "Guest user to act as (default: the user who started the desktop)",
@@ -1034,6 +1618,10 @@
             "description": "Sandbox id",
             "type": "string"
           },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          },
           "text": {
             "description": "Text to type at the focused field, up to 10000 characters; a newline presses Return",
             "type": "string"
@@ -1064,6 +1652,10 @@
             "description": "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t",
             "type": "string"
           },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          },
           "user": {
             "default": null,
             "description": "Guest user to act as (default: the user who started the desktop)",
@@ -1079,7 +1671,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "List the desktop's visible named UI elements with the point to click each one. Returns one line per element: its role, its name and the point to click.",
+      "description": "List the desktop's visible named UI elements with the point to click each one. Returns stateId and one line per element: its role, its name and the point to click.",
       "inputSchema": {
         "properties": {
           "id": {
@@ -2032,7 +2624,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing. Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width and height. Leave out id to act on sandbox sbx-1.",
+      "description": "Capture the desktop as a PNG or JPEG; settle waits for the screen to stop changing. Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width, height and stateId. Leave out id to act on sandbox sbx-1.",
       "inputSchema": {
         "properties": {
           "format": {
@@ -2065,6 +2657,574 @@
       "annotations": {
         "readOnlyHint": false
       },
+      "description": "Run one desktop action given as a JSON object with a kind. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "button": {
+                    "default": "left",
+                    "description": "Mouse button to click",
+                    "enum": ["left", "middle", "right"],
+                    "type": "string"
+                  },
+                  "double": {
+                    "default": false,
+                    "description": "Click twice, as a double-click",
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "click",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  },
+                  "x": {
+                    "description": "Pixels from the left edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "y": {
+                    "description": "Pixels from the top edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "x", "y"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "button": {
+                    "enum": ["left", "middle", "right"],
+                    "type": "string"
+                  },
+                  "down": {
+                    "description": "Press at the current pointer position when true, release when false.",
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "button",
+                    "type": "string"
+                  },
+                  "user": {
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "button", "down"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "move",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  },
+                  "x": {
+                    "description": "Pixels from the left edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "y": {
+                    "description": "Pixels from the top edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "x", "y"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "hover",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  },
+                  "x": {
+                    "description": "Pixels from the left edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "y": {
+                    "description": "Pixels from the top edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "x", "y"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "button": {
+                    "default": "left",
+                    "description": "Mouse button to hold",
+                    "enum": ["left", "middle", "right"],
+                    "type": "string"
+                  },
+                  "fromX": {
+                    "description": "Where the drag starts, pixels from the left edge",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "fromY": {
+                    "description": "Where the drag starts, pixels from the top edge",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "drag",
+                    "type": "string"
+                  },
+                  "toX": {
+                    "description": "Where the drag ends, pixels from the left edge",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "toY": {
+                    "description": "Where the drag ends, pixels from the top edge",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "fromX", "fromY", "toX", "toY"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "amount": {
+                    "default": 3,
+                    "description": "Wheel steps, 1 to 50",
+                    "format": "uint8",
+                    "maximum": 50,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "direction": {
+                    "description": "Which way to scroll",
+                    "enum": ["up", "down"],
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "scroll",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  },
+                  "x": {
+                    "description": "Pixels from the left edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "y": {
+                    "description": "Pixels from the top edge of the screen",
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": ["kind", "x", "y", "direction"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "type",
+                    "type": "string"
+                  },
+                  "text": {
+                    "description": "Text to type at the focused field, up to 10000 characters; a newline presses Return",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "text"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "key": {
+                    "description": "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "key",
+                    "type": "string"
+                  },
+                  "user": {
+                    "default": null,
+                    "description": "Guest user to act as (default: the user who started the desktop)",
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "key"],
+                "type": "object"
+              }
+            ],
+            "type": "object"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["action"],
+        "type": "object"
+      },
+      "name": "action"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Run 1 to 32 desktop actions in order as a JSON array, stopping on error. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "actions": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "button": {
+                      "default": "left",
+                      "description": "Mouse button to click",
+                      "enum": ["left", "middle", "right"],
+                      "type": "string"
+                    },
+                    "double": {
+                      "default": false,
+                      "description": "Click twice, as a double-click",
+                      "type": "boolean"
+                    },
+                    "kind": {
+                      "const": "click",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    },
+                    "x": {
+                      "description": "Pixels from the left edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "y": {
+                      "description": "Pixels from the top edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": ["kind", "x", "y"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "button": {
+                      "enum": ["left", "middle", "right"],
+                      "type": "string"
+                    },
+                    "down": {
+                      "description": "Press at the current pointer position when true, release when false.",
+                      "type": "boolean"
+                    },
+                    "kind": {
+                      "const": "button",
+                      "type": "string"
+                    },
+                    "user": {
+                      "type": ["string", "null"]
+                    }
+                  },
+                  "required": ["kind", "button", "down"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "move",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    },
+                    "x": {
+                      "description": "Pixels from the left edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "y": {
+                      "description": "Pixels from the top edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": ["kind", "x", "y"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "hover",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    },
+                    "x": {
+                      "description": "Pixels from the left edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "y": {
+                      "description": "Pixels from the top edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": ["kind", "x", "y"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "button": {
+                      "default": "left",
+                      "description": "Mouse button to hold",
+                      "enum": ["left", "middle", "right"],
+                      "type": "string"
+                    },
+                    "fromX": {
+                      "description": "Where the drag starts, pixels from the left edge",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "fromY": {
+                      "description": "Where the drag starts, pixels from the top edge",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "kind": {
+                      "const": "drag",
+                      "type": "string"
+                    },
+                    "toX": {
+                      "description": "Where the drag ends, pixels from the left edge",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "toY": {
+                      "description": "Where the drag ends, pixels from the top edge",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    }
+                  },
+                  "required": ["kind", "fromX", "fromY", "toX", "toY"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "amount": {
+                      "default": 3,
+                      "description": "Wheel steps, 1 to 50",
+                      "format": "uint8",
+                      "maximum": 50,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "direction": {
+                      "description": "Which way to scroll",
+                      "enum": ["up", "down"],
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "scroll",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    },
+                    "x": {
+                      "description": "Pixels from the left edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "y": {
+                      "description": "Pixels from the top edge of the screen",
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": ["kind", "x", "y", "direction"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "type",
+                      "type": "string"
+                    },
+                    "text": {
+                      "description": "Text to type at the focused field, up to 10000 characters; a newline presses Return",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    }
+                  },
+                  "required": ["kind", "text"],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "description": "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t",
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "key",
+                      "type": "string"
+                    },
+                    "user": {
+                      "default": null,
+                      "description": "Guest user to act as (default: the user who started the desktop)",
+                      "type": ["string", "null"]
+                    }
+                  },
+                  "required": ["kind", "key"],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["actions"],
+        "type": "object"
+      },
+      "name": "actions"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
       "description": "Click at a point on the desktop; button and double pick other clicks. Leave out id to act on sandbox sbx-1.",
       "inputSchema": {
         "properties": {
@@ -2082,6 +3242,10 @@
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
           },
           "user": {
             "default": null,
@@ -2118,6 +3282,10 @@
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
           },
           "user": {
             "default": null,
@@ -2175,6 +3343,10 @@
             "description": "Sandbox id",
             "type": "string"
           },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          },
           "toX": {
             "description": "Where the drag ends, pixels from the left edge",
             "format": "uint16",
@@ -2224,6 +3396,10 @@
             "description": "Sandbox id",
             "type": "string"
           },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          },
           "user": {
             "default": null,
             "description": "Guest user to act as (default: the user who started the desktop)",
@@ -2260,6 +3436,10 @@
             "description": "Sandbox id",
             "type": "string"
           },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          },
           "text": {
             "description": "Text to type at the focused field, up to 10000 characters; a newline presses Return",
             "type": "string"
@@ -2290,6 +3470,10 @@
             "description": "A key or a combination joined with +, such as Return, Tab, Escape, F5, ctrl+l or ctrl+shift+t",
             "type": "string"
           },
+          "stateId": {
+            "description": "Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.",
+            "type": ["string", "null"]
+          },
           "user": {
             "default": null,
             "description": "Guest user to act as (default: the user who started the desktop)",
@@ -2305,7 +3489,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "List the desktop's visible named UI elements with the point to click each one. Returns one line per element: its role, its name and the point to click. Leave out id to act on sandbox sbx-1.",
+      "description": "List the desktop's visible named UI elements with the point to click each one. Returns stateId and one line per element: its role, its name and the point to click. Leave out id to act on sandbox sbx-1.",
       "inputSchema": {
         "properties": {
           "id": {

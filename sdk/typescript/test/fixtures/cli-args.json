@@ -1,6 +1,27 @@
 {
   "parseCases": [
     {
+      "name": "guarded action",
+      "command": "action",
+      "tokens": ["s1", "{\"kind\":\"key\",\"key\":\"Return\"}", "--state-id", "obs"],
+      "values": { "id": "s1", "action": { "kind": "key", "key": "Return" }, "stateId": "obs" }
+    },
+    {
+      "name": "guarded actions",
+      "command": "actions",
+      "tokens": [
+        "s1",
+        "[{\"kind\":\"click\",\"x\":3,\"y\":4},{\"kind\":\"key\",\"key\":\"Tab\"}]",
+        "--state-id",
+        "obs"
+      ],
+      "values": {
+        "id": "s1",
+        "actions": [{ "kind": "click", "x": 3, "y": 4 }, { "kind": "key", "key": "Tab" }],
+        "stateId": "obs"
+      }
+    },
+    {
       "name": "open a watch-only dashboard",
       "command": "dashboard",
       "tokens": ["--watch-only", "--open", "--json"],

@@ -197,6 +197,7 @@ export async function readJson(
 export type ImageFormat = "png" | "jpeg";
 
 export interface Screenshot {
+  stateId?: string;
   bytes: Buffer;
   format: ImageFormat;
   width: number;
@@ -252,7 +253,8 @@ export async function readImage(response: IncomingMessage): Promise<Screenshot> 
   if (!size) {
     throw new Exit(1, "protocol", "kumobad answered with a screenshot that is not a PNG or a JPEG");
   }
-  return { bytes, ...size };
+  const stateId = response.headers["x-kumoba-state-id"];
+  return { bytes, ...size, ...(typeof stateId === "string" ? { stateId } : {}) };
 }
 
 export type Ended = { exitCode: number } | { timedOut: true } | { cutOff: true };

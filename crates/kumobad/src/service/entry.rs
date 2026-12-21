@@ -24,6 +24,8 @@ pub fn now_ms() -> u64 {
 
 pub struct Entry {
     pub meta: std::sync::Mutex<Meta>,
+    pub desktop: Mutex<Option<crate::desktop::Observation>>,
+    pub desktop_epoch: AtomicU64,
     pub sandbox: Mutex<Sandbox>,
     pub(super) activity_ms: AtomicU64,
     pub(super) stopped_at_ms: AtomicU64,
@@ -119,6 +121,8 @@ impl Entry {
         let stopped_disk_bytes = AtomicU64::new(sandbox.disk_bytes().unwrap_or(0));
         Arc::new(Self {
             meta: std::sync::Mutex::new(meta),
+            desktop: Mutex::new(None),
+            desktop_epoch: AtomicU64::new(0),
             sandbox: Mutex::new(sandbox),
             activity_ms: AtomicU64::new(now_ms()),
             stopped_at_ms: AtomicU64::new(stopped_at_ms),

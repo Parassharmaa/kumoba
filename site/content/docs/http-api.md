@@ -376,6 +376,17 @@ These routes see and drive the desktop of a started Linux sandbox whose desktop 
 
 `settle` helps a client that acts and then looks: it returns once the screen holds still, or after 3 s with the last capture. A screen of one colour, such as a desktop still starting, never counts as still. A screen that keeps changing, such as a playing video, may never match, and then it takes the full 3 s. A failing action answers 422 `guest_error` with the helper's error, and 504 `gateway_timeout` if it runs out of time.
 
+#### Bind input to an observation
+
+Read `X-Kumoba-State-Id` from a screenshot response or `stateId` from the UI tree. Add that string as `stateId` to any input body above to require the latest observation for this sandbox. The token expires after 30 seconds. A new observation replaces it. Starting the desktop, stopping the sandbox or dispatching input invalidates it, including input without a token.
+
+Before guarded input, kumobad captures the same image or visible element list again, with the same options. A mismatch, expired token or invalidated token returns HTTP 409 with `"error":"stale_state"`. Observe again and reconsider the action. An animation can change a screenshot. A limited tree only checks the elements it returned. Apps and live viewers can still change the screen after the check.
+
+- `POST /v1/sandboxes/{id}/desktop/action` takes `{"action":{"kind":"key","key":"Tab"},"stateId":"…"}`. It returns the action reply above, with `"stateId":null` after guarded input. Only a new observation issues a usable token.
+- `POST /v1/sandboxes/{id}/desktop/actions` takes `{"actions":[{"kind":"click","x":300,"y":200},{"kind":"key","key":"Return"}],"stateId":"…"}`. Both routes accept an optional outer `stateId`. Each action uses the fields above plus `kind` set to `click`, `hover` (also `move`), `drag`, `scroll`, `type` or `key`. Use `{"kind":"button","button":"left","down":true}` to press at the current pointer position and `down:false` to release.
+
+A batch has 1 to 32 actions. Kumobad checks the token once and validates coordinates against the display, chord syntax and other input limits before sending input. It runs actions in order without interleaving other desktop input requests. Success returns `{"executed":2,"total":2,"stateId":null}`. A helper failure stops the batch and returns HTTP 200 with the successful count and an extra `error` object containing the zero-based `index`, `code` and `message`. Check that `executed` equals `total`. Earlier actions remain in effect and the failed step may have sent input.
+
 ## Access log
 
 `GET /v1/access-log?sinceMs=<epoch ms>&untilMs=<epoch ms>&limit=<n>[&cursor=<token>]` → `{"entries": [...], "truncated": false, "nextCursor": null}`

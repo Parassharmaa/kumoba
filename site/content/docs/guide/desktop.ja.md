@@ -170,3 +170,14 @@ Claude CodeやCodexのようにシェルを使えるコーディングエージ�
 | `key` | `kumoba key ctrl+shift+t` | `Return`、`Tab`、`Escape`、`F5`などのキー、または`+`でつないだ組み合わせを押します。`Enter`、`ArrowLeft`、`PageUp`などのキー名は大文字と小文字を区別せず、修飾キーと組み合わせた英字も大文字と小文字を区別しないので、`ctrl+A`は`ctrl+a`と同じです |
 
 これらのコマンドはデスクトップを起動したユーザーとして動くので、画面、入力、アクセシビリティツリーはすべて同じセッションのものです。`kumoba desktop`の前に実行すると、それを実行するようにというヒント付きで終了ステータス1で終わります。Linuxのサンドボックスで動き、macOSのサンドボックスにはライブビューだけがあります。同じコマンドは[HTTP API(英語)](/http-api#screenshots-and-input)のルートとしても使えます。
+
+## 入力前に画面を確認する
+
+`screenshot --json`または`ui-tree --json`が返す最新の`stateId`を、入力コマンドの`--state-id`に指定できます。トークンは30秒間、1回のリクエストに限り有効です。`stale_state`が返ったら、画面を確認し直してください。`KUMOBA_SANDBOX`を設定してデスクトップを起動し、jqをインストールしてから実行します。
+
+```sh
+state=$(kumoba screenshot --settle --json | jq -er .stateId)
+kumoba actions '[{"kind":"key","key":"Tab"},{"kind":"key","key":"Return"}]' --state-id "$state"
+```
+
+`actions`は最大32件の操作を順番に実行し、最初の失敗で停止します。`executed`と`total`を比較してください。MCPでは`actions`と一緒に`stateId`を渡します。TypeScriptでは`desktop.uiTree()`または`desktop.screenshotWithState()`で取得した`stateId`を`desktop.actions(inputs, { stateId })`に渡します。

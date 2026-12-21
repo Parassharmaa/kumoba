@@ -54,6 +54,11 @@
     "next": "`kumoba <command> --help` shows the arguments"
   },
   {
+    "code": "stale_state",
+    "meaning": "The desktop observation changed, expired or was already used.",
+    "next": "run screenshot or ui-tree again with --json and use the new stateId"
+  },
+  {
     "code": "conflict",
     "reason": "not_started",
     "meaning": "The sandbox is stopped, and the call needs it started.",

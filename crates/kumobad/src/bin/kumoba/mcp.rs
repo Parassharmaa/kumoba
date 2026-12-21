@@ -153,10 +153,10 @@ pub fn offered(spec: &Value) -> bool {
 fn description(spec: &Value, sandbox: Option<&str>) -> String {
     let returns = match (spec["output"].as_str(), spec["render"].as_str()) {
         (Some("bytes"), Some("image")) => {
-            " Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width and height."
+            " Returns the screen as a PNG image, or a JPEG when asked or when the PNG is over 3 MiB, with its width, height and stateId."
         }
         (_, Some("elements")) => {
-            " Returns one line per element: its role, its name and the point to click."
+            " Returns stateId and one line per element: its role, its name and the point to click."
         }
         (Some("events"), _) => " Returns the exit code, stdout and stderr as JSON.",
         (Some("bytes"), _) => {
@@ -456,6 +456,9 @@ fn image_content(shot: &Screenshot, note: Option<&str>) -> Result<Vec<Value>, Fa
         "bytes": shot.bytes.len(),
         "format": shot.format.name(),
     });
+    if let Some(token) = &shot.state_id {
+        details["stateId"] = json!(token);
+    }
     if let Some(note) = note {
         details["note"] = json!(note);
     }
@@ -468,6 +471,9 @@ fn image_content(shot: &Screenshot, note: Option<&str>) -> Result<Vec<Value>, Fa
 fn elements(value: &Value) -> Vec<Value> {
     let elements = value["elements"].as_array().map_or(&[][..], Vec::as_slice);
     let mut lines: Vec<String> = elements.iter().map(crate::element_line).collect();
+    if let Some(token) = value["stateId"].as_str() {
+        lines.insert(0, format!("stateId: {token}"));
+    }
     if elements.is_empty() {
         lines.push(crate::NO_ELEMENTS.into());
     }
@@ -1182,6 +1188,7 @@ mod tests {
     #[test]
     fn a_screenshot_over_the_reply_limit_is_refused() {
         let shot = |size: usize, format| Screenshot {
+            state_id: None,
             bytes: vec![0u8; size].into(),
             format,
             width: 2560,
@@ -1211,6 +1218,7 @@ mod tests {
     #[tokio::test]
     async fn a_png_over_the_reply_limit_falls_back_to_a_smaller_jpeg() {
         let shot = |size: usize, format| Screenshot {
+            state_id: None,
             bytes: vec![0u8; size].into(),
             format,
             width: 2560,

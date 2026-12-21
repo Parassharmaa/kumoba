@@ -9,6 +9,7 @@ export type KumobaErrorCode =
   | "request_timeout"
   | "request_too_large"
   | "conflict"
+  | "stale_state"
   | "upgrade_required"
   | "capacity"
   | "exceeds_host_memory"
