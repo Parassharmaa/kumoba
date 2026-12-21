@@ -1,4 +1,4 @@
-import type { PruneFailedHost } from "./types.js";
+import type { AccessLogPage, PruneFailedHost } from "./types.js";
 
 export type KumobaErrorCode =
   | "config_invalid"
@@ -25,6 +25,7 @@ export type KumobaErrorCode =
   | "protocol"
   | "response_too_large"
   | "list_truncated"
+  | "access_log_incomplete"
   | "command_failed"
   | "daemon_error"
   | "unreachable"
@@ -53,6 +54,7 @@ export class KumobaError extends Error {
   readonly reason?: string;
   /** Seconds the daemon asked to wait before retrying, from its `Retry-After` header. */
   readonly retryAfterSeconds?: number;
+  readonly unavailableHosts?: string[];
   readonly diskFullHosts?: string[];
   readonly mayHavePruned?: boolean;
   readonly failedHosts?: PruneFailedHost[];
@@ -66,6 +68,7 @@ export class KumobaError extends Error {
       reason?: string;
       retryAfterSeconds?: number;
       cause?: unknown;
+      unavailableHosts?: string[];
       diskFullHosts?: string[];
       mayHavePruned?: boolean;
       failedHosts?: PruneFailedHost[];
@@ -82,6 +85,9 @@ export class KumobaError extends Error {
     if (options.retryAfterSeconds !== undefined) {
       this.retryAfterSeconds = options.retryAfterSeconds;
     }
+    if (options.unavailableHosts !== undefined) {
+      this.unavailableHosts = options.unavailableHosts;
+    }
     if (options.diskFullHosts !== undefined) {
       this.diskFullHosts = options.diskFullHosts;
     }
@@ -96,5 +102,26 @@ export class KumobaError extends Error {
   /** True when the daemon reported that the sandbox does not exist. */
   get notFound(): boolean {
     return this.status === 404;
+  }
+}
+
+/** accessLog() yielded this page's entries but could not finish the fleet read. */
+export class AccessLogIncompleteError extends KumobaError {
+  declare readonly unavailableHosts: string[];
+  readonly removedHosts: string[];
+  readonly nextCursor: string | null;
+  readonly since: Date;
+  readonly until: Date;
+
+  constructor(page: AccessLogPage) {
+    super("Incomplete fleet access log. Check unavailableHosts and removedHosts before resuming.", {
+      code: "access_log_incomplete",
+      unavailableHosts: page.unavailableHosts ?? [],
+    });
+    this.name = "AccessLogIncompleteError";
+    this.removedHosts = page.removedHosts ?? [];
+    this.nextCursor = page.nextCursor;
+    this.since = page.since;
+    this.until = page.until;
   }
 }

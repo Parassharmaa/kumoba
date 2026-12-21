@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseEndpoint } from "../src/http.js";
-import { Kumoba, KumobaError, type Sandbox } from "../src/index.js";
+import { AccessLogIncompleteError, Kumoba, KumobaError, type Sandbox } from "../src/index.js";
 import { toArgv } from "../src/shell.js";
 import { type FakeKumobad, startFakeKumobad } from "./fake-kumobad.js";
 
@@ -1508,6 +1508,136 @@ describe("idle sandboxes", () => {
   });
 });
 
+describe("fleet reads", () => {
+  const unavailableHosts = ["h2"];
+  const partial = { entries: [], truncated: false, nextCursor: "c1", unavailableHosts };
+
+  it("names the missing hosts even on a bounded list", async () => {
+    const page = { sandboxes: [], truncated: true, unavailableHosts };
+    fake.fleetRead = () => page;
+    expect(await kumoba.listPage()).toEqual(page);
+    await expect(kumoba.list()).rejects.toMatchObject({ code: "list_truncated", unavailableHosts });
+    await expect(kumoba.list({ limit: 2 })).rejects.toMatchObject({
+      code: "list_truncated",
+      unavailableHosts,
+    });
+  });
+
+  it("keeps each host's event feed status and the fleet cursor", async () => {
+    const page = {
+      events: [],
+      truncated: false,
+      nextCursor: "c1",
+      unavailableHosts,
+      reset: true,
+      resetHosts: ["h1"],
+      gap: true,
+      gapHosts: ["h3"],
+      removedHosts: ["h4"],
+    };
+    fake.fleetRead = () => page;
+    expect(await kumoba.events()).toEqual(page);
+  });
+
+  it.each([false, true])(
+    "reports an outstanding access log when truncated is %s",
+    async (truncated) => {
+      fake.fleetRead = vi.fn().mockReturnValueOnce({ ...partial, truncated });
+      await expect(kumoba.accessLog().next()).rejects.toMatchObject({
+        code: "access_log_incomplete",
+        unavailableHosts,
+        nextCursor: "c1",
+      });
+      expect(fake.fleetRead).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it("resumes the same window after an offline host recovers without replaying completed hosts", async () => {
+    const entry = {
+      sandboxId: "h1.a",
+      labels: {},
+      host: "example.com",
+      port: 443,
+      decision: "allowed",
+      bytesIn: 10,
+      bytesOut: 2,
+      startedAtMs: 5,
+      completedAtMs: 10,
+    };
+    const requests = vi.fn((url: URL) => {
+      if (!url.searchParams.has("cursor")) return { ...partial, entries: [entry] };
+      return { entries: [{ ...entry, sandboxId: "h2.b" }], truncated: false, nextCursor: null };
+    });
+    fake.fleetRead = requests;
+
+    const log = kumoba.accessLog({ until: new Date(7_200_000), limit: 1 });
+    expect(await log.next()).toMatchObject({
+      value: { sandboxId: "h1.a", completedAt: new Date(10) },
+    });
+    const error = await log.next().catch((cause: unknown) => cause);
+    expect.assert(error instanceof AccessLogIncompleteError);
+    expect(error).toBeInstanceOf(KumobaError);
+    expect.assert(error.nextCursor === "c1");
+    expect(requests).toHaveBeenCalledTimes(1);
+
+    const { since, until, nextCursor } = error;
+    const resume = { since, until, cursor: nextCursor, limit: 1 };
+    requests.mockReturnValueOnce(partial).mockReturnValueOnce(partial);
+    const stalled = await kumoba.accessLogPage(resume);
+    expect(stalled).toEqual({ ...partial, since: new Date(0), until: new Date(7_200_000) });
+    await expect(kumoba.accessLog(resume).next()).rejects.toMatchObject({
+      unavailableHosts,
+      nextCursor: "c1",
+    });
+    expect(requests).toHaveBeenCalledTimes(3);
+    const remaining = await kumoba.accessLogPage(resume);
+    expect(remaining.entries.map((e) => e.sandboxId)).toEqual(["h2.b"]);
+    expect(remaining.entries[0]?.startedAt).toEqual(new Date(5));
+    expect(remaining.nextCursor).toBeNull();
+    const window = "?sinceMs=0&untilMs=7200000&limit=1";
+    const retry = `${window}&cursor=c1`;
+    expect(requests.mock.calls.map(([url]) => url.search)).toEqual([window, retry, retry, retry]);
+  });
+
+  it("requires both original dates when resuming a fleet access log", async () => {
+    fake.fleetRead = vi.fn().mockReturnValue(partial);
+    for (const window of [{}, { since: new Date(0) }, { until: new Date(7_200_000) }]) {
+      const options = { cursor: "c1", ...window };
+      await expect(kumoba.accessLogPage(options)).rejects.toMatchObject({
+        code: "invalid_request",
+      });
+      await expect(kumoba.accessLog(options).next()).rejects.toMatchObject({
+        code: "invalid_request",
+      });
+    }
+    expect(fake.fleetRead).not.toHaveBeenCalled();
+  });
+
+  const resumeWindow = { cursor: "c1", since: new Date(0), until: new Date(7_200_000) };
+
+  it("reports a removed host even when the fleet has no cursor left", async () => {
+    const page = { entries: [], truncated: false, nextCursor: null, removedHosts: ["h2"] };
+    fake.fleetRead = () => page;
+    expect(await kumoba.accessLogPage(resumeWindow)).toMatchObject(page);
+    await expect(kumoba.accessLog(resumeWindow).next()).rejects.toMatchObject({
+      code: "access_log_incomplete",
+      removedHosts: ["h2"],
+      nextCursor: null,
+    });
+  });
+
+  it.each(["c1", null])(
+    "stops when a truncated log fails to advance beyond c1 with %s",
+    async (nextCursor) => {
+      fake.fleetRead = vi.fn().mockReturnValueOnce({ entries: [], truncated: true, nextCursor });
+      await expect(kumoba.accessLog(resumeWindow).next()).rejects.toMatchObject({
+        code: "protocol",
+      });
+      expect(fake.fleetRead).toHaveBeenCalledTimes(1);
+    }
+  );
+});
+
 describe("Kumoba.accessLog", () => {
   it("pages through the daemon's access log inside the window", async () => {
     const base = {
@@ -1685,6 +1815,7 @@ describe("cancellation and timeouts", () => {
         for await (const _entry of kumoba.accessLog(o));
       },
     ],
+    ["kumoba.accessLogPage", (_t, o) => kumoba.accessLogPage(o)],
     ["kumoba.events", (_t, o) => kumoba.events(o)],
     ["kumoba.deleteSecrets", (_t, o) => kumoba.deleteSecrets(["TOKEN"], o)],
     ["sandbox.refresh", (t, o) => t.sandbox.refresh(o)],
