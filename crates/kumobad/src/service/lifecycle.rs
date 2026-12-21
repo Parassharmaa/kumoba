@@ -212,9 +212,11 @@ impl Service {
         entry: &Entry,
         sandbox: &mut Sandbox,
         reservation: Option<Reservation>,
-        mut resume_reason: Option<ResumeReason>,
+        resume_reason: Option<ResumeReason>,
     ) -> ApiResult<()> {
+        let mut restored = false;
         if self.observe(entry, sandbox)? != State::Running {
+            let hibernated = sandbox.is_hibernated();
             self.admit_lifecycle()?;
             if reservation.is_none() && self.drain().is_strict() {
                 return Err(ApiError::draining(
@@ -234,8 +236,9 @@ impl Service {
             };
             boot.ended(&booted);
             if let Some(error) = sandbox.take_restore_error() {
-                resume_reason = None;
                 log("restore_failed", id, Some(ApiError::Status(500, error)));
+            } else {
+                restored = hibernated;
             }
             booted?;
         }
@@ -249,8 +252,8 @@ impl Service {
             let _ = self.halt(entry, sandbox, StopReason::Shutdown).await;
             self.admit_lifecycle()?;
         }
-        if let Some(reason) = resume_reason {
-            self.record_resumed(entry, Some(reason));
+        if restored {
+            self.record_restore(entry, resume_reason);
         }
         Ok(())
     }
@@ -262,6 +265,11 @@ impl Service {
     pub(super) fn record_memory(&self, entry: &Entry, kind: EventKind) {
         let meta = entry.meta();
         self.record(Event::new(kind, &meta.id, meta.labels, now_ms()));
+    }
+
+    pub(super) fn record_restore(&self, entry: &Entry, reason: Option<ResumeReason>) {
+        self.record_resumed(entry, reason);
+        entry.restored.send_replace(());
     }
 
     pub(super) fn record_resumed(&self, entry: &Entry, reason: Option<ResumeReason>) {

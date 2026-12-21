@@ -409,13 +409,30 @@ async fn connection(
         .from_guest
         .fetch_add(pending.len() as u64, Ordering::Relaxed);
     let client = Counted::new(client, scope.counters());
-    let result = tokio::select! {
+    // Broker shutdown can abort the relay before the socket reports EOF.
+    let _access = Established {
+        scope: &scope,
+        host: &host,
+        port,
+    };
+    tokio::select! {
         biased;
         () = opened.revoked(scope.revocation()) => Ok(()),
         result = tunnel(client, pending, remote, web(policy.as_deref()), inspection) => result,
-    };
-    scope.record(&host, port, AccessDecision::Allowed);
-    result
+    }
+}
+
+struct Established<'a> {
+    scope: &'a AccessScope,
+    host: &'a str,
+    port: u16,
+}
+
+impl Drop for Established<'_> {
+    fn drop(&mut self) {
+        self.scope
+            .record(self.host, self.port, AccessDecision::Allowed);
+    }
 }
 
 fn remote_for(

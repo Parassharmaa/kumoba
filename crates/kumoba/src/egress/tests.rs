@@ -2450,3 +2450,21 @@ async fn parser_preserves_tunnel_prefix_and_broker_joins_pending_clients() {
     let mut byte = [0];
     assert!(matches!(client.read(&mut byte).await, Ok(0) | Err(_)));
 }
+
+#[tokio::test]
+async fn hibernation_records_the_established_tunnel_once_even_when_the_broker_is_aborted() {
+    let echo = echo_server().await;
+    let _dial = TestDial::new(&["93.184.216.154:443"], echo);
+    let policy = HttpConnectPolicy::allowlist(["93.184.216.154"]).unwrap();
+    let (mut broker, directory, records) = broker_with(policy, EgressConfig::default()).await;
+    let mut client = open_tunnel(&directory.path().join("egress.sock"), "93.184.216.154:443")
+        .await
+        .unwrap();
+    assert!(echoes(&mut client).await);
+    broker.policy().hibernating();
+    broker.shutdown().await.unwrap();
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].decision, AccessDecision::Reset);
+    assert_eq!((records[0].bytes_in, records[0].bytes_out), (4, 4));
+}
