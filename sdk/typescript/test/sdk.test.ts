@@ -1599,11 +1599,27 @@ describe("fleet reads", () => {
     expect(requests.mock.calls.map(([url]) => url.search)).toEqual([window, retry, retry, retry]);
   });
 
+  it("requires both original dates when resuming a fleet access log", async () => {
+    fake.fleetRead = vi.fn().mockReturnValue(partial);
+    for (const window of [{}, { since: new Date(0) }, { until: new Date(7_200_000) }]) {
+      const options = { cursor: "c1", ...window };
+      await expect(kumoba.accessLogPage(options)).rejects.toMatchObject({
+        code: "invalid_request",
+      });
+      await expect(kumoba.accessLog(options).next()).rejects.toMatchObject({
+        code: "invalid_request",
+      });
+    }
+    expect(fake.fleetRead).not.toHaveBeenCalled();
+  });
+
+  const resumeWindow = { cursor: "c1", since: new Date(0), until: new Date(7_200_000) };
+
   it("reports a removed host even when the fleet has no cursor left", async () => {
     const page = { entries: [], truncated: false, nextCursor: null, removedHosts: ["h2"] };
     fake.fleetRead = () => page;
-    expect(await kumoba.accessLogPage({ cursor: "c1" })).toMatchObject(page);
-    await expect(kumoba.accessLog({ cursor: "c1" }).next()).rejects.toMatchObject({
+    expect(await kumoba.accessLogPage(resumeWindow)).toMatchObject(page);
+    await expect(kumoba.accessLog(resumeWindow).next()).rejects.toMatchObject({
       code: "access_log_incomplete",
       removedHosts: ["h2"],
       nextCursor: null,
@@ -1614,7 +1630,7 @@ describe("fleet reads", () => {
     "stops when a truncated log fails to advance beyond c1 with %s",
     async (nextCursor) => {
       fake.fleetRead = vi.fn().mockReturnValueOnce({ entries: [], truncated: true, nextCursor });
-      await expect(kumoba.accessLog({ cursor: "c1" }).next()).rejects.toMatchObject({
+      await expect(kumoba.accessLog(resumeWindow).next()).rejects.toMatchObject({
         code: "protocol",
       });
       expect(fake.fleetRead).toHaveBeenCalledTimes(1);

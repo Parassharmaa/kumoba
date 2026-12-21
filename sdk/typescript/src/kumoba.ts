@@ -397,6 +397,14 @@ export class Kumoba {
 
   /** One page in each host's recorded order. Resume with `nextCursor`, `since` and `until`. */
   async accessLogPage(options: AccessLogOptions = {}): Promise<AccessLogPage> {
+    if (options.cursor !== undefined && (!options.cursor || !options.since || !options.until)) {
+      throw new KumobaError(
+        "Resume with a nonempty cursor and the original since and until dates",
+        {
+          code: "invalid_request",
+        }
+      );
+    }
     const untilMs = options.until?.getTime() ?? Date.now();
     const sinceMs = options.since?.getTime() ?? untilMs - 2 * 3_600_000;
     const { cursor, limit = 10_000 } = options;
