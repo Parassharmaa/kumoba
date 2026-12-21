@@ -345,6 +345,25 @@ Replaces the sandbox's secret set. Returns `{"mountedEnvVars": ["GITHUB_TOKEN"]}
 
 Previews on the preview listener render in a browser: the guest's `content-type`, `content-encoding` and `location` pass through. That listener is a separate origin from the API and answers nothing but previews, so a page from a sandbox cannot reach the API. The same preview path on the API listener is download-only: `content-disposition: attachment`, `content-security-policy: sandbox` and `application/octet-stream`.
 
+## Chromium
+
+[Start Chromium with kumoba-browse](/guide/desktop#control-chromium-by-element). The following routes are relative to `/v1/sandboxes/{id}/browser`. Send POST arguments as JSON. URLs accept HTTP, HTTPS or `about:blank`.
+
+| Method and path | Arguments | Result |
+| --- | --- | --- |
+| GET `/tabs` | | `tabs` array of pages with `id`, `title`, `url`, `active` |
+| POST `/tabs` | `url` | New tab |
+| POST `/tabs/{tabId}/activate` | | `{"ok":true}` |
+| DELETE `/tabs/{tabId}` | | `{"ok":true}` |
+| POST `/navigate` | `url`, optional `tabId` | `ok`, `tabId` after load |
+| GET `/snapshot` | Optional query parameter `tabId` | `tabId`, `elements`, `truncated` |
+| POST `/click` | `index` or CSS `selector`, optional `tabId` | `ok`, `tabId` |
+| POST `/type` | Same target, `text` (up to 64 KiB), optional `clear` and `submit` | `ok`, `tabId` |
+
+The first page in Chromium's most recently active order is the default. A snapshot stores references to up to 150 visible controls in the main document. Each has a one-based `index`, `tag`, explicit `role`, `text`, `label`, `href`, `value` (blank for passwords), `disabled` and viewport coordinates `x`, `y`, `width`, `height`. Strings describing controls are clipped to 160 characters. Use only the latest indexes for that document. Type appends unless you set `clear` to true. Set `submit` to true to request form submission.
+
+An unavailable CDP port returns 503 (`browser_unavailable`). Missing pages, closed tabs and stale elements return 409. CDP operations time out after 20 seconds (504). Responses and WebSocket messages are limited to 1 MiB each (502).
+
 ## Desktop
 
 `POST /v1/dashboard` on a single daemon takes `{"ttlSeconds": 3600, "watchOnly": false}` (both optional). It returns `url`, `path`, `watchUrl`, `watchPath` and `expiresAtMs`. The lifetime is clamped to 1–3600 seconds. With `watchOnly: true` both links are the same watch-only link. Otherwise `url` grants control of **every** watch-capable desktop on this daemon, including desktops that start later. Keep it private.

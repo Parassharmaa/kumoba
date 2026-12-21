@@ -7,6 +7,9 @@ reason is set when one code covers several cases, and status when kumobad answer
 A message of several lines, such as a boot failure quoting a log, keeps [<code>] on its
 first line and indents the rest by two spaces.
 
+  browser_unavailable
+      Chromium is not listening on the guest debugging port.
+      Next: run kumoba desktop <id> --user kumoba then kumoba exec <id> --user kumoba -- kumoba-browse about:blank.
   usage
       The command line is wrong: an unknown command, argument or option, a missing argument, or a value of the wrong type.
       Next: `kumoba <command> --help` shows the arguments.

@@ -204,3 +204,21 @@ const result = await sandbox.desktop.actions(
 );
 if (result.error) console.log(result.executed, result.error.message);
 ```
+
+## Control Chromium by element
+
+On a recent `default` image, set `KUMOBA_SANDBOX` to your sandbox ID. Start the desktop and launch Chromium with the helper so the daemon can reach its loopback debugging port.
+
+```sh
+kumoba desktop --user kumoba
+kumoba exec --user kumoba -- kumoba-browse https://example.com
+kumoba browser tabs
+kumoba browser snapshot
+kumoba browser click 1
+```
+
+Use `kumoba browser navigate https://example.com` to wait for a page to load or `kumoba browser open https://example.com` to create a tab. Pass a tab ID from `tabs` to `browser activate` or `browser close`. Add `--tab-id ID` to snapshot, navigate, click or type to choose a tab explicitly.
+
+On a form, use `kumoba browser type 2 hello --clear --submit` if field 2 is the one you want. To use CSS, try `kumoba browser type --selector '#q' --text hello` or `kumoba browser click --selector 'button'`. Refresh the snapshot after navigation or DOM changes. Keep the CDP port private. Anyone with access can control the browser.
+
+In TypeScript use `await sandbox.browser.snapshot()`, then `await sandbox.browser.click(1)` or `await sandbox.browser.type("#q", "hello", { clear: true })`. MCP exposes the same actions as `browser-snapshot`, `browser-click` and the other `browser-*` tools.

@@ -117,6 +117,14 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         | Operation::Scroll
         | Operation::Type
         | Operation::Key
+        | Operation::BrowserTabs
+        | Operation::BrowserOpen
+        | Operation::BrowserActivate
+        | Operation::BrowserClose
+        | Operation::BrowserNavigate
+        | Operation::BrowserSnapshot
+        | Operation::BrowserClick
+        | Operation::BrowserType
         | Operation::UiTree) => forward(fleet, request, operation, &id).await,
     }
 }

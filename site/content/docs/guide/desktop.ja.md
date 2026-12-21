@@ -181,3 +181,17 @@ kumoba actions '[{"kind":"key","key":"Tab"},{"kind":"key","key":"Return"}]' --st
 ```
 
 `actions`は最大32件の操作を順番に実行し、最初の失敗で停止します。`executed`と`total`を比較してください。MCPでは`actions`と一緒に`stateId`を渡します。TypeScriptでは`desktop.uiTree()`または`desktop.screenshotWithState()`で取得した`stateId`を`desktop.actions(inputs, { stateId })`に渡します。
+
+## Chromiumを要素ごとに操作する
+
+最新の`default`イメージで、環境変数`KUMOBA_SANDBOX`にサンドボックスIDを設定します。デスクトップを起動し、`kumoba-browse`でChromiumを開きます。デバッグポートは公開しないでください。
+
+```sh
+kumoba desktop --user kumoba
+kumoba exec --user kumoba -- kumoba-browse https://example.com
+kumoba browser tabs
+kumoba browser snapshot
+kumoba browser click 1
+```
+
+`browser open`で新しいタブを開き、`browser navigate`で読み込みを待ちます。`browser activate`と`browser close`にはタブIDを渡します。`--tab-id ID`で操作対象を指定できます。入力には`kumoba browser type 2 hello --clear`や`kumoba browser type --selector '#q' --text hello`を使います。ページが変わったら再度`snapshot`を実行してください。TypeScriptでは`sandbox.browser`、MCPでは`browser-snapshot`などのツールを使います。

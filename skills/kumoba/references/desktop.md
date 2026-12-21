@@ -78,3 +78,7 @@ const result = await sandbox.desktop.actions(
 );
 if (result.error) console.log(result.executed, result.error.message);
 ```
+
+## Chromium
+
+After launching with `kumoba-browse`, run `kumoba browser tabs`, then `kumoba browser snapshot`. Use the latest one-based indexes with `kumoba browser click 1` or `kumoba browser type 2 hello --clear`. Refresh after the page changes. Add `--tab-id ID` to target a specific page. Use `kumoba browser navigate https://example.com` to wait for load. If CDP is unavailable on an older image, use the desktop actions above.

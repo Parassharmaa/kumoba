@@ -6,6 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. The default image's `kumoba-browse` now uses a dedicated profile with loopback debugging enabled.
 - Desktop screenshots and UI trees now return a `stateId`. Use it to reject input when the observation has changed, or send up to 32 ordered inputs together with `kumoba actions`, the HTTP API, MCP or the TypeScript SDK.
 - `kumoba dashboard --open` shows active desktops on one daemon in a live grid. Expand a tile to take control, or share a watch-only dashboard with `kumoba dashboard --watch-only`. The TypeScript SDK exposes `kumoba.dashboard()`.
 

@@ -1,5 +1,11 @@
 [
   {
+    "code": "browser_unavailable",
+    "meaning": "Chromium is not listening on the guest debugging port.",
+    "next": "run kumoba desktop <id> --user kumoba then kumoba exec <id> --user kumoba -- kumoba-browse about:blank",
+    "withoutId": "start the desktop and launch Chromium with kumoba-browse"
+  },
+  {
     "code": "usage",
     "meaning": "The command line is wrong: an unknown command, argument or option, a missing argument, or a value of the wrong type.",
     "next": "`kumoba <command> --help` shows the arguments"

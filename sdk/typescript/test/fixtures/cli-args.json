@@ -1,6 +1,12 @@
 {
   "parseCases": [
     {
+      "name": "type into an indexed Chromium element",
+      "command": "browser-type",
+      "tokens": ["sbx-1", "2", "hello", "--clear", "--tab-id", "A"],
+      "values": { "id": "sbx-1", "index": 2, "text": "hello", "clear": true, "tabId": "A" }
+    },
+    {
       "name": "guarded action",
       "command": "action",
       "tokens": ["s1", "{\"kind\":\"key\",\"key\":\"Return\"}", "--state-id", "obs"],

@@ -57,6 +57,8 @@ rcgen = { workspace = true, features = ["x509-parser"] }
 time = "0.3"
 x509-parser = "0.18"
 vstd.workspace = true
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", features = ["sink"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

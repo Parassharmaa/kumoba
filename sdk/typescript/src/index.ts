@@ -1,4 +1,5 @@
 export { Api } from "./api.js";
+export { Browser, type BrowserSnapshot, type BrowserTab, type BrowserTarget } from "./browser.js";
 export {
   DESKTOP_STREAM_PORT,
   DESKTOP_VNC_PORT,

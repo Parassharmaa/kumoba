@@ -1,0 +1,14 @@
+Usage: kumoba browser <action> [sandbox-id] [arguments]
+Set KUMOBA_SANDBOX to omit the sandbox id. Start Chromium with kumoba-browse.
+
+  tabs                  List Chromium pages
+  open URL              Open a new tab
+  activate TAB          Switch to a tab
+  close TAB             Close a tab
+  navigate URL          Wait for the page to load
+  snapshot              List interactive elements with one-based indexes
+  click INDEX           Click an element, or use --selector CSS
+  type INDEX TEXT       Append text, or use --selector CSS --text TEXT
+
+Add --tab-id TAB to navigate, snapshot, click or type. Use --clear to replace
+text and --submit to submit a form. Refresh the snapshot after page changes.

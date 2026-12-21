@@ -1,4 +1,5 @@
 mod access_log;
+mod browser;
 mod catalog;
 mod desktop;
 mod dial;

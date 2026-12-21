@@ -112,7 +112,8 @@ describe("agent skill", () => {
   it("names only commands and options the CLI has", () => {
     expect(lines.length).toBeGreaterThan(40);
     for (const { file, line, complete } of lines) {
-      const [name, ...tokens] = line as [string, ...string[]];
+      let [name, ...tokens] = line as [string, ...string[]];
+      if (name === "browser") name = `browser-${tokens.shift()}`;
       const where = `${file}: kumoba ${line.join(" ")}`;
       if (name === "skill") {
         if (tokens[0] !== undefined) expect(references, where).toContain(tokens[0]);

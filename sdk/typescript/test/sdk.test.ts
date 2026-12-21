@@ -1913,3 +1913,29 @@ describe("cancellation and timeouts", () => {
     }
   );
 });
+
+it("targets Chromium tabs and sends only browser options to the guest", async () => {
+  const { browser } = await kumoba.create();
+  const { id } = await browser.open("about:blank");
+  expect((await browser.tabs())[0]?.id).toBe(id);
+  await browser.activate(id);
+  await browser.navigate("https://example.org", { tabId: id });
+  const { tabId } = await browser.snapshot({ tabId: id });
+  await browser.click(2, { tabId });
+  await browser.type("#q", "test", { clear: true, submit: true, timeoutMs: 5000 });
+  await browser.close(id);
+  expect(fake.browserActions).toEqual([
+    { method: "POST", path: "tabs", body: { url: "about:blank" } },
+    { method: "GET", path: "tabs", body: null },
+    { method: "POST", path: "tabs/A/activate", body: null },
+    { method: "POST", path: "navigate", body: { url: "https://example.org", tabId: "A" } },
+    { method: "GET", path: "snapshot?tabId=A", body: null },
+    { method: "POST", path: "click", body: { index: 2, tabId: "A" } },
+    {
+      method: "POST",
+      path: "type",
+      body: { selector: "#q", text: "test", clear: true, submit: true },
+    },
+    { method: "DELETE", path: "tabs/A", body: null },
+  ]);
+});

@@ -117,6 +117,20 @@ fn hoist(tokens: Vec<String>) -> Vec<String> {
             _ => break,
         }
     }
+    if matches!(
+        tokens.get(index).map(String::as_str),
+        Some("browser" | "help")
+    ) {
+        let group = index + usize::from(tokens[index] == "help");
+        if tokens.get(group).is_some_and(|s| s == "browser")
+            && let Some(sub) = tokens.get(group + 1).filter(|s| !s.starts_with('-'))
+        {
+            let mut grouped = tokens[..group].to_vec();
+            grouped.push(format!("browser-{sub}"));
+            grouped.extend_from_slice(&tokens[group + 2..]);
+            return hoist(grouped);
+        }
+    }
     if globals.is_empty() {
         return tokens;
     }
@@ -246,6 +260,13 @@ async fn run(
                 catalog["version"].as_str().unwrap_or("unknown")
             );
         }
+        return Ok(0);
+    }
+    if first == Some("browser") || (first == Some("help") && topic == Some("browser")) {
+        say!(
+            "{}",
+            include_str!("../../cli-spec/browser-help.txt").trim_end()
+        );
         return Ok(0);
     }
     if first == Some("help") && topic == Some("errors") {
@@ -1581,6 +1602,14 @@ mod tests {
         assert_eq!(
             hoist(tokens("--output=out.png read-file sbx-1")),
             tokens("read-file --output=out.png sbx-1")
+        );
+        assert_eq!(
+            hoist(tokens("--json browser click sbx-1 2")),
+            tokens("browser-click --json sbx-1 2")
+        );
+        assert_eq!(
+            hoist(tokens("help browser snapshot")),
+            tokens("help browser-snapshot")
         );
         assert!(hoist(tokens("--json")).is_empty());
     }
