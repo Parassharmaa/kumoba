@@ -91,6 +91,8 @@ A change users can notice gets a line under `## [Unreleased]` in `CHANGELOG.md`;
 
 ## Writing docs
 
+Only pushes to `main` trigger automatic Vercel deployments. Pull request branches and `release/next` still build and check the site in GitHub Actions. To review a change locally, run `npm ci` and `npm run dev` in `site/`. The branch rules in `site/vercel.json` run before the file-change check in `scripts/vercel-ignore-build.sh`.
+
 The site at [kumoba.dev](https://kumoba.dev) is a Next.js app in `site/` built with Fumadocs, and Vercel deploys it. `scripts/build-site.sh` builds it and fails on dead links, and CI runs it. Pages are Markdown files in `site/content/docs`, and the sidebar order is in `meta.json`. Every page is also served as Markdown at its URL plus `.md`, and `/llms.txt` lists them for agents. A page includes a repository file with `<!--@include: ../../../CHANGELOG.md{3,}-->`, or a part of one marked with `<!-- #region name -->` and `<!-- #endregion name -->` through `#name`, so edit the README rather than copying text.
 
 - Put a page where its reader needs it: the tutorial (`getting-started.md`) teaches by doing, how-to guides (`site/content/docs/guide/`) solve one task, reference pages list facts, and explanation pages say why.
