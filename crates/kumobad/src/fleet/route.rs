@@ -89,6 +89,7 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         Operation::DeleteSecrets => super::merge::delete_secrets(fleet, request).await,
         Operation::Create => super::place::create(fleet, request, false).await,
         Operation::Run => super::place::create(fleet, request, true).await,
+        Operation::Fork => super::transfer::fork(fleet, &id, request).await,
         Operation::Import => super::place::import(fleet, request).await,
         operation @ (Operation::Get
         | Operation::Update
@@ -98,7 +99,6 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         | Operation::Pause
         | Operation::Resume
         | Operation::Hibernate
-        | Operation::Fork
         | Operation::SetSecrets
         | Operation::Expose
         | Operation::Desktop
@@ -191,17 +191,6 @@ async fn forward(
         | Operation::Hibernate => {
             rewrite_json(&host, after, response, |value| tag(host_id, value, "id")).await
         }
-        Operation::Fork => {
-            rewrite_json(&host, after, response, |value| {
-                if let Some(sandboxes) = value["sandboxes"].as_array_mut() {
-                    for sandbox in sandboxes {
-                        tag(host_id, sandbox, "id");
-                        tag(host_id, sandbox, "forkedFrom");
-                    }
-                }
-            })
-            .await
-        }
         Operation::Expose | Operation::Desktop => {
             rewrite_json(&host, after, response, |value| fleet.relink(host_id, value)).await
         }
@@ -213,7 +202,7 @@ async fn forward(
     }
 }
 
-fn outcome_unknown(error: &ApiError) -> Response<Body> {
+pub(super) fn outcome_unknown(error: &ApiError) -> Response<Body> {
     json_response(
         503,
         json!({

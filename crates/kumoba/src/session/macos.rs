@@ -193,6 +193,8 @@ impl Sandbox {
         next.memory = Some(SavedMemory {
             directory: memory.to_owned(),
             fork: false,
+            origin: None,
+            transferred: false,
         });
         let publish = || -> Result<()> {
             File::open(&self.directory)?.sync_all()?;
@@ -292,14 +294,17 @@ impl Sandbox {
                 "missing saved macOS state or machine identifier".into(),
             ));
         }
-        let result = self.boot_with(reservation, None).await.and_then(|()| {
-            if self.state()? != State::Running {
-                return Err(Error::Boot(
-                    "the restored macOS worker exited during startup".into(),
-                ));
-            }
-            self.consume_native_with(sync)
-        });
+        let result = self
+            .boot_with(reservation, None, None)
+            .await
+            .and_then(|()| {
+                if self.state()? != State::Running {
+                    return Err(Error::Boot(
+                        "the restored macOS worker exited during startup".into(),
+                    ));
+                }
+                self.consume_native_with(sync)
+            });
         if let Err(error) = &result {
             self.restore_error = Some(error.to_string());
             if self.manifest.memory.is_some() && self.state()? == State::Running {

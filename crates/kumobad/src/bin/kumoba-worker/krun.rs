@@ -94,6 +94,10 @@ bindings!(Krun {
     krun_vmm_handle(Handle, ErrorOut) -> Handle;
     krun_vmm_run_and_exit(Handle, ErrorOut) -> Status;
 });
+bindings!(Shares {
+    krun_fs_device_confine(Handle, u64, u64, u64, u32, ErrorOut) -> Status;
+    krun_vmm_builder_restore_barrier(Handle);
+});
 bindings!(Control {
     krun_vmm_builder_restore_from(Handle, Slice);
     krun_vmm_handle_pause_sync(Handle, ErrorOut) -> Status;
@@ -153,6 +157,11 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
     if !config.mounts.is_empty() {
         super::confinement::apply(config)?;
     }
+    let shares = if cfg!(target_os = "linux") && !config.mounts.is_empty() {
+        Some(Shares::load(&library)?)
+    } else {
+        None
+    };
     let console = OpenOptions::new()
         .write(true)
         .create(true)
@@ -244,6 +253,19 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
             } else {
                 create!(krun_fs_device_new, tag, path)
             };
+            if let Some(shares) = &shares {
+                let id = &config.mount_ids[index];
+                let mut error = ptr::null_mut();
+                let result = (shares.krun_fs_device_confine)(
+                    fs,
+                    id.dev,
+                    id.ino,
+                    id.born,
+                    id.nanos,
+                    &raw mut error,
+                );
+                status("confine host folder", result, error, k.krun_error_destroy)?;
+            }
             add(devices, fs);
         }
         // Guest CID 3. No TSI flags, NIC or implicit host networking.
@@ -256,29 +278,49 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
 
         let vm = (k.krun_vmm_builder_new)();
         check!(krun_vmm_builder_vcpus, vm, config.vcpus);
-        // VMGenID needs ACPI from the first boot. Guests with host mounts
-        // cannot snapshot and keep the full set of virtio interrupt lines.
-        if cfg!(all(target_os = "linux", target_arch = "x86_64")) && config.mounts.is_empty() {
+        // VMGenID needs ACPI from the first boot, including mounted guests.
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             check!(krun_vmm_builder_acpi, vm, true);
         }
         check!(krun_vmm_builder_ram_mib, vm, config.memory_mib);
         (k.krun_vmm_builder_payload)(vm, payload);
         (k.krun_vmm_builder_devices)(vm, devices);
+        let mut check_only = false;
         if let Some(directory) = &config.restore {
             let c = control
                 .as_ref()
                 .ok_or("restore requires Kumoba's patched libkrun")?;
-            // Until the host durably consumes its snapshot, no VM may use the disk.
-            writeln!(std::io::stdout(), "{}", kumoba_protocol::RESTORE_READY)?;
-            std::io::stdout().flush()?;
-            let mut command = String::new();
-            std::io::stdin().lock().read_line(&mut command)?;
-            if command != kumoba_protocol::COMMIT_RESTORE {
-                return Err("restore cancelled before VM start".into());
+            if let Some(shares) = &shares {
+                // Defer the same handshake until all host handles are pinned,
+                // before the VMM resumes any device queue or starts a vCPU.
+                (shares.krun_vmm_builder_restore_barrier)(vm);
+            } else {
+                // Until the host durably consumes its snapshot, no VM may use the disk.
+                writeln!(std::io::stdout(), "{}", kumoba_protocol::RESTORE_READY)?;
+                std::io::stdout().flush()?;
+                let mut command = String::new();
+                std::io::stdin().lock().read_line(&mut command)?;
+                match command.as_str() {
+                    kumoba_protocol::CHECK_RESTORE => {
+                        // Resolve before entering build: older libraries must never
+                        // accidentally execute the checkpoint during validation.
+                        let check =
+                            library.get::<unsafe extern "C" fn()>(b"kumoba_check_restore_v2")?;
+                        check();
+                        check_only = true;
+                    }
+                    kumoba_protocol::COMMIT_RESTORE => {}
+                    _ => return Err("restore cancelled before VM start".into()),
+                }
             }
             (c.krun_vmm_builder_restore_from)(vm, Slice::path(directory));
         }
         let vmm = create!(krun_vmm_builder_build, vm);
+        if check_only {
+            writeln!(std::io::stdout(), "{}", kumoba_protocol::RESTORE_VALID)?;
+            std::io::stdout().flush()?;
+            std::process::exit(0);
+        }
         // VmmHandle is Send. Transfer its opaque address to the sole control thread.
         let handle = create!(krun_vmm_handle, vmm) as usize;
         std::thread::spawn(move || {

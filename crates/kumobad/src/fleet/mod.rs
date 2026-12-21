@@ -7,6 +7,7 @@ mod preview;
 mod route;
 #[cfg(test)]
 mod tests;
+mod transfer;
 mod upstream;
 
 use crate::{listen, stderr::Level, tokens::Tokens};
@@ -130,13 +131,14 @@ kumobad fleet: one kumobad API in front of many kumobad hosts
                          drain or undrain one host for every client; --move-stopped
                          then moves each of its stopped sandboxes to another host
   kumobad fleet move SANDBOX [HOST]
-                         move a stopped sandbox to HOST, or to the active host with the
-                         most free slots: export it, import it there, then delete the
-                         original. It gets a new id, which the command prints
+                         copy a stopped or hibernated sandbox to HOST or an eligible
+                         active host, then delete the unchanged original and print the
+                         new id. Hibernated moves require trusted memory transfers
   kumobad fleet remove HOST
 
 Environment, all optional:
   KUMOBA_FLEET_HOSTS     hosts file (default $KUMOBA_HOME/fleet/hosts.json)
+  KUMOBA_FLEET_TRANSFER_DIR  private memory transfer tokens named by host id (default off)
   KUMOBA_FLEET_KEY_FILE  key that encrypts the host credentials in the hosts file
                          (default $KUMOBA_HOME/fleet/key, created)
   KUMOBA_FLEET_TOKEN_FILE  bearer token of the fleet API (default
@@ -432,9 +434,47 @@ async fn reply_value(
     (status, value)
 }
 
-async fn find_copy(registry: &Registry, source: &str, key: &str) -> Option<String> {
-    for host in registry.hosts().iter() {
-        if host.record.host_id == source {
+fn meta_revision(summary: &Value) -> Result<String, String> {
+    let meta = serde_json::from_value(summary.clone()).map_err(|_| "invalid sandbox metadata")?;
+    Ok(crate::service::transfer::revision(&meta))
+}
+
+// movedFrom is accepted on the public import API. Recovery after a lost
+// reply therefore requires fresh proof of identical disk and settings.
+async fn archive_digest(host: &health::Host, id: &str) -> Option<Vec<u8>> {
+    use http_body_util::BodyExt;
+    use sha2::{Digest, Sha256};
+    let request = hyper::Request::get(format!("/v1/sandboxes/{id}/export"))
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .ok()?;
+    let response = host
+        .upstream(MOVE_UNHEALTHY_AFTER)
+        .ok()?
+        .send(request)
+        .await
+        .ok()?;
+    if response.status() != 200 {
+        return None;
+    }
+    let mut body = response.into_body();
+    let mut hash = Sha256::new();
+    while let Some(frame) = tokio::time::timeout(upstream::READ_TIMEOUT, body.frame())
+        .await
+        .ok()?
+    {
+        hash.update(frame.ok()?.into_data().ok()?);
+    }
+    Some(hash.finalize().to_vec())
+}
+
+async fn find_copy(
+    candidates: &[Arc<health::Host>],
+    source: &health::Host,
+    id: &str,
+    key: &str,
+) -> Option<String> {
+    for host in candidates {
+        if host.state(MOVE_UNHEALTHY_AFTER) != State::Active {
             continue;
         }
         let Ok(upstream) = host.upstream(MOVE_UNHEALTHY_AFTER) else {
@@ -451,14 +491,24 @@ async fn find_copy(registry: &Registry, source: &str, key: &str) -> Option<Strin
         else {
             continue;
         };
-        let found = listed["sandboxes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|sandbox| sandbox["movedFrom"] == key)
-            .and_then(|sandbox| sandbox["id"].as_str());
-        if let Some(id) = found {
-            return Some(route::join(&host.record.host_id, id));
+        for sandbox in listed["sandboxes"].as_array().into_iter().flatten() {
+            if sandbox["movedFrom"] != key
+                || sandbox["state"] != "stopped"
+                || sandbox["hibernated"] == true
+            {
+                continue;
+            }
+            let Some(copy) = sandbox["id"]
+                .as_str()
+                .filter(|id| id.parse::<kumoba::SandboxId>().is_ok())
+            else {
+                continue;
+            };
+            if let Some(digest) = archive_digest(source, id).await
+                && archive_digest(host, copy).await == Some(digest)
+            {
+                return Some(route::join(&host.record.host_id, copy));
+            }
         }
     }
     None
@@ -585,12 +635,21 @@ async fn relocate(
         return Err(format!("{from} is not stopped; stop it and move it again"));
     }
     if summary["hibernated"] == true {
-        return Err(format!(
-            "{from} is hibernated; its saved memory cannot move to another host"
-        ));
+        return transfer::Plan {
+            registry,
+            after: MOVE_UNHEALTHY_AFTER,
+            source: &source,
+            sandbox: sandbox_id,
+            summary: &summary,
+            fork: None,
+        }
+        .run(target, assigned)
+        .await
+        .map_err(|e| e.to_string());
     }
     let marker = summary["stoppedAtMs"].as_u64().unwrap_or(0);
-    let key = format!("{from}@{marker}");
+    let revision = meta_revision(&summary)?;
+    let key = format!("disk:{from}@{revision}");
     let candidates = match target {
         Some(target) => vec![
             registry
@@ -606,7 +665,7 @@ async fn relocate(
         )
         .map_err(|error| error.to_string())?,
     };
-    let mut copied = find_copy(registry, host_id, &key).await;
+    let mut copied = find_copy(&candidates, &source, sandbox_id, &key).await;
     let mut sent = 0;
     let mut why = Vec::new();
     for destination in &candidates {
@@ -619,7 +678,7 @@ async fn relocate(
                 sent = length;
             }
             Attempt::Next(reason) => {
-                copied = find_copy(registry, host_id, &key).await;
+                copied = find_copy(&candidates, &source, sandbox_id, &key).await;
                 why.push(reason);
             }
             Attempt::Failed(reason) => return Err(reason),
@@ -631,71 +690,104 @@ async fn relocate(
     let (to_host, to_id) = route::split(&to)
         .map(|(host, id)| (host.to_string(), id.to_string()))
         .ok_or_else(|| format!("the new copy has an unexpected id {to}"))?;
+    let destination = candidates
+        .iter()
+        .find(|host| host.record.host_id == to_host)
+        .ok_or_else(|| format!("the copy for {from} is on an unexpected host"))?;
+    if to_id.parse::<kumoba::SandboxId>().is_err() {
+        return Err("invalid destination sandbox id".into());
+    }
+    let (status, copy) = destination
+        .upstream(MOVE_UNHEALTHY_AFTER)
+        .map_err(|e| e.to_string())?
+        .json(
+            hyper::Method::GET,
+            &format!("/v1/sandboxes/{to_id}"),
+            None,
+            upstream::READ_TIMEOUT,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if status != 200
+        || copy["id"] != to_id
+        || copy["state"] != "stopped"
+        || copy["hibernated"] == true
+        || copy["movedFrom"] != key
+        || [
+            "image",
+            "cpu",
+            "memoryMib",
+            "network",
+            "labels",
+            "autoStopMinutes",
+            "autoDeleteMinutes",
+        ]
+        .iter()
+        .any(|field| copy[*field] != summary[*field])
+    {
+        return Err(format!(
+            "the disk copy {to} did not match its receipt; {from} stays on {host_id}"
+        ));
+    }
     *assigned.entry(to_host.clone()).or_default() += sent.max(1);
-    settle(registry, host_id, sandbox_id, marker, &to_host, &to_id).await
+    settle(&source, sandbox_id, marker, &revision, destination, &copy).await
+}
+
+async fn delete_copy(
+    host: &health::Host,
+    id: &str,
+    marker: u64,
+    revision: &str,
+) -> Result<u16, String> {
+    // Older hosts reject unknown query parameters but ignore unknown headers.
+    let request = hyper::Request::delete(format!(
+        "/v1/sandboxes/{id}?ifStoppedAtMs={marker}&ifRevision={revision}"
+    ))
+    .body(http_body_util::Empty::<bytes::Bytes>::new())
+    .map_err(|error| error.to_string())?;
+    let upstream = host
+        .upstream(MOVE_UNHEALTHY_AFTER)
+        .map_err(|e| e.to_string())?;
+    let response = tokio::time::timeout(upstream::READ_TIMEOUT, upstream.send(request))
+        .await
+        .map_err(|_| "deletion timed out")?
+        .map_err(|e| e.to_string())?;
+    let (status, body) = reply_value(host, response).await;
+    if status == 200 && body["deleted"] != true {
+        return Err("missing deletion acknowledgment".into());
+    }
+    Ok(status)
 }
 
 async fn settle(
-    registry: &Registry,
-    host_id: &str,
+    source: &health::Host,
     sandbox_id: &str,
     marker: u64,
-    to_host: &str,
-    to_id: &str,
+    revision: &str,
+    destination: &health::Host,
+    copy: &Value,
 ) -> Result<Value, String> {
-    let from = route::join(host_id, sandbox_id);
-    let to = route::join(to_host, to_id);
-    let source = registry
-        .host(host_id)
-        .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
-    let deleted = match source.upstream(MOVE_UNHEALTHY_AFTER) {
-        Ok(upstream) => upstream
-            .json(
-                hyper::Method::DELETE,
-                &format!("/v1/sandboxes/{sandbox_id}?ifStoppedAtMs={marker}"),
-                None,
-                upstream::READ_TIMEOUT,
-            )
-            .await
-            .map_err(|error| error.to_string()),
-        Err(error) => Err(error.to_string()),
-    };
-    match deleted {
-        Ok((200, _)) => Ok(json!({"from": from, "to": to})),
-        Ok((409, _)) => {
-            let removed = match registry.host(to_host) {
-                Some(copy) => match copy.upstream(MOVE_UNHEALTHY_AFTER) {
-                    Ok(upstream) => matches!(
-                        upstream
-                            .json(
-                                hyper::Method::DELETE,
-                                &format!("/v1/sandboxes/{to_id}"),
-                                None,
-                                upstream::READ_TIMEOUT,
-                            )
-                            .await,
-                        Ok((200, _))
-                    ),
-                    Err(_) => false,
-                },
-                None => false,
-            };
-            Err(if removed {
-                format!(
-                    "{from} changed after it was exported, so it stays on {host_id} and the copy {to} was removed; move it again"
-                )
-            } else {
-                format!(
-                    "{from} changed after it was exported, so it stays on {host_id}; the copy {to} could not be removed, so both exist"
-                )
-            })
-        }
-        Ok((status, reply)) => Err(format!(
-            "{from} is now {to}, but deleting the original failed ({status}): {}",
-            reply["message"].as_str().unwrap_or("")
+    let from = route::join(&source.record.host_id, sandbox_id);
+    let to_id = copy["id"].as_str().ok_or("missing destination id")?;
+    let to = route::join(&destination.record.host_id, to_id);
+    match delete_copy(source, sandbox_id, marker, revision).await {
+        Ok(200) => Ok(json!({"from":from,"to":to})),
+        // Another attempt may already have committed this receipt. Never
+        // discard a published destination based on a source-side conflict.
+        Ok(409) => Err(format!(
+            "{from} changed after export and stays on the source; copy {to} was kept"
+        )),
+        Ok(404) => Err(format!(
+            "{from} is no longer on the source; check copy {to} before retrying"
+        )),
+        Ok(400) => Err(format!(
+            "{from} was copied to {to}, but the source refused the revision guard; upgrade the source before retrying"
+        )),
+        Ok(status) => Err(format!(
+            "{from} was copied to {to}, but source deletion failed ({status})"
         )),
         Err(error) => Err(format!(
-            "{from} is now {to}, but deleting the original failed: {error}"
+            "{from} was copied to {to}; check the source before retrying: {error}"
         )),
     }
 }

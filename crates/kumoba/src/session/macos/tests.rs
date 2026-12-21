@@ -193,6 +193,15 @@ async fn unsupported_save_and_fork_leave_the_machine_alone() {
         host.runtime.fork(&mut sandbox, 1).await,
         Err(Error::InvalidInput(_))
     ));
+    for fork in [false, true] {
+        let result = host
+            .runtime
+            .send_memory(&mut sandbox, fork, None, serde_json::Value::Null)
+            .await;
+        assert!(
+            matches!(result, Err(Error::InvalidInput(reason)) if reason.contains("original Mac"))
+        );
+    }
     assert!(sandbox.is_paused());
     let (result, ()) = tokio::join!(sandbox.hibernate(), async {
         host.ok("check").await;

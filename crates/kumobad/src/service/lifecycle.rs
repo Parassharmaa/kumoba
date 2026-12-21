@@ -427,13 +427,24 @@ impl Service {
         let _ = std::fs::remove_file(self.meta_path(id));
     }
 
-    pub async fn delete_unchanged(&self, id: &str, stopped_at_ms: u64) -> ApiResult<()> {
+    pub async fn delete_unchanged(
+        &self,
+        id: &str,
+        stopped_at_ms: u64,
+        expected: Option<&str>,
+    ) -> ApiResult<()> {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            let changed = self.observe(&entry, &mut sandbox)? != State::Stopped
+            let state = self.observe(&entry, &mut sandbox)?;
+            if state == State::Deleted {
+                return Err(ApiError::sandbox_not_found(id));
+            }
+            let changed = state != State::Stopped
                 || sandbox.is_hibernated()
                 || crate::model::stop_marker(&entry.meta()) != stopped_at_ms
+                || expected
+                    .is_some_and(|revision| super::transfer::revision(&entry.meta()) != revision)
                 || entry.operations.load(Ordering::SeqCst) > 0;
             if changed {
                 return Err(ApiError::Status(

@@ -6,6 +6,7 @@ mod prune;
 mod secrets;
 #[cfg(test)]
 mod tests;
+pub(crate) mod transfer;
 
 pub use entry::{
     DroppedRecords, Entry, OperationGuard, Pruned, PrunedSandbox, ReapAction, ServiceConfig,
@@ -793,6 +794,12 @@ impl Service {
             ));
         }
         let entry = self.entry(id).await?;
+        // The source revision check and deletion hold this same lock. A PATCH
+        // queued behind deletion must never recreate the removed metadata.
+        let mut sandbox = entry.sandbox.lock().await;
+        if sandbox.state()? == State::Deleted {
+            return Err(ApiError::sandbox_not_found(id));
+        }
         let Some(network) = &request.network else {
             let mut meta = entry.meta.lock().expect("meta lock");
             let mut next = meta.clone();
@@ -806,7 +813,6 @@ impl Service {
             });
         };
         let policy = network_policy(network)?;
-        let mut sandbox = entry.sandbox.lock().await;
         if !request.drop_unreachable_secrets
             && (matches!(policy, Network::HttpConnect(_))
                 || self.observe(&entry, &mut sandbox)? != State::Running)

@@ -171,7 +171,7 @@ export class Sandbox implements AsyncDisposable {
    */
   async fork(options: ForkOptions = {}): Promise<Sandbox[]> {
     const summaries = await withDeadline(options, (signal) =>
-      this.context.api.fork(this.id, { count: options.count, labels: options.labels }, signal)
+      this.context.api.fork(this.id, options, signal)
     );
     return summaries.map((summary) => new Sandbox(this.context, toInfo(summary)));
   }

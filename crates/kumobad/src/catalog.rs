@@ -360,11 +360,18 @@ pub static SPECS: &[Spec] = &[
         summary: "Delete a sandbox and its disk",
         method: Method::DELETE,
         path: "/v1/sandboxes/{id}",
-        query: &[param(
-            "ifStoppedAtMs",
-            Kind::Integer,
-            "Delete only if the sandbox is still stopped with this stoppedAtMs (0 for one never started); otherwise answer 409 and keep it",
-        )],
+        query: &[
+            param(
+                "ifStoppedAtMs",
+                Kind::Integer,
+                "Delete only if the sandbox is still stopped with this stoppedAtMs (0 for one never started); otherwise answer 409 and keep it",
+            ),
+            param(
+                "ifRevision",
+                Kind::String,
+                "Also require this disk move revision. Requires ifStoppedAtMs",
+            ),
+        ],
         input: Input::None,
         output: Output::Json,
         rest: None,
