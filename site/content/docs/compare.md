@@ -5,6 +5,8 @@ description: How kumoba compares with E2B, Daytona, microsandbox, Docker, Firecr
 
 kumoba runs each sandbox as a VM with its own kernel on machines you run yourself (an Apple silicon Mac or a Linux server with KVM), with no account, and its default image has a Linux desktop that agents drive with plain CLI commands while you watch in your browser.
 
+For help deploying on your own servers, see [enterprise support and LTS](/enterprise). For AWS, [estimate monthly costs in Tokyo](/enterprise/aws).
+
 ## At a glance
 
 | | kumoba | E2B | Daytona | microsandbox | Docker containers | Firecracker | Lume |

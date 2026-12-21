@@ -1,0 +1,25 @@
+name: Feature request
+description: Describe a use case or suggest an improvement to Kumoba.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Leave out credentials, customer data, private URLs and logs.
+        [Discuss deployment or LTS privately](https://kumoba.dev/enterprise#contact) or [report vulnerabilities privately](https://github.com/Parassharmaa/kumoba/security/advisories/new).
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow, platform and what blocks you.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good result look like?
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: How do you handle this today?

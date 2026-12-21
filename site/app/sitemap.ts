@@ -5,10 +5,10 @@ import { source } from "@/lib/source";
 
 export const dynamic = "force-static";
 
-function languages(slugs: string[]): Record<string, string> {
+function languages(slugs: string[], shared = false): Record<string, string> {
   const path = slugs.length === 0 ? "/" : `/${slugs.join("/")}`;
   const entries = i18n.languages
-    .filter((lang) => slugs.length === 0 || source.getPage(slugs, lang) !== undefined)
+    .filter((lang) => shared || slugs.length === 0 || source.getPage(slugs, lang) !== undefined)
     .map((lang) => [lang, `${siteUrl}${localePath(lang, path)}`]);
   if (entries.length < 2) return {};
   return Object.fromEntries([...entries, ["x-default", `${siteUrl}${path}`]]);
@@ -31,5 +31,11 @@ export default function sitemap(): MetadataRoute.Sitemap {
     lastModified: page.data.lastModified,
     alternates: { languages: languages(page.slugs) },
   }));
-  return [...home, ...docs];
+  const enterprise = ["/enterprise", "/enterprise/aws"].flatMap((path) =>
+    i18n.languages.map((lang) => ({
+      url: siteUrl + localePath(lang, path),
+      alternates: { languages: languages(path.slice(1).split("/"), true) },
+    })),
+  );
+  return [...home, ...enterprise, ...docs];
 }

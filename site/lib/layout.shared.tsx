@@ -68,6 +68,7 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
       { text: t.cli, url: "/cli" },
       { text: t.sdk, url: "/typescript" },
       { text: t.api, url: "/http-api" },
+      { text: lang === "ja" ? "法人向け" : "Enterprise", url: localePath(lang, "/enterprise") },
       { text: `${release} · ${t.changelog}`, url: "/changelog", on: "menu" },
       {
         type: "button",
