@@ -14,6 +14,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- On x86_64 Linux with Landlock, sandboxes created through the Rust API can hibernate and fork with host folders and open files. Children share the same folders and access modes. If a saved file or folder is missing or replaced, you can put the original back and retry the restore.
 - The TypeScript SDK names missing fleet hosts on list, event and access-log pages. Use `kumoba.accessLogPage()` to resume a partial read or catch `AccessLogIncompleteError` from `kumoba.accessLog()`.
 - On x86_64 Linux, each restore from hibernation and each forked child gets a fresh VM generation ID so the guest kernel can reseed its random number generator. Running applications still need to refresh their own random state, keys and sessions.
 - Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. The default image's `kumoba-browse` now uses a dedicated profile with loopback debugging enabled.

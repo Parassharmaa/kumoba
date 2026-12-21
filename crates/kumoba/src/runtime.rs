@@ -82,6 +82,7 @@ impl Inner {
         disk: Disk,
         source: &Path,
         memory: PathBuf,
+        mount_ids: Vec<kumoba_protocol::MountIdentity>,
     ) -> Result<Sandbox> {
         self.admission.check(config.memory_mib.into())?;
         let id = SandboxId(uuid::Uuid::new_v4());
@@ -100,6 +101,7 @@ impl Inner {
             config,
             clean: true,
             disk,
+            mount_ids,
             memory: Some(SavedMemory {
                 directory: memory,
                 fork: true,
@@ -109,9 +111,13 @@ impl Inner {
         };
         save_manifest(staging.path(), &manifest)?;
         let directory = parent.join(id.to_string());
+        let lock = locked(&staging.path().join("disk.lock"))?;
+        let parent_dir = File::open(&parent)?;
         std::fs::rename(staging.path(), &directory)?;
-        File::open(&parent)?.sync_all()?;
-        let lock = locked(&directory.join("disk.lock"))?;
+        if let Err(error) = parent_dir.sync_all() {
+            let _ = std::fs::remove_dir_all(&directory);
+            return Err(error.into());
+        }
         Ok(Sandbox::new(self, directory, manifest, lock))
     }
 
@@ -326,6 +332,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Importing<R> {
                 config,
                 clean: true,
                 disk: Disk::Raw,
+                mount_ids: Vec::new(),
                 memory: None,
             };
             save_manifest(staging.path(), &manifest)?;
@@ -380,6 +387,8 @@ pub(crate) struct Manifest {
     pub disk: Disk,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<SavedMemory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_ids: Vec<kumoba_protocol::MountIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -662,6 +671,7 @@ impl Runtime {
         self.inner.validate_secrets(&config)?;
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
+            let mount_ids = crate::mounts::identities(&config, &inner.config)?;
             let source = std::fs::canonicalize(&config.image)?;
             let machine = is_machine(&source);
             if !machine && !std::fs::metadata(&source)?.is_file() {
@@ -723,6 +733,7 @@ impl Runtime {
                 config,
                 clean: true,
                 disk,
+                mount_ids,
                 memory: None,
             };
             save_manifest(staging.path(), &manifest)?;
@@ -755,7 +766,9 @@ impl Runtime {
                 "the sandbox manifest does not match its disk".into(),
             ));
         }
-        manifest.config.validate()?;
+        // A missing share must not prevent opening the sandbox to inspect,
+        // stop or delete it. Boot checks all paths before consuming memory.
+        manifest.config.validate_settings()?;
         if manifest
             .memory
             .as_ref()
@@ -813,17 +826,19 @@ impl Runtime {
                 "a fork makes 1 to {MAX_FORKS} sandboxes"
             )));
         }
+        let mount_ids = parent.fork_mounts(&self.inner)?;
         let checkpoint = self.fork_checkpoint(parent).await?;
         let (disk, _) = parent.disk_files();
         let mut config = parent.config().clone();
         config.secrets.clear();
-        config.mounts.clear();
+        // Local forks keep the parent's access modes and pinned root identities.
         self.restore_forks(
             checkpoint.path(),
             disk,
             config,
             (0..count).map(|_| None).collect(),
             None,
+            mount_ids,
         )
         .await
     }
@@ -835,12 +850,14 @@ impl Runtime {
         config: SandboxConfig,
         slots: Vec<Option<Reservation>>,
         expected: Option<&transfer::Producer>,
+        mount_ids: Vec<kumoba_protocol::MountIdentity>,
     ) -> Result<Vec<Sandbox>> {
         let mut children = Vec::with_capacity(slots.len());
         let result = async {
             for _ in 0..slots.len() {
                 let inner = self.inner.clone();
                 let shape = config.clone();
+                let mount_ids = mount_ids.clone();
                 let source = source.to_owned();
                 let child = tokio::task::spawn_blocking(move || {
                     inner.create_fork(
@@ -848,6 +865,7 @@ impl Runtime {
                         disk,
                         &source,
                         source.join(crate::session::MEMORY_DIR),
+                        mount_ids,
                     )
                 })
                 .await??;
@@ -870,11 +888,6 @@ impl Runtime {
 
     async fn fork_checkpoint(&self, parent: &mut Sandbox) -> Result<tempfile::TempDir> {
         parent.memory_supported("forking")?;
-        if !parent.config().mounts.is_empty() {
-            return Err(Error::InvalidInput(
-                "forking a sandbox with host mounts is not supported yet".into(),
-            ));
-        }
         if parent.state()? != crate::State::Running {
             return Err(Error::NotRunning);
         }
@@ -1090,6 +1103,44 @@ pub(crate) fn remove_trash(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test]
+    async fn a_failed_second_fork_copy_removes_the_first_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let sandboxes = state.join("sandboxes");
+        let mut host =
+            RuntimeConfig::new("/usr/bin/false", "/usr/bin/false", "/usr/bin/false", state);
+        host.disk_mode = Some(DiskMode::Copy);
+        host.min_free_disk_bytes = 1;
+        host.disk_probe = crate::DiskProbe::new(move |_| {
+            let published = sandboxes.is_dir()
+                && std::fs::read_dir(&sandboxes)?
+                    .any(|entry| entry.is_ok_and(|e| e.path().join("manifest.json").is_file()));
+            Ok(crate::DiskSpace {
+                free_bytes: if published { 0 } else { 1 << 30 },
+                total_bytes: 1 << 30,
+            })
+        });
+        let runtime = Runtime::open(host).await.unwrap();
+        let disk = root.join("root.raw");
+        std::fs::write(&disk, b"original").unwrap();
+        let mut config = SandboxConfig::new(&disk);
+        let share = root.join("share");
+        std::fs::create_dir(&share).unwrap();
+        config.mounts.push(crate::HostMount {
+            source: share,
+            target: "/workspace/shared".into(),
+            read_only: true,
+        });
+        let result = runtime
+            .restore_forks(&root, Disk::Raw, config, vec![None, None], None, Vec::new())
+            .await;
+        assert!(matches!(result, Err(Error::DiskFull { .. })));
+        assert!(runtime.list().await.unwrap().is_empty());
+        assert_eq!(std::fs::read(&disk).unwrap(), b"original");
+    }
 
     #[test]
     fn auto_gives_macos_layers_and_linux_clones_where_it_can() {

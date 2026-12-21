@@ -38,7 +38,8 @@ patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0004-init-workspace.patch"
 if [[ "$mode" == patched ]]; then
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0005-sparse-writes.patch"
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0006-vmgenid.patch"
-  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0008-check-restore.patch"
+  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0009-virtiofs.patch"
+  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0010-check-restore.patch"
 fi
 libc=$(getconf GNU_LIBC_VERSION | tr ' ' -)
 export CARGO_TARGET_DIR="$cache/target-$mode-$libc"

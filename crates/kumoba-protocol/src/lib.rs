@@ -23,6 +23,15 @@ pub struct HostMount {
     pub read_only: bool,
 }
 
+/// Private host manifest and worker configuration. Never sent to a guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub born: u64,
+    pub nanos: u32,
+}
+
 // Host-worker control only. An older worker must reject the first line before
 // it can start a VM with a snapshot that the host still considers reusable.
 pub const PREPARE_RESTORE: &str = "prepare-restore ";
@@ -51,6 +60,8 @@ pub struct WorkerConfig {
     pub lock_fd: i32,
     #[serde(default)]
     pub mounts: Vec<HostMount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_ids: Vec<MountIdentity>,
     #[serde(default)]
     pub machine: Option<PathBuf>,
     #[serde(default)]

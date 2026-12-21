@@ -20,7 +20,7 @@
  /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
  pub fn build_microvm(
      restore_from: Option<std::path::PathBuf>,
-@@ -1676,6 +1688,12 @@
+@@ -1677,6 +1689,12 @@
                  ));
              }
              apply_restore(&vmm, &vcpus, dir)?;
@@ -30,6 +30,6 @@
 +                #[allow(clippy::arc_with_non_send_sync)]
 +                return Ok(Arc::new(Mutex::new(vmm)));
 +            }
-             for device in vmm.mmio_device_manager.snapshottables() {
-                 let mut device = device.lock().unwrap();
-                 device.resume().map_err(|e| {
+             // No worker can replay a pending disk or folder write until the host
+             // durably consumes the snapshot. All restored descriptors are pinned.
+             if _restore_barrier {

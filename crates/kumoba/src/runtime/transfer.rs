@@ -326,6 +326,11 @@ impl Runtime {
         base: Option<String>,
         host: serde_json::Value,
     ) -> Result<Outgoing> {
+        // A host path names a local grant. Never serialize it or drop it
+        // silently when moving a guest or forking it onto a different host.
+        if !sandbox.config().mounts.is_empty() {
+            return Err(invalid("cannot transfer host mounts"));
+        }
         sandbox.memory_supported("transferring")?;
         let (disk, dir) = sandbox.disk_files();
         let producer = if fork {
@@ -629,6 +634,7 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
                 config,
                 clean: true,
                 disk,
+                mount_ids: Vec::new(),
                 memory: Some(SavedMemory {
                     directory: directory.join(MEMORY_DIR),
                     fork: false,
@@ -649,6 +655,7 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
                 config,
                 reservations.into_iter().map(Some).collect(),
                 expected,
+                Vec::new(),
             )
             .await
     }
