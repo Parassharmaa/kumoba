@@ -18,6 +18,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Fixed
 
+- When you resume `GET /v1/events` with a fleet cursor, the response now names each removed host once in `removedHosts` and drops it from the next cursor.
 - Both CLIs' `read-file -o FILE` and the TypeScript SDK's `files.download()` now keep your previous file intact if a download fails or you cancel it.
 
 ## [0.21.0] - 2026-12-15
