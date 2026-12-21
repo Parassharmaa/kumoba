@@ -7,5 +7,7 @@ This product bundles, at build time, the following third-party components:
 
 - libkrun 2.0.0 and libkrun_init 0.1.0 (Apache-2.0), with the patches in patches/libkrun-2.0.0 applied.
   https://github.com/libkrun/libkrun
+  Includes HVF and device snapshot work adapted from vadik likholetov, libkrun #762.
+  https://github.com/libkrun/libkrun/pull/762
 - libkrunfw 6.1.1, which contains a Linux kernel licensed under GPL-2.0.
   Corresponding source: https://github.com/libkrun/libkrunfw/releases/tag/v6.1.1

@@ -5,11 +5,7 @@ description: "Fixes for common kumoba errors: libkrun or /dev/kvm at install, ca
 
 ## The installer says libkrun is missing (macOS)
 
-Install it from Homebrew, then run the installer again:
-
-```sh
-brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd
-```
+Current releases bundle the VM libraries. Reinstall the release and check for stale `KUMOBAD_LIBKRUN` and `KUMOBAD_LIBKRUNFW` overrides. Older Homebrew libraries can boot Linux guests but lack the ARM snapshot API.
 
 ## `/dev/kvm` is not writable (Linux)
 

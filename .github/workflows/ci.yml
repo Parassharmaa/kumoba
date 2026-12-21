@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      require_arm_hardware:
+        description: Fail ARM jobs when hardware virtualization is unavailable
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -66,6 +71,53 @@ jobs:
           node-version: 26
       - run: bash scripts/ci-linux.sh
       - run: bash scripts/ci-sdk.sh
+
+  arm-runtime:
+    name: ARM64 Linux guests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test patched libraries
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            bash scripts/prepare-linux-host.sh
+            source .local/linux-host.env
+            nm -D "$KUMOBAD_LIBKRUN" | grep -F ' krun_kumoba_arm_parked_restore_v1'
+          else
+            brew install e2fsprogs
+            rustup toolchain install 1.99.0 --profile minimal --component rustfmt
+            rustup target add --toolchain 1.99.0 aarch64-unknown-linux-musl
+            bash scripts/prepare-macos-libkrun.sh
+          fi
+          cargo test --locked -p kumobad --bin kumoba-worker
+          cargo test --locked -p kumoba --test agent_vm --no-run
+      - name: Check hardware virtualization
+        id: hardware
+        env:
+          REQUIRED: ${{ inputs.require_arm_hardware }}
+        run: |
+          if [[ "$RUNNER_OS" == Linux && -c /dev/kvm ]]; then
+            sudo chown "$(id -u)" /dev/kvm
+            test -r /dev/kvm
+            test -w /dev/kvm
+          elif [[ "$RUNNER_OS" == macOS && $(sysctl -n kern.hv_support) == 1 ]]; then
+            codesign --verify .local/lib/libkrun.2.dylib
+          else
+            echo "::warning::No hardware virtualization on this runner. ARM guest tests skipped."
+            [[ "$REQUIRED" != true ]] || exit 1
+            exit 0
+          fi
+          echo "available=true" >> "$GITHUB_OUTPUT"
+      - name: Pause, hibernate, restore and fork two-vCPU Linux guests
+        if: steps.hardware.outputs.available == 'true'
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then source .local/linux-host.env; fi
+          bash scripts/test-vm.sh paused_hibernated_and_forked_sandboxes_keep_their_memory
 
   release-build:
     name: release tarball runs on glibc 2.28 (linux x86_64)

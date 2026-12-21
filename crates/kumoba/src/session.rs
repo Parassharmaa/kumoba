@@ -283,6 +283,13 @@ impl Sandbox {
                 self.directory.join("worker.log"),
                 self.directory.join("worker-restore.log"),
             );
+            // A committed ARM VM may already have changed the disk. Replaying
+            // RAM or returning a cold boot as a successful fork is unsafe.
+            if cfg!(target_arch = "aarch64") {
+                return Err(Error::Memory(format!(
+                    "the VM failed after committing the restore. Saved memory cannot be replayed safely. Start again to boot from disk. {error}"
+                )));
+            }
             return self.boot_with(None, None).await;
         }
         let refreshed = match self.set_guest_clock().await {
@@ -330,9 +337,16 @@ impl Sandbox {
                 "{operation} macOS sandboxes is not supported yet"
             )));
         }
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        if cfg!(target_arch = "aarch64")
+            && !self
+                .inner
+                .config
+                .library
+                .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY)
+                .is_file()
+        {
             return Err(Error::InvalidInput(format!(
-                "{operation} a sandbox needs an x86_64 Linux host"
+                "{operation} a sandbox requires Kumoba's patched libkrun 2 and libkrun_init"
             )));
         }
         Ok(())
@@ -1528,7 +1542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_memory_retries_the_same_disk_without_deleting_sandbox_files() {
+    async fn committed_restore_failure_preserves_disk_and_reports_failure() {
         let state = tempfile::tempdir().unwrap();
         let worker = state.path().join("worker");
         std::fs::write(
@@ -1580,7 +1594,11 @@ exit 125
         let restore = attempt("worker-restore.log");
         let cold = attempt("worker.log");
         assert_eq!(restore.restore.as_ref(), Some(&sandbox.directory));
-        assert_eq!(cold.restore, None);
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(cold.restore, restore.restore, "unexpected cold boot");
+        } else {
+            assert_eq!(cold.restore, None);
+        }
         assert_eq!(restore.disk, disk);
         assert_eq!(cold.disk, disk);
         assert_eq!(std::fs::read(disk).unwrap(), b"retained");

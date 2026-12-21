@@ -18,6 +18,7 @@ if [[ "$host_os" == linux ]]; then
 else
   command -v zstd >/dev/null || brew install zstd
   bash scripts/build.sh
+  bash scripts/prepare-macos-libkrun.sh
 fi
 bundle=$(bash scripts/package.sh "$version" "$output_dir" | tail -1)
 if [[ "$host_os" == linux ]]; then

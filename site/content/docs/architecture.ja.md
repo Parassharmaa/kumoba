@@ -75,5 +75,5 @@ macOSのサンドボックスには画面を読める仕組みが中にないの
 
 ## プラットフォーム
 
-- **macOS**ではHypervisor.frameworkを使います。ワーカーにはhypervisorのエンタイトルメントを付けて署名しています。
-- **Linux**ではKVMを使います。リリースにはlibkrun 2.0.0、libkrun_init、libkrunfw 6.1.1を同梱し、vsockのEOF処理とx86_64のメモリスナップショット用のパッチを適用しています。ワーカーはバルーンデバイスで空きページを回収し、TSIを無効にしてエージェントと送信プロキシのソケットだけをマッピングします。
+- **macOS**では、Linuxゲストの実行にHypervisor.frameworkとパッチ済みのlibkrunを使います。ワーカーにはhypervisorのエンタイトルメントを付けて署名しています。
+- **Linux**ではKVMを使います。リリースにはlibkrun 2.0.0、libkrun_init、libkrunfw 6.1.1を同梱し、vsockのEOF処理とx86_64とarm64のメモリスナップショット用のパッチを適用しています。ワーカーはバルーンデバイスで空きページを回収し、TSIを無効にしてエージェントと送信プロキシのソケットだけをマッピングします。

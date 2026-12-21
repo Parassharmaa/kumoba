@@ -13,6 +13,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- Pause, hibernate and fork Linux sandboxes on arm64 Linux with KVM or Apple silicon with Hypervisor.framework. Hibernation and fork require a kernel GICv3. Mac releases now include the patched VM libraries.
 - The TypeScript SDK names missing fleet hosts on list, event and access-log pages. Use `kumoba.accessLogPage()` to resume a partial read or catch `AccessLogIncompleteError` from `kumoba.accessLog()`.
 - Control Chromium tabs, navigate pages and click or fill fields by snapshot index or CSS selector with `kumoba browser`, the HTTP API, MCP and `sandbox.browser`. The default image's `kumoba-browse` now uses a dedicated profile with loopback debugging enabled.
 - Live views reconnect after a transport reset. The CLI and TypeScript SDK retry interrupted reads once after a confirmed restore. The access log marks connections cut off by hibernation as `reset`.

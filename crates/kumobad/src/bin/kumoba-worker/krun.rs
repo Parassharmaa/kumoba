@@ -140,6 +140,17 @@ impl Control {
     }
 }
 
+fn commit_restore() -> Result<(), Failure> {
+    writeln!(std::io::stdout(), "{}", kumoba_protocol::RESTORE_READY)?;
+    std::io::stdout().flush()?;
+    let mut command = String::new();
+    std::io::stdin().lock().read_line(&mut command)?;
+    if command != kumoba_protocol::COMMIT_RESTORE {
+        return Err("restore cancelled before VM start".into());
+    }
+    Ok(())
+}
+
 pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
     let init_path = config
         .library
@@ -149,6 +160,14 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
     let init = Init::load(&init_library)?;
     let k = Krun::load(&library)?;
     let control = Control::load(&library).ok();
+    // Older libraries also export the four control symbols on ARM, but
+    // cannot restore a parked VM. They remain usable for ordinary boots.
+    #[cfg(target_arch = "aarch64")]
+    let control = control.filter(|_| unsafe {
+        library
+            .get::<unsafe extern "C" fn()>(b"krun_kumoba_arm_parked_restore_v1")
+            .is_ok()
+    });
     if !config.mounts.is_empty() {
         super::confinement::apply(config)?;
     }
@@ -262,19 +281,20 @@ pub fn run(config: &WorkerConfig, library: Library) -> Result<(), Failure> {
             let c = control
                 .as_ref()
                 .ok_or("restore requires Kumoba's patched libkrun")?;
-            // Until the host durably consumes its snapshot, no VM may use the disk.
-            writeln!(std::io::stdout(), "{}", kumoba_protocol::RESTORE_READY)?;
-            std::io::stdout().flush()?;
-            let mut command = String::new();
-            std::io::stdin().lock().read_line(&mut command)?;
-            if command != kumoba_protocol::COMMIT_RESTORE {
-                return Err("restore cancelled before VM start".into());
-            }
+            // On x86 the builder starts vCPUs immediately.
+            #[cfg(not(target_arch = "aarch64"))]
+            commit_restore()?;
             (c.krun_vmm_builder_restore_from)(vm, Slice::path(directory));
         }
         let vmm = create!(krun_vmm_builder_build, vm);
         // VmmHandle is Send. Transfer its opaque address to the sole control thread.
         let handle = create!(krun_vmm_handle, vmm) as usize;
+        // ARM validates the kernel GIC, registers, timer and devices while
+        // parked. A rejected snapshot remains available to retry.
+        #[cfg(target_arch = "aarch64")]
+        if config.restore.is_some() {
+            commit_restore()?;
+        }
         std::thread::spawn(move || {
             let _library = library;
             serve(|line| {

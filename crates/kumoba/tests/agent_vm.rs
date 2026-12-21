@@ -300,7 +300,9 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     let installed_init = runtime_config
         .library
         .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
-    let library = libs.path().join("libkrun.so.2");
+    let library = libs
+        .path()
+        .join(runtime_config.library.file_name().unwrap());
     std::fs::copy(&runtime_config.library, &library)?;
     std::os::unix::fs::symlink(&installed_init, &init)?;
     runtime_config.library = library;
@@ -315,7 +317,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         &mut sandbox,
         "mkdir -p /mnt/ram && mount -t tmpfs ram /mnt/ram && echo parent > /mnt/ram/marker \
          && echo 0123456789abcdef0123456789abcdef > /etc/machine-id \
-         && setsid sh -c 'echo $$ > /mnt/ram/pid; i=0; while true; do i=$((i+1)); echo $i > /mnt/ram/count; sleep 0.1; done' \
+         && setsid sh -c 'echo $$ > /mnt/ram/pid; i=0; while true; do i=$((i+1)); echo $i > /mnt/ram/next && mv /mnt/ram/next /mnt/ram/count; sleep 0.1; done' \
             </dev/null >/dev/null 2>&1 & sleep 1; cat /mnt/ram/pid",
     )
     .await?;
@@ -335,6 +337,10 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     let counted = number(&read(&mut sandbox, &alive).await?);
     assert!(counted > 0.0);
 
+    assert_eq!(
+        read(&mut sandbox, "cat /sys/devices/system/cpu/online").await?,
+        "0-1"
+    );
     let uptime = number(&read(&mut sandbox, "cat /proc/uptime").await?);
     let timer = std::time::Instant::now();
     sandbox.hibernate().await?;
@@ -381,6 +387,11 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         restored_uptime >= uptime,
         "the guest booted again: uptime {uptime} then {restored_uptime}"
     );
+    #[cfg(target_arch = "aarch64")]
+    assert!(
+        restored_uptime - uptime < 2.0,
+        "virtual counter included the two seconds spent hibernated"
+    );
     let guest_clock = number(&read(&mut sandbox, "date +%s").await?);
     let host_clock = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -398,6 +409,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         "written"
     );
     for cycle in 1..=10 {
+        eprintln!("restore cycle {cycle}");
         sandbox.hibernate().await?;
         sandbox.resume().await?;
         if let Some(error) = sandbox.take_restore_error() {
@@ -464,34 +476,74 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .join("sandboxes")
         .join(sandbox.id().to_string())
         .join("memory/memory.img");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&image)?
-        .set_len(4096)?;
-    sandbox.resume().await?;
-    assert!(sandbox.take_restore_error().is_some());
-    assert!(!sandbox.is_hibernated());
-    assert_eq!(
-        read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
-        "gone"
-    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Failed ARM restore must never silently replace live state with a
+        // disk boot. Repair each damaged input and resume the very same VM.
+        for file in ["memory.img", "manifest.json", "vmstate.json"] {
+            let path = image.with_file_name(file);
+            let original = image.with_file_name("original");
+            std::fs::rename(&path, &original)?;
+            if file == "manifest.json" {
+                let mut header: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&original)?)?;
+                assert_eq!(header["manifest_version"], 2);
+                assert_eq!(header["libkrun_version"], "2.0.0");
+                header["manifest_version"] = 1.into();
+                header["libkrun_version"] = "1.19.8".into();
+                std::fs::write(&path, serde_json::to_vec(&header)?)?;
+            } else if file == "vmstate.json" {
+                let mut state: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&original)?)?;
+                state["vcpus"][1] = serde_json::json!([123, 125]);
+                std::fs::write(&path, serde_json::to_vec(&state)?)?;
+            } else {
+                std::fs::File::create(&path)?.set_len(4096)?;
+            }
+            let error = sandbox.resume().await.unwrap_err();
+            assert!(
+                error.to_string().contains("saved memory retained"),
+                "{error}"
+            );
+            assert!(sandbox.is_hibernated());
+            std::fs::rename(original, &path)?;
+        }
+        sandbox.resume().await?;
+        assert_eq!(sandbox.take_restore_error(), None);
+        assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+        assert!(number(&read(&mut sandbox, &alive).await?) > after);
+    }
 
-    // A libkrun 1.x hibernation must never be decoded as 2.0 VM state.
-    read(&mut sandbox, "echo retained > /root/upgrade && sync").await?;
-    sandbox.hibernate().await?;
-    let manifest = image.with_file_name("manifest.json");
-    let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-    assert_eq!(header["manifest_version"], 2);
-    assert_eq!(header["libkrun_version"], "2.0.0");
-    header["manifest_version"] = 1.into();
-    header["libkrun_version"] = "1.19.8".into();
-    std::fs::write(&manifest, serde_json::to_vec(&header)?)?;
-    sandbox.resume().await?;
-    assert!(sandbox.take_restore_error().is_some());
-    assert!(!sandbox.is_hibernated());
-    assert_eq!(read(&mut sandbox, "cat /root/upgrade").await?, "retained");
-    assert!(!image.exists());
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&image)?
+            .set_len(4096)?;
+        sandbox.resume().await?;
+        assert!(sandbox.take_restore_error().is_some());
+        assert!(!sandbox.is_hibernated());
+        assert_eq!(
+            read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
+            "gone"
+        );
 
+        // A libkrun 1.x hibernation must never be decoded as 2.0 VM state.
+        read(&mut sandbox, "echo retained > /root/upgrade && sync").await?;
+        sandbox.hibernate().await?;
+        let manifest = image.with_file_name("manifest.json");
+        let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        assert_eq!(header["manifest_version"], 2);
+        assert_eq!(header["libkrun_version"], "2.0.0");
+        header["manifest_version"] = 1.into();
+        header["libkrun_version"] = "1.19.8".into();
+        std::fs::write(&manifest, serde_json::to_vec(&header)?)?;
+        sandbox.resume().await?;
+        assert!(sandbox.take_restore_error().is_some());
+        assert!(!sandbox.is_hibernated());
+        assert_eq!(read(&mut sandbox, "cat /root/upgrade").await?, "retained");
+        assert!(!image.exists());
+    }
     sandbox.hibernate().await?;
     sandbox.stop().await?;
     assert!(!sandbox.is_hibernated());

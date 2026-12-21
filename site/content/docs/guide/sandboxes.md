@@ -81,7 +81,7 @@ Pass the `nextCursor` it prints as `--cursor` to see only what happened since. A
 
 ## Pause, hibernate and fork
 
-On an x86_64 Linux host a sandbox can keep its memory: its processes, open files and anything in `tmpfs` carry on where they were.
+With the bundled VM libraries, a Linux sandbox on x86_64 Linux, arm64 Linux or Apple silicon can keep its memory: its processes, open files and anything in `tmpfs` carry on where they were.
 
 ```sh
 kumoba pause "$id"       # freeze the VM; its memory stays in RAM

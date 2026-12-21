@@ -35,6 +35,9 @@ if [[ "$mode" == patched ]]; then
   patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0003-snapshot.patch"
 fi
 patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0004-init-workspace.patch"
+if [[ "$mode" == patched ]]; then
+  patch -d "$source_dir" --fuzz=0 -p1 < "$patches/0007-arm-snapshot.patch"
+fi
 libc=$(getconf GNU_LIBC_VERSION | tr ' ' -)
 export CARGO_TARGET_DIR="$cache/target-$mode-$libc"
 cd "$source_dir"

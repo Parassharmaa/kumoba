@@ -5,11 +5,7 @@ description: kumobaのよくあるエラーの対処法です。libkrunや/dev/k
 
 ## インストーラーがlibkrunが見つからないと表示する(macOS)
 
-Homebrewでインストールしてから、インストーラーをもう一度実行します:
-
-```sh
-brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd
-```
+現在のリリースにはVMライブラリが含まれます。再インストールして、`KUMOBAD_LIBKRUN`と`KUMOBAD_LIBKRUNFW`が古いファイルを指していないか確認してください。Homebrewの旧版ではLinuxゲストを起動できますが、ARMのスナップショットAPIは使えません。
 
 ## `/dev/kvm`に書き込めない(Linux)
 
