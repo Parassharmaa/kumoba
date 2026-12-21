@@ -17,6 +17,7 @@ The Linux tarballs and Nix packages pair libkrun 2.0.0 with libkrun_init 0.1.0 a
 2. `0002-zero-credit-eof.patch` peeks only when a read has no credit. EOF can still send a send-only shutdown, and buffered bytes wait for credit. This preserves upstream's half-close semantics, backpressure, descriptor refill and send budget.
 3. `0003-snapshot.patch` ports Kumoba's previous KVM state code to the 2.0 VMM. It adapts the device interface and worker changes from vadik likholetov's [proposal #762](https://github.com/libkrun/libkrun/pull/762) through [2ef5670](https://github.com/libkrun/libkrun/commit/2ef5670ab0c52f13bd43b5b4e6d26cf376561bda), specifically the device changes from 24cd03c, 6f837b9 and 2ef5670. It uses serde for the transport and queue state. The patch includes the generated ffier schema and header for the new Rust methods.
 4. `0004-init-workspace.patch` gives the excluded musl init binary an explicit workspace so builds nested inside Kumoba do not resolve its outer Cargo.toml. It also passes `--locked` to the nested Cargo build.
+5. `0005-sparse-writes.patch` compares each page against one zero buffer and writes adjacent nonzero pages in runs of up to 1 MiB. The writer reads every page, including untouched pages backed by a previous snapshot or swap. It leaves holes for zero pages and syncs the complete image before saving VM state.
 
 ## Capture and restore
 
@@ -25,6 +26,14 @@ Kumoba configures MMIO devices, an in-kernel irqchip, a NullFs init overlay and 
 Stock 2.0 queues pause and resume asynchronously. The added `krun_vmm_handle_pause_sync` and `krun_vmm_handle_resume_sync` wait for the upstream event loop to finish those operations. `krun_vmm_handle_snapshot` pauses the guest and quiesces devices before saving queues, interrupts, CPU state and sparse guest RAM. On success it leaves the VM paused. If a synchronous pause or capture fails on a running VM, the event loop waits for every vCPU to resume before returning the error. It preserves an existing pause. If an explicit resume fails, rollback fails or a device loses its queues, the VMM terminates the worker to avoid reporting a partially running guest. The block worker flushes and syncs its image. The vsock transport resets stale connections on restore.
 
 `krun_vmm_builder_restore_from` accepts a trusted directory with `manifest.json`, `vmstate.json` and `memory.img`. Only x86_64 Linux KVM supports capture and restore. The VMM checks format 2, libkrun version, architecture, CPU, vCPU count, device list and memory layout before decoding state. Restores map RAM privately so forks share clean pages. Kumoba excludes host mounts from hibernation and fork. Before consuming saved RAM, the host checks for libkrun_init and waits for the worker to load its libraries and prepare the VM builder. The worker waits for the host to persist the updated manifest before starting the VM. If setup fails, fix the host libraries and retry the same hibernation. If the VMM rejects the saved state after setup, Kumoba boots from the existing disk. Before upgrading, resume old hibernations and save work to disk if you need anything held only in RAM.
+
+Libkrun 2.0's optional parallel reads serve guest block requests. They do not read guest RAM for capture. Kumoba keeps the default serial mode. With a read pool, the block worker must stop accepting jobs, drain completions into guest memory and the used ring, and join the readers before the VMM captures the queue. Enabling it would need a guest I/O benchmark and a pause test with outstanding reads.
+
+## Measuring capture
+
+The [desktop smoke test](../../scripts/desktop-smoke.sh) times four hibernate and restore cycles and one live fork of a 2 GiB sandbox with Chromium open. Compare the same CLI and cycle across runs. The first capture reads anonymous RAM. Later captures include private mappings of earlier images. Each cycle writes a fresh RAM-only marker, and the test checks the restored browser field and isolation after the child writes to memory.
+
+To time the writer alone, run the ignored `benchmark_snapshot_writer` test in a release build of the patched libkrun with the builder's features. It writes 240 KiB of data per 512 KiB of a 2 GiB mapping and times `write_memory` through file sync. With 4 KiB pages the fixture requests 4,096 writes instead of 245,760, with the same 960 MiB of data. Actual savings depend on how often zero pages break up runs.
 
 ## Reproduce
 
