@@ -1951,10 +1951,10 @@ index b447ad9..6b635fb 100644
 
 diff --git a/src/libkrun/src/vmm/linux/pause.rs b/src/libkrun/src/vmm/linux/pause.rs
 new file mode 100644
-index 0000000..afeff19
+index 0000000..e8abdab
 --- /dev/null
 +++ b/src/libkrun/src/vmm/linux/pause.rs
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,119 @@
 +//! Transaction boundary for synchronous KVM pause and snapshot requests.
 +
 +pub(crate) enum PauseFailure {
@@ -1979,9 +1979,40 @@ index 0000000..afeff19
 +    Err(PauseFailure::Rejected(request))
 +}
 +
++// A failed resume can leave devices or vCPUs running. The host must not
++// receive a recoverable error and continue to treat this VM as paused.
++pub(crate) fn resume_or_stop<T>(
++    vm: &mut T,
++    resume: impl FnOnce(&mut T) -> Result<(), String>,
++    stop: impl FnOnce(&mut T, &str),
++) -> Result<(), String> {
++    resume(vm).inspect_err(|error| stop(vm, error))
++}
++
 +#[cfg(test)]
 +mod snapshot_pause_tests {
 +    use super::*;
++
++    #[test]
++    fn explicit_resume_stops_the_vm_after_a_partial_acknowledgement() {
++        let mut paused = [true, true];
++        let mut stopped = false;
++        let result = resume_or_stop(
++            &mut paused,
++            |cpus| {
++                cpus[0] = false;
++                Err("timeout".into())
++            },
++            |cpus, error| {
++                assert_eq!(*cpus, [false, true]);
++                assert_eq!(error, "timeout");
++                stopped = true;
++            },
++        );
++        assert!(stopped);
++        assert!(result.is_err());
++        assert!(resume_or_stop(&mut (), |_| Ok(()), |_, _| panic!()).is_ok());
++    }
 +
 +    #[test]
 +    fn partial_pause_is_rolled_back_before_reporting_timeout() {
@@ -2593,7 +2624,7 @@ index c006459..691ec61 100644
 
  #[derive(Debug, Eq, PartialEq)]
 diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
-index f8652c4..9393fd0 100644
+index f8652c4..da35a5f 100644
 --- a/src/libkrun/src/vmm/mod.rs
 +++ b/src/libkrun/src/vmm/mod.rs
 @@ -27,6 +27,8 @@ mod linux;
@@ -2770,7 +2801,7 @@ index f8652c4..9393fd0 100644
      /// Configures the system for boot.
      #[allow(clippy::too_many_arguments)]
      pub fn configure_system(
-@@ -622,6 +754,16 @@ impl Subscriber for Vmm {
+@@ -622,6 +754,19 @@ impl Subscriber for Vmm {
                  let res = match req {
                      VmCtl::Pause => self.pause(),
                      VmCtl::Resume => self.resume(),
@@ -2779,7 +2810,10 @@ index f8652c4..9393fd0 100644
 +                        let result = if pause || path.is_some() {
 +                            self.sync_pause(path.as_deref())
 +                        } else {
-+                            self.resume()
++                            linux::pause::resume_or_stop(self, Self::resume, |vm, error| {
++                                error!("could not confirm VM resume: {error}");
++                                vm.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
++                            })
 +                        };
 +                        let _ = reply.send(result);
 +                        continue;
