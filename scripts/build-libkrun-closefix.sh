@@ -14,6 +14,7 @@ cache="$PWD/.local/libkrun-closefix"
 mkdir -p "$cache"
 exec 9>"$cache/build.lock"
 flock -n 9 || { echo 'Another closefix build is running.' >&2; exit 1; }
+rustfmt +1.99.0 --version
 sha256sum -c "$patches/SHA256SUMS"
 archive="$cache/libkrun-2.0.0.tar.gz"
 if [[ ! -f "$archive" ]]; then
