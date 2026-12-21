@@ -328,6 +328,50 @@ impl Daemon {
         self.root.path().join("state").join("meta")
     }
 
+    // A sandbox entry or worker can outlive the last service reference.
+    // Wait for its disk lock before editing a manifest or reopening the daemon.
+    pub async fn shut(&self, runtime: &Runtime, old: Arc<Service>) {
+        use fs2::FileExt;
+        let ids = runtime.list().await.unwrap();
+        let weak = Arc::downgrade(&old);
+        drop(old);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while weak.strong_count() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "old service stayed alive"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for id in ids {
+            let lock = self
+                .state_dir()
+                .join("sandboxes")
+                .join(id.to_string())
+                .join("disk.lock");
+            loop {
+                let unlocked = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock)
+                    .ok()
+                    .is_some_and(|file| {
+                        if file.try_lock_exclusive().is_ok() {
+                            let _ = file.unlock();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if unlocked {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{id} stayed locked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
     pub async fn service(&self, runtime: Runtime) -> Arc<Service> {
         self.open_service(
             runtime,
