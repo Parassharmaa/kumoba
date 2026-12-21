@@ -331,8 +331,13 @@ impl Runtime {
         if !sandbox.config().mounts.is_empty() {
             return Err(invalid("cannot transfer host mounts"));
         }
-        sandbox.memory_supported("transferring")?;
         let (disk, dir) = sandbox.disk_files();
+        if super::is_machine(&dir) {
+            return Err(invalid("macOS saves must stay on the original Mac"));
+        }
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(invalid("requires x86_64 Linux"));
+        }
         let producer = if fork {
             Some(sandbox.producer()?)
         } else {

@@ -4022,16 +4022,7 @@ async fn create_hibernated(
         .unwrap()
         .meta
         .id;
-    let weak = Arc::downgrade(&service);
-    drop(service);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while weak.strong_count() > 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "old service stayed alive"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    daemon.shut(&runtime, service).await;
     mark_hibernated(&daemon.state_dir(), &id);
     (daemon.service(runtime).await, id)
 }

@@ -289,7 +289,7 @@ impl Service {
             if state != State::Running {
                 return Err(ApiError::not_started(id));
             }
-            if sandbox.is_paused() {
+            if sandbox.needs_resume() {
                 sandbox.resume().await?;
                 self.observe(&entry, &mut sandbox)?;
                 self.record_memory(&entry, EventKind::Resumed);
@@ -333,6 +333,7 @@ impl Service {
             if self.observe(&entry, &mut sandbox)? != State::Running {
                 return Err(ApiError::not_started(id));
             }
+            sandbox.check_fork_support()?;
             if sandbox.is_paused() {
                 sandbox.resume().await?;
                 self.record_memory(&entry, EventKind::Resumed);
@@ -440,10 +441,10 @@ impl Service {
                 return Err(ApiError::sandbox_not_found(id));
             }
             let changed = state != State::Stopped
+                || sandbox.is_hibernated()
                 || crate::model::stop_marker(&entry.meta()) != stopped_at_ms
-                || expected.is_some_and(|revision| {
-                    sandbox.is_hibernated() || super::transfer::revision(&entry.meta()) != revision
-                })
+                || expected
+                    .is_some_and(|revision| super::transfer::revision(&entry.meta()) != revision)
                 || entry.operations.load(Ordering::SeqCst) > 0;
             if changed {
                 return Err(ApiError::Status(

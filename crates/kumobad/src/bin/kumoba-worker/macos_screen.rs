@@ -23,7 +23,7 @@ use objc2_virtualization::{
     VZUSBMassStorageDeviceConfiguration, VZUSBScreenCoordinatePointingDeviceConfiguration,
     VZVirtioEntropyDeviceConfiguration, VZVirtioGraphicsDeviceConfiguration,
     VZVirtioGraphicsScanoutConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
-    VZVirtualMachineView,
+    VZVirtualMachineState, VZVirtualMachineView,
 };
 use std::{
     cell::RefCell,
@@ -650,6 +650,9 @@ fn side(value: f64) -> Option<u16> {
 
 fn display_size(vm: &Vm) -> Option<(u16, u16)> {
     vm.on_queue(|machine| unsafe {
+        if machine.state() != VZVirtualMachineState::Running {
+            return None;
+        }
         let display = machine
             .graphicsDevices()
             .firstObject()?
@@ -913,7 +916,14 @@ fn attend(vm: &Arc<Vm>, mut stream: UnixStream) -> Result<(), Failure> {
     result
 }
 
+pub fn before_pause(vm: &Vm) {
+    settle_typing(vm, true);
+}
+
 fn act(vm: &Arc<Vm>, viewer: &Arc<Viewer>, size: (f64, f64), kind: u8, payload: &[u8]) {
+    if !vm.on_queue(|machine| unsafe { machine.state() == VZVirtualMachineState::Running }) {
+        return;
+    }
     match (kind, payload) {
         (KEY, &[low, high, down]) => {
             let code = u16::from_le_bytes([low, high]);
@@ -998,7 +1008,9 @@ fn send(vm: &Vm, work: impl FnOnce(&VZVirtualMachine) + Send + 'static) {
     let machine = Shared(vm.machine.0.clone());
     vm.queue.exec_async(move || {
         let machine = machine;
-        autoreleasepool(|_| work(&machine.0));
+        if unsafe { machine.0.state() } == VZVirtualMachineState::Running {
+            autoreleasepool(|_| work(&machine.0));
+        }
     });
 }
 

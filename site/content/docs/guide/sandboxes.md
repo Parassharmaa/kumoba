@@ -81,19 +81,21 @@ Pass the `nextCursor` it prints as `--cursor` to see only what happened since. A
 
 ## Pause, hibernate and fork
 
-On an x86_64 Linux host a sandbox can keep its memory: its processes, open files and anything in `tmpfs` carry on where they were.
+Linux guests on x86_64 Linux and [macOS guests on Apple silicon](/guide/macos#pause-and-hibernate) can keep their processes and open files in memory. Only x86_64 Linux hosts support fork.
 
 ```sh
 kumoba pause "$id"       # freeze the VM; its memory stays in RAM
 kumoba resume "$id"      # carry on; any command resumes it too
 kumoba hibernate "$id"   # save its memory next to the disk and stop it
 kumoba resume "$id"      # restore it, every process where it was
-kumoba fork "$id" --count 3   # three new sandboxes that carry on from this moment
+kumoba fork "$id" --count 3   # Linux only, three copies
 ```
 
-A paused sandbox keeps its running slot and its RAM. A hibernated one frees both, and its saved memory takes about as much disk as the guest has written to its RAM; `kumoba stop` discards it. A fork pauses the sandbox for a moment, then starts each copy with its own disk. Each child gets fresh entropy. If the original had a machine ID, the agent replaces it in each child. The child does not inherit secrets configured through kumobad.
+A paused sandbox keeps its running slot and its RAM. A hibernated one frees both. On Linux its saved memory takes about as much disk as the guest has written to its RAM. On macOS you need APFS and the same Mac for restore. `kumoba stop` discards saved memory.
 
-On each restore from hibernation and in each forked child, kumoba changes the VM generation ID and signals the guest kernel to reseed its random number generator. Pausing and resuming keeps the same ID.
+On x86_64 Linux, a fork pauses the sandbox for a moment, then starts each copy with its own disk. Each child gets fresh entropy. If the original had a machine ID, the agent replaces it in each child. The child does not inherit secrets configured through kumobad.
+
+On x86_64 Linux, kumoba assigns a new VM generation ID to each restored guest and forked child. It signals the guest kernel to reseed its random number generator. Pausing and resuming keeps the same ID.
 
 > [!WARNING]
 > A fork copies everything already in process memory, including keys, TLS sessions and the state of random number and UUID generators. Processes can run before the kernel handles the signal. Fork before starting sensitive applications, or stop them before forking and restart them separately in each child. If you keep them running, arrange for them to reseed their generators, rotate keys that must be unique and establish new sessions before using them.

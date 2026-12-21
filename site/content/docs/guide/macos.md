@@ -73,6 +73,17 @@ This opens the sandbox's screen in your browser, with keyboard and mouse working
 - It needs `kumoba-view-host` next to `kumobad`. The install script puts it there; a `kumobad` built with `cargo install` does not have it.
 - `kumobad` has to run in your logged-in desktop session. Started over SSH or as a boot-time daemon, it has no desktop session to draw the VM's display in, and the live view fails to open.
 
+## Pause and hibernate
+
+Use `kumoba pause` to freeze a running sandbox. It keeps its RAM and one of the two macOS slots. Use `kumoba resume` to continue. Running a command or opening a live view also resumes it.
+
+To free the slot and RAM, use `kumoba hibernate` on a running or paused sandbox. Keep the state directory on APFS. Allow at least the guest's RAM size in free space above the daemon's disk reserve, plus room for device state. kumoba checks Apple's save support for the VM configuration and keeps copy-on-write copies of the disk and auxiliary storage alongside the save.
+
+Use `kumoba resume` or `kumoba start` on the **same Mac**. Reconnect shells and network clients after restore. Reopen the live view if the connection closed. Apple ties the save to the host, and a host update can make it unreadable. Resume and shut down your guests before upgrading or downgrading. Older kumobad versions cannot open a hibernated Mac.
+
+> [!WARNING]
+> If restore fails, kumoba keeps the save for another attempt. To discard it deliberately and boot from disk next time, use `kumoba stop`. You lose unsaved work in RAM. The usual deletion settings still apply to stopped sandboxes.
+
 ## Network and secrets
 
 macOS sandboxes have no network card. All traffic leaves through kumobad's proxy, so [network rules](/guide/network), [secrets](/guide/secrets) and the access log work as they do on Linux.
@@ -83,7 +94,7 @@ Command-line tools that honour `HTTPS_PROXY`, such as `curl`, `pip` and `npm`, r
 
 - **Two at a time.** Apple allows at most two macOS VMs running on a Mac at once, and that includes VMs from other apps such as UTM or Tart. Starting a third fails with `running sandbox capacity exhausted`. Linux sandboxes don't count.
 - **Apple's license.** macOS may run in VMs only on Apple hardware, for software development, testing, macOS Server or personal non-commercial use. Read the macOS license before you build a service on it.
-- **Not yet supported:** host directory mounts and snapshots.
+- Host mounts, snapshots, export and fleet moves are unavailable. Fork is disabled because kumoba has no verified way to restore a second Mac with a distinct machine identity.
 - **Local only.** Linux hosts and the release CI can't run macOS guests. Before a release, `scripts/macos-smoke.sh` checks macOS sandboxes on a Mac.
 
 ## Where things are
