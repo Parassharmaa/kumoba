@@ -10,6 +10,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 - Desktop screenshots and UI trees now return a `stateId`. Use it to reject input when the observation has changed, or send up to 32 ordered inputs together with `kumoba actions`, the HTTP API, MCP or the TypeScript SDK.
 - `kumoba dashboard --open` shows active desktops on one daemon in a live grid. Expand a tile to take control, or share a watch-only dashboard with `kumoba dashboard --watch-only`. The TypeScript SDK exposes `kumoba.dashboard()`.
 
+### Changed
+
+- Linux packages now include libkrun 2.0.0, libkrun_init and libkrunfw 6.1.1. Resume hibernated sandboxes and save work to disk before upgrading. Older memory snapshots start from the existing disk and lose RAM-only state. Existing macOS installations with libkrun 1.x and libkrunfw 5 remain supported.
+
 ## [0.21.0] - 2026-12-15
 
 ### Added

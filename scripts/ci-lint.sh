@@ -19,8 +19,9 @@ if [[ "$host_os" == linux ]]; then
 fi
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 cargo deny --log-level error check
+verify_sha256 < patches/libkrun-2.0.0/SHA256SUMS
 imago=$(awk '/^name = "imago"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
-[[ "$imago" == "$(<patches/libkrun-1.19.8/imago-version)" ]] || { echo "the imago dev-dependency ($imago) must match the imago libkrun links (patches/libkrun-1.19.8/imago-version)" >&2; exit 1; }
+[[ "$imago" == "$(<patches/libkrun-2.0.0/imago-version)" ]] || { echo "the imago dev-dependency ($imago) must match the imago libkrun links (patches/libkrun-2.0.0/imago-version)" >&2; exit 1; }
 shellcheck -x -S warning scripts/*.sh
 bash scripts/release-test.sh
 python3 -I images/default/kumoba-desktop-test.py

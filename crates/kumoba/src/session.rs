@@ -263,7 +263,7 @@ impl Sandbox {
         if self.manifest.memory.is_some() {
             return restored;
         }
-        if memory.directory.starts_with(&self.directory) {
+        if !memory.fork && memory.directory == self.directory.join(MEMORY_DIR) {
             let _ = std::fs::remove_dir_all(&memory.directory);
         }
         if let Err(error) = restored {
@@ -289,7 +289,7 @@ impl Sandbox {
             return Ok(());
         };
         save_manifest(&self.directory, &self.manifest)?;
-        if memory.directory.starts_with(&self.directory) {
+        if !memory.fork && memory.directory == self.directory.join(MEMORY_DIR) {
             let _ = std::fs::remove_dir_all(&memory.directory);
         }
         Ok(())
@@ -1433,6 +1433,48 @@ mod tests {
             serde_json::from_reader(File::open(sandbox.directory.join("manifest.json")).unwrap())
                 .unwrap();
         manifest.config.network
+    }
+
+    #[tokio::test]
+    async fn rejected_memory_retries_the_same_disk_without_deleting_sandbox_files() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = state.path().join("worker");
+        // Record both attempts in the worker logs and refuse to boot.
+        std::fs::write(
+            &worker,
+            "#!/bin/sh\nIFS= read -r config\nprintf '%s' \"$config\" >&2\nexit 125\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"original").unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let disk = sandbox.directory.join("root.raw");
+        std::fs::write(&disk, b"retained").unwrap();
+        // A bad memory path must never cause cleanup to remove the sandbox itself.
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory: sandbox.directory.clone(),
+            fork: false,
+        });
+        assert!(sandbox.start().await.is_err());
+        assert!(sandbox.take_restore_error().is_some());
+        let attempt = |name: &str| -> WorkerConfig {
+            serde_json::from_reader(File::open(sandbox.directory.join(name)).unwrap()).unwrap()
+        };
+        let restore = attempt("worker-restore.log");
+        let cold = attempt("worker.log");
+        assert_eq!(restore.restore.as_ref(), Some(&sandbox.directory));
+        assert_eq!(cold.restore, None);
+        assert_eq!(restore.disk, disk);
+        assert_eq!(cold.disk, disk);
+        assert_eq!(std::fs::read(disk).unwrap(), b"retained");
     }
 
     #[tokio::test]

@@ -460,6 +460,22 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         "gone"
     );
 
+    // A libkrun 1.x hibernation must never be decoded as 2.0 VM state.
+    read(&mut sandbox, "echo retained > /root/upgrade && sync").await?;
+    sandbox.hibernate().await?;
+    let manifest = image.with_file_name("manifest.json");
+    let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+    assert_eq!(header["manifest_version"], 2);
+    assert_eq!(header["libkrun_version"], "2.0.0");
+    header["manifest_version"] = 1.into();
+    header["libkrun_version"] = "1.19.8".into();
+    std::fs::write(&manifest, serde_json::to_vec(&header)?)?;
+    sandbox.resume().await?;
+    assert!(sandbox.take_restore_error().is_some());
+    assert!(!sandbox.is_hibernated());
+    assert_eq!(read(&mut sandbox, "cat /root/upgrade").await?, "retained");
+    assert!(!image.exists());
+
     sandbox.hibernate().await?;
     sandbox.stop().await?;
     assert!(!sandbox.is_hibernated());

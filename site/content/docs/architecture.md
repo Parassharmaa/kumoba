@@ -77,4 +77,4 @@ Secrets live only in the daemon's memory. Clients send them again after a restar
 ## Platforms
 
 - **macOS** uses Hypervisor.framework. The worker is signed with the hypervisor entitlement.
-- **Linux** uses KVM with libkrun 1.19.8 plus a vsock patch that kumoba ships, and libkrunfw 5.6.4 (Linux 6.12.115). The release tarballs include both.
+- **Linux** uses KVM with libkrun 2.0.0, libkrun_init and libkrunfw 6.1.1. The release includes patches for vsock EOF handling and x86_64 memory snapshots. The worker attaches a balloon device for free-page reclamation and maps only the agent and egress sockets, with TSI disabled.
