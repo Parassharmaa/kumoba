@@ -21,7 +21,10 @@ if [[ ! -f "$archive" ]]; then
   mv "$archive.partial" "$archive"
 fi
 printf '%s  %s\n' 4019c747f3aba923cc5ab575d8ba3669056cdced6d8a6286798c5ecd71c8ed21 "$archive" | sha256sum -c -
-source_dir=$(mktemp -d "$cache/source-$mode.XXXXXX")
+# The vsock chdir test encodes its absolute path in sockaddr_un.sun_path.
+# A checkout under the Actions workspace exceeds Linux's 108-byte field.
+source_dir=$(mktemp -d /tmp/krun.XXXXXXXX)
+trap 'rm -rf -- "$source_dir"' EXIT
 tar -xzf "$archive" --strip-components=1 -C "$source_dir"
 imago=$(awk '/^name = "imago"$/ { getline; gsub(/"/, "", $3); print $3 }' "$source_dir/Cargo.lock")
 [[ "$imago" == "$(<"$patches/imago-version")" ]] || { echo "libkrun links imago $imago; update patches/libkrun-2.0.0/imago-version and the imago dev-dependency of the kumoba crate to match" >&2; exit 1; }
