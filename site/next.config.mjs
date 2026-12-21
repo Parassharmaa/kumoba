@@ -31,6 +31,9 @@ const config = {
   trailingSlash: false,
   experimental: {
     inlineCss: true,
+    // The MDX plugin reads repository files and the Cargo version outside
+    // Turbopack's dependency graph. Recompile them on each production build.
+    turbopackFileSystemCacheForBuild: false,
   },
   async headers() {
     return [

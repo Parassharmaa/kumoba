@@ -15,3 +15,17 @@ cd site
 [[ -n "${VERCEL:-}" ]] || npm ci --no-fund --no-audit
 NEXT_TELEMETRY_DISABLED=1 npm run build
 node ../scripts/check-site-links.mjs .next/server/app public
+
+# A cached document can have valid links while still describing an older release.
+version=$(bash ../scripts/version.sh)
+docs=.next/server/app/llms.mdx
+for guide in guide/upgrade ja/guide/upgrade; do
+  grep -Fq "KUMOBA_VERSION=$version bash" "$docs/$guide.md.body" || {
+    echo "$guide must pin the current workspace version $version" >&2
+    exit 1
+  }
+done
+grep -Fq "## [$version] - " "$docs/changelog.md.body" || {
+  echo "The rendered changelog is missing release $version" >&2
+  exit 1
+}
