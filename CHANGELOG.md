@@ -8,6 +8,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 - The TypeScript MCP server avoids repeatedly copying the start of command output and files that arrive in small chunks.
 - Paging through sandbox events and access logs now reuses recent file offsets, so fetching the next page or polling for new events avoids rereading the hour from the start.
+- Listing a directory that exceeds the 8 MiB response limit now tells you to list a smaller directory instead of closing the connection without a reply.
 
 ### Added
 
