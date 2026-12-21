@@ -770,6 +770,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "vstd",
 ]
 
 [[package]]
@@ -805,6 +806,19 @@ name = "kumoba-view-wasm"
 version = "0.22.0"
 dependencies = [
  "kumoba-view-codec",
+]
+
+[[package]]
+name = "kumoba-vmm"
+version = "0.22.0"
+dependencies = [
+ "kumoba-protocol",
+ "libc",
+ "libloading",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "vstd",
 ]
 
 [[package]]

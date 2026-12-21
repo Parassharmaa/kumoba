@@ -17,9 +17,13 @@ base64.workspace = true
 kumoba-protocol.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+vstd.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+[package.metadata.verus]
+verify = true
 
 [lints]
 workspace = true

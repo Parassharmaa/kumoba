@@ -3,6 +3,8 @@ use std::{
     net::TcpListener,
     time::Duration,
 };
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:8080")?;
