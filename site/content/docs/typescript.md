@@ -149,6 +149,16 @@ for await (const entry of kumoba.accessLog({ since: new Date(Date.now() - 3_600_
 
 `list()` without `limit` returns every matching sandbox, newest first, so a cleanup loop over it reaches them all. If the daemon still cuts the list it throws a `KumobaError` with code `list_truncated` instead of returning part of it. `list({ limit })` returns at most `limit` sandboxes and does not say whether more matched. `listPage({ labels, limit })` returns `{ sandboxes, truncated }`, at most `limit` sandboxes (the daemon's default of 1000 when `limit` is left out) and whether more matched.
 
+On a [fleet](/guide/fleet), `listPage()` also sets `truncated` when a host does not answer and names those hosts in `unavailableHosts`. In that case `list()` throws `list_truncated` with `error.unavailableHosts`, even with a limit.
+
+Use `accessLogPage()` to read one page at a time. The result includes `entries`, `truncated`, `nextCursor` and the actual `since` and `until` dates, which default to the last two hours. On a fleet, entries arrive in each host's recorded order, with up to `limit` entries per host. The fleet does not sort entries across hosts by time.
+
+- `truncated` tells you whether a host that answered has more entries. Check `nextCursor` even when `truncated` is false. The cursor keeps a position for every host, including those in `unavailableHosts`.
+- After processing the page, save its cursor and time window. When `page.nextCursor` is set, resume with `kumoba.accessLogPage({ cursor: page.nextCursor, since: page.since, until: page.until })`. Both dates are required with a cursor so the time window stays fixed. If a host is offline the cursor can stay the same. Wait before retrying. Hosts that finished do not send their entries again.
+- `removedHosts` lists hosts the fleet dropped from the cursor on this page. You can no longer read their remaining entries through this fleet.
+
+`accessLog()` fetches pages automatically. If a host is unavailable or removed, the iterator yields that page's entries and then throws `AccessLogIncompleteError`, a `KumobaError` with `unavailableHosts`, `removedHosts`, `nextCursor`, `since` and `until`. If you processed the entries as they arrived, you can resume either method with the same window and the error's cursor when it is present.
+
 `kumoba.info()` returns what the host is, as `GET /v1/info` describes it: a stable `hostId`, the kumoba `version` and `guestProtocolVersion`, each image with its `sha256:` `digest` (`null` while kumobad is still hashing it), the `platform`, the `limits` and the host's `labels`. Against kumobad 0.9 or earlier it throws `not_found`.
 
 `kumoba.drain()` takes the host out of service: from then on `create()` and `run()`, from any client, throw a `KumobaError` with code `draining`, which is not retryable, while running sandboxes carry on. `drain({ strict: true })` also makes `sandbox.start()` of a stopped sandbox throw `draining`. `kumoba.undrain()` puts the host back. `capacity()` and `info()` report `draining` and `drainStrict`. Each `drain()` call sets strictness anew, so `drain()` after `drain({ strict: true })` makes it a plain drain.
@@ -166,12 +176,14 @@ let cursor: string | undefined;
 for (;;) {
   const page = await kumoba.events(cursor ? { cursor } : {});
   for (const event of page.events) console.log(event.type, event.sandboxId, event.at, event.reason);
-  cursor = page.nextCursor ?? cursor;
+  cursor = page.nextCursor ?? undefined;
   if (!page.truncated) await new Promise((resolve) => setTimeout(resolve, 5_000));
 }
 ```
 
 `events()` returns one page of the [event feed](/http-api#events): every sandbox being created, started, stopped (with `reason`) or deleted (with `reason: "disk_pressure"` when kumobad deleted it to make room for a create), and every network change (`network_changed`, with `previousMode`, `mode` and `revoked`, true when it closed open connections), in the order kumobad recorded them, for 72 hours, deleted sandboxes included. Save `nextCursor` to carry on where you left off, also after kumobad or your program restarts. `reset` is true when the cursor came from another kumobad's log and the page starts over from the oldest event; `gap` is true, once, when events after the cursor were deleted after 72 hours before you read them. A stopped sandbox's `info.stoppedAt` is when it stopped, and `info.startedAt` when it last finished booting. `info.networkChangedAt` is when its network policy last changed, the `at` of that `network_changed` event; it is absent until the first change.
+
+On a fleet the order and `limit` apply per host. Check `resetHosts` and `gapHosts` to see which hosts set `reset` or `gap`. The cursor keeps the positions of hosts in `unavailableHosts` so you can pick up their events on a later poll. When the fleet reports a removal, `removedHosts` lists the hosts dropped from the cursor.
 
 ## Cancel a call or give it a time limit
 
@@ -202,6 +214,8 @@ Failures throw `KumobaError` with a `code`, a `retryable` flag and an HTTP-style
 | `unreachable` | kumobad could not be reached, or the connection broke before the reply was complete, for example because kumobad restarted. | `true` |
 | `protocol` | kumobad sent something the SDK does not understand, a download ended early, or a command's output ended without an exit status. | `true` when a download or a command's output ended early, otherwise `false` |
 | `daemon_error` | kumobad started the request but could not run the command and named no code, as a kumobad from 0.14 or earlier does. A newer one sends the code, such as `guest_error`. | `false` |
+| `list_truncated` | `list()` could not return every match without a limit, or a fleet host did not answer. | `false` |
+| `access_log_incomplete` | `accessLog()` reached a partial fleet page. Save the cursor and window before resuming. | `false` |
 | `command_failed` | A shell helper such as `files.mkdir()`, `files.remove()` or a `desktop` method exited non-zero. For `mkdir` and `remove`, `result` holds the command's `RunResult`. | `false` |
 | `invalid_request` | The SDK refused the arguments before asking kumobad, such as an empty command. | `false` |
 
@@ -212,3 +226,5 @@ When one daemon code covers several cases, `reason` tells them apart: `not_start
 Once the SDK has connected to kumobad (after the TLS handshake), a call other than a `GET` may have reached it. If that connection then breaks, the reply breaks off, or a `run()` or `exec` stream ends before the command exits, the error keeps its code (`unreachable`, or `protocol` for a stream that ended) but has `reason: "outcome_unknown"` and `retryable: false`, since the call may have taken effect; a `GET` stays `retryable: true`. Refusals of the client certificate by the TLS layer stay plain `unreachable`, and so does a call that never connected. The SDK keeps idle connections open and reuses them, so a call sent on a reused connection that turns out to be closed or reset also counts as one that may have reached kumobad: it has `reason: "outcome_unknown"` and is not retried for you, even though kumobad may never have seen it. An error from the source you pass to `files.write()` or `files.upload()`, such as a missing local file, is thrown to you unchanged. Retry only calls that are safe to run twice. The same holds for `timeout`: kumobad may have done what the call asked, such as a desktop click, before the time ran out.
 
 `files.read()`, `files.readText()`, `files.stream()` and `files.download()` compare the bytes received with the file size the daemon reports. A download that ends early, for example because the sandbox stopped mid-transfer, throws a `KumobaError` with code `protocol` and `retryable: true` instead of returning a short file. A stream emits it as an `error`.
+
+`files.download(remotePath, localPath)` writes to a temporary file beside `localPath`. It replaces the destination only after checking the download and closing the file. A failure, timeout or cancellation leaves your previous copy intact. You need write access to the directory and to any existing file. The replacement keeps the file's read, write and execute bits. For a pipe or device, use `files.stream()` instead. `files.download()` refuses symbolic links and special files.
