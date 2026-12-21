@@ -376,6 +376,8 @@ Environment, all optional:
   KUMOBAD_IMAGES        name=/path/to/image.raw[,name2=...] (default: $KUMOBA_HOME/images/*.raw)
   KUMOBAD_STATE_DIR     sandbox disks, metadata and keys (default $KUMOBA_HOME/state)
   KUMOBAD_TOKEN_FILE    bearer token, 32 bytes or more (default $KUMOBA_HOME/token, created)
+  KUMOBAD_TRANSFER_TOKEN_FILE  private token for trusted fleet memory transfers over
+                        mutual TLS or a Unix socket (default disabled)
   KUMOBAD_TOKEN_FILE_NEXT  a second token accepted beside it while clients switch over; a
                         missing file means none. SIGHUP re-reads both token files and the
                         TLS files below, keeping the old values if one fails to load

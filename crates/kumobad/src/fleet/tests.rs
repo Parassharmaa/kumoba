@@ -3596,8 +3596,11 @@ async fn a_move_keeps_the_original_when_it_changed_and_finds_a_lost_copy() {
         .create(serde_json::from_str(STOPPED).unwrap(), false)
         .await
         .unwrap();
+    let revision = crate::service::transfer::revision(&created.meta);
     let id = created.meta.id;
-    let key = format!("{}.{id}@0", first.id);
+    let key = format!("disk:{}.{id}@{revision}", first.id);
+    let source = registry.host(&first.id).unwrap();
+    let destination = registry.host(&second.id).unwrap();
     let archive = exported(&first, &id).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let copy = second
@@ -3606,23 +3609,111 @@ async fn a_move_keeps_the_original_when_it_changed_and_finds_a_lost_copy() {
         .await
         .unwrap();
     assert_eq!(
-        super::find_copy(registry, &first.id, &key).await,
+        super::find_copy(std::slice::from_ref(&destination), &source, &id, &key).await,
         Some(format!("{}.{}", second.id, copy.meta.id))
     );
-    let changed = super::settle(registry, &first.id, &id, 1, &second.id, &copy.meta.id).await;
+    // A conflict cannot authorize deleting a published destination. Another
+    // attempt may already be committing the same receipt.
+    let changed = super::settle(&source, &id, 1, &revision, &destination, &json!(copy)).await;
     assert!(changed.unwrap_err().contains("stays on"));
-    assert_eq!((first.sandboxes(), second.sandboxes()), (1, 0));
+    assert_eq!((first.sandboxes(), second.sandboxes()), (1, 1));
 
-    let copy = second
-        .service
-        .import(&archive[..], Some(key.clone()))
-        .await
-        .unwrap();
     let moved = super::relocate(registry, &first.id, &id, None, &mut BTreeMap::new())
         .await
         .unwrap();
     assert_eq!(moved["to"], format!("{}.{}", second.id, copy.meta.id));
     assert_eq!((first.sandboxes(), second.sandboxes()), (0, 1));
+}
+
+#[test]
+fn a_disk_copy_must_preserve_the_idle_hibernation_timer() {
+    let legacy = json!({});
+    let disabled = json!({"autoHibernateMinutes": 0});
+    let enabled = json!({"autoHibernateMinutes": 5});
+    assert!(super::same_disk_settings(&legacy, &disabled));
+    assert!(super::same_disk_settings(&disabled, &legacy));
+    assert!(super::same_disk_settings(&enabled, &enabled));
+    assert!(!super::same_disk_settings(&enabled, &legacy));
+    assert!(!super::same_disk_settings(&enabled, &disabled));
+    assert!(!super::same_disk_settings(
+        &enabled,
+        &json!({"autoHibernateMinutes": 6})
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_move_ignores_memory_receipts_forged_archives_and_other_destinations() {
+    let source = TestHost::new(4, &[]).await;
+    let old = TestHost::new(4, &[]).await;
+    let target = TestHost::new(4, &[]).await;
+    let fleet = TestFleet::new(&[
+        source.new_host(None),
+        old.new_host(None),
+        target.new_host(None),
+    ])
+    .await;
+    let registry = &fleet.fleet.registry;
+    let original = source
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    let id = &original.meta.id;
+    let from = format!("{}.{id}", source.id);
+    let archive = exported(&source, id).await;
+    // A failed memory move followed by stop can keep the stopped marker.
+    // Neither that receipt nor its old unqualified predecessor may authorize deletion.
+    for key in [
+        format!("{from}@0"),
+        format!(
+            "memory:{from}@{}",
+            crate::service::transfer::revision(&original.meta)
+        ),
+    ] {
+        old.service.import(&archive[..], Some(key)).await.unwrap();
+    }
+    let updated = source
+        .service
+        .update(
+            id,
+            serde_json::from_value(json!({"labels":{"team":"updated"},"autoStopMinutes":30}))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .summary;
+    let revision = crate::service::transfer::revision(&updated.meta);
+    let key = format!("disk:{from}@{revision}");
+    let current = exported(&source, id).await;
+    old.service
+        .import(&current[..], Some(key.clone()))
+        .await
+        .unwrap();
+    let forged = target
+        .service
+        .import(&archive[..], Some(key))
+        .await
+        .unwrap();
+    let moved = super::relocate(
+        registry,
+        &source.id,
+        id,
+        Some(&target.id),
+        &mut BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    let (host, local) = super::route::split(moved["to"].as_str().unwrap()).unwrap();
+    assert_eq!(host, target.id);
+    assert_ne!(local, forged.meta.id);
+    assert_eq!(
+        target.service.entry(local).await.unwrap().meta().labels["team"],
+        "updated"
+    );
+    assert_eq!(
+        (source.sandboxes(), old.sandboxes(), target.sandboxes()),
+        (0, 3, 2)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4509,4 +4600,66 @@ async fn a_network_change_through_the_fleet_is_in_its_events_and_the_summary() {
     let (status, _, listed) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
     assert_eq!(status, 200, "{listed}");
     assert_eq!(listed["sandboxes"][0]["networkChangedAtMs"], at);
+}
+
+#[tokio::test]
+async fn a_fleet_cannot_proxy_private_memory_requests_or_turn_a_failed_remote_fork_into_a_local_one()
+ {
+    let source = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[source.new_host(None)]).await;
+    for endpoint in ["probe", "send", "receive", "commit"] {
+        let path = format!("/internal/memory/{endpoint}");
+        assert_eq!(fleet.call("POST", &path, json!({})).await.0, 404);
+    }
+    let (_, _, parent) = fleet
+        .call("POST", "/v1/sandboxes", json!({"image":"default"}))
+        .await;
+    let path = format!("/v1/sandboxes/{}/fork", parent["id"].as_str().unwrap());
+    for body in [json!({}), json!({"host":"auto"}), json!({"host":"other"})] {
+        let (status, _, answer) = fleet.call("POST", &path, body).await;
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(answer["reason"], "not_started");
+    }
+    assert_eq!(
+        fleet
+            .call("POST", &path, json!({"count":0,"host":"auto"}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(source.sandboxes(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_placement_checks_the_whole_fork_and_a_move_can_wait_for_a_slot() {
+    let source = TestHost::new(1, &[]).await;
+    let destination = TestHost::within(2, &[], Some(768)).await;
+    let fleet = TestFleet::new(&[source.new_host(None), destination.new_host(None)]).await;
+    let registry = &fleet.fleet.registry;
+    let from = registry.host(&source.id).unwrap();
+    let to = registry.host(&destination.id).unwrap();
+    let mut plan = super::transfer::Plan {
+        registry,
+        after: 1,
+        source: &from,
+        sandbox: "id",
+        summary: &json!({"memoryMib":512}),
+        fork: Some(serde_json::from_value(json!({"count":2})).unwrap()),
+    };
+    assert_eq!(plan.check(&to).unwrap_err().status(), 429);
+    plan.fork.as_mut().unwrap().count = 1;
+    plan.check(&to).unwrap();
+    let _held = hold(&destination, 1);
+    fleet.poll().await;
+    assert_eq!(plan.check(&to).unwrap_err().status(), 429);
+    plan.fork = None;
+    plan.check(&to).unwrap();
+    let large = json!({"memoryMib":1024});
+    plan.summary = &large;
+    assert_eq!(plan.check(&to).unwrap_err().code(), "exceeds_host_memory");
+    destination
+        .service
+        .set_drain(crate::service::Drain::On { strict: false });
+    fleet.poll().await;
+    assert_eq!(plan.check(&to).unwrap_err().code(), "draining");
 }

@@ -18,6 +18,7 @@ if [[ "$host_os" == linux ]]; then
 else
   command -v zstd >/dev/null || brew install zstd
   bash scripts/build.sh
+  bash scripts/prepare-macos-libkrun.sh
 fi
 bundle=$(bash scripts/package.sh "$version" "$output_dir" | tail -1)
 if [[ "$host_os" == linux ]]; then
@@ -30,7 +31,7 @@ if [[ "$host_os" == linux ]]; then
     getconf GNU_LIBC_VERSION
     /kumoba/bin/kumobad --version
     /kumoba/bin/kumoba --version
-    for file in /kumoba/bin/kumobad /kumoba/bin/kumoba /kumoba/bin/kumoba-worker /kumoba/lib/libkrun.so.1; do
+    for file in /kumoba/bin/kumobad /kumoba/bin/kumoba /kumoba/bin/kumoba-worker /kumoba/lib/libkrun.so.2 /kumoba/lib/libkrun_init.so.0; do
       libraries=$(ldd "$file")
       if grep -q "not found" <<<"$libraries"; then printf "%s\n%s\n" "FAIL $file" "$libraries" >&2; exit 1; fi
       echo "ok   ldd $file"

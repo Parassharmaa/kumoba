@@ -18,10 +18,10 @@ kumobaにはハードウェア仮想化が必要です。Apple silicon Mac、ま
 | Linux(x86_64またはarm64、glibc 2.28以降。RHEL 8、Ubuntu 20.04以降) | `/dev/kvm`への書き込み権限と`zstd` |
 | 共通 | `default`イメージ用に約2GBの空きディスク容量 |
 
-1. macOSの場合は、libkrunをインストールします:
+1. macOSでは`zstd`をインストールします。
 
    ```sh
-   brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd
+   brew install zstd
    ```
 
 2. Linuxの場合は、`zstd`をインストールし、自分のユーザーを`kvm`グループに追加してから再ログインします:
@@ -131,7 +131,6 @@ await sandbox.delete();
 
 | 表示 | 対処 |
 | --- | --- |
-| インストーラーがlibkrunが見つからないと表示する(macOS) | [始める前に](#始める前に)の手順でHomebrewからインストールし、インストーラーをもう一度実行します。[トラブルシューティング](/ja/troubleshooting#インストーラーがlibkrunが見つからないと表示するmacos)も参照してください。 |
 | `/dev/kvm`に書き込めない(Linux) | 自分のユーザーを`kvm`グループに追加して再ログインします。[トラブルシューティング](/ja/troubleshooting#devkvmに書き込めないlinux)も参照してください。 |
 | `kumoba: Cannot reach kumobad` | kumobadが動いていません。別のターミナルで`kumobad`を起動します。[トラブルシューティング](/ja/troubleshooting#kumoba-cannot-reach-kumobadと表示される)も参照してください。 |
 

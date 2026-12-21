@@ -34,6 +34,11 @@ if [[ "$os" == Linux ]]; then
   fs=$(df --output=fstype . | tail -1)
   cpus=$(nproc)
 else
+  if [[ $(sysctl -n kern.hv_support 2>/dev/null) != 1 ]]; then
+    fail "hvf: Hypervisor.framework is unavailable on this host"
+  elif (( $(sw_vers -productVersion | cut -d. -f1) < 15 )); then
+    warn "snapshots: hibernate and fork need macOS 15 or later with kernel GICv3"
+  fi
   total_gib=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
   fs=apfs
   cpus=$(sysctl -n hw.logicalcpu)
@@ -70,8 +75,24 @@ if [[ "$os" == Linux ]]; then
   for lib in "${KUMOBAD_LIBKRUN:-}" "${KUMOBAD_LIBKRUNFW:-}"; do
     [[ -n "$lib" && ! -f "$lib" ]] && fail "library: $lib does not exist"
   done
-  if [[ -z "${KUMOBAD_LIBKRUN:-}" ]] && ! ldconfig -p 2>/dev/null | grep -q libkrun.so.1; then
-    warn "libkrun: not found on the library path; run scripts/prepare-linux-host.sh or set KUMOBAD_LIBKRUN"
+  if [[ -n "${KUMOBAD_LIBKRUN:-}" ]]; then
+    init="$(dirname "$KUMOBAD_LIBKRUN")/libkrun_init.so.0"
+    [[ -f "$init" ]] || fail "library: $init must be beside libkrun.so.2"
+  else
+    libraries=$(ldconfig -p 2>/dev/null || true)
+    if [[ "$libraries" != *libkrun.so.2* || "$libraries" != *libkrun_init.so.0* ]]; then
+      warn "libkrun 2 or libkrun_init missing; run scripts/prepare-linux-host.sh or set KUMOBAD_LIBKRUN"
+    fi
+  fi
+fi
+
+if [[ "$arch" == arm64 || "$arch" == aarch64 ]]; then
+  if [[ -n "${KUMOBAD_LIBKRUN:-}" ]] && command -v nm >/dev/null; then
+    flags=-D
+    [[ "$os" == Darwin ]] && flags=-gU
+    if ! nm "$flags" "$KUMOBAD_LIBKRUN" 2>/dev/null | grep -F 'krun_kumoba_arm_parked_restore_v2' >/dev/null; then
+      warn "snapshots: the selected libkrun lacks Kumoba's ARM restore API"
+    fi
   fi
 fi
 

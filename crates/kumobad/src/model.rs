@@ -373,6 +373,11 @@ pub struct DeleteSecretsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ForkRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Fleet destination host ID, or auto for another compatible host. Defaults to the parent host"
+    )]
+    pub host: Option<String>,
     #[serde(default = "one")]
     #[schemars(description = "How many sandboxes to make, 1 to 16")]
     pub count: u8,

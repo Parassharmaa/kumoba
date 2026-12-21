@@ -273,13 +273,58 @@ async fn read(
     sandbox: &mut kumoba::Sandbox,
     script: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let output = sandbox.exec(shell(script)).await?;
+    let output = sandbox.exec(shell(script)).await.map_err(|error| {
+        format!(
+            "guest command {script:?} failed in {}: {error}",
+            sandbox.id()
+        )
+    })?;
     assert_eq!(
         output.termination,
         Termination::Exited(0),
         "{script}: {output:?}"
     );
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
+}
+
+// The bundled ARM kernel uses DT and disables CONFIG_VIRT_DRIVERS.
+// The ACPI generation ID and its reserved page are x86_64-only.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// Only add_vmfork_randomness emits this notice. The fork agent's entropy
+// ioctls cannot satisfy this check. The GED handler runs asynchronously.
+async fn expect_vm_reseeds(
+    sandbox: &mut kumoba::Sandbox,
+    expected: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let script = "dmesg | grep -c 'crng reseeded due to virtual machine fork' || true";
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let count = read(sandbox, script).await?.parse::<usize>()?;
+        if count >= expected || std::time::Instant::now() >= deadline {
+            assert_eq!(count, expected, "VMGenID reseeds in {}", sandbox.id());
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn saved_generation(
+    state: &std::path::Path,
+    sandbox: &kumoba::Sandbox,
+) -> std::io::Result<[u8; 16]> {
+    use std::os::unix::fs::FileExt;
+
+    // The first RAM region starts at GPA and file offset zero. Read the
+    // reserved page below the RSDP without granting the guest /dev/mem access.
+    let image = state
+        .join("sandboxes")
+        .join(sandbox.id().to_string())
+        .join("memory/memory.img");
+    let mut id = [0; 16];
+    std::fs::File::open(image)?.read_exact_at(&mut id, 0xdf000)?;
+    assert_ne!(id, [0; 16]);
+    Ok(id)
 }
 
 fn number(text: &str) -> f64 {
@@ -294,6 +339,18 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let mut runtime_config = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), state.path())?;
+    // Isolate the two libraries so this test can remove init without touching other VMs.
+    let libs = tempfile::tempdir()?;
+    let init = libs.path().join(kumoba_protocol::KRUN_INIT_LIBRARY);
+    let installed_init = runtime_config
+        .library
+        .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
+    let library = libs
+        .path()
+        .join(runtime_config.library.file_name().unwrap());
+    std::fs::copy(&runtime_config.library, &library)?;
+    std::os::unix::fs::symlink(&installed_init, &init)?;
+    runtime_config.library = library;
     runtime_config.max_running = 3;
     let runtime = Runtime::open(runtime_config).await?;
     let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
@@ -301,11 +358,13 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     config.memory_mib = 512;
     let mut sandbox = runtime.create(config).await?;
     sandbox.start().await?;
+    // The reader can run at any point after restore. Publish the counter
+    // by rename so it never sees an empty file between truncate and write.
     read(
         &mut sandbox,
         "mkdir -p /mnt/ram && mount -t tmpfs ram /mnt/ram && echo parent > /mnt/ram/marker \
          && echo 0123456789abcdef0123456789abcdef > /etc/machine-id \
-         && setsid sh -c 'echo $$ > /mnt/ram/pid; i=0; while true; do i=$((i+1)); echo $i > /mnt/ram/count; sleep 0.1; done' \
+         && setsid sh -c 'echo $$ > /mnt/ram/pid; i=0; while true; do i=$((i+1)); echo $i > /mnt/ram/next && mv /mnt/ram/next /mnt/ram/count || exit 1; sleep 0.1; done' \
             </dev/null >/dev/null 2>&1 & sleep 1; cat /mnt/ram/pid",
     )
     .await?;
@@ -322,13 +381,23 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     sandbox.resume().await?;
     eprintln!("resume took {:?}", timer.elapsed());
     assert!(!sandbox.is_paused());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    expect_vm_reseeds(&mut sandbox, 0).await?;
     let counted = number(&read(&mut sandbox, &alive).await?);
     assert!(counted > 0.0);
 
+    assert_eq!(
+        read(&mut sandbox, "cat /sys/devices/system/cpu/online").await?,
+        "0-1"
+    );
     let uptime = number(&read(&mut sandbox, "cat /proc/uptime").await?);
     let timer = std::time::Instant::now();
     sandbox.hibernate().await?;
     eprintln!("hibernate took {:?}", timer.elapsed());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut generations = std::collections::BTreeSet::new();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    generations.insert(saved_generation(state.path(), &sandbox)?);
     let saved = std::fs::read_dir(
         state
             .path()
@@ -347,6 +416,12 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         sandbox.snapshot().await,
         Err(kumoba::Error::InvalidInput(_))
     ));
+    std::fs::remove_file(&init)?;
+    let error = sandbox.resume().await.unwrap_err();
+    assert!(error.to_string().contains("libkrun_init"), "{error}");
+    assert!(sandbox.is_hibernated());
+    assert_eq!(sandbox.take_restore_error(), None);
+    std::os::unix::fs::symlink(&installed_init, &init)?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let timer = std::time::Instant::now();
     sandbox.resume().await?;
@@ -355,6 +430,8 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     assert_eq!(sandbox.take_restore_error(), None);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
     tokio::time::sleep(Duration::from_millis(500)).await;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    expect_vm_reseeds(&mut sandbox, 1).await?;
     let after = number(&read(&mut sandbox, &alive).await?);
     assert!(
         after > counted,
@@ -364,6 +441,11 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     assert!(
         restored_uptime >= uptime,
         "the guest booted again: uptime {uptime} then {restored_uptime}"
+    );
+    #[cfg(target_arch = "aarch64")]
+    assert!(
+        restored_uptime - uptime < 2.0,
+        "virtual counter included the two seconds spent hibernated"
     );
     let guest_clock = number(&read(&mut sandbox, "date +%s").await?);
     let host_clock = std::time::SystemTime::now()
@@ -381,8 +463,13 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .await?,
         "written"
     );
-    for cycle in 1..=10 {
+    const CYCLES: usize = 10;
+    for cycle in 1..=CYCLES {
+        eprintln!("memory cycle {cycle}: hibernating");
         sandbox.hibernate().await?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(generations.insert(saved_generation(state.path(), &sandbox)?));
+        eprintln!("memory cycle {cycle}: restoring");
         sandbox.resume().await?;
         if let Some(error) = sandbox.take_restore_error() {
             let log = std::fs::read_to_string(
@@ -396,6 +483,8 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
             panic!("restore {cycle} fell back to a cold boot: {error}\n{log}");
         }
         assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        expect_vm_reseeds(&mut sandbox, cycle + 1).await?;
         let again = number(&read(&mut sandbox, &alive).await?);
         assert!(
             again > counted,
@@ -404,15 +493,20 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     }
 
     let timer = std::time::Instant::now();
+    eprintln!("memory cycles complete, forking into two children");
     let mut children = runtime.fork(&mut sandbox, 2).await?;
     eprintln!("fork into 2 took {:?}", timer.elapsed());
     assert_eq!(children.len(), 2);
     assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    expect_vm_reseeds(&mut sandbox, CYCLES + 1).await?;
     let parent_id = read(&mut sandbox, "cat /etc/machine-id").await?;
     let mut identities = std::collections::BTreeSet::new();
     for (index, child) in children.iter_mut().enumerate() {
         assert_eq!(read(child, "cat /mnt/ram/marker").await?, "parent");
         assert_eq!(read(child, "cat /root/after").await?, "written");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        expect_vm_reseeds(child, CYCLES + 2).await?;
         let child_count = number(&read(child, &alive).await?);
         assert!(child_count >= counted);
         let id = read(child, "cat /etc/machine-id").await?;
@@ -442,24 +536,87 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         "parent\nnone"
     );
 
+    for child in &mut children {
+        child.hibernate().await?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(generations.insert(saved_generation(state.path(), child)?));
+    }
     sandbox.hibernate().await?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert!(generations.insert(saved_generation(state.path(), &sandbox)?));
     let image = state
         .path()
         .join("sandboxes")
         .join(sandbox.id().to_string())
         .join("memory/memory.img");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&image)?
-        .set_len(4096)?;
-    sandbox.resume().await?;
-    assert!(sandbox.take_restore_error().is_some());
-    assert!(!sandbox.is_hibernated());
-    assert_eq!(
-        read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
-        "gone"
-    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Failed ARM restore must never silently replace live state with a
+        // disk boot. Repair each damaged input and resume the very same VM.
+        for file in ["memory.img", "manifest.json", "vmstate.json"] {
+            let path = image.with_file_name(file);
+            let original = image.with_file_name("original");
+            std::fs::rename(&path, &original)?;
+            if file == "manifest.json" {
+                let mut header: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&original)?)?;
+                assert_eq!(header["manifest_version"], 3);
+                assert_eq!(header["libkrun_version"], "2.0.0");
+                header["manifest_version"] = 1.into();
+                header["libkrun_version"] = "1.19.8".into();
+                std::fs::write(&path, serde_json::to_vec(&header)?)?;
+            } else if file == "vmstate.json" {
+                let mut state: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&original)?)?;
+                state["vcpus"][1] = serde_json::json!([123, 125]);
+                std::fs::write(&path, serde_json::to_vec(&state)?)?;
+            } else {
+                std::fs::File::create(&path)?.set_len(4096)?;
+            }
+            let error = sandbox.resume().await.unwrap_err();
+            assert!(
+                error.to_string().contains("saved memory retained"),
+                "{error}"
+            );
+            assert!(sandbox.is_hibernated());
+            std::fs::rename(original, &path)?;
+        }
+        sandbox.resume().await?;
+        assert_eq!(sandbox.take_restore_error(), None);
+        assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+        assert!(number(&read(&mut sandbox, &alive).await?) > after);
+    }
 
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&image)?
+            .set_len(4096)?;
+        sandbox.resume().await?;
+        assert!(sandbox.take_restore_error().is_some());
+        assert!(!sandbox.is_hibernated());
+        assert_eq!(
+            read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
+            "gone"
+        );
+
+        // A libkrun 1.x hibernation must never be decoded as 2.0 VM state.
+        read(&mut sandbox, "echo retained > /root/upgrade && sync").await?;
+        sandbox.hibernate().await?;
+        let manifest = image.with_file_name("manifest.json");
+        let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        assert_eq!(header["manifest_version"], 3);
+        assert_eq!(header["libkrun_version"], "2.0.0");
+        header["manifest_version"] = 1.into();
+        header["libkrun_version"] = "1.19.8".into();
+        std::fs::write(&manifest, serde_json::to_vec(&header)?)?;
+        sandbox.resume().await?;
+        assert!(sandbox.take_restore_error().is_some());
+        assert!(!sandbox.is_hibernated());
+        assert_eq!(read(&mut sandbox, "cat /root/upgrade").await?, "retained");
+        assert!(!image.exists());
+    }
     sandbox.hibernate().await?;
     sandbox.stop().await?;
     assert!(!sandbox.is_hibernated());
@@ -474,5 +631,152 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         child.delete().await?;
     }
     sandbox.delete().await?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires x86_64 KVM and Landlock ABI 3; run scripts/test-vm.sh"]
+async fn mounted_folders_keep_handles_and_access_across_restore_and_fork()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    let state = root.join("state");
+    let input = root.join("input");
+    let output = root.join("output");
+    fs::create_dir(&input)?;
+    fs::create_dir(&output)?;
+    fs::write(input.join("lines"), "first\nsecond\nthird\n")?;
+    fs::write(root.join("outside"), "private")?;
+    symlink(root.join("outside"), output.join("escape"))?;
+    let mut host = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), &state)?;
+    host.max_running = 3;
+    let runtime = Runtime::open(host).await?;
+    let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
+    config.mounts = vec![
+        kumoba::HostMount {
+            source: input.clone(),
+            target: "/workspace/in".into(),
+            read_only: true,
+        },
+        kumoba::HostMount {
+            source: output.clone(),
+            target: "/workspace/out".into(),
+            read_only: false,
+        },
+    ];
+    let mut parent = runtime.create(config).await?;
+    parent.start().await?;
+    // Only the first boot opens these files. The shell blocks between
+    // requests with an advanced input offset and a writable output handle.
+    let setup = r#"
+        mkdir -p /mnt/ram && mount -t tmpfs ram /mnt/ram || exit 1
+        setsid sh -ec '
+            exec 3</workspace/in/lines 4>/workspace/out/log
+            cd /workspace/out
+            while read -r line <&3; do
+                echo "$line" >&4
+                echo "$line" > /mnt/ram/result
+                while [ ! -f /mnt/ram/go ]; do sleep 0.05; done
+                rm /mnt/ram/go
+            done
+        ' </dev/null >/dev/null 2>&1 &
+        until test -s /mnt/ram/result; do sleep 0.05; done
+        cat /mnt/ram/result
+    "#;
+    assert_eq!(read(&mut parent, setup).await?, "first");
+    let advance = "rm /mnt/ram/result && touch /mnt/ram/go && \
+        until test -s /mnt/ram/result; do sleep 0.05; done; cat /mnt/ram/result";
+    let protection = r#"
+        cd /workspace || exit 1
+        if echo bad > in/lines || touch in/new || rm in/lines; then exit 1; fi
+        # A guest remount cannot enable writes at the server.
+        mount -t virtiofs -o remount,rw kumoba-0 /workspace/in || exit 1
+        grep -Eq ' /workspace/in virtiofs rw(,| )' /proc/mounts || exit 1
+        if echo bad > in/lines || touch in/new || rm in/lines; then exit 1; fi
+        test "$(grep -c ' /workspace/in ' /proc/mounts)" = 1 &&
+        test "$(grep -c ' /workspace/out ' /proc/mounts)" = 1 &&
+        test "$(cat in/lines | head -1)" = first &&
+        ! cat out/escape
+    "#;
+    read(&mut parent, protection).await?;
+    parent.hibernate().await?;
+    let id = parent.id();
+    let generation = saved_generation(&state, &parent)?;
+    drop(parent);
+
+    fs::rename(&input, root.join("original"))?;
+    let mut parent = runtime.get(id).await?;
+    assert!(parent.set_mounts(vec![]).is_err());
+    assert!(parent.resume().await.is_err());
+    fs::create_dir(&input)?;
+    assert!(
+        parent
+            .resume()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("host folder identity changed")
+    );
+    fs::remove_dir(&input)?;
+    symlink(root.join("original"), &input)?;
+    assert!(parent.resume().await.is_err());
+    fs::remove_file(&input)?;
+    fs::rename(root.join("original"), &input)?;
+
+    // The grant is now valid, but a descriptor refers to a missing,
+    // replaced or redirected file. All three failures precede commit.
+    let log = output.join("log");
+    fs::rename(&log, root.join("saved"))?;
+    let failure = parent.resume().await.unwrap_err();
+    assert!(
+        failure.to_string().contains("saved memory retained"),
+        "{failure}"
+    );
+    fs::write(&log, "replacement")?;
+    assert!(parent.resume().await.is_err());
+    assert_eq!(fs::read_to_string(&log)?, "replacement");
+    fs::remove_file(&log)?;
+    symlink(root.join("outside"), &log)?;
+    assert!(parent.resume().await.is_err());
+    assert!(parent.is_hibernated());
+    assert_eq!(saved_generation(&state, &parent)?, generation);
+    fs::remove_file(&log)?;
+    fs::rename(root.join("saved"), &log)?;
+    parent.resume().await?;
+    expect_vm_reseeds(&mut parent, 1).await?;
+    assert_eq!(read(&mut parent, advance).await?, "second");
+    assert_eq!(fs::read_to_string(&log)?, "first\nsecond\n");
+    read(&mut parent, protection).await?;
+
+    // A failed capture must return the parent's original live descriptors.
+    fs::rename(&log, root.join("held"))?;
+    assert!(runtime.fork(&mut parent, 1).await.is_err());
+    fs::rename(root.join("held"), &log)?;
+    assert_eq!(read(&mut parent, "cat /mnt/ram/result").await?, "second");
+    let children = runtime.fork(&mut parent, 2).await?;
+    for (i, mut child) in children.into_iter().enumerate() {
+        assert_eq!(child.config().mounts, parent.config().mounts);
+        expect_vm_reseeds(&mut child, 2).await?;
+        assert_eq!(read(&mut child, advance).await?, "third");
+        read(&mut child, protection).await?;
+        read(&mut child, &format!("echo child > /workspace/out/child{i}")).await?;
+        assert_eq!(
+            read(&mut parent, &format!("cat /workspace/out/child{i}")).await?,
+            "child"
+        );
+        child.delete().await?;
+    }
+    assert_eq!(read(&mut parent, advance).await?, "third");
+    assert_eq!(fs::read_to_string(&log)?, "first\nsecond\nthird\n");
+    assert_eq!(
+        fs::read_to_string(input.join("lines"))?,
+        "first\nsecond\nthird\n"
+    );
+    assert!(!input.join("new").exists());
+    assert_eq!(fs::read_to_string(root.join("outside"))?, "private");
+    parent.delete().await?;
     Ok(())
 }

@@ -23,7 +23,21 @@ pub struct Daemon {
 fn booting_worker(root: &Path) -> String {
     let boots = root.join("boots");
     format!(
-        "#!/bin/sh\nread -r config\ndir=${{config#*\\\"socket\\\":\\\"}}\ndir=${{dir%%/agent.sock\\\"*}}\nprintf '%s\\n' \"$dir\" >> '{}'\nwhile [ ! -e \"$dir/exit\" ]; do /bin/sleep 0.02; done\nexit \"$(/bin/cat \"$dir/exit\")\"\n",
+        r#"#!/bin/sh
+IFS= read -r config
+case "$config" in
+    "prepare-restore "*)
+        echo restore-ready
+        IFS= read -r command
+        [ "$command" = restore ] || exit 125
+        ;;
+esac
+dir=${{config#*\"socket\":\"}}
+dir=${{dir%%/agent.sock\"*}}
+printf '%s\n' "$dir" >> '{}'
+while [ ! -e "$dir/exit" ]; do /bin/sleep 0.02; done
+exit "$(/bin/cat "$dir/exit")"
+"#,
         boots.display()
     )
 }
@@ -182,6 +196,11 @@ impl Daemon {
             .unwrap();
         let worker = root.path().join("worker");
         std::fs::write(&worker, script(root.path())).unwrap();
+        std::fs::write(
+            root.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
+            b"stub",
+        )
+        .unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(root.path().join("default.raw"), [b'k'; 512]).unwrap();
         Self {
@@ -330,6 +349,50 @@ impl Daemon {
 
     pub fn meta_dir(&self) -> PathBuf {
         self.root.path().join("state").join("meta")
+    }
+
+    // A sandbox entry or worker can outlive the last service reference.
+    // Wait for its disk lock before editing a manifest or reopening the daemon.
+    pub async fn shut(&self, runtime: &Runtime, old: Arc<Service>) {
+        use fs2::FileExt;
+        let ids = runtime.list().await.unwrap();
+        let weak = Arc::downgrade(&old);
+        drop(old);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while weak.strong_count() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "old service stayed alive"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for id in ids {
+            let lock = self
+                .state_dir()
+                .join("sandboxes")
+                .join(id.to_string())
+                .join("disk.lock");
+            loop {
+                let unlocked = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock)
+                    .ok()
+                    .is_some_and(|file| {
+                        if file.try_lock_exclusive().is_ok() {
+                            let _ = file.unlock();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if unlocked {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{id} stayed locked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     pub async fn service(&self, runtime: Runtime) -> Arc<Service> {

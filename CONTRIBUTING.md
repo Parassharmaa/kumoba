@@ -4,15 +4,19 @@
 
 | Host | Needs |
 | --- | --- |
-| macOS 14 or later, Apple silicon | `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw e2fsprogs rustup` |
+| macOS 14 or later, Apple silicon | `brew install e2fsprogs rustup` |
 | Linux, x86_64 or arm64 | `/dev/kvm`, Rust 1.99, and `scripts/prepare-linux-host.sh`, which builds the patched libkrun |
 
-With Nix flakes enabled, `nix develop` provides the pinned Rust toolchain (with the musl guest target), Node.js, lint tools, and on Linux the patched libkrun and libkrunfw already exported as `KUMOBAD_LIBKRUN` and `KUMOBAD_LIBKRUNFW`.
+The [libkrun patch series](patches/libkrun-2.0.0/README.md) targets libkrun 2.0.0. Its separate libkrun_init library must sit beside libkrun, and libkrunfw must provide ABI 6. Existing Apple silicon installations with libkrun 1.x and libkrunfw 5 can keep using the original worker bindings.
+
+With Nix flakes enabled, `nix develop` provides the pinned Rust toolchain (with the musl guest target), Node.js, lint tools, and the patched libkrun and libkrunfw already exported as `KUMOBAD_LIBKRUN` and `KUMOBAD_LIBKRUNFW`.
 
 ```sh
 git clone https://github.com/Parassharmaa/kumoba
 cd kumoba
 scripts/build.sh                 # binaries into .local/bin
+# On Apple silicon, build the private VM libraries before running Linux guests.
+if [ "$(uname -s)" = Darwin ]; then scripts/prepare-macos-libkrun.sh; fi
 scripts/build-image.sh default   # the default image; needs Docker
 scripts/serve.sh                 # kumobad with the built images
 ```
@@ -53,6 +57,8 @@ scripts/ci-lint.sh               # everything the lint CI job checks
 `scripts/ci-lint.sh` runs `cargo fmt --check`, clippy with warnings denied (the lint set is in the workspace `Cargo.toml`), rustdoc, `cargo deny check` for licenses, advisories and sources, shellcheck, actionlint, and Biome plus `tsc` for the SDK. It needs `cargo install cargo-deny`, shellcheck and actionlint. `cargo fmt --all` and `npm run format` in `sdk/typescript` fix most of what it reports. On macOS it skips the Linux-only guest code, which CI covers.
 
 To run the SDK against a real daemon: `scripts/serve.sh` in one terminal, then in another `set -a; source .local/serve/env; set +a; cd sdk/typescript && npm run test:live`.
+
+On Apple silicon, run `scripts/prepare-macos-libkrun.sh` after installing the Rust toolchain and its `aarch64-unknown-linux-musl` target. It installs private libraries into `.local/lib`. `scripts/test-vm.sh` uses these files automatically. For direct Cargo integration tests, set `KUMOBAD_LIBKRUN` and `KUMOBAD_LIBKRUNFW` to the absolute paths of `.local/lib/libkrun.2.dylib` and `.local/lib/libkrunfw.6.dylib`. The [patch notes](patches/libkrun-2.0.0/README.md) describe the ARM hardware requirements.
 
 On Linux run `scripts/prepare-linux-host.sh` once and `source .local/linux-host.env` before the commands above. `scripts/ci-linux.sh` is what CI runs.
 

@@ -396,12 +396,15 @@ pub(super) async fn preview(
             let Some(live) = service.live_socket(&claims.sandbox_id).await? else {
                 return Err(ApiError::not_started(&claims.sandbox_id));
             };
-            tokio::net::UnixStream::connect(&live).await.map_err(|_| {
-                ApiError::Status(
-                    502,
-                    "the live view is not running; ask for the desktop link again".into(),
-                )
-            })
+            if let Ok(stream) = tokio::net::UnixStream::connect(&live).await {
+                return Ok(stream);
+            }
+            // Hibernate retires the old screen socket and its view process.
+            // A valid link can start the viewer against the restored screen.
+            let Some((_view, live)) = service.live_view(&claims.sandbox_id).await? else {
+                return Err(ApiError::not_started(&claims.sandbox_id));
+            };
+            Ok(tokio::net::UnixStream::connect(live).await?)
         } else {
             Ok(agent.connect(claims.port).await?)
         }

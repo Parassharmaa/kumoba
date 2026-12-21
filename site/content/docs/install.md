@@ -17,14 +17,19 @@ The [getting started guide](/getting-started) uses the installer. These are all 
 | TypeScript SDK | `npm install kumoba` |
 | Rust library | `cargo add kumoba` |
 
-The Nix flake bundles the patched libkrun and libkrunfw on Linux, and includes a signed `kumoba-worker` and `kumoba-view-host` on macOS (macOS still needs libkrun and libkrunfw from Homebrew).
+The release and Nix flake include the patched libkrun, libkrun_init and libkrunfw. On macOS they also include a signed `kumoba-worker` and `kumoba-view-host`.
 
 ## Requirements
 
 | Host | Needs |
 | --- | --- |
-| macOS 14 or later, Apple silicon | `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd` |
+| macOS 14 or later, Apple silicon | `brew install zstd` |
 | Linux, x86_64 or arm64, glibc 2.28 or later (RHEL 8, Ubuntu 20.04 and newer) | Write access to `/dev/kvm`, and `zstd`. The release includes the libkrun build kumoba needs. |
+
+For a manual installation on a Mac, libkrun 2 requires `libkrun_init.0.dylib` next to `libkrun.2.dylib` and libkrunfw 6. You can keep an existing libkrun 1.x installation with libkrunfw 5 for ordinary boots. To hibernate or fork Linux sandboxes on ARM, use the bundled libraries on a host with a kernel GICv3. On Apple silicon that requires macOS 15 or later.
+
+> [!WARNING]
+> Before upgrading a Linux host, resume hibernated sandboxes and save work to disk. If the memory format or libkrun version changes, Kumoba boots from the existing disk. Running processes and files held only in RAM are lost.
 
 You need about 2 GB of free disk for the `default` image. `scripts/check-host.sh` in the repository checks a machine and estimates how many sandboxes fit in its memory.
 

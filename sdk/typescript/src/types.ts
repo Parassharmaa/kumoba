@@ -191,6 +191,8 @@ export type PruneResult = {
 };
 
 export type ForkOptions = CallOptions & {
+  /** Fleet host ID, or "auto" to choose another compatible host. Defaults to the parent host. */
+  host?: string;
   /** How many sandboxes to make, 1 to 16. Defaults to 1. */
   count?: number;
   /** Labels to add to the new sandboxes, on top of the ones they copy. */

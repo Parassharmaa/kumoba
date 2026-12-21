@@ -24,7 +24,17 @@ pub fn apply(config: &WorkerConfig) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn apply(config: &WorkerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    // Each fs device is separately pinned and Landlocked by the patched
+    // library. A process-wide union of path rules would mix the grants.
+    kumoba::validate_host_mounts(&config.mounts)?;
+    if config.mount_ids.len() != config.mounts.len() || unsafe { libc::geteuid() } == 0 {
+        return Err("Linux host mounts need pinned folders and an unprivileged worker".into());
+    }
+    Ok(())
+}
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]
 pub fn apply(_: &WorkerConfig) -> Result<(), Box<dyn std::error::Error>> {
     Err("host mounts are disabled without a supported host filesystem confinement backend".into())
 }
@@ -93,6 +103,7 @@ mod tests {
             vcpus: 1,
             memory_mib: 512,
             lock_fd: 3,
+            mount_ids: vec![],
             mounts: vec![HostMount {
                 source: root.join("share"),
                 target: "/workspace/repo".into(),

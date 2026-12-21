@@ -449,6 +449,10 @@
             "description": "Sandbox id",
             "type": "string"
           },
+          "ifRevision": {
+            "description": "Also require this disk move revision. Requires ifStoppedAtMs",
+            "type": "string"
+          },
           "ifStoppedAtMs": {
             "description": "Delete only if the sandbox is still stopped with this stoppedAtMs (0 for one never started); otherwise answer 409 and keep it",
             "type": "integer"
@@ -566,6 +570,10 @@
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
+          },
+          "host": {
+            "description": "Fleet destination host ID, or auto for another compatible host. Defaults to the parent host",
+            "type": ["string", "null"]
           },
           "id": {
             "description": "Sandbox id",
@@ -2480,6 +2488,10 @@
             "description": "Sandbox id",
             "type": "string"
           },
+          "ifRevision": {
+            "description": "Also require this disk move revision. Requires ifStoppedAtMs",
+            "type": "string"
+          },
           "ifStoppedAtMs": {
             "description": "Delete only if the sandbox is still stopped with this stoppedAtMs (0 for one never started); otherwise answer 409 and keep it",
             "type": "integer"
@@ -2597,6 +2609,10 @@
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
+          },
+          "host": {
+            "description": "Fleet destination host ID, or auto for another compatible host. Defaults to the parent host",
+            "type": ["string", "null"]
           },
           "id": {
             "description": "Sandbox id",

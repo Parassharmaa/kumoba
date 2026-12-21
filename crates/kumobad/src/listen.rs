@@ -350,7 +350,9 @@ fn accept<H: Handler>(
     let acceptors = tls.acceptors();
     let pairing = acceptors.pairing && listener == http::Listener::Api;
     let acceptor = match listener {
-        http::Listener::Api | http::Listener::Pairing(_) => acceptors.api,
+        http::Listener::Api | http::Listener::SecureApi | http::Listener::Pairing(_) => {
+            acceptors.api
+        }
         http::Listener::Browser => acceptors.preview,
     };
     tokio::spawn(async move {
@@ -359,6 +361,8 @@ fn accept<H: Handler>(
                 Ok(Ok(stream)) => {
                     let listener = if pairing && !presented_certificate(&stream) {
                         http::Listener::Pairing(peer.map(|peer| peer.ip()))
+                    } else if listener == http::Listener::Api && presented_certificate(&stream) {
+                        http::Listener::SecureApi
                     } else {
                         listener
                     };
@@ -565,7 +569,7 @@ impl Listening {
                         Ok((stream, _)) => serve(
                             Permitted::new(stream, permit),
                             handler.clone(),
-                            http::Listener::Api,
+                            http::Listener::SecureApi,
                             limits,
                         ),
                         Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
@@ -579,7 +583,9 @@ impl Listening {
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             let name = match tcp.kind {
-                http::Listener::Api | http::Listener::Pairing(_) => "api",
+                http::Listener::Api | http::Listener::SecureApi | http::Listener::Pairing(_) => {
+                    "api"
+                }
                 http::Listener::Browser => "preview",
             };
             tasks.push(tokio::spawn(async move {

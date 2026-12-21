@@ -1,3 +1,4 @@
+mod macos;
 use crate::{
     BootFailure, Command, Error, ExecOutput, ExecSummary, GuestPath, Network, Result, SandboxId,
     State, StopOutcome, Termination,
@@ -60,7 +61,7 @@ impl Export {
 pub struct Sandbox {
     inner: Arc<Inner>,
     directory: PathBuf,
-    manifest: Manifest,
+    pub(crate) manifest: Manifest,
     lock: File,
     phase: Phase,
     copying: Arc<AtomicBool>,
@@ -74,6 +75,7 @@ enum Phase {
     Deleted,
 }
 struct Running {
+    producer: Option<crate::transfer::Producer>,
     owner: Option<ChildStdin>,
     control: Option<Lines<BufReader<ChildStdout>>>,
     paused: bool,
@@ -162,7 +164,7 @@ impl Drop for CancelGuard<'_> {
         }
     }
 }
-struct CopyGuard(Arc<AtomicBool>);
+pub(crate) struct CopyGuard(Arc<AtomicBool>);
 impl Drop for CopyGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -239,13 +241,20 @@ impl Sandbox {
         Ok(())
     }
     pub async fn start(&mut self) -> Result<()> {
-        self.boot(None).await
+        self.boot(None, None).await
     }
     pub async fn start_reserved(&mut self, reservation: Reservation) -> Result<()> {
-        self.boot(Some(reservation)).await
+        self.boot(Some(reservation), None).await
     }
     pub fn is_paused(&self) -> bool {
         matches!(&self.phase, Phase::Running(vm) if vm.paused && !vm.tainted)
+    }
+    /// A native VM can be running while its agent still needs to reconnect
+    /// after a cancelled or failed clock exchange.
+    pub fn needs_resume(&self) -> bool {
+        self.is_paused()
+            || matches!(&self.phase, Phase::Running(vm)
+            if !vm.tainted && vm.os == "macos" && vm.agent.is_none())
     }
     pub fn is_hibernated(&self) -> bool {
         matches!(self.phase, Phase::Stopped) && self.manifest.memory.is_some()
@@ -253,17 +262,53 @@ impl Sandbox {
     pub fn take_restore_error(&mut self) -> Option<String> {
         self.restore_error.take()
     }
-    async fn boot(&mut self, reservation: Option<Reservation>) -> Result<()> {
+    pub(crate) async fn boot(
+        &mut self,
+        reservation: Option<Reservation>,
+        expected: Option<&crate::transfer::Producer>,
+    ) -> Result<()> {
+        // Native saves need neither libkrun nor its preparation handshake.
+        if self.manifest.version == crate::runtime::MACOS_SAVED {
+            return self.restore_native(reservation).await;
+        }
         let Some(memory) = self.manifest.memory.clone() else {
-            return self.boot_with(reservation, None).await;
+            return self.boot_with(reservation, None, None).await;
         };
+        let init = self
+            .inner
+            .config
+            .library
+            .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
+        if !init.is_file() {
+            return Err(Error::Boot(format!(
+                "libkrun 2 requires {}; saved memory retained",
+                init.display()
+            )));
+        }
+        self.memory_supported("restoring")?;
+        self.check_checkpoint_mounts()?;
+        if memory.transferred {
+            let origin = memory.origin.clone().ok_or(Error::Integrity)?;
+            let config = self.inner.config.clone();
+            let directory = memory.directory.clone();
+            let shape = self.config().clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                let stamp = crate::transfer::Producer::stamp(&config)?;
+                origin.verify(stamp.profile(&config)?, &directory, &shape)?;
+                Ok::<_, Error>(stamp)
+            })
+            .await??;
+            return self
+                .restore_transferred(reservation, memory.directory, &verified, save_manifest)
+                .await;
+        }
         let restored = self
-            .boot_with(reservation, Some(memory.directory.clone()))
+            .boot_with(reservation, Some(memory.directory.clone()), expected)
             .await;
         if self.manifest.memory.is_some() {
             return restored;
         }
-        if memory.directory.starts_with(&self.directory) {
+        if !memory.fork && memory.directory == self.directory.join(MEMORY_DIR) {
             let _ = std::fs::remove_dir_all(&memory.directory);
         }
         if let Err(error) = restored {
@@ -272,7 +317,19 @@ impl Sandbox {
                 self.directory.join("worker.log"),
                 self.directory.join("worker-restore.log"),
             );
-            return self.boot_with(None, None).await;
+            // A committed ARM VM may already have changed the disk. Replaying
+            // RAM or returning a cold boot as a successful fork is unsafe.
+            if cfg!(target_arch = "aarch64") {
+                return Err(Error::Memory(format!(
+                    "the VM failed after committing the restore. Saved memory cannot be replayed safely. Start again to boot from disk. {error}"
+                )));
+            }
+            // A cold boot would lose the mounted guest's state and could
+            // leave a fork looking successful without its copied processes.
+            if memory.fork || !self.config().mounts.is_empty() {
+                return Err(error);
+            }
+            return self.boot_with(None, None, None).await;
         }
         let refreshed = match self.set_guest_clock().await {
             Ok(()) if memory.fork => self.new_identity().await,
@@ -284,13 +341,75 @@ impl Sandbox {
         }
         Ok(())
     }
+    async fn restore_transferred(
+        &mut self,
+        reservation: Option<Reservation>,
+        directory: PathBuf,
+        verified: &crate::transfer::Producer,
+        save: fn(&std::path::Path, &Manifest) -> Result<()>,
+    ) -> Result<()> {
+        let result = async {
+            self.boot_with(reservation, Some(directory), Some(verified))
+                .await?;
+            self.set_guest_clock().await?;
+            self.discard_with(save)
+        }
+        .await;
+        if let Err(error) = result {
+            self.restore_error = Some(error.to_string());
+            // The pre-restore manifest remains authoritative. Don't call force_stop:
+            // it persists a dirty manifest and can fail before we roll the disk back.
+            if let Phase::Running(vm) = &mut self.phase {
+                vm.request_kill();
+                vm.wait().await?;
+            }
+            self.end_run();
+            crate::transfer::rollback(&self.directory, self.manifest.disk)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn discard_memory(&mut self) -> Result<()> {
-        let Some(memory) = self.manifest.memory.take() else {
+        if self.manifest.version == crate::runtime::MACOS_SAVED {
+            self.reset_native_storage()?;
+            return self.consume_native();
+        }
+        self.discard_with(save_manifest)
+    }
+
+    fn discard_with(
+        &mut self,
+        save: impl FnOnce(&std::path::Path, &Manifest) -> Result<()>,
+    ) -> Result<()> {
+        let Some(memory) = &self.manifest.memory else {
             return Ok(());
         };
-        save_manifest(&self.directory, &self.manifest)?;
-        if memory.directory.starts_with(&self.directory) {
-            let _ = std::fs::remove_dir_all(&memory.directory);
+        let remove = !memory.fork && memory.directory == self.directory.join(MEMORY_DIR);
+        let next = Manifest {
+            memory: None,
+            clean: self.manifest.clean && !matches!(self.phase, Phase::Running(_)),
+            ..self.manifest.clone()
+        };
+        if memory.transferred && remove {
+            // A directory sync can fail *after* the atomic manifest replacement.
+            // Keep the old inode available without allocating another file on
+            // the error path, even if the filesystem is completely full.
+            let original = self.directory.join("manifest.json");
+            let hold = tempfile::tempdir_in(&memory.directory)?;
+            let previous = hold.path().join("previous");
+            std::fs::hard_link(&original, &previous)?;
+            if let Err(error) = save(&self.directory, &next) {
+                std::fs::rename(previous, original)?;
+                File::open(&self.directory)?.sync_all()?;
+                return Err(error);
+            }
+        } else {
+            save(&self.directory, &next)?;
+        }
+        self.manifest = next;
+        if remove {
+            let _ = std::fs::remove_dir_all(self.directory.join(MEMORY_DIR));
         }
         Ok(())
     }
@@ -313,15 +432,50 @@ impl Sandbox {
             _ => Err(Error::Protocol("unexpected identity response".into())),
         }
     }
-    pub(crate) fn memory_supported(&self, operation: &str) -> Result<()> {
+    pub fn check_fork_support(&self) -> Result<()> {
         if crate::runtime::is_machine(&self.directory) {
+            return Err(Error::InvalidInput("forking macOS sandboxes is unsupported: kumoba cannot safely duplicate a Mac identity".into()));
+        }
+        self.check_checkpoint_mounts()?;
+        self.memory_supported("forking")
+    }
+
+    fn check_checkpoint_mounts(&self) -> Result<()> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && !self.config().mounts.is_empty()
+        {
+            return Err(Error::InvalidInput(
+                "checkpointing host folders requires x86_64 Linux".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn memory_supported(&self, operation: &str) -> Result<()> {
+        if crate::runtime::is_machine(&self.directory) {
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                return Ok(());
+            }
             return Err(Error::InvalidInput(format!(
-                "{operation} macOS sandboxes is not supported yet"
+                "{operation} macOS sandboxes needs an Apple silicon Mac"
             )));
         }
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        #[cfg(target_os = "macos")]
+        if self.inner.config.uses_legacy_krun() {
             return Err(Error::InvalidInput(format!(
-                "{operation} a sandbox needs an x86_64 Linux host"
+                "{operation} a sandbox requires Kumoba's patched libkrun 2, not legacy libkrun"
+            )));
+        }
+        if cfg!(target_arch = "aarch64")
+            && !self
+                .inner
+                .config
+                .library
+                .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY)
+                .is_file()
+        {
+            return Err(Error::InvalidInput(format!(
+                "{operation} a sandbox requires Kumoba's patched libkrun 2 and libkrun_init"
             )));
         }
         Ok(())
@@ -374,6 +528,9 @@ impl Sandbox {
         if self.is_paused() {
             return Ok(());
         }
+        if crate::runtime::is_machine(&self.directory) {
+            return self.native_vm()?.pause_native().await;
+        }
         self.control("pause").await?;
         if let Phase::Running(vm) = &mut self.phase {
             vm.paused = true;
@@ -381,14 +538,17 @@ impl Sandbox {
         Ok(())
     }
     pub async fn resume(&mut self) -> Result<()> {
-        if self.is_hibernated() {
-            return self.boot(None).await;
+        if self.is_hibernated() || self.manifest.version == crate::runtime::MACOS_SAVED {
+            return self.boot(None, None).await;
         }
         if self.state()? != State::Running {
             return Err(Error::NotRunning);
         }
-        if !self.is_paused() {
+        if !self.needs_resume() {
             return Ok(());
+        }
+        if crate::runtime::is_machine(&self.directory) {
+            return self.native_vm()?.resume_native().await;
         }
         self.control("resume").await?;
         if let Phase::Running(vm) = &mut self.phase {
@@ -398,18 +558,18 @@ impl Sandbox {
     }
     pub async fn hibernate(&mut self) -> Result<()> {
         self.memory_supported("hibernating")?;
-        if !self.manifest.config.mounts.is_empty() {
-            return Err(Error::InvalidInput(
-                "hibernating a sandbox with host mounts is not supported yet".into(),
-            ));
-        }
+        self.check_checkpoint_mounts()?;
         if self.state()? != State::Running {
             return Err(Error::NotRunning);
+        }
+        if crate::runtime::is_machine(&self.directory) {
+            return self.hibernate_native().await;
         }
         let directory = self.directory.join(MEMORY_DIR);
         if directory.exists() {
             std::fs::remove_dir_all(&directory)?;
         }
+        let producer = self.producer().ok();
         self.checkpoint(&directory).await?;
         if let Phase::Running(vm) = &mut self.phase {
             vm.egress.hibernating();
@@ -418,24 +578,46 @@ impl Sandbox {
         }
         self.end_run();
         self.manifest.clean = true;
+        let config = self.inner.config.clone();
+        let path = directory.clone();
+        let origin = tokio::task::spawn_blocking(move || {
+            crate::transfer::Origin::capture(
+                producer.ok_or(Error::Integrity)?.profile(&config)?,
+                &path,
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
         self.manifest.memory = Some(crate::runtime::SavedMemory {
             directory,
             fork: false,
+            origin,
+            transferred: false,
         });
         save_manifest(&self.directory, &self.manifest)?;
         Ok(())
     }
+    pub(crate) fn fork_mounts(
+        &self,
+        runtime: &Arc<Inner>,
+    ) -> Result<Vec<kumoba_protocol::MountIdentity>> {
+        if !self.config().mounts.is_empty() && !Arc::ptr_eq(&self.inner, runtime) {
+            return Err(Error::InvalidInput(
+                "cannot transfer host mounts to another runtime".into(),
+            ));
+        }
+        Ok(self.manifest.mount_ids.clone())
+    }
+
     pub(crate) async fn checkpoint(&mut self, directory: &std::path::Path) -> Result<()> {
         let command = directory
             .to_str()
             .filter(|path| !path.contains('\n'))
             .ok_or_else(|| Error::InvalidInput("unusable memory snapshot path".into()))?;
-        let was_paused = self.is_paused();
+        // The synchronous VMM operation restores the previous run state on error.
         if let Err(error) = self.control(&format!("snapshot {command}")).await {
             let _ = std::fs::remove_dir_all(directory);
-            if matches!(error, Error::Memory(_)) && !was_paused {
-                let _ = self.control("resume").await;
-            }
             return Err(error);
         }
         if let Phase::Running(vm) = &mut self.phase {
@@ -443,16 +625,129 @@ impl Sandbox {
         }
         Ok(())
     }
+    pub(crate) fn producer(&self) -> Result<crate::transfer::Producer> {
+        let Phase::Running(vm) = &self.phase else {
+            return Err(Error::NotRunning);
+        };
+        vm.producer
+            .clone()
+            .ok_or_else(|| Error::Memory("missing worker or library identity at boot".into()))
+    }
+    pub(crate) fn hold_disk(&self) -> Result<(CopyGuard, File)> {
+        self.available()?;
+        let lock = self.lock.try_clone()?;
+        self.copying.store(true, Ordering::Release);
+        Ok((CopyGuard(self.copying.clone()), lock))
+    }
     pub(crate) fn disk_files(&self) -> (crate::runtime::Disk, PathBuf) {
         (self.manifest.disk, self.directory.clone())
     }
+    fn worker_process(&self) -> Result<tokio::process::Command> {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(self.directory.join("worker.log"))?;
+        let mut process = tokio::process::Command::new(&self.inner.config.worker);
+        process
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .process_group(0)
+            .kill_on_drop(true);
+        let fd = self.lock.as_raw_fd();
+        #[cfg(target_os = "macos")]
+        process.env(
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            self.inner.config.firmware.parent().unwrap(),
+        );
+        #[cfg(target_os = "linux")]
+        process.env(
+            "LD_LIBRARY_PATH",
+            self.inner.config.firmware.parent().unwrap(),
+        );
+        unsafe {
+            process.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(process)
+    }
+
+    // The receiver runs the real restore path on disposable disk files, up to
+    // (but excluding) device resume and KVM_RUN. Readiness alone only says the
+    // worker loaded its libraries. Never send COMMIT_RESTORE in this path.
+    pub(crate) async fn validate_move(&self, scratch: &std::path::Path) -> Result<()> {
+        let sockets = tempfile::tempdir()?;
+        let (disk, disk_format) = self.manifest.disk.worker(scratch);
+        let worker = WorkerConfig {
+            version: VERSION,
+            library: self.inner.config.library.clone(),
+            firmware: self.inner.config.firmware.clone(),
+            disk,
+            socket: sockets.path().join("agent.sock"),
+            egress_socket: Some(sockets.path().join("egress.sock")),
+            console: "/dev/null".into(),
+            vcpus: self.config().vcpus,
+            memory_mib: self.config().memory_mib,
+            lock_fd: self.lock.as_raw_fd(),
+            mounts: Vec::new(),
+            mount_ids: Vec::new(),
+            machine: None,
+            disk_format,
+            restore: Some(self.directory.join(MEMORY_DIR)),
+        };
+        let mut child = self.worker_process()?.spawn()?;
+        let mut owner = child.stdin.take().unwrap();
+        let mut control = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut config = serde_json::to_vec(&worker)?;
+        config.push(b'\n');
+        let accepted = tokio::time::timeout(self.inner.config.boot_timeout, async {
+            owner
+                .write_all(kumoba_protocol::PREPARE_RESTORE.as_bytes())
+                .await?;
+            owner.write_all(&config).await?;
+            owner.flush().await?;
+            if control.next_line().await?.as_deref() != Some(kumoba_protocol::RESTORE_READY) {
+                return Ok::<_, std::io::Error>(false);
+            }
+            owner
+                .write_all(kumoba_protocol::CHECK_RESTORE.as_bytes())
+                .await?;
+            owner.flush().await?;
+            Ok(
+                control.next_line().await?.as_deref() == Some(kumoba_protocol::RESTORE_VALID)
+                    && child.wait().await?.success(),
+            )
+        })
+        .await;
+        if !matches!(accepted, Ok(Ok(true))) {
+            let _ = child.kill().await;
+            return Err(Error::BootFailed(BootFailure::with_log(
+                "destination VMM rejected the checkpoint",
+                self.directory.join("worker.log"),
+            )));
+        }
+        Ok(())
+    }
+
     async fn boot_with(
         &mut self,
         reservation: Option<Reservation>,
         restore: Option<PathBuf>,
+        expected: Option<&crate::transfer::Producer>,
     ) -> Result<()> {
         self.available()?;
         self.manifest.config.validate()?;
+        if self.manifest.mount_ids != crate::mounts::identities(self.config(), &self.inner.config)?
+        {
+            return Err(Error::InvalidInput("host folder identity changed".into()));
+        }
         self.inner.validate_secrets(&self.manifest.config)?;
         if self.state()? == State::Running {
             if matches!(&self.phase,Phase::Running(vm) if !vm.tainted) {
@@ -461,6 +756,9 @@ impl Sandbox {
             self.force_stop().await?;
         }
         let machine = crate::runtime::is_machine(&self.directory).then(|| self.directory.clone());
+        if self.manifest.version == crate::runtime::MACOS_SAVED && machine.is_none() {
+            return Err(Error::Memory("missing macOS machine configuration".into()));
+        }
         if machine.is_some() && !self.manifest.config.mounts.is_empty() {
             return Err(Error::InvalidInput(
                 "host mounts are not supported in macOS sandboxes yet".into(),
@@ -515,6 +813,10 @@ impl Sandbox {
             tokio::task::spawn_blocking(move || crate::layer::repair(&layer, &base)).await??;
         }
         let egress = broker.policy();
+        let native_restore = self.manifest.version == crate::runtime::MACOS_SAVED;
+        if native_restore {
+            self.reset_native_storage()?;
+        }
         let worker = WorkerConfig {
             version: VERSION,
             library: self.inner.config.library.clone(),
@@ -527,54 +829,80 @@ impl Sandbox {
             memory_mib: self.manifest.config.memory_mib,
             lock_fd: self.lock.as_raw_fd(),
             mounts: self.manifest.config.mounts.clone(),
-            machine,
+            mount_ids: self.manifest.mount_ids.clone(),
+            // The native source is either the machine or its saved state.
+            // Older workers cannot cold-boot the latter (no machine.json).
+            // Reserve WorkerConfig.restore for libkrun's prepare/commit.
+            machine: if native_restore {
+                Some(self.directory.join(MEMORY_DIR))
+            } else {
+                machine
+            },
             disk_format,
             restore,
         };
-        if worker.restore.is_some() {
-            self.manifest.memory = None;
-        }
-        self.manifest.clean = false;
-        save_manifest(&self.directory, &self.manifest)?;
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(self.directory.join("worker.log"))?;
-        let mut process = tokio::process::Command::new(&self.inner.config.worker);
-        process
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(log)
-            .process_group(0)
-            .kill_on_drop(true);
-        let fd = self.lock.as_raw_fd();
-        #[cfg(target_os = "macos")]
-        process.env(
-            "DYLD_FALLBACK_LIBRARY_PATH",
-            self.inner.config.firmware.parent().unwrap(),
-        );
-        #[cfg(target_os = "linux")]
-        process.env(
-            "LD_LIBRARY_PATH",
-            self.inner.config.firmware.parent().unwrap(),
-        );
-        unsafe {
-            process.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        let mut encoded = serde_json::to_vec(&worker)?;
+        encoded.push(b'\n');
+        let mut process = self.worker_process()?;
+        let producer = crate::transfer::Producer::stamp(&self.inner.config).ok();
+        if expected.is_some() && expected != producer.as_ref() {
+            return Err(Error::Integrity);
         }
         let mut child = process.spawn()?;
-        let owner = child.stdin.take().unwrap();
-        let control = child
-            .stdout
-            .take()
-            .map(|output| BufReader::new(output).lines());
+        let mut owner = child.stdin.take().unwrap();
+        let mut control = BufReader::new(child.stdout.take().unwrap()).lines();
+        if worker.restore.is_some() {
+            // The worker must load the libraries and resolve the restore API before
+            // we consume the snapshot. It cannot start vCPUs until we commit below.
+            let prepared = tokio::time::timeout(boot_timeout, async {
+                owner
+                    .write_all(kumoba_protocol::PREPARE_RESTORE.as_bytes())
+                    .await?;
+                owner.write_all(&encoded).await?;
+                owner.flush().await?;
+                control.next_line().await
+            })
+            .await;
+            if !matches!(prepared, Ok(Ok(Some(ref line))) if line == kumoba_protocol::RESTORE_READY)
+            {
+                // The worker inherited disk.lock. Reap it before allowing
+                // immediate adoption of the still-retryable checkpoint.
+                let _ = child.start_kill();
+                child.wait().await?;
+                return Err(Error::BootFailed(BootFailure::with_log(
+                    "worker could not prepare restore; saved memory retained",
+                    self.directory.join("worker.log"),
+                )));
+            }
+            // A package upgrade during preparation must not let a different
+            // worker consume the checkpoint or execute a remote fork.
+            if let Some(verified) = expected
+                && let Err(error) = verified.check(&self.inner.config)
+            {
+                let _ = child.start_kill();
+                child.wait().await?;
+                return Err(error);
+            }
+            encoded = kumoba_protocol::COMMIT_RESTORE.as_bytes().to_vec();
+        }
+        // Only restore_native consumes a native save, after agent readiness,
+        // clock synchronization and trust setup have succeeded.
+        if self.manifest.memory.as_ref().is_some_and(|m| m.transferred) {
+            // Keep the durable memory reference intact through the worker's
+            // restore and guest initialization. Only then can we consume it.
+            let inner = self.inner.clone();
+            let (disk, directory) = self.disk_files();
+            tokio::task::spawn_blocking(move || inner.backup(&directory, disk)).await??;
+        } else if !native_restore {
+            let memory = self.manifest.memory.take();
+            let clean = self.manifest.clean;
+            self.manifest.clean = false;
+            if let Err(error) = save_manifest(&self.directory, &self.manifest) {
+                self.manifest.memory = memory;
+                self.manifest.clean = clean;
+                return Err(error);
+            }
+        }
         let (kill, mut kill_rx) = oneshot::channel();
         let (exit_tx, exit) = watch::channel(None);
         let inner = self.inner.clone();
@@ -605,8 +933,9 @@ impl Sandbox {
             drop(inner);
         });
         self.phase = Phase::Running(Box::new(Running {
+            producer,
             owner: Some(owner),
-            control,
+            control: Some(control),
             paused: false,
             socket,
             agent: None,
@@ -626,8 +955,6 @@ impl Sandbox {
             unreachable!()
         };
         let mut guard = CancelGuard { vm, armed: true };
-        let mut encoded = serde_json::to_vec(&worker)?;
-        encoded.push(b'\n');
         let owner = guard.vm.owner.as_mut().unwrap();
         let sent = match owner.write_all(&encoded).await {
             Ok(()) => owner.flush().await,
@@ -665,7 +992,7 @@ impl Sandbox {
                     })) =
                         tokio::time::timeout(Duration::from_millis(300), receive(&mut socket)).await
                 {
-                    if machine_vm && (version != VERSION || !clock) {
+                    if machine_vm && (version != VERSION || !clock || os != "macos") {
                         return Err(Error::Protocol(OUTDATED_MACOS_AGENT.into()));
                     }
                     if version != VERSION {
@@ -699,7 +1026,10 @@ impl Sandbox {
             self.force_stop().await?;
             return Err(error);
         }
-        if let Err(error) = self.mount_host_directories().await {
+        // The restored kernel already has the original mounts and open files.
+        if worker.restore.is_none()
+            && let Err(error) = self.mount_host_directories().await
+        {
             self.force_stop().await?;
             return Err(error);
         }
@@ -726,6 +1056,11 @@ impl Sandbox {
         if self.state()? != State::Stopped {
             return Err(Error::Busy);
         }
+        if self.is_hibernated() {
+            return Err(Error::InvalidInput(
+                "resume or stop the sandbox before changing host mounts".into(),
+            ));
+        }
         if !mounts.is_empty() && crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput(
                 "host mounts are not supported in macOS sandboxes yet".into(),
@@ -734,9 +1069,12 @@ impl Sandbox {
         let mut next = self.manifest.config.clone();
         next.mounts = mounts;
         next.validate()?;
+        let ids = crate::mounts::identities(&next, &self.inner.config)?;
+        let previous_ids = std::mem::replace(&mut self.manifest.mount_ids, ids);
         let previous = std::mem::replace(&mut self.manifest.config, next);
         if let Err(error) = save_manifest(&self.directory, &self.manifest) {
             self.manifest.config = previous;
+            self.manifest.mount_ids = previous_ids;
             return Err(error);
         }
         Ok(())
@@ -863,18 +1201,7 @@ impl Sandbox {
     }
 
     async fn set_guest_clock(&mut self) -> Result<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| Error::Boot(e.to_string()))?;
-        let unix_micros = u64::try_from(now.as_micros()).map_err(|e| Error::Boot(e.to_string()))?;
-        match self
-            .rpc(Request::SetClock { unix_micros }, Duration::from_secs(10))
-            .await?
-        {
-            Response::Ok => Ok(()),
-            Response::Error(e) => Err(Error::Boot(format!("could not set the guest clock: {e}"))),
-            _ => Err(Error::Protocol("unexpected clock response".into())),
-        }
+        clock_reply(self.rpc(clock_request()?, Duration::from_secs(10)).await?)
     }
 
     async fn install_trust(&mut self, certificate: &str) -> Result<()> {
@@ -936,8 +1263,11 @@ impl Sandbox {
         let Phase::Running(vm) = &mut self.phase else {
             return Err(Error::NotRunning);
         };
-        if vm.tainted {
+        if vm.tainted || vm.paused {
             return Err(Error::NotRunning);
+        }
+        if vm.os == "macos" && vm.agent.is_none() {
+            vm.reconnect_native().await?;
         }
         let mut guard = CancelGuard { vm, armed: true };
         let response = tokio::time::timeout(timeout, async {
@@ -1074,7 +1404,7 @@ impl Sandbox {
         let Phase::Running(vm) = &self.phase else {
             return Err(Error::NotRunning);
         };
-        if vm.tainted {
+        if vm.tainted || vm.paused {
             return Err(Error::NotRunning);
         }
         Ok(crate::agent::Agent::new(
@@ -1103,8 +1433,11 @@ impl Sandbox {
             let Phase::Running(vm) = &mut self.phase else {
                 return Err(Error::NotRunning);
             };
-            if vm.tainted {
+            if vm.tainted || vm.paused {
                 return Err(Error::NotRunning);
+            }
+            if vm.os == "macos" && vm.agent.is_none() {
+                vm.reconnect_native().await?;
             }
             let result = vm
                 .exec(
@@ -1184,7 +1517,7 @@ impl Sandbox {
         let Phase::Running(vm) = &self.phase else {
             return Err(Error::NotRunning);
         };
-        if vm.tainted {
+        if vm.tainted || vm.paused {
             return Err(Error::NotRunning);
         }
         connect_guest(&vm.socket, port).await
@@ -1195,10 +1528,18 @@ impl Sandbox {
             self.discard_memory()?;
             return Ok(StopOutcome::AlreadyStopped);
         }
-        if self.is_paused() {
-            self.resume().await?;
+        let native = crate::runtime::is_machine(&self.directory);
+        if self.needs_resume()
+            && let Err(error) = self.resume().await
+        {
+            if !native {
+                return Err(error);
+            }
+            // A failed clock exchange must not pin the native VM's slot.
+            self.force_stop().await?;
+            return Ok(StopOutcome::Forced);
         }
-        let grace = if crate::runtime::is_machine(&self.directory) {
+        let grace = if native {
             self.inner.config.stop_timeout.max(MACOS_STOP_TIMEOUT)
         } else {
             self.inner.config.stop_timeout
@@ -1230,6 +1571,9 @@ impl Sandbox {
             vm.wait().await?;
         }
         self.end_run();
+        if self.manifest.version == crate::runtime::MACOS_SAVED {
+            return Ok(());
+        }
         self.manifest.clean = false;
         save_manifest(&self.directory, &self.manifest)?;
         Ok(())
@@ -1335,13 +1679,33 @@ impl Sandbox {
             .join(self.id().to_string());
         if !matches!(self.phase, Phase::Deleted) {
             self.available()?;
-            self.stop().await?;
+            // Deleting a stopped save needs neither a working disk nor space
+            // to recreate it. Move the complete directory to trash atomically.
+            if self.state()? == State::Running {
+                self.stop().await?;
+            }
             std::fs::rename(&self.directory, &trash)?;
             self.phase = Phase::Deleted;
             File::open(self.directory.parent().unwrap())?.sync_all()?;
             File::open(trash.parent().unwrap())?.sync_all()?;
         }
         crate::runtime::remove_trash(&trash)
+    }
+}
+
+fn clock_request() -> Result<Request> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| Error::Boot(e.to_string()))?;
+    let unix_micros = u64::try_from(now.as_micros()).map_err(|e| Error::Boot(e.to_string()))?;
+    Ok(Request::SetClock { unix_micros })
+}
+
+fn clock_reply(reply: Response) -> Result<()> {
+    match reply {
+        Response::Ok => Ok(()),
+        Response::Error(e) => Err(Error::Boot(format!("could not set the guest clock: {e}"))),
+        _ => Err(Error::Protocol("unexpected clock response".into())),
     }
 }
 
@@ -1396,6 +1760,7 @@ mod tests {
         let (exit_tx, exit) = watch::channel(None);
         Fake {
             vm: Running {
+                producer: None,
                 control: None,
                 paused: false,
                 owner: None,
@@ -1434,6 +1799,504 @@ mod tests {
             serde_json::from_reader(File::open(sandbox.directory.join("manifest.json")).unwrap())
                 .unwrap();
         manifest.config.network
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn legacy_library_beside_init_cannot_consume_saved_memory() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let library = dir.join("libkrun.dylib");
+        let legacy = dir.join("libkrun.1.19.6.dylib");
+        std::fs::write(&legacy, b"legacy").unwrap();
+        std::os::unix::fs::symlink(&legacy, &library).unwrap();
+        std::fs::write(dir.join(kumoba_protocol::KRUN_INIT_LIBRARY), b"stub").unwrap();
+        let image = dir.join("base.raw");
+        std::fs::write(&image, b"disk").unwrap();
+        let mut config =
+            crate::RuntimeConfig::new("/usr/bin/false", &library, &image, dir.join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        for operation in ["pausing", "hibernating", "forking"] {
+            assert!(matches!(
+                sandbox.memory_supported(operation),
+                Err(Error::InvalidInput(_))
+            ));
+        }
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        let ram = directory.join("memory.img");
+        std::fs::write(&ram, b"saved guest").unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory,
+            fork: false,
+            origin: None,
+            transferred: false,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let manifest = sandbox.directory.join("manifest.json");
+        let before = std::fs::read(&manifest).unwrap();
+        assert!(matches!(
+            sandbox.resume().await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(sandbox.is_hibernated());
+        assert_eq!(std::fs::read(manifest).unwrap(), before);
+        assert_eq!(std::fs::read(ram).unwrap(), b"saved guest");
+        assert!(!sandbox.directory.join("worker.log").exists());
+    }
+
+    async fn reopen_checkpoint(runtime: &crate::Runtime, id: SandboxId) -> Sandbox {
+        // Parallel worker tests can briefly inherit an open lock until exec.
+        // Only retry contention after the original sandbox has been dropped.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match runtime.get(id).await {
+                    Err(Error::InUse) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    result => return result.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("checkpoint stayed locked after dropping its owner")
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
+    #[tokio::test]
+    async fn unavailable_share_keeps_manifest_and_memory_until_explicit_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let image = root.join("base.raw");
+        let worker = std::env::current_exe().unwrap();
+        std::fs::write(&image, b"disk").unwrap();
+        let mut config = crate::RuntimeConfig::new(&worker, &worker, &worker, root.join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let share = root.join("share");
+        std::fs::create_dir(&share).unwrap();
+        let mount = crate::HostMount {
+            source: share.clone(),
+            target: "/workspace/share".into(),
+            read_only: true,
+        };
+        if cfg!(target_os = "linux") {
+            for source in [root.clone(), root.join("state"), sandbox.directory.clone()] {
+                assert!(
+                    sandbox
+                        .set_mounts(vec![crate::HostMount {
+                            source,
+                            ..mount.clone()
+                        }])
+                        .is_err()
+                );
+            }
+        }
+        sandbox.set_mounts(vec![mount]).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                sandbox.check_checkpoint_mounts(),
+                Err(Error::InvalidInput(_))
+            ));
+            assert!(matches!(
+                sandbox.check_fork_support(),
+                Err(Error::InvalidInput(_))
+            ));
+        }
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        let ram = directory.join("memory.img");
+        std::fs::write(&ram, b"saved guest").unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory,
+            fork: false,
+            origin: None,
+            transferred: false,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let manifest = sandbox.directory.join("manifest.json");
+        let before = std::fs::read(&manifest).unwrap();
+        for fork in [false, true] {
+            let result = runtime
+                .send_memory(&mut sandbox, fork, None, serde_json::Value::Null)
+                .await;
+            assert!(
+                matches!(result, Err(Error::InvalidInput(reason)) if reason.contains("cannot transfer host mounts"))
+            );
+        }
+        let id = sandbox.id();
+        drop(sandbox);
+        std::fs::remove_dir(&share).unwrap();
+        let mut sandbox = reopen_checkpoint(&runtime, id).await;
+        assert!(sandbox.is_hibernated());
+        assert!(sandbox.set_mounts(Vec::new()).is_err());
+        assert!(sandbox.start().await.is_err());
+        assert_eq!(std::fs::read(manifest).unwrap(), before);
+        assert_eq!(std::fs::read(&ram).unwrap(), b"saved guest");
+        sandbox.stop().await.unwrap();
+        assert!(!ram.exists());
+        sandbox.set_mounts(Vec::new()).unwrap();
+        assert!(sandbox.config().mounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_or_unloadable_init_leaves_hibernation_retryable() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"disk").unwrap();
+        let worker = state.path().join("worker");
+        std::fs::write(
+            &worker,
+            "#!/bin/sh\nread -r config\necho 'cannot load init' >&2\nexit 125\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        let ram = directory.join("memory.img");
+        std::fs::write(&ram, b"saved guest").unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory,
+            fork: false,
+            origin: None,
+            transferred: false,
+        });
+        sandbox.manifest.clean = true;
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let manifest = sandbox.directory.join("manifest.json");
+        let before = std::fs::read(&manifest).unwrap();
+
+        let error = sandbox.resume().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(kumoba_protocol::KRUN_INIT_LIBRARY)
+        );
+        assert!(!sandbox.directory.join("worker.log").exists());
+        assert!(sandbox.is_hibernated());
+        assert!(sandbox.take_restore_error().is_none());
+        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+        assert_eq!(std::fs::read(&ram).unwrap(), b"saved guest");
+
+        // An existing file can still fail to load. Only worker readiness permits consumption.
+        std::fs::write(
+            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
+            b"broken",
+        )
+        .unwrap();
+        let error = sandbox.resume().await.unwrap_err();
+        assert!(error.to_string().contains("cannot load init"), "{error}");
+        assert!(sandbox.take_restore_error().is_none());
+        assert!(!sandbox.directory.join("worker-restore.log").exists());
+        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+        assert_eq!(std::fs::read(&ram).unwrap(), b"saved guest");
+        let id = sandbox.id();
+        drop(sandbox);
+        assert!(reopen_checkpoint(&runtime, id).await.is_hibernated());
+    }
+
+    #[tokio::test]
+    async fn checking_a_move_requires_vmm_acceptance_and_never_commits_a_boot() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = state.path().join("worker");
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"original").unwrap();
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+IFS= read -r config
+echo restore-ready
+IFS= read -r command
+printf '%s' "$command" > "$0.command"
+if [ -f "$0.accept" ]; then echo restore-valid; fi
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        assert!(sandbox.validate_move(state.path()).await.is_err());
+        assert_eq!(
+            std::fs::read(worker.with_extension("command")).unwrap(),
+            b"check-restore"
+        );
+        std::fs::write(worker.with_extension("accept"), b"").unwrap();
+        sandbox.validate_move(state.path()).await.unwrap();
+        assert_eq!(
+            std::fs::read(worker.with_extension("command")).unwrap(),
+            b"check-restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_replacement_during_preparation_cannot_commit_a_restore() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        let worker = state.path().join("worker");
+        let init = state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY);
+        std::fs::write(&image, b"disk").unwrap();
+        std::fs::write(&init, b"original").unwrap();
+        std::fs::write(
+            &worker,
+            format!(
+                r#"#!/bin/sh
+IFS= read -r config
+printf replaced > "$0.replacement"
+/bin/mv "$0.replacement" "{}"
+echo restore-ready
+IFS= read -r command || exit 1
+echo "$command" > "$0.committed"
+exit 125
+"#,
+                init.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory: directory.clone(),
+            fork: false,
+            transferred: true,
+            origin: None,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let stamp = crate::transfer::Producer::stamp(&sandbox.inner.config).unwrap();
+        let error = sandbox
+            .restore_transferred(None, directory, &stamp, save_manifest)
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(init).unwrap(), b"replaced");
+        assert!(!worker.with_extension("committed").exists(), "{error}");
+        assert!(sandbox.is_hibernated());
+    }
+
+    #[tokio::test]
+    async fn moved_restore_rolls_back_after_worker_commit_and_keeps_memory_on_enospc() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = state.path().join("worker");
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"original").unwrap();
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+IFS= read -r config
+echo restore-ready
+IFS= read -r command
+[ "$command" = restore ] || exit 1
+disk=${config#*\"disk\":\"}
+disk=${disk%%\"*}
+printf modified > "$disk"
+echo committed >&2
+if [ -f "$0.ready" ]; then
+    printf '%s' "${config#prepare-restore }" > "$0.config"
+    IFS= read -r wait_for_host
+fi
+exit 125
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let directory = sandbox.directory.join(MEMORY_DIR);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("memory.img"), b"RAM").unwrap();
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory: directory.clone(),
+            fork: false,
+            transferred: true,
+            origin: None,
+        });
+        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
+        let before = std::fs::read(sandbox.directory.join("manifest.json")).unwrap();
+        std::fs::write(
+            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
+            b"init",
+        )
+        .unwrap();
+        let stamp = crate::transfer::Producer::stamp(&sandbox.inner.config).unwrap();
+        let error = sandbox
+            .restore_transferred(None, directory.clone(), &stamp, save_manifest)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("committed"), "{error}");
+        assert_eq!(
+            std::fs::read(sandbox.directory.join("root.raw")).unwrap(),
+            b"original"
+        );
+        // Now let the worker reach Hello and SetClock and inject ENOSPC at
+        // the final directory sync, after replacing the manifest.
+        std::fs::write(worker.with_extension("ready"), b"").unwrap();
+        let peer = tokio::spawn(async move {
+            let path = worker.with_extension("config");
+            let config: WorkerConfig = loop {
+                if let Ok(bytes) = std::fs::read(&path)
+                    && let Ok(config) = serde_json::from_slice(&bytes)
+                {
+                    break config;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let listener = tokio::net::UnixListener::bind(config.socket).unwrap();
+            let (mut agent, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                receive::<_, Request>(&mut agent).await.unwrap(),
+                Request::Hello
+            ));
+            send(
+                &mut agent,
+                &Response::Hello {
+                    version: VERSION,
+                    arch: "x86_64".into(),
+                    desktop: false,
+                    desktop_startup_timeout: false,
+                    shell: false,
+                    os: "linux".into(),
+                    clock: true,
+                    upload: false,
+                },
+            )
+            .await
+            .unwrap();
+            agent.read_u8().await.unwrap();
+            assert!(matches!(
+                receive::<_, Request>(&mut agent).await.unwrap(),
+                Request::SetClock { .. }
+            ));
+            send(&mut agent, &Response::Ok).await.unwrap();
+            agent.read_u8().await.unwrap();
+        });
+        let error = sandbox
+            .restore_transferred(None, directory.clone(), &stamp, |dir, next| {
+                assert!(next.memory.is_none());
+                assert_eq!(std::fs::read(dir.join("root.raw")).unwrap(), b"modified");
+                save_manifest(dir, next)?;
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error,Error::Io(ref io) if io.raw_os_error()==Some(libc::ENOSPC)),
+            "{error}"
+        );
+        peer.await.unwrap();
+        assert_eq!(
+            std::fs::read(sandbox.directory.join("root.raw")).unwrap(),
+            b"original"
+        );
+        assert!(sandbox.is_hibernated());
+        assert_eq!(
+            std::fs::read(sandbox.directory.join("manifest.json")).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read(directory.join("memory.img")).unwrap(), b"RAM");
+        let id = sandbox.id();
+        drop(sandbox);
+        assert!(reopen_checkpoint(&runtime, id).await.is_hibernated());
+    }
+
+    #[tokio::test]
+    async fn committed_restore_failure_preserves_disk_and_reports_failure() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = state.path().join("worker");
+        std::fs::write(
+            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
+            b"stub",
+        )
+        .unwrap();
+        // Record both attempts in the worker logs and refuse to boot.
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+IFS= read -r config
+case "$config" in
+    "prepare-restore "*)
+        config=${config#prepare-restore }
+        echo restore-ready
+        IFS= read -r command
+        [ "$command" = restore ] || exit 1
+        ;;
+esac
+printf '%s' "$config" >&2
+exit 125
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"original").unwrap();
+        let mut config =
+            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("state"));
+        config.disk_mode = Some(crate::DiskMode::Copy);
+        let runtime = crate::Runtime::open(config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        let disk = sandbox.directory.join("root.raw");
+        std::fs::write(&disk, b"retained").unwrap();
+        // A bad memory path must never cause cleanup to remove the sandbox itself.
+        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
+            directory: sandbox.directory.clone(),
+            fork: false,
+            origin: None,
+            transferred: false,
+        });
+        assert!(sandbox.start().await.is_err());
+        assert!(sandbox.take_restore_error().is_some());
+        let attempt = |name: &str| -> WorkerConfig {
+            serde_json::from_reader(File::open(sandbox.directory.join(name)).unwrap()).unwrap()
+        };
+        let restore = attempt("worker-restore.log");
+        let cold = attempt("worker.log");
+        assert_eq!(restore.restore.as_ref(), Some(&sandbox.directory));
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(cold.restore, restore.restore, "unexpected cold boot");
+        } else {
+            assert_eq!(cold.restore, None);
+        }
+        assert_eq!(restore.disk, disk);
+        assert_eq!(cold.disk, disk);
+        assert_eq!(std::fs::read(disk).unwrap(), b"retained");
     }
 
     #[tokio::test]
