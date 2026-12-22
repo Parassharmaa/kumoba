@@ -1377,6 +1377,12 @@ mod tests {
                 .unwrap();
             assert_eq!(u16::from_le_bytes(op), OP_CREDIT_UPDATE);
         }
+        // Drain the host peer before the next batch. Unix socket send-buffer
+        // capacity differs by platform; otherwise some writes can defer their
+        // credit updates until a later flush_all_writes() poller pass.
+        let mut received = vec![0; 256];
+        peer.read_exact(&mut received).unwrap();
+        assert!(received.iter().all(|&byte| byte == b'x'));
         eng.drive_tx().unwrap();
         assert_eq!(eng.tx_queue.next_used(), 320);
         assert_eq!(eng.pending_ctrl.len(), 64);
@@ -1389,7 +1395,7 @@ mod tests {
         eng.drive_rx().unwrap();
         assert_eq!(eng.pending_ctrl.len(), 0);
         assert_eq!(eng.rx_queue.next_used(), 320);
-        let mut received = vec![0; 320];
+        let mut received = vec![0; 64];
         peer.read_exact(&mut received).unwrap();
         assert!(received.iter().all(|&byte| byte == b'x'));
 
