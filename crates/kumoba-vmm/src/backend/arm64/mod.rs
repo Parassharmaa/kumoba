@@ -2,6 +2,7 @@
 //! Verus-verified register/vtimer helpers, and ARM64 MMIO bus) used by both
 //! Linux ARM64 KVM and macOS Apple Silicon HVF.
 
+pub mod decode;
 pub mod fdt;
 pub mod pl011;
 pub mod pl031;

@@ -119,9 +119,7 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then source .local/linux-host.env; fi
           bash scripts/test-vm.sh paused_hibernated_and_forked_sandboxes_keep_their_memory
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            KUMOBAD_VMM=kumoba bash scripts/test-vm.sh paused_hibernated_and_forked_sandboxes_keep_their_memory
-          fi
+          KUMOBAD_VMM=kumoba bash scripts/test-vm.sh paused_hibernated_and_forked_sandboxes_keep_their_memory
 
   release-build:
     name: release tarball runs on glibc 2.28 (linux x86_64)

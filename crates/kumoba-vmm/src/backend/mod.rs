@@ -2,6 +2,7 @@
 //! (`kvm_x86_64`, `kvm_aarch64`, and `hvf_aarch64`).
 
 pub mod arm64;
+pub mod hvf_aarch64;
 pub mod kvm_aarch64;
 pub mod kvm_x86_64;
 
