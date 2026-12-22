@@ -50,6 +50,13 @@ const TAG_BYTES: usize = 36;
 const MAX_WRITE_BYTES: u32 = 128 * 1024;
 const MAX_READ_BYTES: usize = 256 * 1024;
 
+#[cfg(target_os = "linux")]
+fn batch_forget_entries(body: &[u8]) -> Option<&[u8]> {
+    let count = usize::try_from(read_u32(body, 0)?).ok()?;
+    let end = count.checked_mul(16)?.checked_add(8)?;
+    body.get(8..end)
+}
+
 /// Serializable snapshot of one FUSE inode entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedInode {
@@ -565,15 +572,11 @@ mod server {
                 return None;
             }
             if hdr.opcode == FUSE_BATCH_FORGET {
-                if let Some(count) = read_u32(body, 0) {
-                    let count = usize::try_from(count).unwrap_or(0);
-                    for i in 0..count {
-                        let off = 8 + i * 16;
-                        if let (Some(nodeid), Some(nlookup)) =
-                            (read_u64(body, off), read_u64(body, off + 8))
-                        {
-                            self.forget_inode(nodeid, nlookup);
-                        }
+                if let Some(entries) = batch_forget_entries(body) {
+                    for entry in entries.as_chunks::<16>().0 {
+                        let nodeid = u64::from_le_bytes(entry[..8].try_into().unwrap());
+                        let nlookup = u64::from_le_bytes(entry[8..].try_into().unwrap());
+                        self.forget_inode(nodeid, nlookup);
                     }
                 }
                 return None;
@@ -1617,6 +1620,29 @@ mod tests {
         i32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]])
     }
 
+    fn inode_lookups(fs: &VirtioFs, nodeid: u64) -> u64 {
+        let snap: VirtioFsSnapshot =
+            serde_json::from_value(fs.snapshot_device_state().unwrap()).unwrap();
+        snap.inodes
+            .iter()
+            .find(|i| i.nodeid == nodeid)
+            .unwrap()
+            .lookups
+    }
+
+    #[test]
+    fn batch_forget_rejects_short_body_and_huge_count() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&7u64.to_le_bytes());
+        body.extend_from_slice(&1u64.to_le_bytes());
+        assert!(batch_forget_entries(&body).is_none());
+
+        body[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(batch_forget_entries(&body).is_none());
+    }
+
     fn dir_identity(path: &Path) -> MountIdentity {
         let f = std::fs::File::open(path).unwrap();
         let id = file_identity(f.as_raw_fd()).unwrap();
@@ -1711,6 +1737,35 @@ mod tests {
             .unwrap();
         assert_eq!(parse_errno(&resp), 0);
         let fh = read_u64(&resp, 16).unwrap();
+
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_LOOKUP, 11, FUSE_ROOT_ID, b"hello.txt\0"))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+
+        // A malformed batch is ignored; a complete batch decrements lookups.
+        let mut forget_body = Vec::new();
+        forget_body.extend_from_slice(&2u32.to_le_bytes());
+        forget_body.extend_from_slice(&0u32.to_le_bytes());
+        forget_body.extend_from_slice(&nodeid.to_le_bytes());
+        forget_body.extend_from_slice(&1u64.to_le_bytes());
+        assert!(
+            fs.dispatch_fuse(make_req(FUSE_BATCH_FORGET, 8, 0, &forget_body))
+                .is_none()
+        );
+        assert_eq!(inode_lookups(&fs, nodeid), 2);
+        forget_body[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            fs.dispatch_fuse(make_req(FUSE_BATCH_FORGET, 9, 0, &forget_body))
+                .is_none()
+        );
+        assert_eq!(inode_lookups(&fs, nodeid), 2);
+        forget_body[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            fs.dispatch_fuse(make_req(FUSE_BATCH_FORGET, 10, 0, &forget_body))
+                .is_none()
+        );
+        assert_eq!(inode_lookups(&fs, nodeid), 1);
 
         // Snapshot, restore into a fresh VirtioFs instance, and read using restored fh.
         let snap = fs.snapshot_device_state().unwrap();
