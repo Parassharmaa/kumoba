@@ -7,6 +7,9 @@ export type HomeCopy = {
   title: string;
   description: string;
   badge: string;
+  verificationBadge: string;
+  verificationCta: string;
+  architectureLink: string;
   heading: string;
   tagline: string;
   primary: { text: string; url: string };
@@ -30,10 +33,13 @@ export type HomeCopy = {
 export const homeCopy: Record<Lang, HomeCopy> = {
   en: {
     title: "kumoba | Fast sandboxes for AI agents",
-    description: "Fast sandboxes for AI agents. Each sandbox is a real VM that boots in under a second, on your laptop, your servers or your cloud, and the default image comes with a desktop your agent can see and use.",
+    description: "Fast sandboxes for AI agents. Each sandbox is a real VM running on Kumoba's built-in, Verus-verified Rust VMM that boots in under a second, on your laptop, your servers or your cloud.",
     badge: "alpha",
+    verificationBadge: "828 Verus proofs",
+    verificationCta: "Explore formal verification",
+    architectureLink: "See how the built-in VMM works",
     heading: "Fast sandboxes for AI agents",
-    tagline: "Real VMs that boot in under a second, on your laptop, your servers or your cloud. The default image comes with a desktop your agent can see and use.",
+    tagline: "Real VMs powered by a built-in, Verus-verified Rust VMM that boot in under a second—on your laptop, your servers or your cloud. Includes a desktop your agent can see and use.",
     primary: { text: "Get started", url: "/getting-started" },
     secondary: { text: "Use from your agent", url: "/guide/coding-agents" },
     star: "Star on GitHub",
@@ -95,10 +101,13 @@ export const homeCopy: Record<Lang, HomeCopy> = {
   },
   ja: {
     title: "kumoba | AIエージェントのための高速サンドボックス",
-    description: "AIエージェントのための高速サンドボックスです。1秒未満で起動する本物のVMを、ノートPCでも、サーバーでも、クラウドでも動かせます。defaultイメージには、エージェントが見て操作できるデスクトップが入っています。",
+    description: "AIエージェントのための高速サンドボックスです。Verusで形式検証された内蔵Rust VMMにより1秒未満で起動する本物のVMを、ノートPCでも、サーバーでも、クラウドでも動かせます。",
     badge: "アルファ版",
+    verificationBadge: "Verus 828件の形式証明",
+    verificationCta: "形式検証の証明内容を見る",
+    architectureLink: "内蔵VMMの仕組みを見る",
     heading: "AIエージェントのための高速サンドボックス",
-    tagline: "1秒未満で起動する本物のVMです。ノートPCでも、サーバーでも、クラウドでも動き、defaultイメージにはエージェントが見て操作できるデスクトップが入っています。",
+    tagline: "Verusで形式検証された内蔵Rust VMMにより、1秒未満で起動する本物のVMです。ノートPCでも、サーバーでも、クラウドでも動き、エージェントが操作できるデスクトップを備えています。",
     primary: { text: "はじめに", url: "/ja/getting-started" },
     secondary: { text: "エージェントから使う", url: "/ja/guide/coding-agents" },
     star: "GitHubでスター",

@@ -78,6 +78,7 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
             url: topicPath(id, lang),
           })),
           { text: lang === "ja" ? "比較一覧" : "All comparisons", url: localePath(lang, "/compare") },
+          { text: lang === "ja" ? "形式検証 (Verus)" : "Formal verification", url: localePath(lang, "/verification") },
         ],
       },
       { text: lang === "ja" ? "法人向け" : "Enterprise", url: localePath(lang, "/enterprise") },
