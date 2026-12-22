@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Bounded guest-controlled virtio buffer allocations and FUSE batch-forget work so malformed guest requests cannot exhaust VM workers.
+
 ## [0.23.0] - 2026-12-22
 
 ### Before upgrading
