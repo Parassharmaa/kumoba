@@ -26,7 +26,7 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vstd::prelude::*;
 
-const MAX_IO_CHAIN_BYTES: usize = 1024 * 1024;
+const IO_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Verus-verified sector and byte-range geometry validation for `virtio-blk`.
 pub mod geometry {
@@ -264,7 +264,7 @@ impl VirtioBlk {
         ]);
         let data_descs = &descs[1..descs.len() - 1];
 
-        if !valid_guest_buffers(mem, data_descs, MAX_IO_CHAIN_BYTES) {
+        if !valid_guest_buffers(mem, data_descs, usize::MAX) {
             let _ = mem.write_slice(&[VIRTIO_BLK_S_IOERR], status_addr);
             return (VIRTIO_BLK_S_IOERR, 1);
         }
@@ -287,15 +287,26 @@ impl VirtioBlk {
                 let mut written: u32 = 0;
                 let mut ok = true;
                 for &(addr, len, _) in data_descs {
-                    let n = usize::try_from(len).unwrap_or(0);
-                    let mut buf = vec![0u8; n];
-                    if self.backend.read_at(&mut buf, cur).is_err()
-                        || mem.write_slice(&buf, addr).is_err()
-                    {
-                        ok = false;
+                    let mut remaining = u64::from(len);
+                    let mut guest_addr = addr.0;
+                    let mut buf = vec![0u8; IO_CHUNK_BYTES.min(usize::try_from(len).unwrap_or(0))];
+                    while remaining != 0 {
+                        let n = usize::try_from(remaining.min(IO_CHUNK_BYTES as u64)).unwrap();
+                        if self.backend.read_at(&mut buf[..n], cur).is_err()
+                            || mem
+                                .write_slice(&buf[..n], GuestAddress(guest_addr))
+                                .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                        cur += n as u64;
+                        guest_addr += n as u64;
+                        remaining -= n as u64;
+                    }
+                    if !ok {
                         break;
                     }
-                    cur += u64::from(len);
                     written = written.saturating_add(len);
                 }
                 if ok {
@@ -320,15 +331,26 @@ impl VirtioBlk {
                 let mut cur = range.offset;
                 let mut ok = true;
                 for &(addr, len, _) in data_descs {
-                    let n = usize::try_from(len).unwrap_or(0);
-                    let mut buf = vec![0u8; n];
-                    if mem.read_slice(&mut buf, addr).is_err()
-                        || self.backend.write_at(&buf, cur).is_err()
-                    {
-                        ok = false;
+                    let mut remaining = u64::from(len);
+                    let mut guest_addr = addr.0;
+                    let mut buf = vec![0u8; IO_CHUNK_BYTES.min(usize::try_from(len).unwrap_or(0))];
+                    while remaining != 0 {
+                        let n = usize::try_from(remaining.min(IO_CHUNK_BYTES as u64)).unwrap();
+                        if mem
+                            .read_slice(&mut buf[..n], GuestAddress(guest_addr))
+                            .is_err()
+                            || self.backend.write_at(&buf[..n], cur).is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                        cur += n as u64;
+                        guest_addr += n as u64;
+                        remaining -= n as u64;
+                    }
+                    if !ok {
                         break;
                     }
-                    cur += u64::from(len);
                 }
                 if ok {
                     (VIRTIO_BLK_S_OK, 1)
@@ -514,6 +536,55 @@ mod tests {
         blk.backend.read_at(&mut readback, 512).unwrap();
         assert_eq!(readback, payload);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn large_guest_io_streams_without_rejecting_valid_chain() {
+        const LEN: usize = 2 * IO_CHUNK_BYTES;
+        let path = std::env::temp_dir().join(format!(
+            "kumoba-vmm-blk-large-{}-{}.raw",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let disk = File::create(&path).unwrap();
+        disk.set_len((LEN * 2) as u64).unwrap();
+        drop(disk);
+        let blk = VirtioBlk::open(&path, &DiskFormat::Raw).unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), LEN + 4096)]).unwrap();
+        let payload = vec![0x5au8; LEN];
+        mem.write_slice(&payload, GuestAddress(4096)).unwrap();
+
+        let mut header = [0u8; 16];
+        header[..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        mem.write_slice(&header, GuestAddress(0)).unwrap();
+        let data_len = u32::try_from(LEN).unwrap();
+        let descs = [
+            (GuestAddress(0), 16, false),
+            (GuestAddress(4096), data_len, false),
+            (GuestAddress(16), 1, true),
+        ];
+        assert_eq!(blk.handle_chain(&mem, &descs), (VIRTIO_BLK_S_OK, 1));
+        let mut on_disk = vec![0u8; LEN];
+        blk.backend.read_at(&mut on_disk, 0).unwrap();
+        assert_eq!(on_disk, payload);
+
+        header[..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        mem.write_slice(&header, GuestAddress(0)).unwrap();
+        mem.write_slice(&vec![0u8; LEN], GuestAddress(4096))
+            .unwrap();
+        let mut read_descs = descs;
+        read_descs[1].2 = true;
+        assert_eq!(
+            blk.handle_chain(&mem, &read_descs),
+            (VIRTIO_BLK_S_OK, data_len + 1)
+        );
+        let mut readback = vec![0u8; LEN];
+        mem.read_slice(&mut readback, GuestAddress(4096)).unwrap();
+        assert_eq!(readback, payload);
         let _ = std::fs::remove_file(&path);
     }
 }
