@@ -320,7 +320,15 @@ mod server {
             let cpath = CString::new(rel_path)
                 .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
             let flags = u64::try_from(libc::O_PATH | libc::O_NOFOLLOW).unwrap_or(0);
-            openat2_beneath(self.root_fd.as_raw_fd(), &cpath, flags, 0)
+            let fd = openat2_beneath(self.root_fd.as_raw_fd(), &cpath, flags, 0)?;
+            // `openat2(O_PATH | O_NOFOLLOW)` opens a final-component symlink
+            // itself without following it; explicitly reject symlinks so they
+            // never enter the FUSE inode table or bypass confinement.
+            let stx = statx_fd(fd.as_raw_fd())?;
+            if (u32::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFLNK {
+                return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            Ok(fd)
         }
 
         fn open_dir_fd(&self, rel_path: &str) -> std::io::Result<OwnedFd> {
