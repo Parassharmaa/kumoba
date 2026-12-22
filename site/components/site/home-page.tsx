@@ -24,7 +24,15 @@ const projectLinks = [
       { text: "docs.rs", url: "https://docs.rs/kumoba" },
     ],
   },
-  { label: "Project", items: [{ text: "GitHub", url: repoUrl }, { text: "Changelog", url: "/changelog" }, { text: "Security", url: "/security" }] },
+  {
+    label: "Project",
+    items: [
+      { text: "GitHub", url: repoUrl },
+      { text: "Changelog", url: "/changelog" },
+      { text: "Security", url: "/security" },
+      { text: "Verification", url: "/verification" },
+    ],
+  },
 ];
 
 export function homeMetadata(lang: Lang): Metadata {
@@ -39,18 +47,28 @@ export function homeMetadata(lang: Lang): Metadata {
 
 export function HomePage({ lang }: { lang: Lang }) {
   const copy = homeCopy[lang];
+  const verificationUrl = localePath(lang, "/verification");
   return (
     <div className={landing.page}>
       <JsonLd data={softwareData(lang)} />
       <section className={landing.hero}>
         <div className="min-w-0">
-          <Link
-            href="/changelog"
-            className={landing.badge}
-          >
-            <span aria-hidden="true" className={landing.dot} />
-            {release} · {copy.badge}
-          </Link>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/changelog"
+              className={landing.badge}
+            >
+              <span aria-hidden="true" className={landing.dot} />
+              {release} · {copy.badge}
+            </Link>
+            <Link
+              href={verificationUrl}
+              className={landing.badge}
+            >
+              <span aria-hidden="true" className={landing.dot} />
+              {copy.verificationBadge} →
+            </Link>
+          </div>
           <h1 className={landing.title}>{copy.heading}</h1>
           <p className={landing.lead}>{copy.tagline}</p>
           <div className="mt-7 max-w-xl">
@@ -100,6 +118,18 @@ export function HomePage({ lang }: { lang: Lang }) {
               {section.title}
             </h2>
             <p className="mt-3 max-w-md text-[17px] leading-relaxed text-pretty text-fd-muted-foreground">{section.body}</p>
+            {section.scene === "strata" && (
+              <Link href={localePath(lang, "/architecture")} className="mt-4 inline-block font-medium text-fd-primary hover:underline">
+                {copy.architectureLink} →
+              </Link>
+            )}
+            {section.scene === "boundary" && (
+              <div className="mt-5">
+                <Link href={verificationUrl} className={landing.secondary}>
+                  {copy.verificationCta} →
+                </Link>
+              </div>
+            )}
             {section.scene === "anywhere" && (
               <Link href={localePath(lang, "/enterprise")} className="mt-4 inline-block font-medium text-fd-primary hover:underline">
                 {lang === "ja" ? "法人向けの導入支援と長期サポート" : "Enterprise deployment and long-term support"} →
