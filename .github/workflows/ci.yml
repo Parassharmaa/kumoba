@@ -76,6 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # retry-macos-runner.yml matches the exact job name "ARM64 Linux guests (macos-15)" and label "macos-15".
         os: [ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60

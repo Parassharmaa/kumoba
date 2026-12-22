@@ -1,0 +1,85 @@
+name: retry macOS runner allocation
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: retry-macos-runner-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: >-
+      github.repository == 'Parassharmaa/kumoba' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      # This privileged workflow never checks out or executes the triggering commit.
+      - name: Rerun only an unassigned macOS ARM job
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          workflow=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml")
+          run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          if ! jq -e --arg repo "$GH_REPO" --argjson workflow_id "$(jq -r '.id' <<< "$workflow")" --argjson attempt "$RUN_ATTEMPT" '
+            .repository.full_name == $repo and
+            .head_repository.full_name == $repo and
+            .workflow_id == $workflow_id and
+            .event == "push" and .head_branch == "main" and
+            .status == "completed" and .conclusion == "failure" and
+            .run_attempt == $attempt and $attempt >= 1 and $attempt < 3
+          ' <<< "$run" > /dev/null; then
+            echo 'Run changed or is ineligible; skipping.'
+            exit 0
+          fi
+
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100")
+          job_id=$(jq -r --argjson attempt "$RUN_ATTEMPT" '
+            if .total_count != (.jobs | length) then empty else
+              [.jobs[] | select(.name == "ARM64 Linux guests (macos-15)")] as $mac |
+              if ($mac | length) != 1 or
+                 ([.jobs[] | select(.name != "ARM64 Linux guests (macos-15)" and .conclusion != "success")] | length) != 0 or
+                 ($attempt == 1 and (.jobs | length) < 2) then empty
+              else
+                $mac[0] | select(
+                  .status == "completed" and .conclusion == "cancelled" and
+                  (.runner_id == null or .runner_id == 0) and
+                  (.runner_name == null or .runner_name == "") and
+                  (.steps | type) == "array" and (.steps | length) == 0 and
+                  (.labels | index("macos-15")) != null
+                ) | .id
+              end
+            end
+          ' <<< "$jobs")
+          if [[ ! $job_id =~ ^[0-9]+$ ]]; then
+            echo 'No isolated, unassigned macOS ARM cancellation; skipping.'
+            exit 0
+          fi
+
+          # A late rerun can advance the attempt while this handler is inspecting jobs.
+          latest=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          if ! jq -e --argjson attempt "$RUN_ATTEMPT" '
+            .run_attempt == $attempt and .status == "completed" and .conclusion == "failure"
+          ' <<< "$latest" > /dev/null; then
+            echo 'A newer attempt has started; skipping.'
+            exit 0
+          fi
+          gh api --method POST "repos/$GH_REPO/actions/jobs/$job_id/rerun" > /dev/null
+          echo "Requested macOS ARM job $job_id rerun (next attempt: $((RUN_ATTEMPT + 1))/3)."
