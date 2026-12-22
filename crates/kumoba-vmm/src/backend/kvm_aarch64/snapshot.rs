@@ -213,7 +213,8 @@ pub fn restore_vcpu_state(vcpu: &VcpuFd, state: &Arm64KvmVcpuState) -> Result<()
 pub fn restore_virtual_counter(vcpu0: &VcpuFd, virtual_counter: u64) -> Result<()> {
     vcpu0
         .set_one_reg(KVM_REG_ARM64_TIMER_CNT, &virtual_counter.to_le_bytes())
-        .map_err(|e| VmmError::Hypervisor(format!("restore CNTVCT_EL0: {e}")))
+        .map_err(|e| VmmError::Hypervisor(format!("restore CNTVCT_EL0: {e}")))?;
+    Ok(())
 }
 
 fn read_vgic_attr(gic: &DeviceFd, group: u32, attr: u64) -> Result<u64> {
