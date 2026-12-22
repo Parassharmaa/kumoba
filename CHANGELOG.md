@@ -11,8 +11,6 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 ### Fixed
 
 - Upstream proxy tunnels now use the IP address Kumoba checked, preventing a separate proxy DNS lookup from selecting a blocked destination.
-### Fixed
-
 - Bounded per-request virtio buffer allocations and validated FUSE batch-forget counts against the request body.
 
 ## [0.23.0] - 2026-12-22
