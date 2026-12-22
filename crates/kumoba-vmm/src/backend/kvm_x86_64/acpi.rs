@@ -30,6 +30,8 @@ const IOAPIC_ADDR: u32 = 0xfec0_0000;
 
 /// I/O port used by hardware-reduced ACPI `SLEEP_CONTROL_REG` (`S5` poweroff).
 pub const ACPI_SLEEP_CTRL_PORT: u16 = 0x0600;
+/// I/O port used by hardware-reduced ACPI `SLEEP_STATUS_REG` (`WAK_STS`).
+pub const ACPI_SLEEP_STATUS_PORT: u16 = 0x0601;
 /// I/O port used by ACPI `RESET_REG`.
 pub const ACPI_RESET_PORT: u16 = 0x0604;
 /// Value written to `ACPI_RESET_PORT` by Linux to request system reset.
@@ -126,6 +128,13 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, vcpus: u8, mmio_slots: &[MmioSlo
         AccessSize::ByteAccess,
         u64::from(ACPI_SLEEP_CTRL_PORT),
     );
+    let sleep_status_reg = GAS::new(
+        AddressSpace::SystemIo,
+        8,
+        0,
+        AccessSize::ByteAccess,
+        u64::from(ACPI_SLEEP_STATUS_PORT),
+    );
     let reset_reg = GAS::new(
         AddressSpace::SystemIo,
         8,
@@ -141,6 +150,7 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, vcpus: u8, mmio_slots: &[MmioSlo
         .flag(FadtFlags::PwrButton)
         .flag(FadtFlags::ResetRegSup);
     fadt_builder.sleep_control_reg = sleep_reg;
+    fadt_builder.sleep_status_reg = sleep_status_reg;
     fadt_builder.reset_reg = reset_reg;
     fadt_builder.reset_value = ACPI_RESET_VALUE;
     let fadt = fadt_builder.finalize();

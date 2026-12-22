@@ -26,7 +26,7 @@ ring = "0.17"
 libloading = "0.9"
 tempfile = "3"
 kumoba-protocol = { version = "0.22.0", path = "crates/kumoba-protocol" }
-kumoba-vmm = { path = "crates/kumoba-vmm" }
+kumoba-vmm = { version = "0.22.0", path = "crates/kumoba-vmm" }
 zeroize = "1"
 bytes = "1"
 http-body-util = "0.1"

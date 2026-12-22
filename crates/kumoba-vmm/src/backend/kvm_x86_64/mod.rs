@@ -8,7 +8,8 @@ pub mod boot;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod runtime {
     use super::acpi::{
-        ACPI_RESET_PORT, ACPI_RESET_VALUE, ACPI_SLEEP_CTRL_PORT, publish_vmgenid, write_acpi_tables,
+        ACPI_RESET_PORT, ACPI_RESET_VALUE, ACPI_SLEEP_CTRL_PORT, ACPI_SLEEP_STATUS_PORT,
+        publish_vmgenid, write_acpi_tables,
     };
     use super::boot::{configure_vcpu, write_boot_structures};
     use crate::{
@@ -592,8 +593,13 @@ mod runtime {
                 Ok(KvmExit::IoIn(port, data)) => {
                     if (COM1_BASE..=COM1_END).contains(&port) && data.len() == 1 {
                         data[0] = serial.lock().map(|s| s.read(port - COM1_BASE)).unwrap_or(0);
-                    } else if port == 0x70 || port == 0x71 {
-                        // Return 0 so Linux's rtc_cmos probe does not spin ~1.3s on UIP=0xff.
+                    } else if port == 0x70
+                        || port == 0x71
+                        || port == ACPI_SLEEP_CTRL_PORT
+                        || port == ACPI_SLEEP_STATUS_PORT
+                    {
+                        // Return 0 so Linux's rtc_cmos probe does not spin ~1.3s on UIP=0xff
+                        // and ACPI S5 sleep status reads WAK_STS = 0 cleanly.
                         data.fill(0);
                     } else {
                         data.fill(0xff);
