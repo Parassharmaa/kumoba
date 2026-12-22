@@ -556,7 +556,11 @@ mod tests {
 
     #[test]
     fn large_guest_io_streams_without_rejecting_valid_chain() {
-        const LEN: usize = 2 * IO_CHUNK_BYTES;
+        const FIRST_LEN: usize = IO_CHUNK_BYTES + 512;
+        const SECOND_LEN: usize = 512;
+        const LEN: usize = FIRST_LEN + SECOND_LEN;
+        const SECTOR: u64 = 8;
+        const DISK_OFFSET: u64 = SECTOR * SECTOR_SIZE;
         let path = std::env::temp_dir().join(format!(
             "kumoba-vmm-blk-large-{}-{}.raw",
             std::process::id(),
@@ -566,26 +570,37 @@ mod tests {
                 .as_nanos()
         ));
         let disk = File::create(&path).unwrap();
-        disk.set_len((LEN * 2) as u64).unwrap();
+        disk.set_len(DISK_OFFSET + LEN as u64 + 4096).unwrap();
         drop(disk);
         let blk = VirtioBlk::open(&path, &DiskFormat::Raw).unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), LEN + 4096)]).unwrap();
-        let payload = vec![0x5au8; LEN];
+        let payload: Vec<u8> = (0..LEN)
+            .map(|index| (index as u8) ^ ((index >> 12) as u8) ^ ((index >> 20) as u8))
+            .collect();
         mem.write_slice(&payload, GuestAddress(4096)).unwrap();
 
         let mut header = [0u8; 16];
         header[..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        header[8..16].copy_from_slice(&SECTOR.to_le_bytes());
         mem.write_slice(&header, GuestAddress(0)).unwrap();
         let data_len = u32::try_from(LEN).unwrap();
         let descs = [
             (GuestAddress(0), 16, false),
-            (GuestAddress(4096), data_len, false),
+            (GuestAddress(4096), FIRST_LEN as u32, false),
+            (
+                GuestAddress(4096 + FIRST_LEN as u64),
+                SECOND_LEN as u32,
+                false,
+            ),
             (GuestAddress(16), 1, true),
         ];
         assert_eq!(blk.handle_chain(&mem, &descs), (VIRTIO_BLK_S_OK, 1));
         let mut on_disk = vec![0u8; LEN];
-        blk.backend.read_at(&mut on_disk, 0).unwrap();
+        blk.backend.read_at(&mut on_disk, DISK_OFFSET).unwrap();
         assert_eq!(on_disk, payload);
+        let mut before = [0u8; 512];
+        blk.backend.read_at(&mut before, 0).unwrap();
+        assert_eq!(before, [0u8; 512]);
 
         header[..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
         mem.write_slice(&header, GuestAddress(0)).unwrap();
@@ -593,6 +608,7 @@ mod tests {
             .unwrap();
         let mut read_descs = descs;
         read_descs[1].2 = true;
+        read_descs[2].2 = true;
         assert_eq!(
             blk.handle_chain(&mem, &read_descs),
             (VIRTIO_BLK_S_OK, data_len + 1)
