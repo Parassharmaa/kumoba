@@ -4,7 +4,9 @@
 use crate::{
     Result, VmmError,
     virtio::{
-        VIRTIO_F_VERSION_1, device_id,
+        VIRTIO_F_VERSION_1,
+        descriptor::valid_guest_buffers,
+        device_id,
         mmio::{InterruptTrigger, VirtioDevice},
         queue::DescriptorWalkBudget,
     },
@@ -23,6 +25,8 @@ use std::{
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vstd::prelude::*;
+
+const MAX_IO_CHAIN_BYTES: usize = 1024 * 1024;
 
 /// Verus-verified sector and byte-range geometry validation for `virtio-blk`.
 pub mod geometry {
@@ -259,6 +263,11 @@ impl VirtioBlk {
             hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
         ]);
         let data_descs = &descs[1..descs.len() - 1];
+
+        if !valid_guest_buffers(mem, data_descs, MAX_IO_CHAIN_BYTES) {
+            let _ = mem.write_slice(&[VIRTIO_BLK_S_IOERR], status_addr);
+            return (VIRTIO_BLK_S_IOERR, 1);
+        }
 
         let (status, written_bytes): (u8, u32) = match req_type {
             VIRTIO_BLK_T_IN => {
