@@ -1,9 +1,11 @@
 //! Linux `x86_64` KVM backend, MMIO bus, minimal COM1/i8042/ACPI I/O port
-//! handling, and multi-vCPU execution loop.
+//! handling, synchronous pause/snapshot/restore barrier, and multi-vCPU execution loop.
 
 pub mod acpi;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod boot;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod snapshot;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod runtime {
@@ -11,13 +13,25 @@ mod runtime {
         ACPI_RESET_PORT, ACPI_RESET_VALUE, ACPI_SLEEP_CTRL_PORT, ACPI_SLEEP_STATUS_PORT,
         publish_vmgenid, write_acpi_tables,
     };
-    use super::boot::{configure_vcpu, write_boot_structures};
+    use super::boot::{configure_cpuid, configure_vcpu, write_boot_structures};
+    use super::snapshot::{
+        X86VcpuState, X86VmState, capture_vcpu_state, capture_vm_wide_state, restore_vcpu_state,
+        restore_vm_wide_state,
+    };
     use crate::{
-        GuestArch, Result, VmmError,
+        ControlCommand, GuestArch, Result, VmmConfig, VmmError,
         backend::{GuestMemoryRegion, Hypervisor, IrqController, VcpuBackend, VcpuExit, VmBackend},
         cmdline::build_linux_cmdline,
         kernel::KernelPayload,
-        layout::{MmioSlot, X86_CMDLINE_ADDR, X86MmioAllocator, X86RamLayout, plan_x86_64_ram},
+        layout::{
+            MIB, MmioSlot, X86_CMDLINE_ADDR, X86MmioAllocator, X86RamLayout, plan_x86_64_ram,
+        },
+        lifecycle::{VmLifecycle, VmPhase},
+        snapshot::{
+            MmioTransportSnapshot, SerialSnapshot,
+            format::{ARCH_X86_64, SNAPSHOT_FORMAT_VERSION, SnapshotManifest, VMM_ENGINE_ID},
+            load_snapshot_dir, map_memory_image_private, write_snapshot_dir,
+        },
         virtio::{
             balloon::VirtioBalloon,
             console::VirtioConsole,
@@ -29,10 +43,12 @@ mod runtime {
     use kvm_ioctls::{Kvm, VcpuExit as KvmExit, VcpuFd, VmFd};
     use std::{
         io::Write,
+        path::Path,
         sync::{
-            Arc, Mutex,
+            Arc, Condvar, Mutex,
             atomic::{AtomicBool, Ordering},
         },
+        time::Duration,
     };
     use vm_memory::{
         Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion as _,
@@ -88,6 +104,22 @@ mod runtime {
             }
         }
 
+        fn snapshot(&self) -> SerialSnapshot {
+            SerialSnapshot {
+                ier: self.ier,
+                lcr: self.lcr,
+                mcr: self.mcr,
+                scr: self.scr,
+            }
+        }
+
+        fn restore(&mut self, snap: SerialSnapshot) {
+            self.ier = snap.ier;
+            self.lcr = snap.lcr;
+            self.mcr = snap.mcr;
+            self.scr = snap.scr;
+        }
+
         fn read(&self, offset: u16) -> u8 {
             match offset {
                 1 => self.ier,
@@ -139,6 +171,85 @@ mod runtime {
         /// Returns all allocated slots (used to emit ACPI DSDT `VRT*` nodes).
         pub fn slots(&self) -> Vec<MmioSlot> {
             self.devices.iter().map(|(slot, _)| *slot).collect()
+        }
+
+        /// Returns ordered Virtio device IDs attached to this bus.
+        pub fn device_ids(&self) -> Vec<u32> {
+            self.devices
+                .iter()
+                .map(|(_, t)| t.lock().map(|d| d.device_id()).unwrap_or(0))
+                .collect()
+        }
+
+        /// Pauses all devices synchronously, rolling back on error.
+        pub fn pause_all(&self) -> Result<()> {
+            for (paused, (_, transport)) in self.devices.iter().enumerate() {
+                let res = transport
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("device mutex poisoned".into()))
+                    .and_then(|mut dev| dev.pause());
+                if let Err(e) = res {
+                    for (_, prev) in &self.devices[..paused] {
+                        if let Ok(mut dev) = prev.lock() {
+                            let _ = dev.resume();
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+            Ok(())
+        }
+
+        /// Resumes all devices synchronously.
+        pub fn resume_all(&self) -> Result<()> {
+            for (_, transport) in &self.devices {
+                let mut dev = transport
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("device mutex poisoned".into()))?;
+                dev.resume()?;
+            }
+            Ok(())
+        }
+
+        /// Captures snapshots for all registered transports in bus order.
+        pub fn snapshot_all(&self) -> Result<Vec<MmioTransportSnapshot>> {
+            let mut out = Vec::with_capacity(self.devices.len());
+            for (_, transport) in &self.devices {
+                let dev = transport
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("device mutex poisoned".into()))?;
+                out.push(dev.snapshot_state()?);
+            }
+            Ok(out)
+        }
+
+        /// Validates and stages saved transport snapshots behind the restore barrier.
+        pub fn prepare_restore_all(&self, snaps: &[MmioTransportSnapshot]) -> Result<()> {
+            if snaps.len() != self.devices.len() {
+                return Err(VmmError::InvalidConfig(format!(
+                    "snapshot device count {} != bus device count {}",
+                    snaps.len(),
+                    self.devices.len()
+                )));
+            }
+            for ((_, transport), snap) in self.devices.iter().zip(snaps.iter()) {
+                let mut dev = transport
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("device mutex poisoned".into()))?;
+                dev.prepare_restore(snap)?;
+            }
+            Ok(())
+        }
+
+        /// Commits all staged device restores after `COMMIT_RESTORE`.
+        pub fn commit_restore_all(&self) -> Result<()> {
+            for (_, transport) in &self.devices {
+                let mut dev = transport
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("device mutex poisoned".into()))?;
+                dev.commit_restore()?;
+            }
+            Ok(())
         }
 
         /// Dispatches an MMIO read at guest physical address `addr`.
@@ -358,18 +469,406 @@ mod runtime {
         }
     }
 
+    struct CoordState {
+        lifecycle: VmLifecycle,
+        pause_requested: bool,
+        shutdown: bool,
+        started_count: usize,
+        paused_count: usize,
+        exited_count: usize,
+        capture_epoch: u64,
+        captured_vcpus: Vec<Result<X86VcpuState>>,
+        tids: Vec<libc::pthread_t>,
+    }
+
+    struct VcpuCoordinator {
+        vcpu_count: usize,
+        pause_flag: AtomicBool,
+        shutdown_flag: AtomicBool,
+        state: Mutex<CoordState>,
+        cv: Condvar,
+    }
+
+    impl VcpuCoordinator {
+        fn new(vcpu_count: u8, lifecycle: VmLifecycle) -> Self {
+            Self {
+                vcpu_count: usize::from(vcpu_count),
+                pause_flag: AtomicBool::new(false),
+                shutdown_flag: AtomicBool::new(false),
+                state: Mutex::new(CoordState {
+                    lifecycle,
+                    pause_requested: false,
+                    shutdown: false,
+                    started_count: 0,
+                    paused_count: 0,
+                    exited_count: 0,
+                    capture_epoch: 0,
+                    captured_vcpus: Vec::new(),
+                    tids: Vec::with_capacity(usize::from(vcpu_count)),
+                }),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn kick_others(&self, tids: &[libc::pthread_t], skip_self: bool) {
+            // SAFETY: `pthread_self()` is always safe to call on the current thread.
+            let me = unsafe { libc::pthread_self() };
+            for &tid in tids {
+                if skip_self && tid == me {
+                    continue;
+                }
+                // SAFETY: `tid` belongs to a live vCPU thread in this process.
+                unsafe {
+                    let _ = libc::pthread_kill(tid, libc::SIGUSR1);
+                }
+            }
+        }
+
+        fn signal_shutdown(&self) {
+            self.shutdown_flag.store(true, Ordering::Release);
+            if let Ok(mut st) = self.state.lock() {
+                st.shutdown = true;
+                st.lifecycle.mark_stopped();
+                let tids = st.tids.clone();
+                self.cv.notify_all();
+                drop(st);
+                self.kick_others(&tids, true);
+            }
+        }
+    }
+
+    /// Thread-safe synchronous control handle for a running [`X86MicroVm`].
+    #[derive(Clone)]
+    pub struct X86VmHandle {
+        vm: Arc<KvmX86Vm>,
+        mem: Arc<GuestMemoryMmap>,
+        memory_mib: u32,
+        bus: Arc<MmioBus>,
+        serial: Arc<Mutex<SerialCom1>>,
+        coord: Arc<VcpuCoordinator>,
+    }
+
+    impl X86VmHandle {
+        /// Executes a synchronous [`ControlCommand`] (`pause`, `resume`, or `snapshot`).
+        pub fn handle_command(&self, cmd: ControlCommand) -> Result<()> {
+            match cmd {
+                ControlCommand::Pause => self.pause(),
+                ControlCommand::Resume => self.resume(),
+                ControlCommand::Snapshot(dir) => self.snapshot(&dir),
+            }
+        }
+
+        /// Synchronously pauses all vCPUs and quiesces all devices. Idempotent.
+        pub fn pause(&self) -> Result<()> {
+            {
+                let mut st = self
+                    .coord
+                    .state
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("coordinator mutex poisoned".into()))?;
+                if st.lifecycle.phase() == VmPhase::Paused {
+                    return Ok(());
+                }
+                if st.shutdown || !st.lifecycle.begin_pause() {
+                    return Err(VmmError::Hypervisor(format!(
+                        "cannot pause VM in phase {:?}",
+                        st.lifecycle.phase()
+                    )));
+                }
+                st.pause_requested = true;
+                self.coord.pause_flag.store(true, Ordering::Release);
+
+                while st.paused_count < self.coord.vcpu_count && !st.shutdown {
+                    let tids = st.tids.clone();
+                    drop(st);
+                    self.coord.kick_others(&tids, false);
+                    st =
+                        self.coord.state.lock().map_err(|_| {
+                            VmmError::Hypervisor("coordinator mutex poisoned".into())
+                        })?;
+                    if st.paused_count >= self.coord.vcpu_count || st.shutdown {
+                        break;
+                    }
+                    let (next_st, _) = self
+                        .coord
+                        .cv
+                        .wait_timeout(st, Duration::from_millis(5))
+                        .map_err(|_| VmmError::Hypervisor("coordinator mutex poisoned".into()))?;
+                    st = next_st;
+                }
+                if st.shutdown {
+                    st.lifecycle.mark_stopped();
+                    return Err(VmmError::Hypervisor("VM stopped while pausing".into()));
+                }
+            }
+
+            if let Err(err) = self.bus.pause_all() {
+                let resumed = self.bus.resume_all().is_ok();
+                if let Ok(mut st) = self.coord.state.lock() {
+                    st.lifecycle.rollback_failed_pause(resumed);
+                    if resumed {
+                        st.pause_requested = false;
+                        self.coord.pause_flag.store(false, Ordering::Release);
+                    } else {
+                        st.shutdown = true;
+                        self.coord.shutdown_flag.store(true, Ordering::Release);
+                    }
+                    self.coord.cv.notify_all();
+                }
+                return Err(err);
+            }
+
+            let mut st = self
+                .coord
+                .state
+                .lock()
+                .map_err(|_| VmmError::Hypervisor("coordinator mutex poisoned".into()))?;
+            if !st.lifecycle.finish_pause() {
+                return Err(VmmError::Hypervisor(
+                    "failed to finalize pause state".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        /// Synchronously resumes all devices and vCPUs. Fail-closed on resume error.
+        pub fn resume(&self) -> Result<()> {
+            {
+                let st = self
+                    .coord
+                    .state
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("coordinator mutex poisoned".into()))?;
+                if st.lifecycle.phase() == VmPhase::Running {
+                    return Ok(());
+                }
+                if st.lifecycle.phase() != VmPhase::Paused {
+                    return Err(VmmError::Hypervisor(format!(
+                        "cannot resume VM in phase {:?}",
+                        st.lifecycle.phase()
+                    )));
+                }
+            }
+
+            if let Err(err) = self.bus.resume_all() {
+                if let Ok(mut st) = self.coord.state.lock() {
+                    let _ = st.lifecycle.resume(false);
+                    st.shutdown = true;
+                    self.coord.shutdown_flag.store(true, Ordering::Release);
+                    self.coord.cv.notify_all();
+                }
+                return Err(err);
+            }
+
+            let mut st = self
+                .coord
+                .state
+                .lock()
+                .map_err(|_| VmmError::Hypervisor("coordinator mutex poisoned".into()))?;
+            let _ = st.lifecycle.resume(true);
+            st.pause_requested = false;
+            self.coord.pause_flag.store(false, Ordering::Release);
+            self.coord.cv.notify_all();
+            Ok(())
+        }
+
+        /// Captures a complete sparse snapshot into `dir`.
+        ///
+        /// Leaves the VM `Paused` on success. On failure, restores the previous
+        /// running/paused state (or fails closed if rollback fails).
+        pub fn snapshot(&self, dir: &Path) -> Result<()> {
+            let already_paused = {
+                let st = self
+                    .coord
+                    .state
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("coordinator mutex poisoned".into()))?;
+                st.lifecycle.phase() == VmPhase::Paused
+            };
+            if !already_paused {
+                self.pause()?;
+            }
+
+            let capture_res = self.capture_while_paused(dir, already_paused);
+            match capture_res {
+                Ok(()) => {
+                    let mut st =
+                        self.coord.state.lock().map_err(|_| {
+                            VmmError::Hypervisor("coordinator mutex poisoned".into())
+                        })?;
+                    if !st.lifecycle.finish_snapshot_ok() {
+                        return Err(VmmError::Hypervisor("failed to finalize snapshot".into()));
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    let resumed = if already_paused {
+                        false
+                    } else {
+                        self.bus.resume_all().is_ok()
+                    };
+                    if let Ok(mut st) = self.coord.state.lock() {
+                        st.lifecycle.finish_snapshot_err(resumed);
+                        if !already_paused {
+                            if resumed {
+                                st.pause_requested = false;
+                                self.coord.pause_flag.store(false, Ordering::Release);
+                            } else {
+                                st.shutdown = true;
+                                self.coord.shutdown_flag.store(true, Ordering::Release);
+                            }
+                            self.coord.cv.notify_all();
+                        }
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        fn capture_while_paused(&self, dir: &Path, already_paused: bool) -> Result<()> {
+            let vcpu_states =
+                {
+                    let mut st =
+                        self.coord.state.lock().map_err(|_| {
+                            VmmError::Hypervisor("coordinator mutex poisoned".into())
+                        })?;
+                    if !st.lifecycle.begin_snapshot(already_paused) {
+                        return Err(VmmError::Hypervisor(format!(
+                            "cannot begin snapshot in phase {:?}",
+                            st.lifecycle.phase()
+                        )));
+                    }
+                    st.captured_vcpus.clear();
+                    st.capture_epoch = st.capture_epoch.wrapping_add(1);
+                    self.coord.cv.notify_all();
+
+                    while st.captured_vcpus.len() < self.coord.vcpu_count && !st.shutdown {
+                        st = self.coord.cv.wait(st).map_err(|_| {
+                            VmmError::Hypervisor("coordinator mutex poisoned".into())
+                        })?;
+                    }
+                    if st.shutdown {
+                        return Err(VmmError::Hypervisor("VM stopped during snapshot".into()));
+                    }
+                    let drained: Vec<Result<X86VcpuState>> = std::mem::take(&mut st.captured_vcpus);
+                    let mut states = Vec::with_capacity(drained.len());
+                    for item in drained {
+                        states.push(item?);
+                    }
+                    states.sort_by_key(|v| v.id);
+                    states
+                };
+
+            let vm_wide = capture_vm_wide_state(self.vm.fd())?;
+            let serial = self
+                .serial
+                .lock()
+                .map_err(|_| VmmError::Hypervisor("serial mutex poisoned".into()))?
+                .snapshot();
+            let devices = self.bus.snapshot_all()?;
+            let vmstate = X86VmState {
+                vm_wide,
+                vcpus: vcpu_states,
+                serial,
+                devices,
+            };
+            let manifest = SnapshotManifest {
+                manifest_version: SNAPSHOT_FORMAT_VERSION,
+                vmm: VMM_ENGINE_ID.to_string(),
+                arch_id: ARCH_X86_64,
+                vcpus: self.vm.vcpu_count(),
+                memory_mib: self.memory_mib,
+                device_ids: self.bus.device_ids(),
+                has_vmgenid: true,
+                memory_bytes: u64::from(self.memory_mib) * MIB,
+            };
+            write_snapshot_dir(dir, &manifest, &vmstate, &self.mem)
+        }
+    }
+
     /// Assembled Linux `x86_64` KVM microVM ready to execute its vCPU loop.
     pub struct X86MicroVm {
         vm: Arc<KvmX86Vm>,
         mem: Arc<GuestMemoryMmap>,
+        memory_mib: u32,
         ram_layout: X86RamLayout,
         bus: Arc<MmioBus>,
         serial: Arc<Mutex<SerialCom1>>,
         vcpus: Vec<KvmX86Vcpu>,
-        shutdown: Arc<AtomicBool>,
+        coord: Arc<VcpuCoordinator>,
     }
 
     impl X86MicroVm {
+        fn allocate_guest_memory(ram_layout: X86RamLayout) -> Result<Arc<GuestMemoryMmap>> {
+            let mut ranges = vec![(
+                GuestAddress(ram_layout.low.base),
+                usize::try_from(ram_layout.low.size)
+                    .map_err(|_| VmmError::InvalidConfig("low RAM size exceeds usize".into()))?,
+            )];
+            if let Some(high) = ram_layout.high {
+                ranges.push((
+                    GuestAddress(high.base),
+                    usize::try_from(high.size).map_err(|_| {
+                        VmmError::InvalidConfig("high RAM size exceeds usize".into())
+                    })?,
+                ));
+            }
+            Ok(Arc::new(GuestMemoryMmap::from_ranges(&ranges).map_err(
+                |e| VmmError::Hypervisor(format!("allocate guest RAM: {e}")),
+            )?))
+        }
+
+        fn register_guest_memory(vm: &KvmX86Vm, mem: &GuestMemoryMmap) -> Result<()> {
+            for (slot_idx, region) in mem.iter().enumerate() {
+                let slot = u32::try_from(slot_idx)
+                    .map_err(|_| VmmError::InvalidConfig("memory slot count exceeds u32".into()))?;
+                // SAFETY: `mem` owns the mmap allocation and is stored inside `X86MicroVm`
+                // alongside `vm`, outliving all KVM accesses.
+                unsafe {
+                    vm.register_memory(GuestMemoryRegion {
+                        slot,
+                        guest_addr: region.start_addr().0,
+                        size: region.len(),
+                        host_addr: region.as_ptr() as usize,
+                        read_only: false,
+                    })?;
+                }
+            }
+            Ok(())
+        }
+
+        fn build_bus(
+            mem: &Arc<GuestMemoryMmap>,
+            ram_layout: X86RamLayout,
+            vm: &KvmX86Vm,
+            console_sink: Arc<Mutex<Box<dyn Write + Send>>>,
+            extra_devices: Vec<Box<dyn VirtioDevice>>,
+        ) -> Result<MmioBus> {
+            let mut allocator = X86MmioAllocator::new();
+            let mut bus = MmioBus::new();
+            let mut devices: Vec<Box<dyn VirtioDevice>> = vec![
+                Box::new(VirtioConsole::with_shared_sink(console_sink)),
+                Box::new(VirtioRng::new()?),
+                Box::new(VirtioBalloon::new()),
+            ];
+            devices.extend(extra_devices);
+
+            for dev in devices {
+                let slot = allocator.alloc().ok_or_else(|| {
+                    VmmError::InvalidConfig("exceeded maximum x86_64 MMIO device slots".into())
+                })?;
+                let transport = Arc::new(Mutex::new(MmioTransport::new(
+                    dev,
+                    Arc::clone(mem),
+                    ram_layout,
+                    vm.irq_arc(),
+                    slot.gsi,
+                )));
+                bus.register(slot, transport);
+            }
+            Ok(bus)
+        }
+
         /// Builds a cold-boot `x86_64` KVM microVM with `virtio-console`,
         /// `virtio-rng`, `virtio-balloon`, plus any additional `extra_devices`.
         pub fn build(
@@ -394,42 +893,10 @@ mod runtime {
                 cmdline.len(),
             )?;
 
-            let mut ranges = vec![(
-                GuestAddress(ram_layout.low.base),
-                usize::try_from(ram_layout.low.size)
-                    .map_err(|_| VmmError::InvalidConfig("low RAM size exceeds usize".into()))?,
-            )];
-            if let Some(high) = ram_layout.high {
-                ranges.push((
-                    GuestAddress(high.base),
-                    usize::try_from(high.size).map_err(|_| {
-                        VmmError::InvalidConfig("high RAM size exceeds usize".into())
-                    })?,
-                ));
-            }
-            let mem = Arc::new(
-                GuestMemoryMmap::from_ranges(&ranges)
-                    .map_err(|e| VmmError::Hypervisor(format!("allocate guest RAM: {e}")))?,
-            );
-
+            let mem = Self::allocate_guest_memory(ram_layout)?;
             let hypervisor = KvmHypervisor::open()?;
             let vm = Arc::new(hypervisor.create_vm(vcpu_count)?);
-
-            for (slot_idx, region) in mem.iter().enumerate() {
-                let slot = u32::try_from(slot_idx)
-                    .map_err(|_| VmmError::InvalidConfig("memory slot count exceeds u32".into()))?;
-                // SAFETY: `mem` owns the mmap allocation and is stored inside `X86MicroVm`
-                // alongside `vm`, outliving all KVM accesses.
-                unsafe {
-                    vm.register_memory(GuestMemoryRegion {
-                        slot,
-                        guest_addr: region.start_addr().0,
-                        size: region.len(),
-                        host_addr: region.as_ptr() as usize,
-                        read_only: false,
-                    })?;
-                }
-            }
+            Self::register_guest_memory(&vm, &mem)?;
 
             // Copy uncompressed kernel into guest RAM.
             mem.write_slice(kernel.bytes(), GuestAddress(kernel.load_addr()))
@@ -438,29 +905,13 @@ mod runtime {
             // Write Linux zero page, GDT, 64-bit page tables, and cmdline.
             write_boot_structures(&mem, ram_layout, &cmdline)?;
 
-            // Attach base MMIO devices + any caller-supplied devices (blk, vsock, fs).
-            let mut allocator = X86MmioAllocator::new();
-            let mut bus = MmioBus::new();
-            let mut devices: Vec<Box<dyn VirtioDevice>> = vec![
-                Box::new(VirtioConsole::with_shared_sink(Arc::clone(&console_sink))),
-                Box::new(VirtioRng::new()?),
-                Box::new(VirtioBalloon::new()),
-            ];
-            devices.extend(extra_devices);
-
-            for dev in devices {
-                let slot = allocator.alloc().ok_or_else(|| {
-                    VmmError::InvalidConfig("exceeded maximum x86_64 MMIO device slots".into())
-                })?;
-                let transport = Arc::new(Mutex::new(MmioTransport::new(
-                    dev,
-                    Arc::clone(&mem),
-                    ram_layout,
-                    vm.irq_arc(),
-                    slot.gsi,
-                )));
-                bus.register(slot, transport);
-            }
+            let bus = Self::build_bus(
+                &mem,
+                ram_layout,
+                &vm,
+                Arc::clone(&console_sink),
+                extra_devices,
+            )?;
 
             // Write hardware-reduced ACPI tables and initial random VMGenID.
             write_acpi_tables(&mem, vcpu_count, &bus.slots())?;
@@ -474,15 +925,154 @@ mod runtime {
                 vcpus.push(vcpu);
             }
 
+            let mut lifecycle = VmLifecycle::new_cold_boot();
+            let _ = lifecycle.start_cold_boot();
+
             Ok(Self {
                 vm,
                 mem,
+                memory_mib,
                 ram_layout,
                 bus: Arc::new(bus),
                 serial: Arc::new(Mutex::new(SerialCom1::new(console_sink))),
                 vcpus,
-                shutdown: Arc::new(AtomicBool::new(false)),
+                coord: Arc::new(VcpuCoordinator::new(vcpu_count, lifecycle)),
             })
+        }
+
+        /// Loads and validates a snapshot behind the Verus-verified restore
+        /// barrier (`VmPhase::RestoringBarrier`).
+        ///
+        /// Neither vCPUs nor device worker threads run until [`Self::commit_restore`]
+        /// is called. Call [`Self::complete_check_restore`] for `check-restore` mode.
+        pub fn build_restore(
+            snapshot_dir: &Path,
+            memory_mib: u32,
+            vcpu_count: u8,
+            console_sink: Arc<Mutex<Box<dyn Write + Send>>>,
+            extra_devices: Vec<Box<dyn VirtioDevice>>,
+        ) -> Result<Self> {
+            let ram_layout = plan_x86_64_ram(memory_mib).ok_or_else(|| {
+                VmmError::InvalidConfig(format!("invalid guest memory size: {memory_mib} MiB"))
+            })?;
+            let mem = Self::allocate_guest_memory(ram_layout)?;
+            let hypervisor = KvmHypervisor::open()?;
+            let vm = Arc::new(hypervisor.create_vm(vcpu_count)?);
+            Self::register_guest_memory(&vm, &mem)?;
+
+            let bus = Self::build_bus(
+                &mem,
+                ram_layout,
+                &vm,
+                Arc::clone(&console_sink),
+                extra_devices,
+            )?;
+
+            let expected = SnapshotManifest {
+                manifest_version: SNAPSHOT_FORMAT_VERSION,
+                vmm: VMM_ENGINE_ID.to_string(),
+                arch_id: ARCH_X86_64,
+                vcpus: vcpu_count,
+                memory_mib,
+                device_ids: bus.device_ids(),
+                has_vmgenid: true,
+                memory_bytes: u64::from(memory_mib) * MIB,
+            };
+            let (_manifest, vmstate, mem_file) =
+                load_snapshot_dir::<X86VmState>(snapshot_dir, &expected)?;
+            if vmstate.vcpus.len() != usize::from(vcpu_count) {
+                return Err(VmmError::InvalidConfig(format!(
+                    "snapshot vCPU state count {} != expected {vcpu_count}",
+                    vmstate.vcpus.len()
+                )));
+            }
+
+            map_memory_image_private(&mem, &mem_file)?;
+            restore_vm_wide_state(vm.fd(), &vmstate.vm_wide)?;
+
+            let mut vcpus = Vec::with_capacity(usize::from(vcpu_count));
+            for (expected_id, vcpu_state) in vmstate.vcpus.iter().enumerate() {
+                let id = u8::try_from(expected_id)
+                    .map_err(|_| VmmError::InvalidConfig("vCPU id exceeds u8".into()))?;
+                if vcpu_state.id != id {
+                    return Err(VmmError::InvalidConfig(format!(
+                        "snapshot vCPU ordering mismatch: found {}, expected {id}",
+                        vcpu_state.id
+                    )));
+                }
+                let vcpu = vm.create_vcpu(id)?;
+                configure_cpuid(vm.kvm(), vcpu.fd(), id, vcpu_count)?;
+                restore_vcpu_state(vm.fd(), vcpu.fd(), vcpu_state)?;
+                vcpus.push(vcpu);
+            }
+
+            let mut serial = SerialCom1::new(console_sink);
+            serial.restore(vmstate.serial);
+            bus.prepare_restore_all(&vmstate.devices)?;
+
+            let lifecycle = VmLifecycle::new_restore();
+            Ok(Self {
+                vm,
+                mem,
+                memory_mib,
+                ram_layout,
+                bus: Arc::new(bus),
+                serial: Arc::new(Mutex::new(serial)),
+                vcpus,
+                coord: Arc::new(VcpuCoordinator::new(vcpu_count, lifecycle)),
+            })
+        }
+
+        /// Transitions a parked restored VM into `CheckOnlyValidated` without
+        /// ever activating device queues or executing any vCPU instruction.
+        pub fn complete_check_restore(&mut self) -> Result<()> {
+            let mut st = self
+                .coord
+                .state
+                .lock()
+                .map_err(|_| VmmError::Hypervisor("coordinator mutex poisoned".into()))?;
+            if !st.lifecycle.complete_check_restore() {
+                return Err(VmmError::Hypervisor(format!(
+                    "cannot complete check-restore in phase {:?}",
+                    st.lifecycle.phase()
+                )));
+            }
+            Ok(())
+        }
+
+        /// Releases the restore barrier after `COMMIT_RESTORE`: activates
+        /// restored device queues, rotates VMGenID, and pulses ACPI GED GSI 23.
+        pub fn commit_restore(&mut self) -> Result<()> {
+            {
+                let mut st = self
+                    .coord
+                    .state
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("coordinator mutex poisoned".into()))?;
+                if !st.lifecycle.commit_restore() {
+                    return Err(VmmError::Hypervisor(format!(
+                        "cannot commit restore in phase {:?}",
+                        st.lifecycle.phase()
+                    )));
+                }
+            }
+            self.bus.commit_restore_all()?;
+            let irq = self.vm.irq_arc();
+            publish_vmgenid(&self.mem, true, |gsi| irq.trigger_irq(gsi))?;
+            Ok(())
+        }
+
+        /// Returns a thread-safe synchronous control handle for pause, resume,
+        /// and snapshot commands.
+        pub fn handle(&self) -> X86VmHandle {
+            X86VmHandle {
+                vm: Arc::clone(&self.vm),
+                mem: Arc::clone(&self.mem),
+                memory_mib: self.memory_mib,
+                bus: Arc::clone(&self.bus),
+                serial: Arc::clone(&self.serial),
+                coord: Arc::clone(&self.coord),
+            }
         }
 
         /// Returns a reference to guest memory.
@@ -497,25 +1087,40 @@ mod runtime {
 
         /// Runs all vCPUs until the guest shuts down or resets.
         pub fn run(mut self) -> Result<()> {
+            {
+                let st = self
+                    .coord
+                    .state
+                    .lock()
+                    .map_err(|_| VmmError::Hypervisor("coordinator mutex poisoned".into()))?;
+                if !st.lifecycle.vcpus_may_run() {
+                    return Err(VmmError::Hypervisor(format!(
+                        "refusing to run vCPUs in lifecycle phase {:?}",
+                        st.lifecycle.phase()
+                    )));
+                }
+            }
+
             install_vcpu_kick_handler();
             let _vm_keepalive = Arc::clone(&self.vm);
             let _mem_keepalive = Arc::clone(&self.mem);
-            let tids: Arc<Mutex<Vec<libc::pthread_t>>> = Arc::new(Mutex::new(Vec::new()));
             let mut handles = Vec::with_capacity(self.vcpus.len());
             for vcpu in self.vcpus.drain(..) {
+                let vm = Arc::clone(&self.vm);
                 let bus = Arc::clone(&self.bus);
                 let serial = Arc::clone(&self.serial);
-                let shutdown = Arc::clone(&self.shutdown);
-                let tids_ref = Arc::clone(&tids);
+                let coord = Arc::clone(&self.coord);
                 let handle = std::thread::Builder::new()
                     .name(format!("kumoba-vcpu-{}", vcpu.id()))
                     .spawn(move || {
                         // SAFETY: `pthread_self()` is always safe to call on the current thread.
                         let self_tid = unsafe { libc::pthread_self() };
-                        if let Ok(mut list) = tids_ref.lock() {
-                            list.push(self_tid);
+                        if let Ok(mut st) = coord.state.lock() {
+                            st.tids.push(self_tid);
+                            st.started_count += 1;
+                            coord.cv.notify_all();
                         }
-                        run_vcpu_loop(vcpu, bus, serial, shutdown, tids_ref)
+                        run_vcpu_loop(vm, vcpu, bus, serial, coord)
                     })
                     .map_err(VmmError::Io)?;
                 handles.push(handle);
@@ -560,29 +1165,53 @@ mod runtime {
         });
     }
 
-    fn kick_all_vcpus(tids: &Mutex<Vec<libc::pthread_t>>) {
-        // SAFETY: `pthread_self()` is always safe.
-        let me = unsafe { libc::pthread_self() };
-        if let Ok(list) = tids.lock() {
-            for &tid in list.iter() {
-                if tid != me {
-                    // SAFETY: `tid` belongs to a live vCPU thread in this process.
-                    unsafe {
-                        let _ = libc::pthread_kill(tid, libc::SIGUSR1);
-                    }
-                }
+    fn park_vcpu_while_paused(vm: &KvmX86Vm, vcpu: &KvmX86Vcpu, coord: &VcpuCoordinator) -> bool {
+        let Ok(mut st) = coord.state.lock() else {
+            return true;
+        };
+        st.paused_count += 1;
+        let mut seen_epoch = st.capture_epoch;
+        coord.cv.notify_all();
+
+        while st.pause_requested && !st.shutdown {
+            if st.capture_epoch != seen_epoch {
+                seen_epoch = st.capture_epoch;
+                drop(st);
+                let captured = capture_vcpu_state(vm.kvm(), vm.fd(), vcpu.id(), vcpu.fd());
+                let Ok(mut re_st) = coord.state.lock() else {
+                    return true;
+                };
+                re_st.captured_vcpus.push(captured);
+                coord.cv.notify_all();
+                st = re_st;
+            } else {
+                let Ok(next_st) = coord.cv.wait(st) else {
+                    return true;
+                };
+                st = next_st;
             }
         }
+
+        st.paused_count = st.paused_count.saturating_sub(1);
+        coord.cv.notify_all();
+        st.shutdown
     }
 
     fn run_vcpu_loop(
+        vm: Arc<KvmX86Vm>,
         mut vcpu: KvmX86Vcpu,
         bus: Arc<MmioBus>,
         serial: Arc<Mutex<SerialCom1>>,
-        shutdown: Arc<AtomicBool>,
-        tids: Arc<Mutex<Vec<libc::pthread_t>>>,
+        coord: Arc<VcpuCoordinator>,
     ) -> Result<()> {
-        while !shutdown.load(Ordering::Acquire) {
+        let mut loop_err: Option<VmmError> = None;
+        while !coord.shutdown_flag.load(Ordering::Acquire) {
+            if coord.pause_flag.load(Ordering::Acquire) {
+                if park_vcpu_while_paused(&vm, &vcpu, &coord) {
+                    break;
+                }
+                continue;
+            }
             match vcpu.fd.run() {
                 Ok(KvmExit::MmioRead(addr, data)) => {
                     bus.read(addr, data);
@@ -615,42 +1244,52 @@ mod runtime {
                             && data.first().is_some_and(|b| (b & 0x20) != 0))
                         || (port == ACPI_RESET_PORT && data.first() == Some(&ACPI_RESET_VALUE))
                     {
-                        shutdown.store(true, Ordering::Release);
-                        kick_all_vcpus(&tids);
+                        coord.signal_shutdown();
                         break;
                     }
                 }
                 Ok(KvmExit::Shutdown | KvmExit::SystemEvent(_, _)) => {
-                    shutdown.store(true, Ordering::Release);
-                    kick_all_vcpus(&tids);
+                    coord.signal_shutdown();
                     break;
                 }
                 Ok(_) => {}
                 Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => continue,
                 Err(e) => {
-                    shutdown.store(true, Ordering::Release);
-                    kick_all_vcpus(&tids);
-                    return Err(VmmError::Hypervisor(format!("KVM_RUN: {e}")));
+                    coord.signal_shutdown();
+                    loop_err = Some(VmmError::Hypervisor(format!("KVM_RUN: {e}")));
+                    break;
                 }
             }
         }
-        Ok(())
+        if let Ok(mut st) = coord.state.lock() {
+            st.exited_count += 1;
+            coord.cv.notify_all();
+        }
+        match loop_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
-    /// Boots and runs a single Linux `x86_64` sandbox VM from [`crate::VmmConfig`]
-    /// until the guest shuts down.
-    pub fn run_x86_64(config: &crate::VmmConfig) -> Result<()> {
-        if config.restore.is_some() {
-            return Err(VmmError::Unsupported(
-                "snapshot restore in kumoba-vmm lands in Phase 2a (#356)".into(),
-            ));
-        }
+    /// Decision returned by the host across the restore barrier.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RestoreDecision {
+        /// Validate-only (`check-restore`): exit cleanly without starting vCPUs.
+        CheckOnly,
+        /// Commit restore and start guest execution.
+        Commit,
+    }
+
+    type ConsoleSink = Arc<Mutex<Box<dyn Write + Send>>>;
+
+    fn build_sandbox_devices(
+        config: &VmmConfig,
+    ) -> Result<(ConsoleSink, Vec<Box<dyn VirtioDevice>>)> {
         if !config.mounts.is_empty() {
             return Err(VmmError::Unsupported(
                 "host folder mounts in kumoba-vmm land in Phase 2b (#357)".into(),
             ));
         }
-        let kernel = KernelPayload::from_libkrunfw(&config.kernel)?;
         let console_file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -674,17 +1313,68 @@ mod runtime {
         }
         let vsock = crate::virtio::vsock::VirtioVsock::new(crate::virtio::vsock::GUEST_CID, ports);
         let extra_devices: Vec<Box<dyn VirtioDevice>> = vec![Box::new(blk), Box::new(vsock)];
+        Ok((console_sink, extra_devices))
+    }
 
-        let vm = X86MicroVm::build(
-            config.memory_mib,
-            config.vcpus,
-            &kernel,
-            config.egress_socket.is_some(),
-            b"",
-            console_sink,
-            extra_devices,
-        )?;
-        vm.run()
+    /// Boots or restores a Linux `x86_64` sandbox VM with full restore-barrier
+    /// and synchronous control-handle callbacks.
+    ///
+    /// - When `config.restore` is `Some(dir)`, builds and validates the VM behind
+    ///   `VmPhase::RestoringBarrier`, calls `on_restore_ready()`, and either
+    ///   completes `check-restore` (returning `Ok(true)`) or commits the restore
+    ///   and runs the guest (returning `Ok(false)` on clean guest shutdown).
+    /// - Before vCPUs start running, invokes `on_running(handle)` so the caller
+    ///   can spawn its synchronous control loop (`pause`, `resume`, `snapshot`).
+    pub fn run_x86_64_controlled<FReady, FControl>(
+        config: &VmmConfig,
+        on_restore_ready: FReady,
+        on_running: FControl,
+    ) -> Result<bool>
+    where
+        FReady: FnOnce() -> Result<RestoreDecision>,
+        FControl: FnOnce(X86VmHandle),
+    {
+        let (console_sink, extra_devices) = build_sandbox_devices(config)?;
+        let vm = if let Some(snapshot_dir) = &config.restore {
+            let mut restored = X86MicroVm::build_restore(
+                snapshot_dir,
+                config.memory_mib,
+                config.vcpus,
+                console_sink,
+                extra_devices,
+            )?;
+            match on_restore_ready()? {
+                RestoreDecision::CheckOnly => {
+                    restored.complete_check_restore()?;
+                    return Ok(true);
+                }
+                RestoreDecision::Commit => {
+                    restored.commit_restore()?;
+                    restored
+                }
+            }
+        } else {
+            let kernel = KernelPayload::from_libkrunfw(&config.kernel)?;
+            X86MicroVm::build(
+                config.memory_mib,
+                config.vcpus,
+                &kernel,
+                config.egress_socket.is_some(),
+                b"",
+                console_sink,
+                extra_devices,
+            )?
+        };
+        on_running(vm.handle());
+        vm.run()?;
+        Ok(false)
+    }
+
+    /// Boots and runs a single Linux `x86_64` sandbox VM from [`crate::VmmConfig`]
+    /// until the guest shuts down (without a control pipe or restore barrier).
+    pub fn run_x86_64(config: &VmmConfig) -> Result<()> {
+        let _ = run_x86_64_controlled(config, || Ok(RestoreDecision::Commit), |_| {})?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -707,7 +1397,7 @@ mod runtime {
 
         #[test]
         fn boots_libkrunfw_x86_64_kernel_on_kvm_when_available() {
-            if !std::path::Path::new("/dev/kvm").exists() {
+            if !Path::new("/dev/kvm").exists() {
                 return;
             }
             let fw_path = std::env::var_os("KUMOBAD_LIBKRUNFW")
@@ -744,5 +1434,6 @@ mod runtime {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use runtime::{
-    KvmHypervisor, KvmIrqController, KvmX86Vcpu, KvmX86Vm, MmioBus, X86MicroVm, run_x86_64,
+    KvmHypervisor, KvmIrqController, KvmX86Vcpu, KvmX86Vm, MmioBus, RestoreDecision, X86MicroVm,
+    X86VmHandle, run_x86_64, run_x86_64_controlled,
 };

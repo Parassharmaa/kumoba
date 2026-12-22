@@ -131,4 +131,11 @@ impl VirtioDevice for VirtioRng {
     fn reset(&mut self) {
         self.active = None;
     }
+
+    fn queue_indices(&self) -> Vec<(u16, u16)> {
+        self.active
+            .as_ref()
+            .map(|a| vec![(a.queue.next_avail(), a.queue.next_used())])
+            .unwrap_or_default()
+    }
 }

@@ -2,7 +2,10 @@
 //! state machine.
 
 use crate::{
-    Result, VmmError, backend::IrqController, layout::X86RamLayout,
+    Result, VmmError,
+    backend::IrqController,
+    layout::X86RamLayout,
+    snapshot::{MmioTransportSnapshot, QueueSnapshot},
     virtio::queue::validate_queue_geometry,
 };
 use std::sync::{Arc, Mutex};
@@ -288,6 +291,61 @@ pub mod state {
         {
             self.interrupt_status &= !bits;
         }
+
+        /// Reconstructs an `MmioRegisterState` from untrusted snapshot registers,
+        /// rejecting any state that violates `valid_mmio_state` or mismatches
+        /// `expected_device_id` / `expected_device_features` / `expected_num_queues`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn from_snapshot(
+            expected_device_id: u32,
+            expected_device_features: u64,
+            expected_num_queues: u32,
+            saved_device_id: u32,
+            driver_features: u64,
+            device_features_sel: u32,
+            driver_features_sel: u32,
+            queue_sel: u32,
+            status: u32,
+            interrupt_status: u32,
+            config_generation: u32,
+        ) -> (res: Option<Self>)
+            ensures
+                match res {
+                    Some(s) => {
+                        &&& valid_mmio_state(s)
+                        &&& s.device_id == expected_device_id
+                        &&& s.device_features == expected_device_features
+                        &&& s.num_queues == expected_num_queues
+                        &&& s.driver_features == driver_features
+                        &&& s.status == status
+                    }
+                    None => true,
+                },
+        {
+            if saved_device_id != expected_device_id {
+                return None;
+            }
+            if (driver_features & !expected_device_features) != 0 {
+                return None;
+            }
+            if (status & STATUS_DRIVER_OK) != 0
+                && ((status & STATUS_FEATURES_OK) == 0 || (status & STATUS_FAILED) != 0)
+            {
+                return None;
+            }
+            Some(Self {
+                device_id: expected_device_id,
+                device_features: expected_device_features,
+                driver_features,
+                device_features_sel,
+                driver_features_sel,
+                queue_sel,
+                num_queues: expected_num_queues,
+                status,
+                interrupt_status,
+                config_generation,
+            })
+        }
     }
 
     } // verus!
@@ -348,6 +406,39 @@ pub trait VirtioDevice: Send {
 
     /// Resets device runtime state when the guest writes `0` to `Status`.
     fn reset(&mut self);
+
+    /// Quiesces the device (flushes storage, stops background pollers) before a
+    /// snapshot capture. Must be idempotent.
+    fn pause(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Resumes device activity after a pause. Must be idempotent.
+    fn resume(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Returns `(next_avail, next_used)` for each active virtqueue in queue-index
+    /// order, or empty if the device is not currently activated.
+    fn queue_indices(&self) -> Vec<(u16, u16)> {
+        Vec::new()
+    }
+
+    /// Captures any device-specific state beyond MMIO registers and virtqueues.
+    fn snapshot_device_state(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::Value::Null)
+    }
+
+    /// Restores device-specific state prior to post-restore activation.
+    fn restore_device_state(&mut self, _state: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+
+    /// Invoked immediately after post-restore `activate()` (e.g. for
+    /// `virtio-vsock` to inject a transport reset event).
+    fn on_post_restore(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -385,6 +476,11 @@ impl QueueConfigSlot {
     }
 }
 
+struct PendingRestore {
+    queues: Option<Vec<Queue>>,
+    device_state: serde_json::Value,
+}
+
 /// Virtio-MMIO v2 transport wrapping one [`VirtioDevice`].
 pub struct MmioTransport {
     regs: MmioRegisterState,
@@ -395,6 +491,7 @@ pub struct MmioTransport {
     ram_layout: X86RamLayout,
     mem: Arc<GuestMemoryMmap>,
     device: Box<dyn VirtioDevice>,
+    pending_restore: Option<PendingRestore>,
 }
 
 impl MmioTransport {
@@ -422,6 +519,7 @@ impl MmioTransport {
             ram_layout,
             mem,
             device,
+            pending_restore: None,
         }
     }
 
@@ -433,6 +531,188 @@ impl MmioTransport {
     /// Returns the assigned GSI line.
     pub fn gsi(&self) -> u32 {
         self.gsi
+    }
+
+    /// Pauses and quiesces the underlying device synchronously.
+    pub fn pause(&mut self) -> Result<()> {
+        self.device.pause()
+    }
+
+    /// Resumes the underlying device synchronously.
+    pub fn resume(&mut self) -> Result<()> {
+        self.device.resume()
+    }
+
+    /// Captures a complete serializable snapshot of this MMIO transport and device.
+    /// Caller must pause the VM and device before calling this method.
+    pub fn snapshot_state(&self) -> Result<MmioTransportSnapshot> {
+        let indices = self.device.queue_indices();
+        let interrupt_status = self
+            .interrupt_status
+            .lock()
+            .map(|s| *s)
+            .unwrap_or(self.regs.interrupt_status);
+        let queues = self
+            .queues
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let (next_avail, next_used) = indices.get(idx).copied().unwrap_or((0, 0));
+                QueueSnapshot {
+                    max_size: slot.max_size,
+                    size: slot.size,
+                    ready: slot.ready,
+                    desc_low: slot.desc_low,
+                    desc_high: slot.desc_high,
+                    avail_low: slot.avail_low,
+                    avail_high: slot.avail_high,
+                    used_low: slot.used_low,
+                    used_high: slot.used_high,
+                    next_avail,
+                    next_used,
+                }
+            })
+            .collect();
+        let device_state = self.device.snapshot_device_state()?;
+        Ok(MmioTransportSnapshot {
+            device_id: self.regs.device_id,
+            device_features: self.regs.device_features,
+            driver_features: self.regs.driver_features,
+            device_features_sel: self.regs.device_features_sel,
+            driver_features_sel: self.regs.driver_features_sel,
+            queue_sel: self.regs.queue_sel,
+            status: self.regs.status,
+            interrupt_status,
+            config_generation: self.regs.config_generation,
+            queues,
+            device_state,
+        })
+    }
+
+    /// Validates and stages a snapshot behind the restore barrier without
+    /// activating queues, binding sockets, or spawning device threads.
+    pub fn prepare_restore(&mut self, snap: &MmioTransportSnapshot) -> Result<()> {
+        if snap.queues.len() != self.queues.len() {
+            return Err(VmmError::InvalidConfig(format!(
+                "device {} queue count mismatch: saved {} != expected {}",
+                self.regs.device_id,
+                snap.queues.len(),
+                self.queues.len()
+            )));
+        }
+        let regs = MmioRegisterState::from_snapshot(
+            self.regs.device_id,
+            self.regs.device_features,
+            self.regs.num_queues,
+            snap.device_id,
+            snap.driver_features,
+            snap.device_features_sel,
+            snap.driver_features_sel,
+            snap.queue_sel,
+            snap.status,
+            snap.interrupt_status,
+            snap.config_generation,
+        )
+        .ok_or_else(|| {
+            VmmError::InvalidConfig(format!(
+                "invalid saved MMIO register state for device {}",
+                self.regs.device_id
+            ))
+        })?;
+
+        let mut new_slots = Vec::with_capacity(self.queues.len());
+        let mut built_queues = Vec::with_capacity(self.queues.len());
+        let driver_ok = (regs.status & state::STATUS_DRIVER_OK) != 0;
+
+        for (existing, saved_q) in self.queues.iter().zip(snap.queues.iter()) {
+            if saved_q.max_size != existing.max_size {
+                return Err(VmmError::InvalidConfig(format!(
+                    "device {} queue max_size mismatch: saved {} != expected {}",
+                    self.regs.device_id, saved_q.max_size, existing.max_size
+                )));
+            }
+            let slot = QueueConfigSlot {
+                max_size: existing.max_size,
+                size: saved_q.size,
+                ready: saved_q.ready,
+                desc_low: saved_q.desc_low,
+                desc_high: saved_q.desc_high,
+                avail_low: saved_q.avail_low,
+                avail_high: saved_q.avail_high,
+                used_low: saved_q.used_low,
+                used_high: saved_q.used_high,
+            };
+            if driver_ok {
+                let mut queue = Queue::new(slot.max_size)
+                    .map_err(|e| VmmError::Hypervisor(format!("create restored queue: {e:?}")))?;
+                if slot.ready {
+                    let validated = validate_queue_geometry(
+                        slot.size,
+                        slot.max_size,
+                        slot.desc_addr(),
+                        slot.avail_addr(),
+                        slot.used_addr(),
+                        self.ram_layout,
+                    )
+                    .ok_or_else(|| {
+                        VmmError::InvalidConfig(format!(
+                            "saved virtqueue geometry invalid for device {}",
+                            self.regs.device_id
+                        ))
+                    })?;
+                    queue.set_size(validated.size);
+                    queue.set_desc_table_address(Some(slot.desc_low), Some(slot.desc_high));
+                    queue.set_avail_ring_address(Some(slot.avail_low), Some(slot.avail_high));
+                    queue.set_used_ring_address(Some(slot.used_low), Some(slot.used_high));
+                    queue.set_next_avail(saved_q.next_avail);
+                    queue.set_next_used(saved_q.next_used);
+                    queue.set_ready(true);
+                    if !queue.is_valid(self.mem.as_ref()) {
+                        return Err(VmmError::InvalidConfig(format!(
+                            "virtio-queue rejected restored ring for device {}",
+                            self.regs.device_id
+                        )));
+                    }
+                }
+                built_queues.push(queue);
+            }
+            new_slots.push(slot);
+        }
+
+        self.regs = regs;
+        self.queues = new_slots;
+        if let Ok(mut st) = self.interrupt_status.lock() {
+            *st = snap.interrupt_status;
+        }
+        self.pending_restore = Some(PendingRestore {
+            queues: driver_ok.then_some(built_queues),
+            device_state: snap.device_state.clone(),
+        });
+        Ok(())
+    }
+
+    /// Commits a previously staged restore after `COMMIT_RESTORE` arrives:
+    /// restores device-specific state, activates queues, and runs post-restore hooks.
+    pub fn commit_restore(&mut self) -> Result<()> {
+        let Some(pending) = self.pending_restore.take() else {
+            return Ok(());
+        };
+        self.device.restore_device_state(&pending.device_state)?;
+        if let Some(queues) = pending.queues {
+            let trigger = Arc::new(InterruptTrigger {
+                gsi: self.gsi,
+                irq: Arc::clone(&self.irq),
+                interrupt_status: Arc::clone(&self.interrupt_status),
+            });
+            self.device.activate(
+                Arc::clone(&self.mem),
+                queues,
+                trigger,
+                self.regs.driver_features,
+            )?;
+            self.device.on_post_restore()?;
+        }
+        Ok(())
     }
 
     /// Handles a guest MMIO read at `offset` within this device's 4 KiB window.

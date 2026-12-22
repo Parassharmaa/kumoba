@@ -316,9 +316,12 @@ fn set_nonblocking_cloexec(fd: RawFd) -> Result<()> {
     Ok(())
 }
 
+const VIRTIO_VSOCK_EVENT_TRANSPORT_RESET: u32 = 0;
+
 struct VsockEngine {
     mem: Arc<GuestMemoryMmap>,
     rx_queue: Queue,
+    event_queue: Option<Queue>,
     interrupt: Arc<InterruptTrigger>,
     listeners: Vec<(u32, UnixListener)>,
     connect_ports: HashMap<u32, PathBuf>,
@@ -328,6 +331,29 @@ struct VsockEngine {
 }
 
 impl VsockEngine {
+    fn inject_transport_reset(&mut self) -> Result<()> {
+        let Some(event_q) = self.event_queue.as_mut() else {
+            return Ok(());
+        };
+        let mem = self.mem.as_ref();
+        if let Some(chain) = event_q.pop_descriptor_chain(mem) {
+            let head = chain.head_index();
+            let mut wrote = false;
+            for desc in chain {
+                if desc.is_write_only() && desc.len() >= 4 {
+                    let event_bytes = VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes();
+                    if mem.write_slice(&event_bytes, desc.addr()).is_ok() {
+                        wrote = true;
+                        break;
+                    }
+                }
+            }
+            let used_len = if wrote { 4 } else { 0 };
+            let _ = event_q.add_used(mem, head, used_len);
+            self.interrupt.signal_used_queue()?;
+        }
+        Ok(())
+    }
     fn alloc_host_port(&mut self) -> u32 {
         let port = self.next_host_port;
         self.next_host_port = self.next_host_port.wrapping_add(1);
@@ -848,6 +874,7 @@ impl Drop for ActiveVsock {
 pub struct VirtioVsock {
     guest_cid: u64,
     ports: Vec<VsockUnixPort>,
+    stale_connections: Vec<(u32, u32)>,
     active: Option<ActiveVsock>,
 }
 
@@ -857,6 +884,7 @@ impl VirtioVsock {
         Self {
             guest_cid,
             ports,
+            stale_connections: Vec::new(),
             active: None,
         }
     }
@@ -868,6 +896,45 @@ impl VirtioVsock {
         let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
         Ok(listener)
+    }
+
+    fn spawn_poller(
+        engine: Arc<Mutex<VsockEngine>>,
+        wake: Arc<WakePipe>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("kumoba-vsock".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let mut pollfds = {
+                        let Ok(guard) = engine.lock() else {
+                            break;
+                        };
+                        guard.build_poll_fds(wake.read_fd.as_raw_fd())
+                    };
+                    let nfds = libc::nfds_t::try_from(pollfds.len()).unwrap_or(0);
+                    // SAFETY: `pollfds` is a valid mutable slice of `pollfd` structs.
+                    let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, 50) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    wake.drain();
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Ok(mut guard) = engine.lock() {
+                        guard.accept_listeners();
+                        guard.flush_all_writes();
+                        let _ = guard.drive_rx();
+                    }
+                }
+            })
+            .map_err(VmmError::Io)
     }
 }
 
@@ -909,6 +976,11 @@ impl VirtioDevice for VirtioVsock {
                 "virtio-vsock requires at least 2 queues (rx, tx)".into(),
             ));
         }
+        let event_queue = if queues.len() >= 3 {
+            Some(queues.remove(2))
+        } else {
+            None
+        };
         let tx_queue = queues.remove(1);
         let rx_queue = queues.remove(0);
 
@@ -927,6 +999,7 @@ impl VirtioDevice for VirtioVsock {
         let engine = Arc::new(Mutex::new(VsockEngine {
             mem: Arc::clone(&mem),
             rx_queue,
+            event_queue,
             interrupt: Arc::clone(&interrupt),
             listeners,
             connect_ports,
@@ -935,41 +1008,7 @@ impl VirtioDevice for VirtioVsock {
             next_host_port: EPHEMERAL_HOST_PORT_START,
         }));
 
-        let engine_bg = Arc::clone(&engine);
-        let wake_bg = Arc::clone(&wake);
-        let stop_bg = Arc::clone(&stop);
-        let poller = std::thread::Builder::new()
-            .name("kumoba-vsock".into())
-            .spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    let mut pollfds = {
-                        let Ok(guard) = engine_bg.lock() else {
-                            break;
-                        };
-                        guard.build_poll_fds(wake_bg.read_fd.as_raw_fd())
-                    };
-                    let nfds = libc::nfds_t::try_from(pollfds.len()).unwrap_or(0);
-                    // SAFETY: `pollfds` is a valid mutable slice of `pollfd` structs.
-                    let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, 50) };
-                    if rc < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == ErrorKind::Interrupted {
-                            continue;
-                        }
-                        break;
-                    }
-                    wake_bg.drain();
-                    if stop_bg.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Ok(mut guard) = engine_bg.lock() {
-                        guard.accept_listeners();
-                        guard.flush_all_writes();
-                        let _ = guard.drive_rx();
-                    }
-                }
-            })
-            .map_err(VmmError::Io)?;
+        let poller = Self::spawn_poller(Arc::clone(&engine), Arc::clone(&wake), Arc::clone(&stop))?;
 
         self.active = Some(ActiveVsock {
             mem,
@@ -1058,6 +1097,99 @@ impl VirtioDevice for VirtioVsock {
 
     fn reset(&mut self) {
         self.active = None;
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        if let Some(active) = self.active.as_mut() {
+            active.stop.store(true, Ordering::Release);
+            active.wake.wake();
+            if let Some(handle) = active.poller.take() {
+                let _ = handle.join();
+            }
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        if let Some(active) = self.active.as_mut()
+            && active.poller.is_none()
+        {
+            active.stop.store(false, Ordering::Release);
+            active.poller = Some(Self::spawn_poller(
+                Arc::clone(&active.engine),
+                Arc::clone(&active.wake),
+                Arc::clone(&active.stop),
+            )?);
+            active.wake.wake();
+        }
+        Ok(())
+    }
+
+    fn queue_indices(&self) -> Vec<(u16, u16)> {
+        let Some(active) = self.active.as_ref() else {
+            return Vec::new();
+        };
+        let tx = (active.tx_queue.next_avail(), active.tx_queue.next_used());
+        if let Ok(eng) = active.engine.lock() {
+            let rx = (eng.rx_queue.next_avail(), eng.rx_queue.next_used());
+            let ev = eng
+                .event_queue
+                .as_ref()
+                .map_or((0, 0), |q| (q.next_avail(), q.next_used()));
+            vec![rx, tx, ev]
+        } else {
+            vec![(0, 0), tx, (0, 0)]
+        }
+    }
+
+    fn snapshot_device_state(&self) -> Result<serde_json::Value> {
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        if let Some(active) = self.active.as_ref()
+            && let Ok(eng) = active.engine.lock()
+        {
+            for key in eng.connections.keys() {
+                pairs.push((key.host_port, key.guest_port));
+            }
+        }
+        Ok(serde_json::json!({ "active_connections": pairs }))
+    }
+
+    fn restore_device_state(&mut self, state: &serde_json::Value) -> Result<()> {
+        self.stale_connections.clear();
+        if let Some(arr) = state
+            .get("active_connections")
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && pair.len() == 2
+                    && let (Some(h), Some(g)) = (pair[0].as_u64(), pair[1].as_u64())
+                    && let (Ok(hp), Ok(gp)) = (u32::try_from(h), u32::try_from(g))
+                {
+                    self.stale_connections.push((hp, gp));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_post_restore(&mut self) -> Result<()> {
+        let stale = std::mem::take(&mut self.stale_connections);
+        if let Some(active) = self.active.as_ref() {
+            if let Ok(mut eng) = active.engine.lock() {
+                eng.inject_transport_reset()?;
+                for (host_port, guest_port) in stale {
+                    let key = ConnKey {
+                        host_port,
+                        guest_port,
+                    };
+                    eng.enqueue_ctrl(VsockHeader::control(key, OP_RST, 0, 0, 0));
+                }
+                eng.drive_rx()?;
+            }
+            active.wake.wake();
+        }
+        Ok(())
     }
 }
 

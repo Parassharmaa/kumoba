@@ -198,4 +198,35 @@ impl VirtioDevice for VirtioBalloon {
         self.actual_pages = 0;
         self.active = None;
     }
+
+    fn queue_indices(&self) -> Vec<(u16, u16)> {
+        self.active
+            .as_ref()
+            .map(|a| {
+                a.queues
+                    .iter()
+                    .map(|q| (q.next_avail(), q.next_used()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn snapshot_device_state(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "num_pages": self.num_pages,
+            "actual_pages": self.actual_pages,
+        }))
+    }
+
+    fn restore_device_state(&mut self, state: &serde_json::Value) -> Result<()> {
+        if let Some(obj) = state.as_object() {
+            if let Some(v) = obj.get("num_pages").and_then(serde_json::Value::as_u64) {
+                self.num_pages = u32::try_from(v).unwrap_or(0);
+            }
+            if let Some(v) = obj.get("actual_pages").and_then(serde_json::Value::as_u64) {
+                self.actual_pages = u32::try_from(v).unwrap_or(0);
+            }
+        }
+        Ok(())
+    }
 }

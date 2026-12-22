@@ -12,6 +12,8 @@ pub mod backend;
 pub mod cmdline;
 pub mod kernel;
 pub mod layout;
+pub mod lifecycle;
+pub mod snapshot;
 pub mod virtio;
 
 use kumoba_protocol::{DiskFormat, HostMount, MountIdentity};
