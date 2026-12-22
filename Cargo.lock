@@ -871,7 +871,6 @@ dependencies = [
  "kumoba-view",
  "kumoba-vmm",
  "libc",
- "libloading",
  "miniz_oxide 0.9.1",
  "objc2",
  "objc2-app-kit",

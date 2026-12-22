@@ -196,11 +196,6 @@ impl Daemon {
             .unwrap();
         let worker = root.path().join("worker");
         std::fs::write(&worker, script(root.path())).unwrap();
-        std::fs::write(
-            root.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
-            b"stub",
-        )
-        .unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(root.path().join("default.raw"), [b'k'; 512]).unwrap();
         Self {
@@ -300,8 +295,7 @@ impl Daemon {
         tune: impl FnOnce(&mut RuntimeConfig),
     ) -> Runtime {
         let worker = self.root.path().join("worker");
-        let mut config =
-            RuntimeConfig::new(&worker, &worker, &worker, self.root.path().join("runtime"));
+        let mut config = RuntimeConfig::new(&worker, &worker, self.root.path().join("runtime"));
         config.boot_timeout = boot_timeout;
         tune(&mut config);
         let (exit_tx, exits) = tokio::sync::mpsc::unbounded_channel();

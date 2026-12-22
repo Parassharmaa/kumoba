@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Called by scripts/release-assets.sh on the release runners and by hand on a prepared host.
 # Packs kumobad, the kumoba CLI, kumoba-worker, kumoba-guest and kumoba-view (plus the macOS guest agent and the host build of kumoba-view on a Mac) with the licences and a manifest of sha256
-# digests into one tarball. Tarballs carry the private VMM and firmware. KUMOBA_IMAGE=/path.raw adds that disk image (Linux).
+# digests into one tarball. Tarballs carry the guest kernel payload (libkrunfw). KUMOBA_IMAGE=/path.raw adds that disk image (Linux).
 #   scripts/package.sh <version> [output-dir]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -11,7 +11,6 @@ output_dir=${2:-.local/dist}
 image=${KUMOBA_IMAGE:-}
 platform="$host_os-$image_arch"
 if [[ "$host_os" == linux ]]; then
-  : "${KUMOBAD_LIBKRUN:?KUMOBAD_LIBKRUN must point at the patched libkrun.so.2}"
   : "${KUMOBAD_LIBKRUNFW:?KUMOBAD_LIBKRUNFW must point at libkrunfw.so.6}"
 elif [[ -n "$image" ]]; then
   echo 'Images are packaged on Linux (GNU tar sparse support)' >&2; exit 2
@@ -27,15 +26,11 @@ fi
 cp LICENSE NOTICE "$stage/licenses/"
 if [[ "$host_os" == linux ]]; then
   mkdir -p "$stage/lib"
-  install -m 0644 "$KUMOBAD_LIBKRUN" "$stage/lib/libkrun.so.2"
-  install -m 0644 "$(dirname "$KUMOBAD_LIBKRUN")/libkrun_init.so.0" "$stage/lib/libkrun_init.so.0"
   install -m 0644 "$KUMOBAD_LIBKRUNFW" "$stage/lib/libkrunfw.so.6"
 else
   mkdir -p "$stage/lib"
-  install -m 0644 .local/lib/libkrun.2.dylib .local/lib/libkrun_init.0.dylib .local/lib/libkrunfw.6.dylib "$stage/lib/"
+  install -m 0644 .local/lib/libkrunfw.6.dylib "$stage/lib/"
 fi
-cp patches/libkrun-2.0.0/LICENSE.upstream "$stage/licenses/libkrun-LICENSE"
-cp patches/libkrun-2.0.0/*.patch "$stage/licenses/"
 if [[ -n "$image" ]]; then
   mkdir -p "$stage/images"
   ln "$image" "$stage/images/default.raw" 2>/dev/null || cp --sparse=always "$image" "$stage/images/default.raw"

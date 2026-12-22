@@ -10,6 +10,7 @@ export V=${1:?usage: release-edits.sh <version> <previous-tag> <date> [dir]} P=$
 cd "${4:-$(dirname "$0")/..}"
 perl -0pi -e 's/^(\[workspace\.package\]\n(?:.*\n)*?)version = "[^"]+"/$1version = "$ENV{V}"/m' Cargo.toml
 perl -pi -e 's/^(kumoba-protocol = \{ version = )"[^"]+"/$1"$ENV{V}"/' Cargo.toml
+perl -pi -e 's/^(kumoba-vmm = \{ version = )"[^"]+"/$1"$ENV{V}"/' Cargo.toml
 perl -pi -e 's/^(kumoba = \{ version = )"[^"]+"/$1"$ENV{V}"/' crates/kumobad/Cargo.toml
 perl -0pi -e 's/^(\{\n(?:  .*\n)*?  "version": )"[^"]+"/$1"$ENV{V}"/m' sdk/typescript/package.json
 perl -pi -e 's/^(  (?:    )?"version": )"[^"]+"/$1"$ENV{V}"/' server.json

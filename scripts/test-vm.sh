@@ -6,9 +6,8 @@ fi
 cd "$(dirname "$0")/.."
 source scripts/host-env.sh
 # The test executable lives under Cargo's target directory. Prefer the
-# same adjacent libraries as the staged worker unless paths were supplied.
-if [[ "$host_os" == macos && -z "${KUMOBAD_LIBKRUN:-}" && -z "${KUMOBAD_LIBKRUNFW:-}" && -f .local/lib/libkrun.2.dylib ]]; then
-  export KUMOBAD_LIBKRUN="$PWD/.local/lib/libkrun.2.dylib"
+# same adjacent kernel payload as the staged worker unless a path was supplied.
+if [[ "$host_os" == macos && -z "${KUMOBAD_LIBKRUNFW:-}" && -f .local/lib/libkrunfw.6.dylib ]]; then
   export KUMOBAD_LIBKRUNFW="$PWD/.local/lib/libkrunfw.6.dylib"
 fi
 image=$(bash scripts/build-test-image.sh | tail -1)

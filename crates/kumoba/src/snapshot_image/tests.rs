@@ -15,13 +15,7 @@ fn entries(path: &Path) -> io::Result<Vec<OsString>> {
 
 async fn runtime(path: &Path) -> Result<Runtime> {
     let executable = std::env::current_exe()?;
-    Runtime::open(RuntimeConfig::new(
-        &executable,
-        &executable,
-        &executable,
-        path,
-    ))
-    .await
+    Runtime::open(RuntimeConfig::new(&executable, &executable, path)).await
 }
 
 fn partial_copy_then_eio(

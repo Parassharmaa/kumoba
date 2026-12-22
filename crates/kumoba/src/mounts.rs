@@ -71,25 +71,16 @@ pub(crate) fn identities(
         return Ok(Vec::new());
     }
     let image = std::fs::canonicalize(&config.image).ok();
-    let init = runtime
-        .library
-        .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
     config
         .mounts
         .iter()
         .map(|mount| {
             let source = &mount.source;
             if source.starts_with(&runtime.state_dir)
-                || [
-                    &runtime.state_dir,
-                    &runtime.worker,
-                    &runtime.library,
-                    &init,
-                    &runtime.firmware,
-                ]
-                .into_iter()
-                .chain(image.as_ref())
-                .any(|path| path.starts_with(source))
+                || [&runtime.state_dir, &runtime.worker, &runtime.firmware]
+                    .into_iter()
+                    .chain(image.as_ref())
+                    .any(|path| path.starts_with(source))
             {
                 return Err(Error::InvalidInput(
                     "a host folder must be separate from the runtime, state store and image".into(),

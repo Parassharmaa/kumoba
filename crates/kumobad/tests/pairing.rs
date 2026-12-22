@@ -25,7 +25,6 @@ fn kumobad(root: &Path) -> Command {
             format!("default={}", root.join("default.raw").display()),
         )
         .env("KUMOBAD_WORKER", &worker)
-        .env("KUMOBAD_LIBKRUN", &worker)
         .env("KUMOBAD_LIBKRUNFW", &worker)
         .env("KUMOBAD_LISTEN", "127.0.0.1:0")
         .env("KUMOBAD_PREVIEW_LISTEN", "127.0.0.1:0")

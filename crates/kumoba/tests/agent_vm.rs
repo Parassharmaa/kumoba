@@ -17,7 +17,7 @@ fn shell(script: &str) -> Command {
 }
 
 #[tokio::test]
-#[ignore = "requires a host worker, libkrun and a test image; run scripts/test-vm.sh"]
+#[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
 async fn agent_operations_survive_timeouts_aborts_and_run_concurrently()
 -> Result<(), Box<dyn std::error::Error>> {
     let state = tempfile::Builder::new()
@@ -170,7 +170,7 @@ async fn agent_operations_survive_timeouts_aborts_and_run_concurrently()
 }
 
 #[tokio::test]
-#[ignore = "requires a host worker, libkrun and a test image; run scripts/test-vm.sh"]
+#[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
 async fn a_killed_layer_sandbox_boots_again_with_its_synced_writes()
 -> Result<(), Box<dyn std::error::Error>> {
     let state = tempfile::Builder::new()
@@ -222,7 +222,7 @@ fn proxy_connect(target: &str) -> Command {
 }
 
 #[tokio::test]
-#[ignore = "requires a host worker, libkrun and a test image; run scripts/test-vm.sh"]
+#[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
 async fn a_sandbox_started_blocked_opens_its_network_while_started()
 -> Result<(), Box<dyn std::error::Error>> {
     let state = tempfile::Builder::new()
@@ -332,25 +332,13 @@ fn number(text: &str) -> f64 {
 }
 
 #[tokio::test]
-#[ignore = "requires a host worker, libkrun and a test image; run scripts/test-vm.sh"]
+#[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
 async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
 -> Result<(), Box<dyn std::error::Error>> {
     let state = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let mut runtime_config = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), state.path())?;
-    // Isolate the two libraries so this test can remove init without touching other VMs.
-    let libs = tempfile::tempdir()?;
-    let init = libs.path().join(kumoba_protocol::KRUN_INIT_LIBRARY);
-    let installed_init = runtime_config
-        .library
-        .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
-    let library = libs
-        .path()
-        .join(runtime_config.library.file_name().unwrap());
-    std::fs::copy(&runtime_config.library, &library)?;
-    std::os::unix::fs::symlink(&installed_init, &init)?;
-    runtime_config.library = library;
     runtime_config.max_running = 3;
     let runtime = Runtime::open(runtime_config).await?;
     let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
@@ -416,15 +404,6 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         sandbox.snapshot().await,
         Err(kumoba::Error::InvalidInput(_))
     ));
-    let using_kumoba_vmm = std::env::var("KUMOBAD_VMM").as_deref() == Ok("kumoba");
-    if !using_kumoba_vmm {
-        std::fs::remove_file(&init)?;
-        let error = sandbox.resume().await.unwrap_err();
-        assert!(error.to_string().contains("libkrun_init"), "{error}");
-        assert!(sandbox.is_hibernated());
-        assert_eq!(sandbox.take_restore_error(), None);
-        std::os::unix::fs::symlink(&installed_init, &init)?;
-    }
     tokio::time::sleep(Duration::from_secs(2)).await;
     let timer = std::time::Instant::now();
     sandbox.resume().await?;
@@ -552,109 +531,38 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .join("sandboxes")
         .join(sandbox.id().to_string())
         .join("memory/memory.img");
-    #[cfg(target_arch = "aarch64")]
-    {
-        // Failed ARM restore must never silently replace live state with a
-        // disk boot. Repair each damaged input and resume the very same VM.
-        for file in ["memory.img", "manifest.json", "vmstate.json"] {
-            let path = image.with_file_name(file);
-            let original = image.with_file_name("original");
-            std::fs::rename(&path, &original)?;
-            if file == "manifest.json" {
-                let mut header: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&original)?)?;
-                assert_eq!(header["manifest_version"], 3);
-                assert_eq!(header["libkrun_version"], "2.0.0");
-                header["manifest_version"] = 1.into();
-                header["libkrun_version"] = "1.19.8".into();
-                std::fs::write(&path, serde_json::to_vec(&header)?)?;
-            } else if file == "vmstate.json" {
-                let mut state: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&original)?)?;
-                state["vcpus"][1] = serde_json::json!([123, 125]);
-                std::fs::write(&path, serde_json::to_vec(&state)?)?;
-            } else {
-                std::fs::File::create(&path)?.set_len(4096)?;
-            }
-            let error = sandbox.resume().await.unwrap_err();
-            assert!(
-                error.to_string().contains("saved memory retained"),
-                "{error}"
-            );
-            assert!(sandbox.is_hibernated());
-            std::fs::rename(original, &path)?;
+    // kumoba-vmm validates memory.img, manifest.json (v4), and vmstate.json
+    // behind its Verus-verified restore barrier before RESTORE_READY, so any
+    // damaged checkpoint is rejected with saved memory retained intact.
+    for file in ["memory.img", "manifest.json", "vmstate.json"] {
+        let path = image.with_file_name(file);
+        let original = image.with_file_name("original");
+        std::fs::rename(&path, &original)?;
+        if file == "manifest.json" {
+            let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&original)?)?;
+            assert_eq!(header["manifest_version"], 4);
+            assert_eq!(header["vmm"], "kumoba-vmm");
+            header["manifest_version"] = 3.into();
+            std::fs::write(&path, serde_json::to_vec(&header)?)?;
+        } else if file == "vmstate.json" {
+            let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&original)?)?;
+            state["vcpus"] = serde_json::json!([]);
+            std::fs::write(&path, serde_json::to_vec(&state)?)?;
+        } else {
+            std::fs::File::create(&path)?.set_len(4096)?;
         }
-        sandbox.resume().await?;
-        assert_eq!(sandbox.take_restore_error(), None);
-        assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
-        assert!(number(&read(&mut sandbox, &alive).await?) > after);
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    if using_kumoba_vmm {
-        // kumoba-vmm validates memory.img, manifest.json (v4), and vmstate.json
-        // behind its Verus-verified restore barrier before RESTORE_READY, so any
-        // damaged checkpoint is rejected with saved memory retained intact.
-        for file in ["memory.img", "manifest.json", "vmstate.json"] {
-            let path = image.with_file_name(file);
-            let original = image.with_file_name("original");
-            std::fs::rename(&path, &original)?;
-            if file == "manifest.json" {
-                let mut header: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&original)?)?;
-                assert_eq!(header["manifest_version"], 4);
-                assert_eq!(header["vmm"], "kumoba-vmm");
-                header["manifest_version"] = 3.into();
-                std::fs::write(&path, serde_json::to_vec(&header)?)?;
-            } else if file == "vmstate.json" {
-                let mut state: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&original)?)?;
-                state["vcpus"] = serde_json::json!([]);
-                std::fs::write(&path, serde_json::to_vec(&state)?)?;
-            } else {
-                std::fs::File::create(&path)?.set_len(4096)?;
-            }
-            let error = sandbox.resume().await.unwrap_err();
-            assert!(
-                error.to_string().contains("saved memory retained"),
-                "{error}"
-            );
-            assert!(sandbox.is_hibernated());
-            std::fs::rename(original, &path)?;
-        }
-        sandbox.resume().await?;
-        assert_eq!(sandbox.take_restore_error(), None);
-        assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
-        assert!(number(&read(&mut sandbox, &alive).await?) > after);
-    } else {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&image)?
-            .set_len(4096)?;
-        sandbox.resume().await?;
-        assert!(sandbox.take_restore_error().is_some());
-        assert!(!sandbox.is_hibernated());
-        assert_eq!(
-            read(&mut sandbox, "test -e /mnt/ram/marker || echo gone").await?,
-            "gone"
+        let error = sandbox.resume().await.unwrap_err();
+        assert!(
+            error.to_string().contains("saved memory retained"),
+            "{error}"
         );
-
-        // A libkrun 1.x hibernation must never be decoded as 2.0 VM state.
-        read(&mut sandbox, "echo retained > /root/upgrade && sync").await?;
-        sandbox.hibernate().await?;
-        let manifest = image.with_file_name("manifest.json");
-        let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-        assert_eq!(header["manifest_version"], 3);
-        assert_eq!(header["libkrun_version"], "2.0.0");
-        header["manifest_version"] = 1.into();
-        header["libkrun_version"] = "1.19.8".into();
-        std::fs::write(&manifest, serde_json::to_vec(&header)?)?;
-        sandbox.resume().await?;
-        assert!(sandbox.take_restore_error().is_some());
-        assert!(!sandbox.is_hibernated());
-        assert_eq!(read(&mut sandbox, "cat /root/upgrade").await?, "retained");
-        assert!(!image.exists());
+        assert!(sandbox.is_hibernated());
+        std::fs::rename(original, &path)?;
     }
+    sandbox.resume().await?;
+    assert_eq!(sandbox.take_restore_error(), None);
+    assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+    assert!(number(&read(&mut sandbox, &alive).await?) > after);
     sandbox.hibernate().await?;
     sandbox.stop().await?;
     assert!(!sandbox.is_hibernated());

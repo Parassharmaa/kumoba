@@ -38,12 +38,7 @@ fn host() -> Host {
 }
 
 async fn open_runtime(host: &Host, mode: Option<DiskMode>) -> Runtime {
-    let mut config = RuntimeConfig::new(
-        "/usr/bin/false",
-        "/usr/bin/false",
-        "/usr/bin/false",
-        &host.state,
-    );
+    let mut config = RuntimeConfig::new("/usr/bin/false", "/usr/bin/false", &host.state);
     config.disk_mode = mode;
     config.boot_timeout = Duration::from_secs(5);
     Runtime::open(config).await.unwrap()

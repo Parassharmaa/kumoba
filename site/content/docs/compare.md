@@ -36,7 +36,7 @@ Daytona v2 runs Linux guests on Firecracker and also offers Windows, GPU and ded
 
 ## kumoba vs microsandbox
 
-microsandbox is the closest in design: a local runtime for microVMs with their own Linux kernel, on Apple silicon Macs and Linux with KVM, and on Windows too. It credits libkrun, which kumoba also uses, runs OCI images, and starts sandboxes from its SDK without a daemon; a managed cloud is launching. Like kumoba, it documents allow lists and placeholder secrets. kumoba's CLI and TypeScript SDK go through a daemon instead, which gives them one HTTP API, signed browser links and a fleet across hosts, and kumoba ships a [desktop](/guide/desktop) that agents drive from the CLI and macOS sandboxes on a Mac.
+microsandbox is the closest in design: a local runtime for microVMs with their own Linux kernel, on Apple silicon Macs and Linux with KVM, and on Windows too. It builds on libkrun (while kumoba runs its own in-tree Verus-verified Rust VMM), runs OCI images, and starts sandboxes from its SDK without a daemon; a managed cloud is launching. Like kumoba, it documents allow lists and placeholder secrets. kumoba's CLI and TypeScript SDK go through a daemon instead, which gives them one HTTP API, signed browser links and a fleet across hosts, and kumoba ships a [desktop](/guide/desktop) that agents drive from the CLI and macOS sandboxes on a Mac.
 
 ## kumoba vs Docker
 
@@ -44,7 +44,7 @@ A Docker container shares the host's kernel, as Docker's own documentation says.
 
 ## kumoba vs Firecracker
 
-Firecracker is a virtual machine monitor: it uses Linux KVM to boot microVMs and exposes an API, specified in OpenAPI, to configure them. It is a building block (E2B's runtime uses it), so images, network rules and a way to run code in the guest are up to you. kumoba builds on libkrun instead, which also runs on macOS with Hypervisor.framework, and adds the daemon, CLI, SDKs, images, network rules, secrets and desktop. If you are building your own sandbox platform on Linux, Firecracker gives you the lower layer.
+Firecracker is a virtual machine monitor: it uses Linux KVM to boot microVMs and exposes an API, specified in OpenAPI, to configure them. It is a building block (E2B's runtime uses it), so images, network rules and a way to run code in the guest are up to you. kumoba embeds its own in-tree Rust VMM that runs on both Linux KVM and Apple silicon Hypervisor.framework, and adds the daemon, CLI, SDKs, images, network rules, secrets and desktop. If you are building your own sandbox platform on Linux, Firecracker gives you the lower layer.
 
 ## kumoba vs Lume
 

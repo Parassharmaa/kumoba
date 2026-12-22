@@ -60,7 +60,7 @@ fn profile(config: &WorkerConfig) -> Result<String, Box<dyn std::error::Error>> 
         "(literal \"/dev/null\")".into(),
     ];
     let mut write = vec!["(literal \"/dev/null\")".into()];
-    for path in [&config.library, &config.firmware, &config.disk] {
+    for path in [&config.firmware, &config.disk] {
         read.push(format!("(literal {})", quoted(path)?));
     }
     write.push(format!("(literal {})", quoted(&config.disk)?));
@@ -93,8 +93,7 @@ mod tests {
     use kumoba_protocol::HostMount;
     fn config(root: &std::path::Path, read_only: bool) -> WorkerConfig {
         WorkerConfig {
-            version: 2,
-            library: "/bin/sh".into(),
+            version: kumoba_protocol::VERSION,
             firmware: "/usr/bin/true".into(),
             disk: root.join("root.raw"),
             socket: root.join("sockets/agent.sock"),

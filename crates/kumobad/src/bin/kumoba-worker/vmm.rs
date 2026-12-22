@@ -1,4 +1,4 @@
-//! Native `kumoba-vmm` worker backend selected via `KUMOBAD_VMM=kumoba`.
+//! In-tree `kumoba-vmm` worker backend.
 
 use super::Failure;
 use kumoba_protocol::WorkerConfig;
@@ -186,5 +186,5 @@ pub fn run(config: &WorkerConfig) -> Result<(), Failure> {
     all(target_os = "macos", target_arch = "aarch64")
 )))]
 pub fn run(_config: &WorkerConfig) -> Result<(), Failure> {
-    Err("KUMOBAD_VMM=kumoba is not supported on this host architecture".into())
+    Err("kumoba-vmm is not supported on this host architecture".into())
 }

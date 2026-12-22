@@ -88,7 +88,7 @@ exec /bin/cat > /dev/null
     for name in STORAGE {
         fs::write(image.join(name), name).unwrap();
     }
-    let mut config = RuntimeConfig::new(&worker, &worker, &worker, root.path().join("state"));
+    let mut config = RuntimeConfig::new(&worker, &worker, root.path().join("state"));
     config.access_sink = sink;
     let runtime = Runtime::open(config).await.unwrap();
     let mut sandbox = runtime.create(SandboxConfig::new(image)).await.unwrap();

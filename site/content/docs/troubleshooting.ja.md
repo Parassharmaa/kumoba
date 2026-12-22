@@ -1,11 +1,11 @@
 ---
 title: トラブルシューティング
-description: kumobaのよくあるエラーの対処法です。libkrunや/dev/kvm、kumobadに接続できない、TLS、容量やディスク不足、macOSサンドボックスの問題を扱います。
+description: kumobaのよくあるエラーの対処法です。ゲストカーネルや/dev/kvm、kumobadに接続できない、TLS、容量やディスク不足、macOSサンドボックスの問題を扱います。
 ---
 
-## インストーラーがlibkrunが見つからないと表示する(macOS)
+## ゲストカーネルライブラリ（`libkrunfw`）が見つからない
 
-現在のリリースにはVMライブラリが含まれます。再インストールして、`KUMOBAD_LIBKRUN`と`KUMOBAD_LIBKRUNFW`が古いファイルを指していないか確認してください。Homebrewの旧版ではLinuxゲストを起動できますが、ARMのスナップショットAPIは使えません。
+現在のリリースにはゲストカーネル（`libkrunfw`）が含まれます。再インストールして、`KUMOBAD_LIBKRUNFW`が古いファイルを指していないか確認してください。
 
 ## `/dev/kvm`に書き込めない(Linux)
 

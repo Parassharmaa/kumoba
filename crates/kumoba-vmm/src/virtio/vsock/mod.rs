@@ -49,8 +49,8 @@ const OP_CREDIT_REQUEST: u16 = 7;
 const RX_QUEUE: usize = 0;
 const TX_QUEUE: usize = 1;
 const QUEUE_SIZES: &[u16] = &[256, 256, 16];
-const MAX_RX_PAYLOAD: usize = 16 * 1024;
-const MAX_WRITE_BUF: usize = 256 * 1024;
+const MAX_RX_PAYLOAD: usize = 64 * 1024;
+const MAX_WRITE_BUF: usize = 512 * 1024;
 const EPHEMERAL_HOST_PORT_START: u32 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::FileExt,
     path::Path,
 };
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vstd::prelude::*;
 
 verus! {
@@ -152,6 +152,13 @@ pub fn coalesce_nonzero_runs(is_nonzero: &[bool]) -> (runs: Vec<PageRun>)
 
 } // verus!
 
+fn is_zero_page(page: &[u8]) -> bool {
+    // SAFETY: `align_to::<u128>` safely handles arbitrary slice alignment and
+    // interprets plain byte storage as `u128` words for fast zero-page checks.
+    let (prefix, mid, suffix) = unsafe { page.align_to::<u128>() };
+    prefix.iter().all(|&b| b == 0) && mid.iter().all(|&w| w == 0) && suffix.iter().all(|&b| b == 0)
+}
+
 /// Writes guest RAM from `mem` to `path` as a sparse file, skipping all-zero
 /// 4 KiB pages and coalescing adjacent non-zero pages into runs up to 1 MiB.
 ///
@@ -165,32 +172,28 @@ pub fn write_sparse_memory(mem: &GuestMemoryMmap, path: &Path) -> Result<u64> {
         .open(path)?;
     file.set_len(total_bytes)?;
 
-    let zero_page = [0u8; SPARSE_PAGE_SIZE];
-    let mut page_buf = [0u8; SPARSE_PAGE_SIZE];
     let mut file_offset: u64 = 0;
 
     for region in mem.iter() {
         let region_len = region.len();
-        let page_count = usize::try_from(region_len / (SPARSE_PAGE_SIZE as u64)).map_err(|_| {
-            VmmError::InvalidConfig("guest RAM region page count exceeds usize".into())
-        })?;
+        let region_usize = usize::try_from(region_len)
+            .map_err(|_| VmmError::InvalidConfig("guest RAM region length exceeds usize".into()))?;
+        let page_count = region_usize / SPARSE_PAGE_SIZE;
+        // SAFETY: All vCPUs and Virtio devices are paused in `VmPhase::Snapshotting`
+        // before `write_sparse_memory` is invoked, and `region.as_ptr()` points to
+        // `region_usize` valid bytes of mapped guest memory for the lifetime of `mem`.
+        let region_bytes = unsafe { std::slice::from_raw_parts(region.as_ptr(), region_usize) };
         let mut is_nonzero = vec![false; page_count];
         for (idx, flag) in is_nonzero.iter_mut().enumerate() {
-            let gpa = region.start_addr().0 + (idx as u64) * (SPARSE_PAGE_SIZE as u64);
-            mem.read_slice(&mut page_buf, GuestAddress(gpa))
-                .map_err(|e| VmmError::Hypervisor(format!("read guest page {gpa:#x}: {e}")))?;
-            *flag = page_buf != zero_page;
+            let start = idx * SPARSE_PAGE_SIZE;
+            *flag = !is_zero_page(&region_bytes[start..start + SPARSE_PAGE_SIZE]);
         }
         let runs = coalesce_nonzero_runs(&is_nonzero);
-        let mut run_buf = Vec::new();
         for run in runs {
-            let run_bytes = run.page_count * SPARSE_PAGE_SIZE;
-            run_buf.resize(run_bytes, 0);
-            let gpa = region.start_addr().0 + (run.start_page as u64) * (SPARSE_PAGE_SIZE as u64);
-            mem.read_slice(&mut run_buf, GuestAddress(gpa))
-                .map_err(|e| VmmError::Hypervisor(format!("read guest run {gpa:#x}: {e}")))?;
-            let off = file_offset + (run.start_page as u64) * (SPARSE_PAGE_SIZE as u64);
-            file.write_all_at(&run_buf, off)?;
+            let start = run.start_page * SPARSE_PAGE_SIZE;
+            let end = start + run.page_count * SPARSE_PAGE_SIZE;
+            let off = file_offset + (start as u64);
+            file.write_all_at(&region_bytes[start..end], off)?;
         }
         file_offset += region_len;
     }
@@ -215,6 +218,7 @@ pub fn open_memory_image_checked(path: &Path, expected_bytes: u64) -> Result<Fil
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vm_memory::{Bytes, GuestAddress};
 
     #[test]
     fn coalesces_runs_and_respects_1mib_cap() {

@@ -88,7 +88,7 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       { text: "HTTP API", url: "/http-api" },
     ],
     quickstartTitle: "Quick start",
-    macos: "On macOS install libkrun first:",
+    macos: "On macOS install zstd first:",
     guide: { before: "The ", link: "getting started guide", after: " walks through the rest.", url: "/getting-started" },
     footer: "Alpha software: APIs, file formats and images may change between releases. Apache-2.0.",
   },
@@ -152,7 +152,7 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       { text: "HTTP API(英語)", url: "/http-api" },
     ],
     quickstartTitle: "クイックスタート",
-    macos: "macOSでは先にlibkrunをインストールしてください:",
+    macos: "macOSでは先にzstdをインストールしてください:",
     guide: { before: "続きは", link: "はじめに", after: "で説明しています。", url: "/ja/getting-started" },
     footer: "アルファ版です。API、ファイル形式、イメージはリリース間で変わる可能性があります。Apache-2.0。",
   },
@@ -165,7 +165,7 @@ export PATH="$HOME/.kumoba/bin:$PATH"
 kumobad &
 kumoba run -- python3 -c 'print(21 * 2)'`;
 
-export const macosInstall = "brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd";
+export const macosInstall = "brew install zstd";
 
 export const sdkSample = `import { Kumoba } from "kumoba";
 

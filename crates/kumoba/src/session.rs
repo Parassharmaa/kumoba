@@ -274,17 +274,6 @@ impl Sandbox {
         let Some(memory) = self.manifest.memory.clone() else {
             return self.boot_with(reservation, None, None).await;
         };
-        let init = self
-            .inner
-            .config
-            .library
-            .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY);
-        if !init.is_file() {
-            return Err(Error::Boot(format!(
-                "libkrun 2 requires {}; saved memory retained",
-                init.display()
-            )));
-        }
         self.memory_supported("restoring")?;
         self.check_checkpoint_mounts()?;
         if memory.transferred {
@@ -458,24 +447,6 @@ impl Sandbox {
             }
             return Err(Error::InvalidInput(format!(
                 "{operation} macOS sandboxes needs an Apple silicon Mac"
-            )));
-        }
-        #[cfg(target_os = "macos")]
-        if self.inner.config.uses_legacy_krun() {
-            return Err(Error::InvalidInput(format!(
-                "{operation} a sandbox requires Kumoba's patched libkrun 2, not legacy libkrun"
-            )));
-        }
-        if cfg!(target_arch = "aarch64")
-            && !self
-                .inner
-                .config
-                .library
-                .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY)
-                .is_file()
-        {
-            return Err(Error::InvalidInput(format!(
-                "{operation} a sandbox requires Kumoba's patched libkrun 2 and libkrun_init"
             )));
         }
         Ok(())
@@ -668,11 +639,6 @@ impl Sandbox {
             "LD_LIBRARY_PATH",
             self.inner.config.firmware.parent().unwrap(),
         );
-        if let Some(vmm) = std::env::var_os("KUMOBAD_VMM")
-            && (vmm == "kumoba" || vmm == "libkrun")
-        {
-            process.env("KUMOBAD_VMM", vmm);
-        }
         unsafe {
             process.pre_exec(move || {
                 if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
@@ -685,14 +651,13 @@ impl Sandbox {
     }
 
     // The receiver runs the real restore path on disposable disk files, up to
-    // (but excluding) device resume and KVM_RUN. Readiness alone only says the
-    // worker loaded its libraries. Never send COMMIT_RESTORE in this path.
+    // (but excluding) device resume and guest execution. Readiness alone only
+    // says the worker loaded its configuration. Never send COMMIT_RESTORE here.
     pub(crate) async fn validate_move(&self, scratch: &std::path::Path) -> Result<()> {
         let sockets = tempfile::tempdir()?;
         let (disk, disk_format) = self.manifest.disk.worker(scratch);
         let worker = WorkerConfig {
             version: VERSION,
-            library: self.inner.config.library.clone(),
             firmware: self.inner.config.firmware.clone(),
             disk,
             socket: sockets.path().join("agent.sock"),
@@ -824,7 +789,6 @@ impl Sandbox {
         }
         let worker = WorkerConfig {
             version: VERSION,
-            library: self.inner.config.library.clone(),
             firmware: self.inner.config.firmware.clone(),
             disk,
             socket: socket.clone(),
@@ -1806,55 +1770,6 @@ mod tests {
         manifest.config.network
     }
 
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn legacy_library_beside_init_cannot_consume_saved_memory() {
-        let state = tempfile::tempdir().unwrap();
-        let dir = state.path();
-        let library = dir.join("libkrun.dylib");
-        let legacy = dir.join("libkrun.1.19.6.dylib");
-        std::fs::write(&legacy, b"legacy").unwrap();
-        std::os::unix::fs::symlink(&legacy, &library).unwrap();
-        std::fs::write(dir.join(kumoba_protocol::KRUN_INIT_LIBRARY), b"stub").unwrap();
-        let image = dir.join("base.raw");
-        std::fs::write(&image, b"disk").unwrap();
-        let mut config =
-            crate::RuntimeConfig::new("/usr/bin/false", &library, &image, dir.join("state"));
-        config.disk_mode = Some(crate::DiskMode::Copy);
-        let runtime = crate::Runtime::open(config).await.unwrap();
-        let mut sandbox = runtime
-            .create(crate::SandboxConfig::new(&image))
-            .await
-            .unwrap();
-        for operation in ["pausing", "hibernating", "forking"] {
-            assert!(matches!(
-                sandbox.memory_supported(operation),
-                Err(Error::InvalidInput(_))
-            ));
-        }
-        let directory = sandbox.directory.join(MEMORY_DIR);
-        std::fs::create_dir(&directory).unwrap();
-        let ram = directory.join("memory.img");
-        std::fs::write(&ram, b"saved guest").unwrap();
-        sandbox.manifest.memory = Some(crate::runtime::SavedMemory {
-            directory,
-            fork: false,
-            origin: None,
-            transferred: false,
-        });
-        save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
-        let manifest = sandbox.directory.join("manifest.json");
-        let before = std::fs::read(&manifest).unwrap();
-        assert!(matches!(
-            sandbox.resume().await,
-            Err(Error::InvalidInput(_))
-        ));
-        assert!(sandbox.is_hibernated());
-        assert_eq!(std::fs::read(manifest).unwrap(), before);
-        assert_eq!(std::fs::read(ram).unwrap(), b"saved guest");
-        assert!(!sandbox.directory.join("worker.log").exists());
-    }
-
     async fn reopen_checkpoint(runtime: &crate::Runtime, id: SandboxId) -> Sandbox {
         // Parallel worker tests can briefly inherit an open lock until exec.
         // Only retry contention after the original sandbox has been dropped.
@@ -1878,7 +1793,7 @@ mod tests {
         let image = root.join("base.raw");
         let worker = std::env::current_exe().unwrap();
         std::fs::write(&image, b"disk").unwrap();
-        let mut config = crate::RuntimeConfig::new(&worker, &worker, &worker, root.join("state"));
+        let mut config = crate::RuntimeConfig::new(&worker, &worker, root.join("state"));
         config.disk_mode = Some(crate::DiskMode::Copy);
         let runtime = crate::Runtime::open(config).await.unwrap();
         let mut sandbox = runtime
@@ -1953,19 +1868,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_or_unloadable_init_leaves_hibernation_retryable() {
+    async fn worker_refusal_before_restore_ready_leaves_hibernation_retryable() {
         let state = tempfile::tempdir().unwrap();
         let image = state.path().join("base.raw");
         std::fs::write(&image, b"disk").unwrap();
         let worker = state.path().join("worker");
         std::fs::write(
             &worker,
-            "#!/bin/sh\nread -r config\necho 'cannot load init' >&2\nexit 125\n",
+            "#!/bin/sh\nread -r config\necho 'cannot load kernel' >&2\nexit 125\n",
         )
         .unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut config =
-            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("state"));
+        let mut config = crate::RuntimeConfig::new(&worker, &worker, state.path().join("state"));
         config.disk_mode = Some(crate::DiskMode::Copy);
         let runtime = crate::Runtime::open(config).await.unwrap();
         let mut sandbox = runtime
@@ -1987,26 +1901,9 @@ mod tests {
         let manifest = sandbox.directory.join("manifest.json");
         let before = std::fs::read(&manifest).unwrap();
 
+        // Only worker readiness permits consumption of saved memory.
         let error = sandbox.resume().await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains(kumoba_protocol::KRUN_INIT_LIBRARY)
-        );
-        assert!(!sandbox.directory.join("worker.log").exists());
-        assert!(sandbox.is_hibernated());
-        assert!(sandbox.take_restore_error().is_none());
-        assert_eq!(std::fs::read(&manifest).unwrap(), before);
-        assert_eq!(std::fs::read(&ram).unwrap(), b"saved guest");
-
-        // An existing file can still fail to load. Only worker readiness permits consumption.
-        std::fs::write(
-            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
-            b"broken",
-        )
-        .unwrap();
-        let error = sandbox.resume().await.unwrap_err();
-        assert!(error.to_string().contains("cannot load init"), "{error}");
+        assert!(error.to_string().contains("cannot load kernel"), "{error}");
         assert!(sandbox.take_restore_error().is_none());
         assert!(!sandbox.directory.join("worker-restore.log").exists());
         assert_eq!(std::fs::read(&manifest).unwrap(), before);
@@ -2035,8 +1932,7 @@ exit 0
         )
         .unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut config =
-            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+        let mut config = crate::RuntimeConfig::new(&worker, &worker, state.path().join("runtime"));
         config.disk_mode = Some(crate::DiskMode::Copy);
         let runtime = crate::Runtime::open(config).await.unwrap();
         let sandbox = runtime
@@ -2061,9 +1957,9 @@ exit 0
         let state = tempfile::tempdir().unwrap();
         let image = state.path().join("base.raw");
         let worker = state.path().join("worker");
-        let init = state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY);
+        let firmware = state.path().join("firmware");
         std::fs::write(&image, b"disk").unwrap();
-        std::fs::write(&init, b"original").unwrap();
+        std::fs::write(&firmware, b"original").unwrap();
         std::fs::write(
             &worker,
             format!(
@@ -2076,13 +1972,13 @@ IFS= read -r command || exit 1
 echo "$command" > "$0.committed"
 exit 125
 "#,
-                init.display()
+                firmware.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut config =
-            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+            crate::RuntimeConfig::new(&worker, &firmware, state.path().join("runtime"));
         config.disk_mode = Some(crate::DiskMode::Copy);
         let runtime = crate::Runtime::open(config).await.unwrap();
         let mut sandbox = runtime
@@ -2103,7 +1999,7 @@ exit 125
             .restore_transferred(None, directory, &stamp, save_manifest)
             .await
             .unwrap_err();
-        assert_eq!(std::fs::read(init).unwrap(), b"replaced");
+        assert_eq!(std::fs::read(firmware).unwrap(), b"replaced");
         assert!(!worker.with_extension("committed").exists(), "{error}");
         assert!(sandbox.is_hibernated());
     }
@@ -2134,8 +2030,7 @@ exit 125
         )
         .unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut config =
-            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("runtime"));
+        let mut config = crate::RuntimeConfig::new(&worker, &worker, state.path().join("runtime"));
         config.disk_mode = Some(crate::DiskMode::Copy);
         let runtime = crate::Runtime::open(config).await.unwrap();
         let mut sandbox = runtime
@@ -2153,11 +2048,6 @@ exit 125
         });
         save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
         let before = std::fs::read(sandbox.directory.join("manifest.json")).unwrap();
-        std::fs::write(
-            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
-            b"init",
-        )
-        .unwrap();
         let stamp = crate::transfer::Producer::stamp(&sandbox.inner.config).unwrap();
         let error = sandbox
             .restore_transferred(None, directory.clone(), &stamp, save_manifest)
@@ -2243,11 +2133,6 @@ exit 125
     async fn committed_restore_failure_preserves_disk_and_reports_failure() {
         let state = tempfile::tempdir().unwrap();
         let worker = state.path().join("worker");
-        std::fs::write(
-            state.path().join(kumoba_protocol::KRUN_INIT_LIBRARY),
-            b"stub",
-        )
-        .unwrap();
         // Record both attempts in the worker logs and refuse to boot.
         std::fs::write(
             &worker,
@@ -2269,8 +2154,7 @@ exit 125
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
         let image = state.path().join("base.raw");
         std::fs::write(&image, b"original").unwrap();
-        let mut config =
-            crate::RuntimeConfig::new(&worker, &worker, &worker, state.path().join("state"));
+        let mut config = crate::RuntimeConfig::new(&worker, &worker, state.path().join("state"));
         config.disk_mode = Some(crate::DiskMode::Copy);
         let runtime = crate::Runtime::open(config).await.unwrap();
         let mut sandbox = runtime
@@ -2311,7 +2195,6 @@ exit 125
         std::fs::write(&image, b"image").unwrap();
         let exe = std::env::current_exe().unwrap();
         let runtime = crate::Runtime::open(crate::RuntimeConfig::new(
-            &exe,
             &exe,
             &exe,
             state.path().join("state"),
@@ -2413,8 +2296,7 @@ exit 125
                 .id
         };
         let (first, second) = (scope("first"), scope("second"));
-        let mut runtime_config =
-            crate::RuntimeConfig::new(&exe, &exe, &exe, state.path().join("state"));
+        let mut runtime_config = crate::RuntimeConfig::new(&exe, &exe, state.path().join("state"));
         runtime_config.secret_store = Some(store.clone());
         let runtime = crate::Runtime::open(runtime_config).await.unwrap();
         let mut config = crate::SandboxConfig::new(&image);
@@ -2471,8 +2353,7 @@ exit 125
                 first.clone(),
             )
             .unwrap();
-        let mut runtime_config =
-            crate::RuntimeConfig::new(&exe, &exe, &exe, state.path().join("state"));
+        let mut runtime_config = crate::RuntimeConfig::new(&exe, &exe, state.path().join("state"));
         runtime_config.secret_store = Some(store);
         let runtime = crate::Runtime::open(runtime_config).await.unwrap();
         let mut config = crate::SandboxConfig::new(&image);
@@ -2563,8 +2444,7 @@ exit 125
                 .unwrap(),
             [api_secret.id].into()
         );
-        let mut runtime_config =
-            crate::RuntimeConfig::new(&exe, &exe, &exe, state.path().join("state"));
+        let mut runtime_config = crate::RuntimeConfig::new(&exe, &exe, state.path().join("state"));
         runtime_config.secret_store = Some(store.clone());
         let runtime = crate::Runtime::open(runtime_config).await.unwrap();
         let mut config = crate::SandboxConfig::new(&image);
@@ -2727,8 +2607,7 @@ exit 125
         let image = state.path().join("base.raw");
         std::fs::write(&image, b"image").unwrap();
         let exe = std::env::current_exe().unwrap();
-        let mut runtime_config =
-            crate::RuntimeConfig::new(&exe, &exe, &exe, state.path().join("state"));
+        let mut runtime_config = crate::RuntimeConfig::new(&exe, &exe, state.path().join("state"));
         runtime_config.secret_store = Some(crate::SecretStore::new());
         let runtime = crate::Runtime::open(runtime_config).await.unwrap();
         let mut sandbox = runtime

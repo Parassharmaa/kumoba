@@ -481,7 +481,6 @@ impl Runtime {
             )));
         }
         config.worker = std::fs::canonicalize(&config.worker)?;
-        config.library = std::fs::canonicalize(&config.library)?;
         config.firmware = std::fs::canonicalize(&config.firmware)?;
         private_dir(&config.state_dir)?;
         config.state_dir = std::fs::canonicalize(&config.state_dir)?;
@@ -1133,8 +1132,7 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let state = root.join("state");
         let sandboxes = state.join("sandboxes");
-        let mut host =
-            RuntimeConfig::new("/usr/bin/false", "/usr/bin/false", "/usr/bin/false", state);
+        let mut host = RuntimeConfig::new("/usr/bin/false", "/usr/bin/false", state);
         host.disk_mode = Some(DiskMode::Copy);
         host.min_free_disk_bytes = 1;
         host.disk_probe = crate::DiskProbe::new(move |_| {
@@ -1194,7 +1192,6 @@ mod tests {
             .tempdir()
             .unwrap();
         let mut config = RuntimeConfig::new(
-            "/usr/bin/false",
             "/usr/bin/false",
             "/usr/bin/false",
             root.path().join("state"),

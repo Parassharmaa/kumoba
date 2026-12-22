@@ -201,8 +201,8 @@ notes=$(bash "$work/notes/scripts/release-notes.sh" 0.14.0)
 expect 'upgrade warning precedes install instructions' yes "$(
   [[ "$notes" == *'Save work to disk.'*'## Install'* ]] && echo yes || echo no
 )"
-expect 'both host archives include the VM libraries' yes "$(
-  [[ "$notes" == *'Linux and macOS'*'libkrun_init'* && "$notes" != *'brew install '*'libkrun'* ]] && echo yes || echo no
+expect 'both host archives include the guest kernel' yes "$(
+  [[ "$notes" == *'Linux and macOS'*'libkrunfw'* && "$notes" != *'brew install '*'libkrun'* ]] && echo yes || echo no
 )"
 
 release_commit 0.13.1 && bundle good

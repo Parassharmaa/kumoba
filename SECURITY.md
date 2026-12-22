@@ -14,7 +14,7 @@ In scope: escaping a guest to the host, reaching another sandbox, bypassing the 
 
 Known limitation: browser previews from all sandboxes share one origin (`127.0.0.1:7789` by default), so web storage written by one sandbox's page is readable by another's. Per-sandbox origins are planned.
 
-Out of scope: denial of service by a client that holds the bearer token, and attacks that need the host's root account. libkrun and libkrunfw issues belong upstream at [containers/libkrun](https://github.com/containers/libkrun), though a heads-up here is welcome.
+Out of scope: denial of service by a client that holds the bearer token, and attacks that need the host's root account. Guest Linux kernel payload (`libkrunfw`) issues belong upstream at [containers/libkrunfw](https://github.com/containers/libkrunfw), though a heads-up here is welcome.
 
 ## Supported versions
 

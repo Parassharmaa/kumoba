@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, io, path::PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const AGENT_PORT: u32 = 1024;
 pub const EGRESS_PORT: u32 = 1025;
 pub const SCREEN_SOCKET: &str = "view.sock";
@@ -39,16 +39,10 @@ pub const CHECK_RESTORE: &str = "check-restore\n";
 pub const RESTORE_VALID: &str = "restore-valid";
 pub const RESTORE_READY: &str = "restore-ready";
 pub const COMMIT_RESTORE: &str = "restore\n";
-pub const KRUN_INIT_LIBRARY: &str = if cfg!(target_os = "macos") {
-    "libkrun_init.0.dylib"
-} else {
-    "libkrun_init.so.0"
-};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorkerConfig {
     pub version: u32,
-    pub library: PathBuf,
     pub firmware: PathBuf,
     pub disk: PathBuf,
     pub socket: PathBuf,

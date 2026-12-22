@@ -1,11 +1,11 @@
 ---
 title: Troubleshooting
-description: "Fixes for common kumoba errors: libkrun or /dev/kvm at install, cannot reach kumobad, TLS failures, capacity and disk full errors, macOS sandbox issues."
+description: "Fixes for common kumoba errors: guest kernel or /dev/kvm at install, cannot reach kumobad, TLS failures, capacity and disk full errors, macOS sandbox issues."
 ---
 
-## The installer says libkrun is missing (macOS)
+## The guest kernel library (`libkrunfw`) is missing
 
-Current releases bundle the VM libraries. Reinstall the release and check for stale `KUMOBAD_LIBKRUN` and `KUMOBAD_LIBKRUNFW` overrides. Older Homebrew libraries can boot Linux guests but lack the ARM snapshot API.
+Current releases bundle `libkrunfw`. Reinstall the release and check for stale `KUMOBAD_LIBKRUNFW` overrides.
 
 ## `/dev/kvm` is not writable (Linux)
 

@@ -4,6 +4,22 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Before upgrading
+
+- **Resume hibernated Linux sandboxes with the old runtime and save work to disk before stopping the daemon.** This release switches Linux sandboxes to Kumoba's built-in VMM (`kumoba-vmm`) and snapshot format 4. Snapshots written by `libkrun` (format 3) are not compatible.
+- **Replace guest images alongside the host binaries.** The guest protocol advances to v4, and `kumoba-guest` now bootstraps directly as PID 1 without `libkrun_init`.
+- **Update Rust callers and host scripts if they referenced `libkrun`.** `KUMOBAD_LIBKRUN`, `KUMOBAD_VMM`, `RuntimeConfig.library`, `WorkerConfig.library`, and `kumoba_protocol::KRUN_INIT_LIBRARY` have been removed. `RuntimeConfig::new` now takes `(worker, firmware, state_dir)`. Keep `kumobad`, `kumoba-worker`, and `libkrunfw` from the same release together.
+
+### Changed
+
+- Replaced `libkrun` and `libkrun_init` with Kumoba's in-tree, Verus-verified Rust VMM (`kumoba-vmm`) across Linux `x86_64` KVM, Linux `arm64` KVM, and Apple silicon `Hypervisor.framework`, with full feature parity (cold boot, pause, resume, hibernate, restore, live fork, VMGenID reseeding, confined `virtio-fs` mounts, and fleet live move/fork).
+- Zero-copy sparse memory snapshotting and larger `virtio-vsock` credit buffers deliver faster cold starts, faster concurrent VM launches, lower steady-state worker RAM, and higher guest-to-host file read throughput.
+- Release tarballs and the Nix flake now bundle only `libkrunfw` alongside the Kumoba binaries—no external `libkrun` or `libkrun_init` shared libraries or out-of-tree patches are required.
+
+### Removed
+
+- Removed `libkrun`, `libkrun_init`, `patches/libkrun-2.0.0/`, `KUMOBAD_LIBKRUN`, `KUMOBAD_VMM`, and legacy `libkrun` 1.x fallback bindings.
+
 ## [0.22.0] - 2026-12-21
 
 ### Before upgrading

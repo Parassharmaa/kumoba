@@ -2,11 +2,6 @@
 use vstd::prelude::*;
 #[path = "kumoba-worker/confinement.rs"]
 mod confinement;
-#[path = "kumoba-worker/krun.rs"]
-mod krun;
-#[cfg(target_os = "macos")]
-#[path = "kumoba-worker/legacy.rs"]
-mod legacy;
 #[cfg(target_os = "macos")]
 #[path = "kumoba-worker/macos.rs"]
 mod macos;
@@ -29,7 +24,6 @@ mod macos_unpack;
 mod vmm;
 use kumoba::{SANDBOX_MEMORY_MIB, SANDBOX_VCPUS};
 use kumoba_protocol::{VERSION, WorkerConfig};
-use libloading::Library;
 use std::io::{BufRead, Read, Write};
 
 type Failure = Box<dyn std::error::Error>;
@@ -129,19 +123,5 @@ fn run() -> Result<(), Failure> {
         #[cfg(not(target_os = "macos"))]
         return Err(format!("{} needs a macOS host", directory.display()).into());
     }
-    if std::env::var("KUMOBAD_VMM").as_deref() == Ok("kumoba") {
-        return vmm::run(&config);
-    }
-    // libkrun_init resolves libkrun's exported functions in the process namespace.
-    // Each worker loads just one trusted VMM for the lifetime of its one VM.
-    let library: Library = unsafe {
-        use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
-        Library::open(Some(&config.library), RTLD_NOW | RTLD_GLOBAL)?.into()
-    };
-    let _firmware = unsafe { Library::new(&config.firmware)? };
-    #[cfg(target_os = "macos")]
-    if unsafe { library.get::<unsafe extern "C" fn() -> i32>(b"krun_create_ctx") }.is_ok() {
-        return legacy::run(&config, library);
-    }
-    krun::run(&config, library)
+    vmm::run(&config)
 }

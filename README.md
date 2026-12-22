@@ -115,6 +115,6 @@ await sandbox.delete();
 
 kumoba is **alpha**: every release is tested on real VMs, but the API, CLI and image format may change between 0.x releases, so pin a version with `KUMOBA_VERSION`. Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md), and report security problems as [SECURITY.md](SECURITY.md) describes.
 
-Apache-2.0. libkrun is Apache-2.0; libkrunfw ships a GPL-2.0 Linux kernel. See [NOTICE](NOTICE).
+Apache-2.0. `libkrunfw` ships a GPL-2.0 Linux kernel payload. See [NOTICE](NOTICE).
 
 If kumoba is useful to you, a star helps others find it.

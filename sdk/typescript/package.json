@@ -18,7 +18,7 @@
     "ai-agents",
     "microvm",
     "vm",
-    "libkrun",
+    "kvm",
     "code-execution",
     "code-interpreter",
     "computer-use",
