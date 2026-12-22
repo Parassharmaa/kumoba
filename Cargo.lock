@@ -837,6 +837,7 @@ name = "kumoba-vmm"
 version = "0.22.0"
 dependencies = [
  "acpi_tables",
+ "imago",
  "kumoba-protocol",
  "kvm-bindings",
  "kvm-ioctls",
@@ -868,6 +869,7 @@ dependencies = [
  "kumoba",
  "kumoba-protocol",
  "kumoba-view",
+ "kumoba-vmm",
  "libc",
  "libloading",
  "miniz_oxide 0.9.1",

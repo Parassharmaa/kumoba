@@ -25,6 +25,8 @@ mod macos_screen;
 #[cfg(target_os = "macos")]
 #[path = "kumoba-worker/macos_unpack.rs"]
 mod macos_unpack;
+#[path = "kumoba-worker/vmm.rs"]
+mod vmm;
 use kumoba::{SANDBOX_MEMORY_MIB, SANDBOX_VCPUS};
 use kumoba_protocol::{VERSION, WorkerConfig};
 use libloading::Library;
@@ -126,6 +128,9 @@ fn run() -> Result<(), Failure> {
         return macos::run(&config, directory);
         #[cfg(not(target_os = "macos"))]
         return Err(format!("{} needs a macOS host", directory.display()).into());
+    }
+    if std::env::var("KUMOBAD_VMM").as_deref() == Ok("kumoba") {
+        return vmm::run(&config);
     }
     // libkrun_init resolves libkrun's exported functions in the process namespace.
     // Each worker loads just one trusted VMM for the lifetime of its one VM.

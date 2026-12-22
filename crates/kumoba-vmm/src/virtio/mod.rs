@@ -3,10 +3,12 @@
 //! `vsock`, `fs`).
 
 pub mod balloon;
+pub mod blk;
 pub mod console;
 pub mod mmio;
 pub mod queue;
 pub mod rng;
+pub mod vsock;
 
 /// Standard Virtio device IDs (Virtio 1.2 specification, section 5).
 pub mod device_id {

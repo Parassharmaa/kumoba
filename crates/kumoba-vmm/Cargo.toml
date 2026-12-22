@@ -12,6 +12,7 @@ publish = false
 
 [dependencies]
 acpi_tables = "0.2"
+imago = { version = "=0.2.6", features = ["sync-wrappers"] }
 kumoba-protocol.workspace = true
 libc.workspace = true
 libloading.workspace = true

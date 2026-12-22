@@ -27,6 +27,7 @@ doc = false
 [dependencies]
 kumoba = { version = "0.22.0", path = "../kumoba" }
 kumoba-protocol.workspace = true
+kumoba-vmm.workspace = true
 tokio = { workspace = true, features = ["signal", "io-std"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

@@ -12,5 +12,10 @@ host_triple=$(rustc -vV | sed -n 's/^host: //p')
 runner_variable="CARGO_TARGET_$(tr '[:lower:]-' '[:upper:]_' <<<"$host_triple")_RUNNER"
 env "$runner_variable=sudo -E" cargo test --locked -p kumoba-guest --bins -- --ignored
 bash scripts/test-vm.sh
+if [[ "$image_arch" == x86_64 ]]; then
+  KUMOBAD_VMM=kumoba bash scripts/test-vm.sh agent_operations_survive_timeouts_aborts_and_run_concurrently
+  KUMOBAD_VMM=kumoba bash scripts/test-vm.sh a_killed_layer_sandbox_boots_again_with_its_synced_writes
+  KUMOBAD_VMM=kumoba bash scripts/test-vm.sh a_sandbox_started_blocked_opens_its_network_while_started
+fi
 bash scripts/smoke-daemon.sh
 if [[ "$image_arch" == x86_64 ]]; then python3 -I scripts/fleet-memory.py; fi
