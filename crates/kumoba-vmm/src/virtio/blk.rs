@@ -183,16 +183,22 @@ impl DiskBackend {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+        self.write_chunk(buf, offset)?;
+        self.sync_written()
+    }
+
+    fn write_chunk(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
         match self {
-            Self::Raw { file, .. } => {
-                file.write_all_at(buf, offset)?;
-                // Full sync mode: guarantee durable writes even on abrupt worker kill.
-                file.sync_data()
-            }
-            Self::Qcow2 { access, .. } => {
-                access.write(buf, offset)?;
-                access.flush()
-            }
+            Self::Raw { file, .. } => file.write_all_at(buf, offset),
+            Self::Qcow2 { access, .. } => access.write(buf, offset),
+        }
+    }
+
+    fn sync_written(&self) -> std::io::Result<()> {
+        // Full sync mode: guarantee durable writes even on abrupt worker kill.
+        match self {
+            Self::Raw { file, .. } => file.sync_data(),
+            Self::Qcow2 { access, .. } => access.flush(),
         }
     }
 
@@ -339,8 +345,16 @@ impl VirtioBlk {
                         if mem
                             .read_slice(&mut buf[..n], GuestAddress(guest_addr))
                             .is_err()
-                            || self.backend.write_at(&buf[..n], cur).is_err()
                         {
+                            ok = false;
+                            break;
+                        }
+                        let write_result = if remaining == n as u64 {
+                            self.backend.write_at(&buf[..n], cur)
+                        } else {
+                            self.backend.write_chunk(&buf[..n], cur)
+                        };
+                        if write_result.is_err() {
                             ok = false;
                             break;
                         }
@@ -348,7 +362,8 @@ impl VirtioBlk {
                         guest_addr += n as u64;
                         remaining -= n as u64;
                     }
-                    if !ok {
+                    if !ok || (len == 0 && self.backend.sync_written().is_err()) {
+                        ok = false;
                         break;
                     }
                 }
