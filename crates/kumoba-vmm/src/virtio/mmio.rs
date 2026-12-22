@@ -429,6 +429,13 @@ pub trait VirtioDevice: Send {
         Ok(serde_json::Value::Null)
     }
 
+    /// Validates and stages device-specific snapshot state behind the restore
+    /// barrier (before `RESTORE_READY`), e.g. verifying and reopening confined
+    /// `virtio-fs` host descriptors.
+    fn validate_and_stage_restore(&mut self, _state: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+
     /// Restores device-specific state prior to post-restore activation.
     fn restore_device_state(&mut self, _state: &serde_json::Value) -> Result<()> {
         Ok(())
@@ -679,6 +686,7 @@ impl MmioTransport {
             new_slots.push(slot);
         }
 
+        self.device.validate_and_stage_restore(&snap.device_state)?;
         self.regs = regs;
         self.queues = new_slots;
         if let Ok(mut st) = self.interrupt_status.lock() {
@@ -739,6 +747,11 @@ impl MmioTransport {
                 .map(|s| *s)
                 .unwrap_or(self.regs.interrupt_status),
             0x070 => self.regs.status,
+            // Virtio 1.2 §4.2.2: `SHMLenLow`/`SHMLenHigh` MUST return `0xffff_ffff`
+            // (`-1` as `u64`) when the selected shared memory region does not exist.
+            // Returning `0` tricks Linux's `vm_get_shm_region()` into reporting a
+            // 0-byte DAX cache window at GPA 0, causing `virtio_fs_probe()` to fail.
+            0x0b0 | 0x0b4 | 0x0b8 | 0x0bc => u32::MAX,
             0x0fc => self.regs.config_generation,
             _ => 0,
         };
@@ -957,5 +970,34 @@ mod tests {
         );
         assert_ne!(regs.status & STATUS_FAILED, 0);
         assert_eq!(regs.status & STATUS_DRIVER_OK, 0);
+    }
+
+    #[test]
+    fn unimplemented_shm_registers_return_all_ones() {
+        use super::*;
+        use crate::{layout::plan_x86_64_ram, virtio::rng::VirtioRng};
+        use vm_memory::GuestAddress;
+
+        struct NoopIrq;
+        impl IrqController for NoopIrq {
+            fn trigger_irq(&self, _irq: u32) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let mem =
+            Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024 * 1024)]).unwrap());
+        let mut transport = MmioTransport::new(
+            Box::new(VirtioRng::new().unwrap()),
+            mem,
+            plan_x86_64_ram(64).unwrap(),
+            Arc::new(NoopIrq),
+            5,
+        );
+        for offset in [0x0b0u64, 0x0b4, 0x0b8, 0x0bc] {
+            let mut buf = [0u8; 4];
+            transport.read(offset, &mut buf);
+            assert_eq!(u32::from_le_bytes(buf), u32::MAX);
+        }
     }
 }

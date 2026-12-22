@@ -17,6 +17,7 @@ if [[ "$image_arch" == x86_64 ]]; then
   KUMOBAD_VMM=kumoba bash scripts/test-vm.sh a_killed_layer_sandbox_boots_again_with_its_synced_writes
   KUMOBAD_VMM=kumoba bash scripts/test-vm.sh a_sandbox_started_blocked_opens_its_network_while_started
   KUMOBAD_VMM=kumoba bash scripts/test-vm.sh paused_hibernated_and_forked_sandboxes_keep_their_memory
+  KUMOBAD_VMM=kumoba bash scripts/test-vm.sh mounted_folders_keep_handles_and_access_across_restore_and_fork
 fi
 bash scripts/smoke-daemon.sh
 if [[ "$image_arch" == x86_64 ]]; then python3 -I scripts/fleet-memory.py; fi
