@@ -1583,3 +1583,155 @@ impl VirtioDevice for VirtioFs {
             .map_err(|_| VmmError::Hypervisor("virtio-fs restore reply dropped".into()))?
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::virtio::fs::confine::file_identity;
+    use std::os::fd::AsRawFd;
+
+    fn make_req(opcode: u32, unique: u64, nodeid: u64, body: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(FUSE_IN_HEADER_LEN + body.len()).unwrap();
+        let mut req = Vec::with_capacity(len as usize);
+        req.extend_from_slice(&len.to_le_bytes());
+        req.extend_from_slice(&opcode.to_le_bytes());
+        req.extend_from_slice(&unique.to_le_bytes());
+        req.extend_from_slice(&nodeid.to_le_bytes());
+        req.extend_from_slice(&0u32.to_le_bytes()); // uid
+        req.extend_from_slice(&0u32.to_le_bytes()); // gid
+        req.extend_from_slice(&1u32.to_le_bytes()); // pid
+        req.extend_from_slice(&0u32.to_le_bytes()); // extlen/padding
+        req.extend_from_slice(body);
+        req
+    }
+
+    fn parse_errno(resp: &[u8]) -> i32 {
+        i32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]])
+    }
+
+    fn dir_identity(path: &Path) -> MountIdentity {
+        let f = std::fs::File::open(path).unwrap();
+        let id = file_identity(f.as_raw_fd()).unwrap();
+        MountIdentity {
+            dev: id.dev,
+            ino: id.ino,
+            born: id.born,
+            nanos: id.nanos,
+        }
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn virtio_fs_config_and_fuse_round_trip_with_snapshot_restore() {
+        let unique = format!(
+            "kumoba-vmm-fs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&base).unwrap();
+        let _guard = TempDirGuard(base.clone());
+        let root = std::fs::canonicalize(&base).unwrap();
+        let share = root.join("share");
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join("hello.txt"), b"hello world").unwrap();
+        std::fs::write(root.join("outside.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.txt"), share.join("escape")).unwrap();
+
+        let id = dir_identity(&share);
+        let fs = match VirtioFs::open_confined("kumoba-0".into(), share.clone(), id.clone(), false)
+        {
+            Ok(fs) => fs,
+            Err(VmmError::Hypervisor(msg)) if msg.contains("landlock") => return,
+            Err(e) => panic!("open_confined failed: {e}"),
+        };
+
+        // Config space exposes tag at 0..36 and num_request_queues=1 at 36..40.
+        let mut tag_buf = [0u8; 36];
+        fs.read_config(0, &mut tag_buf);
+        assert_eq!(&tag_buf[..8], b"kumoba-0");
+        assert!(tag_buf[8..].iter().all(|&b| b == 0));
+        let mut nq = [0u8; 4];
+        fs.read_config(36, &mut nq);
+        assert_eq!(u32::from_le_bytes(nq), 1);
+
+        // FUSE_INIT succeeds with protocol 7.31.
+        let mut init_body = Vec::new();
+        init_body.extend_from_slice(&7u32.to_le_bytes());
+        init_body.extend_from_slice(&39u32.to_le_bytes());
+        init_body.extend_from_slice(&(128u32 * 1024).to_le_bytes());
+        init_body.extend_from_slice(&(FUSE_MAX_PAGES | FUSE_DO_READDIRPLUS).to_le_bytes());
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_INIT, 1, 0, &init_body))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+        assert_eq!(resp.len(), 16 + 64);
+
+        // FUSE_GETATTR on root inode (1) succeeds.
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_GETATTR, 2, FUSE_ROOT_ID, &[0u8; 16]))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+
+        // FUSE_LOOKUP on symlink escape is rejected with ELOOP.
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_LOOKUP, 3, FUSE_ROOT_ID, b"escape\0"))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), -libc::ELOOP);
+
+        // FUSE_LOOKUP + FUSE_OPEN + FUSE_READ on hello.txt succeeds.
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_LOOKUP, 4, FUSE_ROOT_ID, b"hello.txt\0"))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+        let nodeid = read_u64(&resp, 16).unwrap();
+
+        let mut open_body = Vec::new();
+        open_body.extend_from_slice(&0u32.to_le_bytes()); // O_RDONLY
+        open_body.extend_from_slice(&0u32.to_le_bytes());
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_OPEN, 5, nodeid, &open_body))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+        let fh = read_u64(&resp, 16).unwrap();
+
+        // Snapshot, restore into a fresh VirtioFs instance, and read using restored fh.
+        let snap = fs.snapshot_device_state().unwrap();
+        let mut restored =
+            VirtioFs::open_confined("kumoba-0".into(), share.clone(), id, false).unwrap();
+        restored.validate_and_stage_restore(&snap).unwrap();
+
+        let mut read_body = Vec::new();
+        read_body.extend_from_slice(&fh.to_le_bytes());
+        read_body.extend_from_slice(&0u64.to_le_bytes()); // offset
+        read_body.extend_from_slice(&64u32.to_le_bytes()); // size
+        read_body.extend_from_slice(&[0u8; 20]);
+        let resp = restored
+            .dispatch_fuse(make_req(FUSE_READ, 6, nodeid, &read_body))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+        assert_eq!(&resp[16..], b"hello world");
+
+        // Replacing hello.txt invalidates snapshot restore behind the barrier.
+        std::fs::remove_file(share.join("hello.txt")).unwrap();
+        std::fs::write(share.join("hello.txt"), b"tampered").unwrap();
+        assert!(restored.validate_and_stage_restore(&snap).is_err());
+
+        // Read-only share rejects mutating opcodes with EROFS.
+        let ro_id = dir_identity(&share);
+        let ro_fs = VirtioFs::open_confined("kumoba-0".into(), share, ro_id, true).unwrap();
+        let resp = ro_fs
+            .dispatch_fuse(make_req(FUSE_UNLINK, 7, FUSE_ROOT_ID, b"hello.txt\0"))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), -libc::EROFS);
+    }
+}
