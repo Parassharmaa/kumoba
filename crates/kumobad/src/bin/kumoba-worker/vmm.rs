@@ -12,6 +12,10 @@ pub fn run(config: &WorkerConfig) -> Result<(), Failure> {
     use std::io::{BufRead, Write};
     use std::path::PathBuf;
 
+    if !config.mounts.is_empty() {
+        super::confinement::apply(config)?;
+    }
+
     let vmm_config = kumoba_vmm::VmmConfig {
         kernel: config.firmware.clone(),
         disk: config.disk.clone(),

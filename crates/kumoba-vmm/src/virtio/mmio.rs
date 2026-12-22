@@ -429,6 +429,13 @@ pub trait VirtioDevice: Send {
         Ok(serde_json::Value::Null)
     }
 
+    /// Validates and stages device-specific snapshot state behind the restore
+    /// barrier (before `RESTORE_READY`), e.g. verifying and reopening confined
+    /// `virtio-fs` host descriptors.
+    fn validate_and_stage_restore(&mut self, _state: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+
     /// Restores device-specific state prior to post-restore activation.
     fn restore_device_state(&mut self, _state: &serde_json::Value) -> Result<()> {
         Ok(())
@@ -679,6 +686,7 @@ impl MmioTransport {
             new_slots.push(slot);
         }
 
+        self.device.validate_and_stage_restore(&snap.device_state)?;
         self.regs = regs;
         self.queues = new_slots;
         if let Ok(mut st) = self.interrupt_status.lock() {

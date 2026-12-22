@@ -1285,9 +1285,9 @@ mod runtime {
     fn build_sandbox_devices(
         config: &VmmConfig,
     ) -> Result<(ConsoleSink, Vec<Box<dyn VirtioDevice>>)> {
-        if !config.mounts.is_empty() {
-            return Err(VmmError::Unsupported(
-                "host folder mounts in kumoba-vmm land in Phase 2b (#357)".into(),
+        if config.mounts.len() != config.mount_ids.len() {
+            return Err(VmmError::InvalidConfig(
+                "host mount identities must match configured host mounts 1:1".into(),
             ));
         }
         let console_file = std::fs::OpenOptions::new()
@@ -1295,10 +1295,27 @@ mod runtime {
             .create(true)
             .truncate(true)
             .open(&config.console)?;
-        let console_sink: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(Box::new(console_file)));
+        let console_sink: ConsoleSink = Arc::new(Mutex::new(Box::new(console_file)));
 
         let blk = crate::virtio::blk::VirtioBlk::open(&config.disk, &config.disk_format)?;
+        let mut extra_devices: Vec<Box<dyn VirtioDevice>> = vec![Box::new(blk)];
+
+        for (index, (mount, mount_id)) in config
+            .mounts
+            .iter()
+            .zip(config.mount_ids.iter())
+            .enumerate()
+        {
+            let tag = format!("kumoba-{index}");
+            let fs = crate::virtio::fs::VirtioFs::open_confined(
+                tag,
+                mount.source.clone(),
+                mount_id.clone(),
+                mount.read_only,
+            )?;
+            extra_devices.push(Box::new(fs));
+        }
+
         let mut ports = vec![crate::virtio::vsock::VsockUnixPort {
             port: kumoba_protocol::AGENT_PORT,
             path: config.agent_socket.clone(),
@@ -1312,7 +1329,7 @@ mod runtime {
             });
         }
         let vsock = crate::virtio::vsock::VirtioVsock::new(crate::virtio::vsock::GUEST_CID, ports);
-        let extra_devices: Vec<Box<dyn VirtioDevice>> = vec![Box::new(blk), Box::new(vsock)];
+        extra_devices.push(Box::new(vsock));
         Ok((console_sink, extra_devices))
     }
 
