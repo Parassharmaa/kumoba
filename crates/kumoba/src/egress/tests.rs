@@ -936,7 +936,7 @@ async fn upstream_proxy_receives_connect_with_credentials_and_relays() {
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_address = target.local_addr().unwrap();
     let upstream = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..1 {
             let (mut socket, _) = target.accept().await.unwrap();
             let mut hello = [0u8; 5];
             socket.read_exact(&mut hello).await.unwrap();
@@ -1015,16 +1015,6 @@ async fn upstream_proxy_receives_connect_with_credentials_and_relays() {
     stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"world");
     drop(stream);
-    let mut by_name = config.clone();
-    by_name.upstream_proxy = by_name
-        .upstream_proxy
-        .map(|proxy| proxy.connect_by_name(true));
-    let mut named = connect(&endpoint, &Egress::new(Arc::new(by_name)))
-        .await
-        .unwrap();
-    named.write_all(b"hello").await.unwrap();
-    named.read_exact(&mut reply).await.unwrap();
-    drop(named);
     upstream.await.unwrap();
     proxy_task.abort();
     let heads = seen.lock().unwrap().clone();
@@ -1035,11 +1025,7 @@ async fn upstream_proxy_receives_connect_with_credentials_and_relays() {
     );
     assert!(heads[0].contains("Host: 93.184.216.34:8443\r\n"));
     assert!(heads[0].contains("Proxy-Authorization: Basic YWdlbnQ6c2VjcmV0\r\n"));
-    assert!(
-        heads[1].starts_with("CONNECT intranet.example:8443 HTTP/1.1\r\n"),
-        "{}",
-        heads[1]
-    );
+    assert_eq!(heads.len(), 1);
 
     let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let refused_address = refused.local_addr().unwrap();
@@ -1061,6 +1047,48 @@ async fn upstream_proxy_receives_connect_with_credentials_and_relays() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
+async fn proxy_host_mode_cannot_replace_checked_ip_with_its_own_resolution() {
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let host = "proxy-rebind.example";
+    let checked_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let proxy_resolved_ip = Ipv4Addr::new(169, 254, 169, 254);
+    let _dns = TestDns::new(host, Some(vec![checked_ip]));
+    let endpoint = EgressEndpoint::new(host, 443).unwrap();
+    let mut config = EgressConfig::parse(
+        "",
+        Some(&format!("http://127.0.0.1:{}", proxy_address.port())),
+        "",
+    )
+    .unwrap();
+    config.upstream_proxy = config
+        .upstream_proxy
+        .map(|proxy| proxy.connect_by_name(true));
+    assert!(!address_permitted(
+        IpAddr::V4(proxy_resolved_ip),
+        Some(host),
+        443,
+        &BTreeSet::new(),
+        &config,
+    ));
+    let egress = Egress::new(Arc::new(config));
+    assert_eq!(
+        lookup(&endpoint, &egress).await.unwrap(),
+        vec![SocketAddrV4::new(checked_ip, 443)]
+    );
+    assert_ne!(checked_ip, proxy_resolved_ip);
+
+    let error = connect(&endpoint, &egress).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("checked address"));
+    assert!(
+        timeout(Duration::from_millis(100), proxy.accept())
+            .await
+            .is_err()
+    );
 }
 
 fn address(text: &str) -> SocketAddr {

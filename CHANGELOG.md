@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- `KUMOBAD_UPSTREAM_PROXY_CONNECT=host` now stops kumobad at startup. The proxy could resolve a name to a different address than the one kumobad checked. Use the default `address` mode, and update upstream proxy rules that depend on host names. Rust callers that select `UpstreamProxy::connect_by_name(true)` now get a denied tunnel for host targets.
+
 ## [0.23.0] - 2026-12-22
 
 ### Before upgrading

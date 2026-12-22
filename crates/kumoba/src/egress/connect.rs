@@ -51,15 +51,16 @@ pub(crate) async fn connect(endpoint: &EgressEndpoint, egress: &Egress) -> io::R
     }
     let addresses = lookup(endpoint, egress).await?;
     if let Some(proxy) = proxy {
+        if proxy.by_name {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "upstream proxy CONNECT by host is unsafe; use the checked address",
+            ));
+        }
         let checked = *addresses
             .first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no destination addresses"))?;
-        let target = if proxy.by_name {
-            format!("{}:{}", endpoint.host, endpoint.port)
-        } else {
-            checked.to_string()
-        };
-        return connect_via_proxy(proxy, &target).await;
+        return connect_via_proxy(proxy, &checked.to_string()).await;
     }
     dial(addresses, |address| tcp_connect(address.into())).await
 }

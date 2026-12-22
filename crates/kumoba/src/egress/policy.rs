@@ -617,6 +617,8 @@ impl UpstreamProxy {
         })
     }
 
+    /// Host-name CONNECT is refused for host targets because the proxy could
+    /// resolve a different address from the one checked locally.
     pub fn connect_by_name(mut self, by_name: bool) -> Self {
         self.by_name = by_name;
         self
