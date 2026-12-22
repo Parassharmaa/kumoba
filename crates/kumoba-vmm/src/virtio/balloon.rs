@@ -5,14 +5,16 @@
 use crate::{
     Result, VmmError,
     virtio::{
-        VIRTIO_F_VERSION_1, device_id,
+        VIRTIO_F_VERSION_1,
+        descriptor::append_guest_bytes,
+        device_id,
         mmio::{InterruptTrigger, VirtioDevice},
         queue::DescriptorWalkBudget,
     },
 };
 use std::sync::Arc;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 /// Feature bit: guest may report free pages asynchronously for host reclamation.
 const VIRTIO_BALLOON_F_REPORTING: u64 = 1 << 5;
@@ -22,6 +24,7 @@ const INFLATE_QUEUE: usize = 0;
 const DEFLATE_QUEUE: usize = 1;
 const REPORTING_QUEUE: usize = 2;
 const BALLOON_PAGE_SHIFT: u32 = 12;
+const MAX_INFLATE_CHAIN_BYTES: usize = 1024 * 1024;
 
 struct ActiveBalloon {
     mem: Arc<GuestMemoryMmap>,
@@ -156,20 +159,23 @@ impl VirtioDevice for VirtioBalloon {
         for chain in chains {
             let head = chain.head_index();
             let mut budget = DescriptorWalkBudget::new(queue_size);
+            let mut pfns = Vec::new();
+            let mut valid = true;
             for desc in chain {
                 if !budget.step(head) {
                     break;
                 }
                 match queue_index {
                     INFLATE_QUEUE => {
-                        let len = usize::try_from(desc.len()).unwrap_or(0);
-                        let mut pfns = vec![0u8; len];
-                        if mem.read_slice(&mut pfns, desc.addr()).is_ok() {
-                            for &chunk in pfns.as_chunks::<4>().0 {
-                                let pfn = u32::from_le_bytes(chunk);
-                                let gpa = u64::from(pfn) << BALLOON_PAGE_SHIFT;
-                                Self::advise_dontneed(mem, gpa, 4096);
-                            }
+                        if !append_guest_bytes(
+                            mem,
+                            &mut pfns,
+                            desc.addr(),
+                            desc.len(),
+                            MAX_INFLATE_CHAIN_BYTES,
+                        ) {
+                            valid = false;
+                            break;
                         }
                     }
                     REPORTING_QUEUE => {
@@ -181,6 +187,13 @@ impl VirtioDevice for VirtioBalloon {
                         // Pages are demand-faulted back in automatically on guest write.
                     }
                     _ => {}
+                }
+            }
+            if queue_index == INFLATE_QUEUE && valid {
+                for &chunk in pfns.as_chunks::<4>().0 {
+                    let pfn = u32::from_le_bytes(chunk);
+                    let gpa = u64::from(pfn) << BALLOON_PAGE_SHIFT;
+                    Self::advise_dontneed(mem, gpa, 4096);
                 }
             }
             let _ = queue.add_used(mem, head, 0);

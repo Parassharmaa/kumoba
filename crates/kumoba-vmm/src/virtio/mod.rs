@@ -5,6 +5,7 @@
 pub mod balloon;
 pub mod blk;
 pub mod console;
+mod descriptor;
 pub mod fs;
 pub mod mmio;
 pub mod queue;
