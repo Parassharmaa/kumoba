@@ -131,6 +131,9 @@ impl VsockHeader {
 struct UnixConn {
     stream: UnixStream,
     state: VsockConnState,
+    /// A zero-credit peek found unread bytes. Do not poll this readable socket
+    /// again until the guest grants credit.
+    read_blocked_on_credit: bool,
     /// Buffered guest -> host bytes waiting for Unix socket writability.
     write_buf: VecDeque<u8>,
     /// Deferred `shutdown(SHUT_WR)` once `write_buf` drains.
@@ -143,6 +146,7 @@ impl UnixConn {
         Ok(Self {
             stream,
             state,
+            read_blocked_on_credit: false,
             write_buf: VecDeque::new(),
             pending_host_shutdown_wr: false,
         })
@@ -173,6 +177,27 @@ impl UnixConn {
             let _ = self.stream.shutdown(Shutdown::Write);
         }
         Ok(flushed)
+    }
+
+    fn poll_events(&self) -> libc::c_short {
+        let mut events: libc::c_short = 0;
+        if self.state.phase == ConnPhase::Established
+            && !self.state.host_eof_sent
+            && !self.state.guest_recv_closed
+            && (!self.read_blocked_on_credit || self.state.peer_credit() > 0)
+        {
+            events |= libc::POLLIN;
+        }
+        if !self.write_buf.is_empty() {
+            events |= libc::POLLOUT;
+        }
+        events
+    }
+
+    fn peek_zero_credit(&mut self) -> std::io::Result<SocketReadOutcome> {
+        let outcome = read_socket_for_guest(self.stream.as_raw_fd(), &self.state, 0)?;
+        self.read_blocked_on_credit = outcome == SocketReadOutcome::WaitForCredit;
+        Ok(outcome)
     }
 }
 
@@ -688,13 +713,18 @@ impl VsockEngine {
         }
     }
 
-    fn rx_chain_payload_cap(descs: &[(GuestAddress, u32, bool)]) -> u32 {
+    fn rx_chain_writable_len(descs: &[(GuestAddress, u32, bool)]) -> usize {
         let mut total: usize = 0;
         for &(_, len, write_only) in descs {
             if write_only {
                 total = total.saturating_add(usize::try_from(len).unwrap_or(0));
             }
         }
+        total
+    }
+
+    fn rx_chain_payload_cap(descs: &[(GuestAddress, u32, bool)]) -> u32 {
+        let total = Self::rx_chain_writable_len(descs);
         let payload_cap = total.saturating_sub(VSOCK_HDR_LEN).min(MAX_RX_PAYLOAD);
         u32::try_from(payload_cap).unwrap_or(u32::MAX)
     }
@@ -761,11 +791,20 @@ impl VsockEngine {
                 }
                 // Check zero-credit peek first (consumes an RX buffer only if EOF!).
                 if conn.state.peer_credit() == 0 {
-                    match read_socket_for_guest(conn.stream.as_raw_fd(), &conn.state, 0) {
+                    if conn.read_blocked_on_credit {
+                        break;
+                    }
+                    let outcome = self.connections.get_mut(&key).unwrap().peek_zero_credit();
+                    match outcome {
                         Ok(SocketReadOutcome::Eof) => {
                             let Some((head, descs)) = self.collect_rx_chain() else {
                                 break;
                             };
+                            if Self::rx_chain_writable_len(&descs) < VSOCK_HDR_LEN {
+                                let _ = self.rx_queue.add_used(self.mem.as_ref(), head, 0);
+                                used_any = true;
+                                continue;
+                            }
                             let Some(conn) = self.connections.get_mut(&key) else {
                                 break;
                             };
@@ -809,6 +848,13 @@ impl VsockEngine {
                     break;
                 };
                 let cap = Self::rx_chain_payload_cap(&descs);
+                if cap == 0 {
+                    // Header-only (or smaller) chains cannot carry data. Complete
+                    // them without consuming the host socket or rewinding forever.
+                    let _ = self.rx_queue.add_used(self.mem.as_ref(), head, 0);
+                    used_any = true;
+                    continue;
+                }
                 let fd = self.connections.get(&key).map(|c| c.stream.as_raw_fd());
                 let Some(fd) = fd else {
                     let _ = self.rx_queue.add_used(self.mem.as_ref(), head, 0);
@@ -820,6 +866,7 @@ impl VsockEngine {
                     Ok(SocketReadOutcome::Data(data)) => {
                         let len_u32 = u32::try_from(data.len()).unwrap_or(0);
                         let conn = self.connections.get_mut(&key).unwrap();
+                        conn.read_blocked_on_credit = false;
                         conn.state.record_host_sent(len_u32);
                         let hdr = VsockHeader {
                             src_cid: HOST_CID,
@@ -921,16 +968,19 @@ impl VsockEngine {
                 });
             }
         }
+        let rx_available = self
+            .rx_queue
+            .avail_idx(self.mem.as_ref(), Ordering::Acquire)
+            .is_ok_and(|idx| {
+                let distance = idx.0.wrapping_sub(self.rx_queue.next_avail());
+                distance != 0 && distance <= self.rx_queue.size()
+            });
         for conn in self.connections.values() {
-            let mut events: libc::c_short = 0;
-            if conn.state.phase == ConnPhase::Established
-                && !conn.state.host_eof_sent
-                && !conn.state.guest_recv_closed
-            {
-                events |= libc::POLLIN;
-            }
-            if !conn.write_buf.is_empty() {
-                events |= libc::POLLOUT;
+            let mut events = conn.poll_events();
+            // Readable data (or EOF) cannot advance without a guest RX chain.
+            // The RX queue notification wakes us when one is posted.
+            if !rx_available {
+                events &= !libc::POLLIN;
             }
             if events != 0 {
                 fds.push(libc::pollfd {
@@ -1408,7 +1458,7 @@ mod tests {
             host_port: 10_000,
             guest_port: 9000,
         });
-        assert_eq!(eng.build_poll_fds(-1).len(), 2); // wake pipe and existing connection
+        assert_eq!(eng.build_poll_fds(-1).len(), 1); // no RX buffers for the connection
         eng.accept_listeners();
         assert_eq!(eng.connections.len(), 1);
         eng.enqueue_pending_resets();
@@ -1515,6 +1565,152 @@ mod tests {
         assert!(eng.pending_resets.is_empty());
         assert_eq!(eng.pending_ctrl.len(), 1);
         assert_eq!(eng.pending_ctrl.front().unwrap().0.op, OP_RST);
+    }
+
+    #[test]
+    fn real_poll_waits_for_credit_and_rx_buffers_then_delivers_eof() {
+        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024)]).unwrap());
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let key = ConnKey {
+            host_port: 7000,
+            guest_port: 8000,
+        };
+        let mut connections = HashMap::new();
+        connections.insert(
+            key,
+            UnixConn::new(socket, VsockConnState::new_established(0, 0)).unwrap(),
+        );
+        let mut eng = VsockEngine {
+            mem: Arc::clone(&mem),
+            rx_queue: test_queue(0x4000, 0x5000, 0x6000),
+            tx_queue: test_queue(0x1000, 0x2000, 0x3000),
+            event_queue: None,
+            interrupt: Arc::new(InterruptTrigger::new(
+                0,
+                Arc::new(NoopIrq),
+                Arc::new(Mutex::new(0)),
+            )),
+            listeners: Vec::new(),
+            connect_ports: HashMap::new(),
+            connections,
+            pending_ctrl: VecDeque::new(),
+            pending_resets: VecDeque::new(),
+            next_host_port: EPHEMERAL_HOST_PORT_START,
+        };
+        let wake = WakePipe::new().unwrap();
+        peer.write_all(b"hello").unwrap();
+        drop(peer);
+
+        let post_rx = |slot: u16, len: u32| {
+            let buffer = 0x8000 + u64::from(slot) * 64;
+            let desc = 0x4000 + u64::from(slot) * 16;
+            mem.write_slice(&buffer.to_le_bytes(), GuestAddress(desc))
+                .unwrap();
+            mem.write_slice(&len.to_le_bytes(), GuestAddress(desc + 8))
+                .unwrap();
+            mem.write_slice(&2u16.to_le_bytes(), GuestAddress(desc + 12))
+                .unwrap();
+            mem.write_slice(
+                &slot.to_le_bytes(),
+                GuestAddress(0x5004 + u64::from(slot) * 2),
+            )
+            .unwrap();
+            mem.write_slice(&(slot + 1).to_le_bytes(), GuestAddress(0x5002))
+                .unwrap();
+        };
+        let poll_engine = |eng: &VsockEngine| {
+            let mut fds = eng.build_poll_fds(wake.read_fd.as_raw_fd());
+            let nfds = libc::nfds_t::try_from(fds.len()).unwrap();
+            let count = unsafe { libc::poll(fds.as_mut_ptr(), nfds, 20) };
+            (fds, count)
+        };
+
+        post_rx(0, u32::try_from(VSOCK_HDR_LEN).unwrap()); // Header only.
+        let (fds, count) = poll_engine(&eng);
+        assert_eq!(fds.len(), 2);
+        assert_eq!(count, 1);
+        eng.drive_rx().unwrap(); // Zero-credit peek observes the unread data.
+        assert_eq!(eng.rx_queue.next_used(), 0);
+        for _ in 0..2 {
+            let (fds, count) = poll_engine(&eng);
+            assert_eq!(fds.len(), 1);
+            assert_eq!(count, 0);
+        }
+
+        eng.handle_tx_packet(
+            VsockHeader {
+                src_cid: GUEST_CID,
+                dst_cid: HOST_CID,
+                src_port: key.guest_port,
+                dst_port: key.host_port,
+                len: 0,
+                kind: VIRTIO_VSOCK_TYPE_STREAM,
+                op: OP_CREDIT_UPDATE,
+                flags: 0,
+                buf_alloc: 5,
+                fwd_cnt: 0,
+            },
+            &[],
+        );
+        let (fds, count) = poll_engine(&eng);
+        assert_eq!(fds.len(), 2);
+        assert_eq!(count, 1);
+        eng.drive_rx().unwrap();
+        assert_eq!(eng.rx_queue.next_used(), 1);
+        assert_eq!(eng.connections[&key].state.tx_cnt, 0);
+        // The host remains readable, but there is no usable RX chain.
+        assert_eq!(poll_engine(&eng).0.len(), 1);
+
+        // An available index beyond the queue size is rejected by the queue.
+        // It must not make the poller repeatedly wake on the same host bytes.
+        mem.write_slice(&258u16.to_le_bytes(), GuestAddress(0x5002))
+            .unwrap();
+        eng.drive_rx().unwrap();
+        for _ in 0..2 {
+            let (fds, count) = poll_engine(&eng);
+            assert_eq!(fds.len(), 1);
+            assert_eq!(count, 0);
+        }
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(0x5002))
+            .unwrap();
+
+        post_rx(1, 46);
+        assert_eq!(poll_engine(&eng).1, 1);
+        eng.drive_rx().unwrap();
+        let mut first = [0u8; 2];
+        mem.read_slice(
+            &mut first,
+            GuestAddress(0x8040 + u64::try_from(VSOCK_HDR_LEN).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(&first, b"he");
+        assert_eq!(eng.rx_queue.next_used(), 2);
+
+        // Three bytes remain with credit, but the RX ring is empty.
+        for _ in 0..2 {
+            let (fds, count) = poll_engine(&eng);
+            assert_eq!(fds.len(), 1);
+            assert_eq!(count, 0);
+        }
+        post_rx(2, 47);
+        assert_eq!(poll_engine(&eng).1, 1);
+        eng.drive_rx().unwrap();
+        let mut rest = [0u8; 3];
+        mem.read_slice(
+            &mut rest,
+            GuestAddress(0x8080 + u64::try_from(VSOCK_HDR_LEN).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(&rest, b"llo");
+        assert_eq!(eng.rx_queue.next_used(), 3);
+
+        // EOF is delivered once the guest supplies a control-sized RX chain.
+        post_rx(3, u32::try_from(VSOCK_HDR_LEN).unwrap());
+        eng.drive_rx().unwrap();
+        let mut op = [0u8; 2];
+        mem.read_slice(&mut op, GuestAddress(0x80c0 + 30)).unwrap();
+        assert_eq!(u16::from_le_bytes(op), OP_SHUTDOWN);
+        assert_eq!(eng.rx_queue.next_used(), 4);
     }
 
     #[test]
