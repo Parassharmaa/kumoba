@@ -365,6 +365,19 @@ pub struct InterruptTrigger {
 }
 
 impl InterruptTrigger {
+    #[cfg(test)]
+    pub(crate) fn new(
+        gsi: u32,
+        irq: Arc<dyn IrqController>,
+        interrupt_status: Arc<Mutex<u32>>,
+    ) -> Self {
+        Self {
+            gsi,
+            irq,
+            interrupt_status,
+        }
+    }
+
     /// Signals a used-buffer interrupt to the guest.
     pub fn signal_used_queue(&self) -> Result<()> {
         if let Ok(mut status) = self.interrupt_status.lock() {
