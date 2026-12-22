@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-22
+
 ### Before upgrading
 
 - **Resume hibernated Linux sandboxes with the old runtime and save work to disk before stopping the daemon.** This release switches Linux sandboxes to Kumoba's built-in VMM (`kumoba-vmm`) and snapshot format 4. Snapshots written by `libkrun` (format 3) are not compatible.
@@ -560,7 +562,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/Parassharmaa/kumoba/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/Parassharmaa/kumoba/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/Parassharmaa/kumoba/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/Parassharmaa/kumoba/compare/v0.19.0...v0.20.0
