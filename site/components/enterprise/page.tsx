@@ -156,6 +156,7 @@ export function EnterprisePage({ lang }: { lang: Lang }) {
           </p>
           <div className={s.links}>
             <a href="/security#supported-versions">{ja ? "保守ポリシー（英語）" : "Support policy"} →</a>
+            <Link href={url("/verification")}>{ja ? "形式検証 (Verus)" : "Formal verification"} →</Link>
             <Link href={url("/guide/upgrade")}>{ja ? "更新手順" : "Upgrade guide"} →</Link>
           </div>
         </div>
