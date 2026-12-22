@@ -94,6 +94,7 @@ jobs:
             rustup target add --toolchain 1.99.0 aarch64-unknown-linux-musl
             bash scripts/prepare-macos-libkrun.sh
           fi
+          cargo test --locked -p kumoba-vmm
           cargo test --locked -p kumobad --bin kumoba-worker
           cargo test --locked -p kumoba --test agent_vm --no-run
       - name: Check hardware virtualization
@@ -118,6 +119,9 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then source .local/linux-host.env; fi
           bash scripts/test-vm.sh paused_hibernated_and_forked_sandboxes_keep_their_memory
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            KUMOBAD_VMM=kumoba bash scripts/test-vm.sh paused_hibernated_and_forked_sandboxes_keep_their_memory
+          fi
 
   release-build:
     name: release tarball runs on glibc 2.28 (linux x86_64)
