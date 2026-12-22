@@ -156,6 +156,7 @@ export const guides: Record<Solution, Guide> = {
     docs: [
       ["/guide/network", ["Network policies", "通信ポリシー"]],
       ["/guide/secrets", ["Use placeholders", "シークレットの設定"]],
+      ["/verification", ["Formal verification", "形式検証 (Verus)"]],
       ["/guide/remote-daemon", ["Remote access", "リモート接続"]],
     ],
   },

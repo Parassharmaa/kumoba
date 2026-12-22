@@ -56,8 +56,8 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       },
       {
         scene: "strata",
-        title: "Real VMs",
-        body: "Each sandbox is a hardware-isolated VM with its own kernel, not a shared one.",
+        title: "Real VMs, verified in Verus",
+        body: "Each sandbox runs on Kumoba's built-in Rust VMM with its own kernel—not a shared one—with memory layout, virtio DMA and snapshot safety proved in Verus.",
         alt: "Three stacked plates labelled kernel, guest and desktop that slowly separate and close",
       },
       {
@@ -68,8 +68,8 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       },
       {
         scene: "boundary",
-        title: "Safe by default",
-        body: "Egress allowlists, secrets that never enter the VM, and a log of every connection.",
+        title: "Proved boundaries, safe by default",
+        body: "Egress allowlists, secrets that never enter the VM, confined host folders and a log of every connection—backed by 828 Verus proofs checked in CI.",
         alt: "A sandbox inside a dashed boundary, with dots that stop at the edge except at a few allowed gaps",
       },
       {
@@ -86,6 +86,7 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       { text: "TypeScript SDK", url: "/typescript" },
       { text: "Rust", url: "/rust" },
       { text: "HTTP API", url: "/http-api" },
+      { text: "Formal verification", url: "/verification" },
     ],
     quickstartTitle: "Quick start",
     macos: "On macOS install zstd first:",
@@ -120,8 +121,8 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       },
       {
         scene: "strata",
-        title: "本物のVM",
-        body: "サンドボックスはハードウェアで分離されたVMで、それぞれが独自のカーネルを持ちます。",
+        title: "Verusで検証された本物のVM",
+        body: "サンドボックスは独自カーネルを持つハードウェア分離VMです。内蔵Rust VMMのメモリ配置・DMA境界・スナップショットをVerusで形式検証しています。",
         alt: "kernel、guest、desktopと書かれた3枚の板がゆっくり離れては重なる図",
       },
       {
@@ -132,8 +133,8 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       },
       {
         scene: "boundary",
-        title: "安全なデフォルト",
-        body: "通信先の許可リスト、VMに入らないシークレット、すべての接続の記録。",
+        title: "証明された境界、安全なデフォルト",
+        body: "通信先の許可リスト、VMに入らないシークレット、ホストフォルダー隔離、全接続ログ。828個のVerus証明を毎回のCIで検証しています。",
         alt: "点線の境界の中にサンドボックスがあり、点は許可されたすき間以外では境界で止まる図",
       },
       {
@@ -150,6 +151,7 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       { text: "TypeScript SDK(英語)", url: "/typescript" },
       { text: "Rust(英語)", url: "/rust" },
       { text: "HTTP API(英語)", url: "/http-api" },
+      { text: "形式検証", url: "/ja/verification" },
     ],
     quickstartTitle: "クイックスタート",
     macos: "macOSでは先にzstdをインストールしてください:",

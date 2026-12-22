@@ -29,7 +29,7 @@ export function softwareData(lang: Lang) {
     downloadUrl: `${siteUrl}/install.sh`,
     installUrl: `${siteUrl}${localePath(lang, "/getting-started")}`,
     keywords:
-      "AI agent sandbox, microVM, Hypervisor.framework, code execution, computer use, agent desktop, self-hosted sandbox, E2B alternative, coding agent sandbox, KVM, Apple silicon",
+      "AI agent sandbox, microVM, formally verified VMM, Verus, Hypervisor.framework, code execution, computer use, agent desktop, self-hosted sandbox, E2B alternative, coding agent sandbox, KVM, Apple silicon",
     sameAs: [repoUrl, "https://www.npmjs.com/package/kumoba", "https://crates.io/crates/kumoba"],
   };
 }

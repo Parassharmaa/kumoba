@@ -14,8 +14,8 @@ type Comparison = {
 const e2b = "https://docs.e2b.dev/";
 const daytona = "https://www.daytona.com/docs/";
 const runtime = [
-  "Linux guests run on Kumoba's built-in Rust VMM over Linux KVM or Apple silicon Hypervisor.framework. Each has its own kernel.",
-  "LinuxゲストはLinux KVMまたはAppleシリコンのHypervisor.framework上でKumoba内蔵のRust VMMを使い、それぞれ独自のカーネルで動きます。",
+  "Linux guests run on Kumoba's built-in, Verus-verified Rust VMM over Linux KVM or Apple silicon Hypervisor.framework. Each has its own kernel.",
+  "LinuxゲストはLinux KVMまたはAppleシリコンのHypervisor.framework上でKumoba内蔵のVerus検証済みRust VMMを使い、それぞれ独自のカーネルで動きます。",
 ] as const;
 const network = [
   "Set open, allowlist or blocked per sandbox. Change it while running and inspect connection decisions.",

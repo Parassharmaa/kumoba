@@ -23,7 +23,11 @@ AIエージェントと、エージェントが実行するコードのための
 
 ## Firecrackerとは何が違いますか？
 
-Firecrackerは、KVMが使えるLinuxのための仮想マシンモニタです。VMを起動しますが、イメージ、ネットワークのルール、VMでコードを実行する方法は自分で用意します。kumobaはlibkrunを使っています。libkrunはKVMが使えるLinuxでも、Hypervisor.frameworkを使ってmacOSでも動くので、同じサンドボックスがApple silicon MacでもLinuxサーバーでも動きます。kumobaはVMの周りに、デーモン、APIとCLI、イメージ、ネットワークのルール、シークレット、ブラウザ用のリンク、ライブデスクトップを加えています。
+Firecrackerは、KVMが使えるLinuxのための仮想マシンモニタです。VMを起動しますが、イメージ、ネットワークのルール、VMでコードを実行する方法は自分で用意します。kumobaはVerusで形式検証された独自のRust製VMM（`kumoba-vmm`）を内蔵しています。KVMが使えるLinuxでも、Hypervisor.frameworkを使ってmacOSでも動くので、同じサンドボックスがApple silicon MacでもLinuxサーバーでも動きます。kumobaはVMの周りに、デーモン、APIとCLI、イメージ、ネットワークのルール、シークレット、ブラウザ用のリンク、ライブデスクトップを加えています。
+
+## 何が形式検証されていますか？
+
+kumobaは[Verus](/ja/verification)を使い、毎回のコミットでホストとゲストの重要な安全境界を数学的に証明しています（CIで828個の証明義務を検証、実行時コストゼロ）。対象はゲストメモリとIRQの非重複、virtio DMAとディスク境界、vsockフロー制御、ホストフォルダーのパス隔離、スナップショット検証、常時遮断アドレス、シークレットのストリーム秘匿です。詳しくは[形式検証](/ja/verification)を参照してください。
 
 ## ホスティング型のサンドボックスサービスとは何が違いますか？
 
@@ -67,6 +71,6 @@ kumobaはアルファ版です。すべてのリリースを実際のVMにイン
 
 ## 費用はかかりますか？
 
-kumobaは無料のオープンソースで、ライセンスはApache-2.0です。インフラの費用は利用者が負担します。有償サポートの利用は任意です。libkrunはApache-2.0で、libkrunfwにはGPL-2.0のLinuxカーネルが含まれます。
+kumobaは無料のオープンソースで、ライセンスはApache-2.0です。インフラの費用は利用者が負担します。有償サポートの利用は任意です。`libkrunfw`にはGPL-2.0のLinuxカーネルが含まれます。
 
 自社のAWSやオンプレミスでの導入には、[法人向けの導入支援と長期サポート](/ja/enterprise)を利用できます。[AWSの月額費用を試算](/ja/enterprise/aws)できます。

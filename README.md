@@ -10,6 +10,7 @@ Each sandbox is a real VM that boots in under a second, and the default image co
 
 [![Release](https://img.shields.io/github/v/release/Parassharmaa/kumoba?sort=semver)](https://github.com/Parassharmaa/kumoba/releases/latest)
 [![CI](https://github.com/Parassharmaa/kumoba/actions/workflows/ci.yml/badge.svg)](https://github.com/Parassharmaa/kumoba/actions/workflows/ci.yml)
+[![Verus](https://img.shields.io/badge/Verus-828%20proofs-brightgreen)](https://kumoba.dev/verification)
 [![npm](https://img.shields.io/npm/v/kumoba?label=npm)](https://www.npmjs.com/package/kumoba)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
@@ -20,9 +21,10 @@ Each sandbox is a real VM that boots in under a second, and the default image co
 ## Why kumoba
 
 - **Your agent gets a computer.** Plain CLI commands take a screenshot, list the buttons on screen, click and type, so any coding agent with a shell can use a Linux desktop with Chromium. You watch every step live in your browser.
-- **Real VMs that start fast.** Each sandbox is a hardware-isolated VM with its own kernel. It boots and runs its first command in about half a second on an Apple silicon Mac.
-- **Runs where you are.** One daemon on your laptop, your servers or your cloud, with no account and no hosted service. On an Apple silicon Mac, a sandbox can run macOS too.
+- **Real VMs that start fast.** Each sandbox is a hardware-isolated VM with its own kernel, powered by Kumoba's built-in Rust VMM (`kumoba-vmm`) on Linux KVM and Apple silicon. It boots and runs its first command in under a second.
+- **Formally verified security boundaries.** Critical isolation code—guest memory layout, virtio DMA rings, host-folder confinement, snapshots, network blocks and streaming secret redaction—is mathematically proved with [Verus](https://kumoba.dev/verification) (828 proof obligations checked in CI on every commit, zero runtime overhead).
 - **Safe by default.** Egress allowlists, secrets that never enter the VM, and a log of every connection.
+- **Runs where you are.** One daemon on your laptop, your servers or your cloud, with no account and no hosted service. On an Apple silicon Mac, a sandbox can run macOS too.
 - **Built for agents.** Every CLI command has a JSON Schema and returns the guest's exit code, and a failed one prints the next command to run.
 
 ## Quick start
@@ -30,7 +32,7 @@ Each sandbox is a real VM that boots in under a second, and the default image co
 > [!WARNING]
 > Already using kumoba? [Resume hibernated guests and save your work](https://kumoba.dev/guide/upgrade) before replacing the runtime. Older Linux memory snapshots can lose RAM-only state when the guest boots from disk.
 
-You need an Apple silicon Mac with macOS 14 or later, or a Linux machine (x86_64 or arm64) with `/dev/kvm` and `zstd`. On macOS, install `zstd` with `brew install zstd`. The release includes the VM libraries. See [all requirements](https://kumoba.dev/getting-started#before-you-begin).
+You need an Apple silicon Mac with macOS 14 or later, or a Linux machine (x86_64 or arm64) with `/dev/kvm` and `zstd`. On macOS, install `zstd` with `brew install zstd`. The release includes Kumoba's built-in VMM and guest kernel payload. See [all requirements](https://kumoba.dev/getting-started#before-you-begin).
 
 <!-- #region getting-started -->
 
@@ -48,7 +50,7 @@ kumoba run -- python3 -c 'import platform; print(platform.platform())'
 
 <!-- #endregion getting-started -->
 
-With Nix flakes, you can also run or install `kumobad` and `kumoba` directly with the bundled VM libraries.
+With Nix flakes, you can also run or install `kumobad` and `kumoba` directly with the bundled guest kernel.
 
 ```sh
 nix run github:Parassharmaa/kumoba#kumobad       # start the daemon
@@ -105,13 +107,14 @@ await sandbox.delete();
 | | kumoba | Containers (Docker) | Hosted sandboxes (such as E2B) |
 | --- | --- | --- | --- |
 | Isolation | A VM with its own kernel | One shared kernel | Varies; E2B uses Firecracker VMs |
+| Formal verification | [828 Verus proofs in CI](https://kumoba.dev/verification) (VMM, DMA, egress, secrets) | None | Not published |
 | Where it runs | Your laptop, servers or cloud | Anywhere Docker runs | The provider's cloud; E2B can also be self-hosted |
 | Desktop an agent can use | Built in, with a live view | Not built in | Some offer one, such as E2B Desktop |
 | macOS sandboxes | Yes, on Apple silicon | No | Not on E2B |
 
 ## Learn more
 
-[Getting started](https://kumoba.dev/getting-started) · [Coding agents](https://kumoba.dev/guide/coding-agents) · [Live desktop](https://kumoba.dev/guide/desktop) · [Network access](https://kumoba.dev/guide/network) · [Secrets](https://kumoba.dev/guide/secrets) · [macOS sandboxes](https://kumoba.dev/guide/macos) · [CLI](https://kumoba.dev/cli) · [How it works](https://kumoba.dev/architecture) · [FAQ](https://kumoba.dev/faq)
+[Getting started](https://kumoba.dev/getting-started) · [Coding agents](https://kumoba.dev/guide/coding-agents) · [Live desktop](https://kumoba.dev/guide/desktop) · [Network access](https://kumoba.dev/guide/network) · [Secrets](https://kumoba.dev/guide/secrets) · [Formal verification](https://kumoba.dev/verification) · [macOS sandboxes](https://kumoba.dev/guide/macos) · [CLI](https://kumoba.dev/cli) · [How it works](https://kumoba.dev/architecture) · [FAQ](https://kumoba.dev/faq)
 
 kumoba is **alpha**: every release is tested on real VMs, but the API, CLI and image format may change between 0.x releases, so pin a version with `KUMOBA_VERSION`. Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md), and report security problems as [SECURITY.md](SECURITY.md) describes.
 

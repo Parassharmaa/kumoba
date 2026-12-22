@@ -36,7 +36,7 @@ Daytona v2ではLinuxゲストにFirecrackerを使い、Windows、GPU、専用Ma
 
 ## kumobaとmicrosandboxの違い
 
-microsandboxは設計がもっとも近いツールです。独自のLinuxカーネルを持つmicroVMをローカルで動かすランタイムで、Apple silicon Mac、KVMが使えるLinux、Windowsで動きます。kumobaも使っているlibkrunへの謝辞があり、OCIイメージを動かし、デーモンなしでSDKからサンドボックスを起動します。マネージドクラウドも準備中です。kumobaと同じく、許可リストとプレースホルダーによるシークレットをドキュメントに載せています。kumobaのCLIとTypeScript SDKはデーモンを通す方式で、共通のHTTP API、署名付きのブラウザ用リンク、複数ホストのフリートを使えます。さらに、エージェントがCLIで操作できる[デスクトップ](/ja/guide/desktop)と、Mac上のmacOSのサンドボックスがあります。
+microsandboxは設計がもっとも近いツールです。独自のLinuxカーネルを持つmicroVMをローカルで動かすランタイムで、Apple silicon Mac、KVMが使えるLinux、Windowsで動きます。libkrunを採用しており(一方kumobaはVerusで形式検証された独自のRust製VMMを内蔵しています)、OCIイメージを動かし、デーモンなしでSDKからサンドボックスを起動します。マネージドクラウドも準備中です。kumobaと同じく、許可リストとプレースホルダーによるシークレットをドキュメントに載せています。kumobaのCLIとTypeScript SDKはデーモンを通す方式で、共通のHTTP API、署名付きのブラウザ用リンク、複数ホストのフリートを使えます。さらに、エージェントがCLIで操作できる[デスクトップ](/ja/guide/desktop)と、Mac上のmacOSのサンドボックスがあります。
 
 ## kumobaとDockerの違い
 
@@ -44,7 +44,7 @@ Dockerのコンテナはホストのカーネルを共有します。これはDo
 
 ## kumobaとFirecrackerの違い
 
-Firecrackerは仮想マシンモニタです。LinuxのKVMでmicroVMを起動し、設定用のAPIをOpenAPIの仕様で提供します。部品として使うもので(E2Bのランタイムも使っています)、イメージ、ネットワークのルール、ゲストでコードを実行する方法は自分で用意します。kumobaはlibkrunを使っています。libkrunはHypervisor.frameworkを使ってmacOSでも動き、kumobaはその上にデーモン、CLI、SDK、イメージ、ネットワークのルール、シークレット、デスクトップを加えています。Linuxで自分のサンドボックス基盤を作るなら、Firecrackerがその下の層になります。
+Firecrackerは仮想マシンモニタです。LinuxのKVMでmicroVMを起動し、設定用のAPIをOpenAPIの仕様で提供します。部品として使うもので(E2Bのランタイムも使っています)、イメージ、ネットワークのルール、ゲストでコードを実行する方法は自分で用意します。kumobaはLinux KVMとmacOSのHypervisor.frameworkの両方で動くVerus検証済みの独自Rust製VMMを内蔵し、その上にデーモン、CLI、SDK、イメージ、ネットワークのルール、シークレット、デスクトップを加えています。Linuxで自分のサンドボックス基盤を作るなら、Firecrackerがその下の層になります。
 
 ## kumobaとLumeの違い
 
