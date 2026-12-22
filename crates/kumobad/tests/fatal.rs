@@ -1,4 +1,7 @@
-use std::process::Command;
+use std::{
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 fn fatal_line(args: &[&str], env: &[(&str, &str)]) -> (serde_json::Value, i32) {
     let home = tempfile::tempdir().unwrap();
@@ -26,6 +29,51 @@ fn a_daemon_that_cannot_start_says_why_in_an_error_line() {
     assert_eq!(line["event"], "fatal");
     assert_eq!(line["level"], "error");
     assert!(line["error"].as_str().unwrap().contains("no images"));
+}
+
+#[test]
+fn hostname_proxy_mode_fails_at_startup() {
+    let home = tempfile::tempdir().unwrap();
+    let images = home.path().join("images");
+    std::fs::create_dir(&images).unwrap();
+    std::fs::write(images.join("test.raw"), b"test").unwrap();
+    let worker = home.path().join("worker");
+    std::fs::write(&worker, b"").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kumobad"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("KUMOBA_HOME", home.path())
+        .env("KUMOBAD_WORKER", &worker)
+        .env("KUMOBAD_UPSTREAM_PROXY", "http://127.0.0.1:3128")
+        .env("KUMOBAD_UPSTREAM_PROXY_CONNECT", "host")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut exited = false;
+    for _ in 0..100 {
+        if child.try_wait().unwrap().is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !exited {
+        child.kill().unwrap();
+        let _ = child.wait();
+        panic!("kumobad accepted unsafe hostname proxy mode");
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let line: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(line["event"], "fatal");
+    assert!(
+        line["error"]
+            .as_str()
+            .unwrap()
+            .contains("KUMOBAD_UPSTREAM_PROXY_CONNECT=host")
+    );
 }
 
 #[test]

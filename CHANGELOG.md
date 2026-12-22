@@ -4,8 +4,13 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Before upgrading
+
+- If you use `KUMOBAD_UPSTREAM_PROXY_CONNECT=host`, switch to `address` and update any upstream proxy rules that depend on hostname CONNECT targets. kumobad now refuses to start in `host` mode. Rust callers using `UpstreamProxy::connect_by_name(true)` must remove that setting; proxied hostname connections are denied.
+
 ### Fixed
 
+- Upstream proxy tunnels now use the IP address Kumoba checked, preventing a separate proxy DNS lookup from selecting a blocked destination.
 - Bounded per-request virtio buffer allocations and validated FUSE batch-forget counts against the request body.
 - Bounded queued vsock control replies when guest RX buffers are withheld, resuming TX as RX drains.
 - Stopped vsock host socket polling while guest receive credit or RX buffers are exhausted, resuming on guest updates without losing EOF.
