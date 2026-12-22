@@ -575,7 +575,11 @@ mod tests {
         let blk = VirtioBlk::open(&path, &DiskFormat::Raw).unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), LEN + 4096)]).unwrap();
         let payload: Vec<u8> = (0..LEN)
-            .map(|index| (index as u8) ^ ((index >> 12) as u8) ^ ((index >> 20) as u8))
+            .map(|index| {
+                u8::try_from(index & 0xff).unwrap()
+                    ^ u8::try_from((index >> 12) & 0xff).unwrap()
+                    ^ u8::try_from((index >> 20) & 0xff).unwrap()
+            })
             .collect();
         mem.write_slice(&payload, GuestAddress(4096)).unwrap();
 
@@ -586,10 +590,10 @@ mod tests {
         let data_len = u32::try_from(LEN).unwrap();
         let descs = [
             (GuestAddress(0), 16, false),
-            (GuestAddress(4096), FIRST_LEN as u32, false),
+            (GuestAddress(4096), u32::try_from(FIRST_LEN).unwrap(), false),
             (
                 GuestAddress(4096 + FIRST_LEN as u64),
-                SECOND_LEN as u32,
+                u32::try_from(SECOND_LEN).unwrap(),
                 false,
             ),
             (GuestAddress(16), 1, true),
