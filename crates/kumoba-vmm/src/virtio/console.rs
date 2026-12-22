@@ -4,7 +4,9 @@
 use crate::{
     Result, VmmError,
     virtio::{
-        VIRTIO_F_VERSION_1, device_id,
+        VIRTIO_F_VERSION_1,
+        descriptor::append_guest_bytes,
+        device_id,
         mmio::{InterruptTrigger, VirtioDevice},
         queue::DescriptorWalkBudget,
     },
@@ -14,10 +16,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestMemoryMmap};
+use vm_memory::GuestMemoryMmap;
 
 const QUEUE_SIZES: &[u16] = &[256, 256];
 const TX_QUEUE: usize = 1;
+const MAX_TX_CHAIN_BYTES: usize = 64 * 1024;
 
 struct ActiveConsole {
     mem: Arc<GuestMemoryMmap>,
@@ -119,6 +122,7 @@ impl VirtioDevice for VirtioConsole {
             let head = chain.head_index();
             let mut budget = DescriptorWalkBudget::new(queue_size);
             let mut buf = Vec::new();
+            let mut valid = true;
             for desc in chain {
                 if !budget.step(head) {
                     break;
@@ -126,16 +130,13 @@ impl VirtioDevice for VirtioConsole {
                 if desc.is_write_only() {
                     continue;
                 }
-                let len = usize::try_from(desc.len()).unwrap_or(0);
-                if len == 0 {
-                    continue;
-                }
-                let mut chunk = vec![0u8; len];
-                if mem.read_slice(&mut chunk, desc.addr()).is_ok() {
-                    buf.extend_from_slice(&chunk);
+                if !append_guest_bytes(mem, &mut buf, desc.addr(), desc.len(), MAX_TX_CHAIN_BYTES) {
+                    valid = false;
+                    break;
                 }
             }
-            if !buf.is_empty()
+            if valid
+                && !buf.is_empty()
                 && let Ok(mut sink) = self.sink.lock()
             {
                 let _ = sink.write_all(&buf);
