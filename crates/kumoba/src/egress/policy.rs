@@ -619,6 +619,7 @@ impl UpstreamProxy {
 
     /// Host-name CONNECT is refused for host targets because the proxy could
     /// resolve a different address from the one checked locally.
+    #[deprecated(note = "hostname CONNECT is unsafe; use the default checked-address mode")]
     pub fn connect_by_name(mut self, by_name: bool) -> Self {
         self.by_name = by_name;
         self

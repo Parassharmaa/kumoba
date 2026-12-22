@@ -1050,6 +1050,7 @@ async fn upstream_proxy_receives_connect_with_credentials_and_relays() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn proxy_host_mode_cannot_replace_checked_ip_with_its_own_resolution() {
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_address = proxy.local_addr().unwrap();
@@ -1830,6 +1831,7 @@ async fn open_mode_still_refuses_address_targets() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn address_targets_tunnel_through_the_upstream_proxy_by_address() {
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_address = proxy.local_addr().unwrap();

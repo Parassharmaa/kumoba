@@ -43,6 +43,12 @@ pub(super) async fn lookup(
 
 pub(crate) async fn connect(endpoint: &EgressEndpoint, egress: &Egress) -> io::Result<TcpStream> {
     let proxy = egress.config.proxy_for(&endpoint.host);
+    if proxy.is_some_and(|proxy| proxy.by_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "upstream proxy CONNECT by host is unsafe; use the checked address",
+        ));
+    }
     if proxy.is_some() && looks_internal(&endpoint.host) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -51,16 +57,10 @@ pub(crate) async fn connect(endpoint: &EgressEndpoint, egress: &Egress) -> io::R
     }
     let addresses = lookup(endpoint, egress).await?;
     if let Some(proxy) = proxy {
-        if proxy.by_name {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "upstream proxy CONNECT by host is unsafe; use the checked address",
-            ));
-        }
         let checked = *addresses
             .first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no destination addresses"))?;
-        return connect_via_proxy(proxy, &checked.to_string()).await;
+        return connect_via_proxy(proxy, checked.into()).await;
     }
     dial(addresses, |address| tcp_connect(address.into())).await
 }
@@ -80,7 +80,7 @@ pub(super) async fn connect_address(address: SocketAddr, egress: &Egress) -> io:
         ));
     }
     if let Some(proxy) = egress.config.proxy_for_address(address.ip()) {
-        return connect_via_proxy(proxy, &address.to_string()).await;
+        return connect_via_proxy(proxy, address).await;
     }
     dial(vec![address], tcp_connect).await
 }
@@ -153,7 +153,7 @@ pub(super) fn looks_internal(host: &str) -> bool {
             .any(|suffix| host.ends_with(suffix))
 }
 
-async fn connect_via_proxy(proxy: &UpstreamProxy, target: &str) -> io::Result<TcpStream> {
+async fn connect_via_proxy(proxy: &UpstreamProxy, target: SocketAddr) -> io::Result<TcpStream> {
     let mut stream = timeout(
         SETUP_TIMEOUT,
         TcpStream::connect((proxy.host.as_str(), proxy.port)),
