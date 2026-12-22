@@ -3,9 +3,12 @@
 use super::Failure;
 use kumoba_protocol::WorkerConfig;
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 fn parse_control_command(line: &str) -> Result<kumoba_vmm::ControlCommand, String> {
     use kumoba_vmm::ControlCommand;
@@ -20,9 +23,12 @@ fn parse_control_command(line: &str) -> Result<kumoba_vmm::ControlCommand, Strin
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 fn build_vmm_config(config: &WorkerConfig) -> kumoba_vmm::VmmConfig {
     kumoba_vmm::VmmConfig {
@@ -40,9 +46,12 @@ fn build_vmm_config(config: &WorkerConfig) -> kumoba_vmm::VmmConfig {
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 fn wait_restore_command() -> Result<String, kumoba_vmm::VmmError> {
     use std::io::{BufRead, Write};
@@ -129,10 +138,53 @@ pub fn run(config: &WorkerConfig) -> Result<(), Failure> {
     Ok(())
 }
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn run(config: &WorkerConfig) -> Result<(), Failure> {
+    use kumoba_vmm::{
+        VmmError,
+        backend::hvf_aarch64::{HvfRestoreDecision, run_hvf_controlled},
+    };
+    use std::io::Write;
+
+    if !config.mounts.is_empty() {
+        super::confinement::apply(config)?;
+    }
+
+    let vmm_config = build_vmm_config(config);
+    let check_only = run_hvf_controlled(
+        &vmm_config,
+        || match wait_restore_command()?.as_str() {
+            kumoba_protocol::CHECK_RESTORE => Ok(HvfRestoreDecision::CheckOnly),
+            kumoba_protocol::COMMIT_RESTORE => Ok(HvfRestoreDecision::Commit),
+            _ => Err(VmmError::InvalidConfig(
+                "restore cancelled before VM start".into(),
+            )),
+        },
+        |handle| {
+            std::thread::spawn(move || {
+                super::serve(move |line| {
+                    let cmd = parse_control_command(line)?;
+                    handle.handle_command(cmd).map_err(|e| e.to_string())
+                })
+            });
+        },
+    )?;
+
+    if check_only {
+        writeln!(std::io::stdout(), "{}", kumoba_protocol::RESTORE_VALID)?;
+        std::io::stdout().flush()?;
+        std::process::exit(0);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
 )))]
 pub fn run(_config: &WorkerConfig) -> Result<(), Failure> {
-    Err("KUMOBAD_VMM=kumoba macOS HVF support lands in Phase 4 (#359)".into())
+    Err("KUMOBAD_VMM=kumoba is not supported on this host architecture".into())
 }
