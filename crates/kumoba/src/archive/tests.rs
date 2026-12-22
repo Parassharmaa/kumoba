@@ -33,7 +33,6 @@ async fn runtime(host: &Host, name: &str, mode: DiskMode) -> Runtime {
     let mut config = RuntimeConfig::new(
         "/usr/bin/false",
         "/usr/bin/false",
-        "/usr/bin/false",
         host.root.path().join(name),
     );
     config.disk_mode = Some(mode);
@@ -309,7 +308,6 @@ async fn a_forged_archive_imports_only_when_it_is_well_formed() {
 async fn an_import_that_does_not_fit_on_disk_is_refused_before_writing() {
     let host = host();
     let mut config = RuntimeConfig::new(
-        "/usr/bin/false",
         "/usr/bin/false",
         "/usr/bin/false",
         host.root.path().join("b"),

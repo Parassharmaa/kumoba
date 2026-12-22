@@ -1,6 +1,6 @@
 ---
 title: How it works
-description: "How kumoba runs each sandbox as a VM with its own kernel: the kumobad daemon, a libkrun worker per VM, the guest agent, disks, network proxy and live view."
+description: "How kumoba runs each sandbox as a VM with its own kernel: the kumobad daemon, a kumoba-worker VMM process per VM, the guest agent, disks, network proxy and live view."
 ---
 
 ![Your code calls kumobad over HTTP. kumobad starts one kumoba-worker per sandbox, and each worker boots a VM with its own kernel and talks to the kumoba-guest agent inside it over vsock. Each sandbox's disk comes from an image.](/how-it-works.svg)
@@ -9,22 +9,22 @@ description: "How kumoba runs each sandbox as a VM with its own kernel: the kumo
 
 - **Your code** uses the `kumoba` CLI, the TypeScript SDK, the Rust library or plain HTTP. They all talk to one daemon, on a Unix socket or a loopback port, or over TLS from [another machine](/guide/remote-daemon).
 - **kumobad**, the daemon, keeps track of every sandbox, holds secrets in memory, signs browser links and keeps the access log. For each sandbox you start, it starts a worker.
-- **kumoba-worker** boots one VM with libkrun, on KVM on Linux or Hypervisor.framework on macOS, and runs that VM's network proxy.
+- **kumoba-worker** boots one VM with Kumoba's built-in Rust VMM (`kumoba-vmm`), on KVM on Linux or Hypervisor.framework on macOS, and runs that VM's network proxy.
 - **The VM** has its own kernel and its own disk, and no network card: its traffic goes through the worker's proxy, which applies the sandbox's network rules and logs every connection.
 - **kumoba-guest**, the guest agent, is the first process in the VM. It runs commands and reads and writes files for the host, over vsock.
 - **An image** is a disk to boot from. The `default` image is Debian with Python, Node, Chromium and a desktop. A sandbox's disk starts as a clone of the image, or a thin layer over it, so creating a sandbox doesn't copy the whole image.
 
-A sandbox lives through `create` (its disk is made), `start` (a worker boots the VM), `exec`, `shell` and file calls, `stop` (the VM shuts down and the disk stays) and `delete`. `kumoba run` does all of it in one call. A [macOS sandbox](/guide/macos) works the same way, with Apple's Virtualization framework in place of libkrun.
+A sandbox lives through `create` (its disk is made), `start` (a worker boots the VM), `exec`, `shell` and file calls, `stop` (the VM shuts down and the disk stays) and `delete`. `kumoba run` does all of it in one call. A [macOS sandbox](/guide/macos) works the same way, with Apple's Virtualization framework in place of the Linux VMM.
 
 The rest of this page goes into detail.
 
 ## Processes
 
 - **kumobad** is the daemon. It keeps sandbox state, serves the HTTP API, and every 30 seconds stops idle sandboxes and deletes expired ones.
-- **kumoba-worker** runs once per running VM. It loads libkrun, boots the VM and hosts that VM's egress proxy. If the daemon dies, the worker shuts its VM down.
+- **kumoba-worker** runs once per running VM. It embeds Kumoba's built-in VMM, boots the VM and hosts that VM's egress proxy. If the daemon dies, the worker shuts its VM down.
 - **kumoba-guest** is the first process inside each VM. It runs commands, reads and writes files, and opens tunnels to guest ports for the host. It also offers a proxy on `127.0.0.1:3128`, so tools inside the VM reach the network without a network card.
 
-Host and guest talk over vsock with length-prefixed JSON frames. Each operation opens its own connection, so a long command never blocks a file read. The protocol is version 3; a guest with another version is refused.
+Host and guest talk over vsock with length-prefixed JSON frames. Each operation opens its own connection, so a long command never blocks a file read. The protocol is version 4; a guest with another version is refused.
 
 ## Disks
 
@@ -76,5 +76,5 @@ Secrets live only in the daemon's memory. Clients send them again after a restar
 
 ## Platforms
 
-- **macOS** uses Hypervisor.framework and the same patched libkrun for Linux guests. The worker is signed with the hypervisor entitlement.
-- **Linux** uses KVM with libkrun 2.0.0, libkrun_init and libkrunfw 6.1.1. The release includes patches for vsock EOF handling and x86_64 and arm64 memory snapshots. The worker attaches a balloon device for free-page reclamation and maps only the agent and egress sockets, with TSI disabled.
+- **macOS** uses Hypervisor.framework and Kumoba's built-in ARM64 VMM for Linux guests (with kernel GICv3 on macOS 15+ for pause, hibernate and fork). The worker is signed with the hypervisor and virtualization entitlements.
+- **Linux** uses KVM (`x86_64` and `arm64`) with Kumoba's built-in Verus-verified Rust VMM and `libkrunfw` 6.1.1 as the guest kernel payload. The worker attaches a balloon device for free-page reclamation and maps only the agent and egress vsock channels, with no guest NIC exposed.

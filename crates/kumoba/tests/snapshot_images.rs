@@ -9,7 +9,7 @@ use std::{
 
 fn config(path: &Path) -> RuntimeConfig {
     let exe = std::env::current_exe().unwrap();
-    RuntimeConfig::new(&exe, &exe, &exe, path)
+    RuntimeConfig::new(&exe, &exe, path)
 }
 fn private_temp() -> tempfile::TempDir {
     tempfile::Builder::new()

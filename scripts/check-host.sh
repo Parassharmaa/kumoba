@@ -72,26 +72,12 @@ case "$fs" in
 esac
 
 if [[ "$os" == Linux ]]; then
-  for lib in "${KUMOBAD_LIBKRUN:-}" "${KUMOBAD_LIBKRUNFW:-}"; do
-    [[ -n "$lib" && ! -f "$lib" ]] && fail "library: $lib does not exist"
-  done
-  if [[ -n "${KUMOBAD_LIBKRUN:-}" ]]; then
-    init="$(dirname "$KUMOBAD_LIBKRUN")/libkrun_init.so.0"
-    [[ -f "$init" ]] || fail "library: $init must be beside libkrun.so.2"
+  if [[ -n "${KUMOBAD_LIBKRUNFW:-}" ]]; then
+    [[ -f "$KUMOBAD_LIBKRUNFW" ]] || fail "library: $KUMOBAD_LIBKRUNFW does not exist"
   else
     libraries=$(ldconfig -p 2>/dev/null || true)
-    if [[ "$libraries" != *libkrun.so.2* || "$libraries" != *libkrun_init.so.0* ]]; then
-      warn "libkrun 2 or libkrun_init missing; run scripts/prepare-linux-host.sh or set KUMOBAD_LIBKRUN"
-    fi
-  fi
-fi
-
-if [[ "$arch" == arm64 || "$arch" == aarch64 ]]; then
-  if [[ -n "${KUMOBAD_LIBKRUN:-}" ]] && command -v nm >/dev/null; then
-    flags=-D
-    [[ "$os" == Darwin ]] && flags=-gU
-    if ! nm "$flags" "$KUMOBAD_LIBKRUN" 2>/dev/null | grep -F 'krun_kumoba_arm_parked_restore_v2' >/dev/null; then
-      warn "snapshots: the selected libkrun lacks Kumoba's ARM restore API"
+    if [[ "$libraries" != *libkrunfw.so.6* ]]; then
+      warn "libkrunfw 6 missing; run scripts/prepare-linux-host.sh or set KUMOBAD_LIBKRUNFW"
     fi
   fi
 fi

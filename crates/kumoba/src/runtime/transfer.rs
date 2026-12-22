@@ -19,19 +19,16 @@ use tokio::{
     sync::mpsc,
 };
 
-const MAGIC: &[u8] = b"kumoba-memory\0\x02";
+const MAGIC: &[u8] = b"kumoba-memory\0\x03";
 const MAX_HEADER: usize = 256 * 1024;
 const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_STATE: u64 = 64 << 20;
-// Below the x86 MMIO gap libkrun may map low memory and its bundled
-// kernel in addition to the configured RAM. The manifest pins exact offsets.
-const KERNEL_ALLOWANCE: u64 = 256 << 20;
 
 // Record the files before starting a worker. Hash them lazily on transfer
 // only if they still identify the same build. This avoids adding a full
 // firmware read on every ordinary boot and refuses a live package upgrade.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Producer([(u64, u64, i64, i64); 4]);
+pub(crate) struct Producer([(u64, u64, i64, i64); 2]);
 
 impl Producer {
     pub(crate) fn stamp(config: &RuntimeConfig) -> Result<Self> {
@@ -41,18 +38,12 @@ impl Producer {
         };
         Ok(Self([
             identity(&config.worker)?,
-            identity(&config.library)?,
-            identity(
-                &config
-                    .library
-                    .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY),
-            )?,
             identity(&config.firmware)?,
         ]))
     }
     pub(crate) fn check(&self, config: &RuntimeConfig) -> Result<()> {
         if self != &Self::stamp(config)? {
-            return Err(invalid("the worker or VM libraries changed since boot"));
+            return Err(invalid("the worker or kernel payload changed since boot"));
         }
         Ok(())
     }
@@ -69,9 +60,6 @@ pub struct Profile {
     arch: String,
     cpu: String,
     protocol: u32,
-    libkrun: String,
-    #[serde(default)]
-    init: String,
     worker: String,
     firmware: String,
 }
@@ -86,7 +74,6 @@ impl Profile {
             return Err(invalid("requires x86_64 Linux"));
         }
         let info = fs::read_to_string("/proc/cpuinfo")?;
-        // Match libkrun's host_cpu, including the model name.
         let cpu = ["vendor_id", "cpu family", "model", "model name"]
             .map(|key| {
                 info.lines()
@@ -103,14 +90,6 @@ impl Profile {
             arch: std::env::consts::ARCH.into(),
             cpu,
             protocol: kumoba_protocol::VERSION,
-            // An identical build also pins the snapshot ABI of patched builds
-            // that share an upstream version number.
-            libkrun: hash_file(&config.library)?,
-            init: hash_file(
-                &config
-                    .library
-                    .with_file_name(kumoba_protocol::KRUN_INIT_LIBRARY),
-            )?,
             worker: hash_file(&config.worker)?,
             firmware: hash_file(&config.firmware)?,
         })
@@ -120,16 +99,8 @@ impl Profile {
         for (ok, field) in [
             (self.arch == other.arch, "architecture"),
             (self.cpu == other.cpu, "host CPU"),
-            (
-                !self.init.is_empty() && self.init == other.init,
-                "libkrun_init build",
-            ),
             (self.firmware == other.firmware, "firmware or kernel layout"),
             (self.protocol == other.protocol, "guest protocol"),
-            (
-                self.libkrun == other.libkrun,
-                "libkrun build or snapshot format",
-            ),
             (
                 self.worker == other.worker,
                 "worker build or device configuration",
@@ -183,14 +154,12 @@ impl Origin {
         )?;
         let state: VmState =
             serde_json::from_reader(io::BufReader::new(File::open(memory.join("vmstate.json"))?))?;
-        if state.vm.is_empty()
-            || state.vcpus.len() != usize::from(shape.vcpus)
-            || state.vcpus.iter().any(Vec::is_empty)
+        if state.vcpus.len() != usize::from(shape.vcpus)
             || !state
                 .devices
                 .iter()
-                .map(|device| &device.id)
-                .eq(&manifest.devices)
+                .map(|device| device.device_id)
+                .eq(manifest.device_ids.iter().copied())
         {
             return Err(invalid("VM state does not match the manifest"));
         }
@@ -200,75 +169,54 @@ impl Origin {
 
 #[derive(Deserialize)]
 struct VmState {
-    vm: Vec<u8>,
-    vcpus: Vec<Vec<u8>>,
+    vcpus: Vec<serde_json::Value>,
     devices: Vec<Device>,
 }
 
 #[derive(Deserialize)]
 struct Device {
-    id: String,
-    #[serde(rename = "bytes")]
-    _bytes: Vec<u8>,
-    #[serde(rename = "version")]
-    _version: u8,
+    device_id: u32,
 }
 
 #[derive(Deserialize)]
 struct Vmm {
     manifest_version: u32,
-    libkrun_version: String,
-    arch: String,
-    cpu: String,
-    vcpu_count: u8,
-    regions: Vec<Region>,
-    devices: Vec<String>,
-}
-#[derive(Deserialize)]
-struct Region {
-    guest_addr: u64,
-    size: u64,
-    offset: u64,
+    vmm: String,
+    arch_id: u32,
+    vcpus: u8,
+    memory_mib: u32,
+    device_ids: Vec<u32>,
+    has_vmgenid: bool,
+    memory_bytes: u64,
 }
 
 impl Vmm {
     fn check(&self, profile: &Profile, shape: &SandboxConfig, length: u64) -> Result<()> {
         // The exact format, device list and layout are bound to the original
-        // manifest digest and producer binary. libkrun checks them again
-        // against the actual VM before it maps memory.
-        if self.manifest_version != 3 || self.libkrun_version != "2.0.0" {
-            return Err(invalid("expected libkrun 2.0.0 snapshot format 3"));
+        // manifest digest and producer binary. kumoba-vmm checks them again
+        // against the actual VM behind the restore barrier before mapping memory.
+        if self.manifest_version != 4 || self.vmm != "kumoba-vmm" {
+            return Err(invalid("expected kumoba-vmm snapshot format 4"));
         }
-        if self.arch != profile.arch || self.cpu != profile.cpu {
+        let expected_arch_id = match profile.arch.as_str() {
+            "x86_64" => 1,
+            "aarch64" => 2,
+            _ => return Err(invalid("architecture or host CPU")),
+        };
+        if self.arch_id != expected_arch_id {
             return Err(invalid("architecture or host CPU"));
         }
-        if self.vcpu_count != shape.vcpus {
+        if self.vcpus != shape.vcpus {
             return Err(invalid("vCPU count"));
         }
-        if self.devices.is_empty() || self.devices.iter().any(String::is_empty) {
+        if self.memory_mib != shape.memory_mib || !self.has_vmgenid {
+            return Err(invalid("memory layout"));
+        }
+        if self.device_ids.is_empty() {
             return Err(invalid("devices"));
         }
-        let mut next = 0;
-        let mut guest = 0;
-        for region in &self.regions {
-            if region.guest_addr < guest || region.offset != next || region.size == 0 {
-                return Err(invalid("memory layout"));
-            }
-            guest = region
-                .guest_addr
-                .checked_add(region.size)
-                .ok_or_else(|| invalid("guest address"))?;
-            let padded = region
-                .size
-                .checked_next_multiple_of(4096)
-                .ok_or_else(|| invalid("memory size"))?;
-            next = region
-                .offset
-                .checked_add(padded)
-                .ok_or_else(|| invalid("memory size"))?;
-        }
         let ram = u64::from(shape.memory_mib) << 20;
-        if length != next || !(ram..=ram + KERNEL_ALLOWANCE).contains(&next) {
+        if self.memory_bytes != ram || length != ram {
             return Err(invalid("memory image size"));
         }
         Ok(())
@@ -294,7 +242,7 @@ fn parts(header: &Header, disk_limit: u64, ram: u64) -> Vec<(&'static str, u64)>
     let mut files = vec![
         ("memory/manifest.json", MAX_MANIFEST),
         ("memory/vmstate.json", MAX_STATE),
-        ("memory/memory.img", ram + KERNEL_ALLOWANCE),
+        ("memory/memory.img", ram),
     ];
     match header.disk {
         Disk::Raw => files.push(("root.raw", disk_limit)),

@@ -29,7 +29,6 @@ async fn real_vm_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let runtime = Runtime::open(RuntimeConfig::new(
         required("KUMOBA_TEST_WORKER"),
-        required("KUMOBA_TEST_LIBRARY"),
         required("KUMOBA_TEST_FIRMWARE"),
         &state,
     ))
@@ -301,7 +300,6 @@ async fn owner_death_releases_worker_and_disk() -> Result<(), Box<dyn std::error
     assert!(matches!(
         Runtime::open(RuntimeConfig::new(
             required("KUMOBA_TEST_WORKER"),
-            required("KUMOBA_TEST_LIBRARY"),
             required("KUMOBA_TEST_FIRMWARE"),
             state.path(),
         ))
@@ -316,7 +314,6 @@ async fn owner_death_releases_worker_and_disk() -> Result<(), Box<dyn std::error
     }
     let runtime = Runtime::open(RuntimeConfig::new(
         required("KUMOBA_TEST_WORKER"),
-        required("KUMOBA_TEST_LIBRARY"),
         required("KUMOBA_TEST_FIRMWARE"),
         state.path(),
     ))
@@ -343,7 +340,6 @@ async fn unexpected_worker_exit_releases_capacity() -> Result<(), Box<dyn std::e
         .tempdir()?;
     let mut config = RuntimeConfig::new(
         required("KUMOBA_TEST_WORKER"),
-        required("KUMOBA_TEST_LIBRARY"),
         required("KUMOBA_TEST_FIRMWARE"),
         state.path(),
     );
@@ -403,7 +399,6 @@ async fn repeated_boot_and_exec() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("repeat state: {}", state.display());
     let runtime = Runtime::open(RuntimeConfig::new(
         required("KUMOBA_TEST_WORKER"),
-        required("KUMOBA_TEST_LIBRARY"),
         required("KUMOBA_TEST_FIRMWARE"),
         &state,
     ))
@@ -438,7 +433,6 @@ async fn shutdown_waits_for_handlers_and_kills_term_ignoring_jobs()
         .tempdir()?;
     let runtime = Runtime::open(RuntimeConfig::new(
         required("KUMOBA_TEST_WORKER"),
-        required("KUMOBA_TEST_LIBRARY"),
         required("KUMOBA_TEST_FIRMWARE"),
         state.path(),
     ))
@@ -498,7 +492,6 @@ async fn shutdown_requires_verified_cleanup_before_marking_disk_clean()
         .tempdir()?;
     let runtime = Runtime::open(RuntimeConfig::new(
         required("KUMOBA_TEST_WORKER"),
-        required("KUMOBA_TEST_LIBRARY"),
         required("KUMOBA_TEST_FIRMWARE"),
         state.path(),
     ))

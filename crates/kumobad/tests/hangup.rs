@@ -58,7 +58,6 @@ fn a_hangup_reloads_the_tokens_and_leaves_kumobad_running() {
             format!("default={}", root.join("default.raw").display()),
         )
         .env("KUMOBAD_WORKER", &worker)
-        .env("KUMOBAD_LIBKRUN", &worker)
         .env("KUMOBAD_LIBKRUNFW", &worker)
         .env("KUMOBAD_SOCKET", root.join("kumobad.sock"))
         .env("KUMOBAD_TOKEN_FILE", &token)

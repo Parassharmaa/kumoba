@@ -171,7 +171,7 @@ export class Sandbox implements AsyncDisposable {
    * Copy this started sandbox, memory and disk, into `count` new started sandboxes (1 by
    * default, up to 16) that carry on from the same moment, each with its own disk, random
    * seed and machine id. They keep its network policy and labels, not its secrets.
-   * Needs a Linux guest, Kumoba’s patched libkrun and, on ARM, a kernel GICv3.
+   * Needs a Linux guest and, on ARM, a kernel GICv3.
    */
   async fork(options: ForkOptions = {}): Promise<Sandbox[]> {
     const summaries = await withDeadline(options, (signal) =>

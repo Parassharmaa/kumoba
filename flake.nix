@@ -75,107 +75,6 @@
             rustc = rustToolchain;
           };
 
-          libkrun = stdenv.mkDerivation (finalAttrs: {
-            pname = "kumoba-libkrun";
-            version = "2.0.0";
-
-            src = pkgs.fetchurl {
-              name = "libkrun-${finalAttrs.version}.tar.gz";
-              url = "https://api.github.com/repos/libkrun/libkrun/tarball/v${finalAttrs.version}";
-              sha256 = "4019c747f3aba923cc5ab575d8ba3669056cdced6d8a6286798c5ecd71c8ed21";
-            };
-
-            patches = [
-              ./patches/libkrun-2.0.0/0001-close-regressions.patch
-              ./patches/libkrun-2.0.0/0002-zero-credit-eof.patch
-              ./patches/libkrun-2.0.0/0003-snapshot.patch
-              ./patches/libkrun-2.0.0/0004-init-workspace.patch
-              ./patches/libkrun-2.0.0/0005-sparse-writes.patch
-              ./patches/libkrun-2.0.0/0006-vmgenid.patch
-              ./patches/libkrun-2.0.0/0009-virtiofs.patch
-              ./patches/libkrun-2.0.0/0010-check-restore.patch
-              ./patches/libkrun-2.0.0/0011-arm-snapshot.patch
-            ];
-
-            # krun-init is a separate musl workspace with its own lockfile.
-            cargoDeps = pkgs.symlinkJoin {
-              name = "libkrun-vendor";
-              paths = [
-                (rustPlatform.fetchCargoVendor {
-                  inherit (finalAttrs) src patches;
-                  hash = "sha256-l6K2XEdAg+JDX7bJUh8C/X79GYFIYS7UuWw4F2jpwRc=";
-                })
-                (rustPlatform.fetchCargoVendor {
-                  inherit (finalAttrs) src patches;
-                  cargoRoot = "init/init-binary";
-                  hash = "sha256-llkeTuSaOnFNWYMM1A0nVXGTu5kSxOpC6l2qeLGpb38=";
-                })
-              ];
-            };
-
-            nativeBuildInputs = [
-              rustPlatform.cargoSetupHook
-              pkgs.pkg-config
-              rustToolchain
-            ] ++ lib.optionals stdenv.isDarwin [ pkgs.darwin.sigtool ];
-
-            buildInputs = lib.optionals stdenv.isLinux [
-              pkgs.glibc
-              pkgs.glibc.static
-              pkgs.zstd
-            ];
-
-            doCheck = true;
-
-            buildPhase = ''
-              runHook preBuild
-              touch init/init-binary/src/lib.rs
-              cargo build -p libkrun --release --locked --offline --features blk,ffi
-              ${lib.optionalString stdenv.isDarwin ''
-                RUSTFLAGS="-C linker=rust-lld" cargo build --locked --offline --release \
-                  --manifest-path init/init-binary/Cargo.toml --bin krun-init \
-                  --target aarch64-unknown-linux-musl --target-dir "$PWD/target/init"
-                export KRUN_INIT_BINARY_PATH="$PWD/target/init/aarch64-unknown-linux-musl/release/krun-init"
-              ''}
-              cargo build -p krun-init-blob --release --locked --offline --no-default-features --features ffi,libkrun-via-cdylib/ffier-dynlookup
-              runHook postBuild
-            '';
-
-            checkPhase = ''
-              runHook preCheck
-              cargo test -p krun-devices --locked --offline --features blk close_regressions -- --test-threads=1
-              ${if stdenv.isLinux then ''
-                cargo test -p krun-devices --locked --offline --features blk
-              '' else ''
-                cargo test -p krun-devices --locked --offline --features blk snapshot
-                cargo test -p krun-hvf --locked --offline vtimer_tests
-              ''}
-              cargo test -p libkrun --locked --offline --features blk,ffi snapshot
-              runHook postCheck
-            '';
-
-            installPhase = ''
-              runHook preInstall
-              mkdir -p $out/lib
-              ${if stdenv.isLinux then ''
-                install -m 0644 target/release/libkrun.so $out/lib/libkrun.so.2
-                install -m 0644 target/release/libkrun_init.so $out/lib/libkrun_init.so.0
-                ln -s libkrun.so.2 $out/lib/libkrun.so
-              '' else ''
-                install -m 0644 target/release/libkrun.dylib $out/lib/libkrun.2.dylib
-                install -m 0644 target/release/libkrun_init.dylib $out/lib/libkrun_init.0.dylib
-              ''}
-              runHook postInstall
-            '';
-
-            meta = {
-              description = "Patched libkrun 2.0.0 built for kumoba";
-              homepage = "https://github.com/libkrun/libkrun";
-              license = lib.licenses.asl20;
-              platforms = supportedSystems;
-            };
-          });
-
           libkrunfw =
             if stdenv.isLinux then
               let
@@ -272,14 +171,10 @@
             postInstall =
               lib.optionalString stdenv.isLinux ''
                 mkdir -p $out/lib
-                ln -s ${libkrun}/lib/libkrun.so.2 $out/lib/libkrun.so.2
-                ln -s ${libkrun}/lib/libkrun_init.so.0 $out/lib/libkrun_init.so.0
                 ln -s ${libkrunfw}/lib/libkrunfw.so.6 $out/lib/libkrunfw.so.6
               ''
               + lib.optionalString stdenv.isDarwin ''
                 mkdir -p $out/lib
-                ln -s ${libkrun}/lib/libkrun.2.dylib $out/lib/
-                ln -s ${libkrun}/lib/libkrun_init.0.dylib $out/lib/
                 ln -s ${libkrunfw}/lib/libkrunfw.6.dylib $out/lib/
                 mv $out/bin/kumoba-view $out/bin/kumoba-view-host
               '';
@@ -299,7 +194,7 @@
         in
         {
           default = kumoba;
-          inherit kumoba libkrun libkrunfw;
+          inherit kumoba libkrunfw;
         };
     in
     {
@@ -348,19 +243,15 @@
               pkgs.python3
               pkgs.git
               pkgs.curl
-              pkgs.patch
               pkgs.cargo-deny
               pkgs.shellcheck
               pkgs.actionlint
-              hostPkgs.libkrun
               hostPkgs.libkrunfw
             ] ++ lib.optionals stdenv.isLinux [ pkgs.glibc.static ];
 
             shellHook = if stdenv.isLinux then ''
-              export KUMOBAD_LIBKRUN="${hostPkgs.libkrun}/lib/libkrun.so.2"
               export KUMOBAD_LIBKRUNFW="${hostPkgs.libkrunfw}/lib/libkrunfw.so.6"
             '' else ''
-              export KUMOBAD_LIBKRUN="${hostPkgs.libkrun}/lib/libkrun.2.dylib"
               export KUMOBAD_LIBKRUNFW="${hostPkgs.libkrunfw}/lib/libkrunfw.6.dylib"
             '';
           };

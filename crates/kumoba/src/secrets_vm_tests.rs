@@ -220,7 +220,6 @@ async fn real_guest_network_secrets_are_host_only_and_scoped()
     )?;
     let mut config = RuntimeConfig::new(
         required("KUMOBA_TEST_WORKER"),
-        required("KUMOBA_TEST_LIBRARY"),
         required("KUMOBA_TEST_FIRMWARE"),
         &state,
     );
@@ -530,7 +529,6 @@ async fn real_browser_uses_scoped_network_secrets() -> Result<(), Box<dyn std::e
     )?;
     let mut config = RuntimeConfig::new(
         required("KUMOBA_TEST_WORKER"),
-        required("KUMOBA_TEST_LIBRARY"),
         required("KUMOBA_TEST_FIRMWARE"),
         state.path(),
     );

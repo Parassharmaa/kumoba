@@ -12,14 +12,20 @@ fn profile() -> Profile {
         protocol: kumoba_protocol::VERSION,
         worker: "worker".into(),
         firmware: "kernel".into(),
-        libkrun: "lib".into(),
-        init: "init".into(),
     }
 }
 
 fn manifest() -> serde_json::Value {
-    json!({"manifest_version":3,"libkrun_version":"2.0.0","arch":"x86_64","cpu":profile().cpu,"vcpu_count":1,
-        "regions":[{"guest_addr":0,"offset":0,"size":RAM}],"devices":["root","vsock"]})
+    json!({
+        "manifest_version": 4,
+        "vmm": "kumoba-vmm",
+        "arch_id": 1,
+        "vcpus": 1,
+        "memory_mib": 256,
+        "device_ids": [2, 19],
+        "has_vmgenid": true,
+        "memory_bytes": RAM
+    })
 }
 
 fn shape(root: &Path) -> SandboxConfig {
@@ -29,12 +35,7 @@ fn shape(root: &Path) -> SandboxConfig {
 }
 
 async fn runtime(root: &Path) -> Runtime {
-    let mut config = RuntimeConfig::new(
-        "/usr/bin/false",
-        "/usr/bin/false",
-        "/usr/bin/false",
-        root.join("target"),
-    );
+    let mut config = RuntimeConfig::new("/usr/bin/false", "/usr/bin/false", root.join("target"));
     config.max_running = 1;
     Runtime::open(config).await.unwrap()
 }
@@ -45,9 +46,10 @@ async fn transfer(root: &Path, disk: Disk, reuse: bool, fork: bool) -> Vec<u8> {
     fs::write(memory.join("manifest.json"), manifest().to_string()).unwrap();
     fs::write(
         memory.join("vmstate.json"),
-        json!({"vm":[1],"vcpus":[[1]],"devices":[
-            {"id":"root","version":1,"bytes":[1]}, {"id":"vsock","version":1,"bytes":[2]}
-        ]})
+        json!({
+            "vcpus": [{"id": 0}],
+            "devices": [{"device_id": 2}, {"device_id": 19}]
+        })
         .to_string(),
     )
     .unwrap();
@@ -173,9 +175,7 @@ async fn invalid_incomplete_and_over_capacity_transfers_publish_nothing() {
 
 #[test]
 fn cpu_build_protocol_layout_and_manifest_mismatches_fail_closed() {
-    for field in [
-        "arch", "cpu", "libkrun", "init", "firmware", "worker", "protocol",
-    ] {
+    for field in ["arch", "cpu", "firmware", "worker", "protocol"] {
         let mut changed = json!(profile());
         changed[field] = if field == "protocol" {
             json!(0)
@@ -197,19 +197,16 @@ fn cpu_build_protocol_layout_and_manifest_mismatches_fail_closed() {
         ("manifest_version", json!(0)),
         ("manifest_version", json!(1)),
         ("manifest_version", json!(2)),
-        ("manifest_version", json!(4)),
-        ("libkrun_version", json!("1.19.8")),
-        ("libkrun_version", json!("")),
-        ("vcpu_count", json!(2)),
-        ("devices", json!([])),
-        (
-            "regions",
-            json!([{"guest_addr":0,"size":RAM,"offset":4096}]),
-        ),
-        (
-            "regions",
-            json!([{"guest_addr":0,"size":RAM-4096,"offset":0}]),
-        ),
+        ("manifest_version", json!(3)),
+        ("manifest_version", json!(5)),
+        ("vmm", json!("libkrun")),
+        ("vmm", json!("")),
+        ("arch_id", json!(2)),
+        ("vcpus", json!(2)),
+        ("memory_mib", json!(512)),
+        ("has_vmgenid", json!(false)),
+        ("device_ids", json!([])),
+        ("memory_bytes", json!(RAM - 4096)),
     ] {
         let mut data = manifest();
         data[field] = value;
@@ -223,12 +220,10 @@ fn upgrading_an_active_producer_does_not_relabel_its_checkpoint() {
     let root = dir.path();
     let config = RuntimeConfig::new(
         root.join("worker"),
-        root.join("library"),
         root.join("firmware"),
         root.join("state"),
     );
-    let init = root.join(kumoba_protocol::KRUN_INIT_LIBRARY);
-    let paths = [&config.worker, &config.library, &init, &config.firmware];
+    let paths = [&config.worker, &config.firmware];
     for path in paths {
         fs::write(path, b"original").unwrap();
     }

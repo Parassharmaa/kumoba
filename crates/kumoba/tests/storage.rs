@@ -5,7 +5,6 @@ fn config(root: &std::path::Path) -> RuntimeConfig {
     RuntimeConfig::new(
         std::env::current_exe().unwrap(),
         std::env::current_exe().unwrap(),
-        std::env::current_exe().unwrap(),
         root,
     )
 }

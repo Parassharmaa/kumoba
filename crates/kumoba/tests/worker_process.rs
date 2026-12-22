@@ -20,7 +20,7 @@ async fn a_worker_runs_in_its_own_process_group() {
     std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
     let image = root.path().join("default.raw");
     std::fs::write(&image, b"disk").unwrap();
-    let mut config = RuntimeConfig::new(&worker, &worker, &worker, root.path().join("runtime"));
+    let mut config = RuntimeConfig::new(&worker, &worker, root.path().join("runtime"));
     config.boot_timeout = Duration::from_secs(30);
     let runtime = Runtime::open(config).await.unwrap();
     let mut sandbox = runtime.create(SandboxConfig::new(&image)).await.unwrap();

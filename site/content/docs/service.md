@@ -5,7 +5,7 @@ description: "Run kumobad as a systemd service on a Linux server: explicit paths
 
 On a server, give each setting an explicit path instead of relying on `~/.kumoba`. [Configuration](/configuration) lists every setting.
 
-1. Unpack the release tarball for your platform into `/opt/kumoba`. It contains `bin/` (`kumobad`, `kumoba`, `kumoba-worker`, `kumoba-guest`), `lib/` (libkrun and its firmware), `licenses/` and a `manifest.json` of checksums.
+1. Unpack the release tarball for your platform into `/opt/kumoba`. It contains `bin/` (`kumobad`, `kumoba`, `kumoba-worker`, `kumoba-guest`), `lib/` (`libkrunfw` guest kernel payload), `licenses/` and a `manifest.json` of checksums.
 2. Put an image in `/opt/kumoba/images/default.raw`.
 3. Create a systemd unit:
 

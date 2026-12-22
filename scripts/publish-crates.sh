@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 version=$(bash scripts/version.sh)
 source scripts/crates-pending.sh --lib
-for crate in kumoba-protocol kumoba-guest kumoba kumobad; do
+for crate in kumoba-protocol kumoba-vmm kumoba-guest kumoba kumobad; do
   if crate_published "$crate" "$version"; then
     printf 'skip %s@%s: already on crates.io\n' "$crate" "$version"
     continue

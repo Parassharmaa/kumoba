@@ -71,10 +71,9 @@ jobs:
         if: runner.os == 'Linux'
         with:
           path: |
-            .local/libkrun-closefix
             .local/libkrunfw
             .local/downloads
-          key: libkrun-linux-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-libkrun.sh', 'images/linux-build/Dockerfile') }}
+          key: libkrunfw-linux-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/prepare-libkrunfw.sh', 'images/linux-build/Dockerfile') }}
       - run: bash scripts/release-assets.sh "$VERSION" dist
         env:
           VERSION: ${{ needs.check.outputs.version }}
@@ -100,10 +99,9 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            .local/libkrun-closefix
             .local/libkrunfw
             .local/downloads
-          key: libkrun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh', 'scripts/prepare-libkrun.sh') }}
+          key: libkrunfw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/prepare-linux-host.sh', 'scripts/prepare-libkrunfw.sh') }}
       - run: bash scripts/ci-free-disk.sh --android
       - run: bash scripts/release-images.sh "$VERSION" dist
         env:

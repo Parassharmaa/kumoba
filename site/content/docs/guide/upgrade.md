@@ -36,7 +36,7 @@ The guest protocol stays at v3. Existing v3 images can still boot. For [Chromium
 
 | If you use | What to check |
 | --- | --- |
-| Manual installation | Keep `kumobad`, `kumoba-worker`, libkrun, libkrun_init and firmware together. [Check the host requirements](/install). On Apple silicon, legacy libkrun 1.x still boots Linux guests. Use the bundled libraries for memory operations. |
+| Manual installation | Keep `kumobad`, `kumoba-worker` and `libkrunfw` from the same release together. [Check the host requirements](/install). |
 | Idle or manually hibernated guests | A command, shell or file call can now start a restore and use a slot. Automatic hibernation is off by default. On x86_64 Linux a positive `autoHibernateMinutes` overrides auto-stop. Auto-delete counts from hibernation and removes the disk and saved memory. Set `autoDeleteMinutes` to `null` to clear it. |
 | [Fleets](/guide/fleet#fork-or-move-with-memory) | Configure separate transfer credentials and matching builds before moving memory. An ordinary fork stays local. After an upgrade, create a fresh checkpoint on the source before moving it. |
 | [TypeScript SDK](/typescript#find-sandboxes-and-read-the-access-log) | Handle `list_truncated` even with a limit. An access-log iterator can return entries and then throw `AccessLogIncompleteError`. Save the cursor with `since` and `until`. Handle the new `reset` outcome for connections interrupted by hibernation. |

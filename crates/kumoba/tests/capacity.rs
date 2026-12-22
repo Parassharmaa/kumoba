@@ -26,7 +26,7 @@ impl Store {
 
     async fn runtime_within(&self, max_running: usize, budget_mib: Option<u64>) -> Runtime {
         let exe = std::env::current_exe().unwrap();
-        let mut config = RuntimeConfig::new(&exe, &exe, &exe, self.state.path());
+        let mut config = RuntimeConfig::new(&exe, &exe, self.state.path());
         config.max_running = max_running;
         config.memory_budget_mib = budget_mib;
         Runtime::open(config).await.unwrap()
@@ -397,7 +397,7 @@ async fn a_start_refuses_a_reservation_smaller_than_the_sandbox() {
 async fn a_runtime_refuses_a_memory_budget_that_holds_no_sandbox() {
     let store = Store::new();
     let exe = std::env::current_exe().unwrap();
-    let mut config = RuntimeConfig::new(&exe, &exe, &exe, store.state.path());
+    let mut config = RuntimeConfig::new(&exe, &exe, store.state.path());
     config.memory_budget_mib = Some(255);
     assert!(matches!(
         Runtime::open(config.clone()).await,
@@ -417,7 +417,7 @@ async fn a_create_or_snapshot_short_of_disk_is_refused_before_any_copy() {
         assert!(free.total_bytes >= free.free_bytes && free.total_bytes > 0);
         runtime.create(store.config()).await.unwrap().id()
     };
-    let mut config = RuntimeConfig::new(&exe, &exe, &exe, store.state.path());
+    let mut config = RuntimeConfig::new(&exe, &exe, store.state.path());
     config.min_free_disk_bytes = u64::MAX >> 1;
     let runtime = Runtime::open(config).await.unwrap();
     let begun = Instant::now();

@@ -28,19 +28,9 @@ impl HostPlatform {
             Self::LinuxX86_64 => "x86_64-unknown-linux-musl",
         }
     }
-    fn libraries(self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    fn firmware_candidates(self) -> Vec<PathBuf> {
         match self {
-            Self::MacOsArm64 => (
-                vec![
-                    "/opt/homebrew/opt/libkrun/lib/libkrun.2.dylib".into(),
-                    "/opt/homebrew/opt/libkrun/lib/libkrun.1.dylib".into(),
-                    "/opt/homebrew/opt/libkrun/lib/libkrun.dylib".into(),
-                ],
-                vec![
-                    "/opt/homebrew/opt/libkrunfw/lib/libkrunfw.6.dylib".into(),
-                    "/opt/homebrew/opt/libkrunfw/lib/libkrunfw.5.dylib".into(),
-                ],
-            ),
+            Self::MacOsArm64 => vec!["/opt/homebrew/opt/libkrunfw/lib/libkrunfw.6.dylib".into()],
             Self::LinuxArm64 | Self::LinuxX86_64 => {
                 let arch = if self == Self::LinuxArm64 {
                     "aarch64"
@@ -55,31 +45,26 @@ impl HostPlatform {
                     format!("/usr/lib/{arch}-linux-gnu"),
                     "/usr/lib".to_owned(),
                 ];
-                (
-                    dirs.iter()
-                        .map(|d| Path::new(d).join("libkrun.so.2"))
-                        .collect(),
-                    dirs.iter()
-                        .map(|d| Path::new(d).join("libkrunfw.so.6"))
-                        .collect(),
-                )
+                dirs.iter()
+                    .map(|d| Path::new(d).join("libkrunfw.so.6"))
+                    .collect()
             }
         }
     }
 }
-fn find_library(variable: &str, candidates: Vec<PathBuf>) -> Result<PathBuf> {
+fn find_firmware(variable: &str, candidates: Vec<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os(variable) {
         let path = PathBuf::from(path);
         if path.is_file() {
             return Ok(path);
         }
         return Err(Error::InvalidInput(format!(
-            "{variable} must name an existing trusted library file"
+            "{variable} must name an existing trusted kernel payload file"
         )));
     }
     candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
         Error::InvalidInput(format!(
-            "required host library not found; install libkrun 2.0 with libkrun_init and libkrunfw 6 or set {variable}"
+            "Linux guest kernel payload (libkrunfw 6) not found; install libkrunfw 6 or set {variable}"
         ))
     })
 }
@@ -96,59 +81,20 @@ fn beside_executable(mut candidates: Vec<PathBuf>, names: &[&str]) -> Vec<PathBu
     }
     candidates
 }
-fn mac_firmware_name(library: &Path) -> &'static str {
-    if library
-        .file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"libkrun.1."))
-    {
-        "libkrunfw.5.dylib"
-    } else {
-        "libkrunfw.6.dylib"
-    }
-}
 impl RuntimeConfig {
-    // Only the worker loads the library. Reject known legacy paths here as
-    // well, even when an unrelated libkrun_init is installed beside them.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn uses_legacy_krun(&self) -> bool {
-        fn legacy_name(path: &Path) -> bool {
-            path.file_name().is_some_and(|name| {
-                let name = name.as_encoded_bytes();
-                name.starts_with(b"libkrun.1.") || name.starts_with(b"libkrunfw.5.")
-            })
-        }
-        [&self.library, &self.firmware].into_iter().any(|path| {
-            legacy_name(path)
-                || path
-                    .canonicalize()
-                    .is_ok_and(|resolved| legacy_name(&resolved))
-        })
-    }
-
     pub fn for_host(worker: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Result<Self> {
         let platform = HostPlatform::current()?;
-        let (libraries, firmware) = platform.libraries();
-        let (libraries, firmware) = match platform {
-            HostPlatform::MacOsArm64 => (
-                beside_executable(libraries, &["libkrun.2.dylib", "libkrun.1.dylib"]),
-                beside_executable(firmware, &["libkrunfw.6.dylib", "libkrunfw.5.dylib"]),
-            ),
-            HostPlatform::LinuxArm64 | HostPlatform::LinuxX86_64 => (
-                beside_executable(libraries, &["libkrun.so.2"]),
-                beside_executable(firmware, &["libkrunfw.so.6"]),
-            ),
+        let firmware = match platform {
+            HostPlatform::MacOsArm64 => {
+                beside_executable(platform.firmware_candidates(), &["libkrunfw.6.dylib"])
+            }
+            HostPlatform::LinuxArm64 | HostPlatform::LinuxX86_64 => {
+                beside_executable(platform.firmware_candidates(), &["libkrunfw.so.6"])
+            }
         };
-        let library = find_library("KUMOBAD_LIBKRUN", libraries)?;
-        let mut firmware = firmware;
-        if platform == HostPlatform::MacOsArm64 {
-            let resolved = library.canonicalize()?;
-            let name = mac_firmware_name(&resolved);
-            firmware.retain(|path| path.ends_with(name));
-        }
         Ok(Self::new(
             worker,
-            library,
-            find_library("KUMOBAD_LIBKRUNFW", firmware)?,
+            find_firmware("KUMOBAD_LIBKRUNFW", firmware)?,
             state_dir,
         ))
     }
@@ -157,16 +103,7 @@ impl RuntimeConfig {
 mod tests {
     use super::*;
     #[test]
-    fn macos_pairs_each_library_with_its_firmware_abi() {
-        for name in ["libkrun.1.dylib", "libkrun.1.19.6.dylib"] {
-            assert_eq!(mac_firmware_name(Path::new(name)), "libkrunfw.5.dylib");
-        }
-        for name in ["libkrun.2.dylib", "libkrun.2.0.0.dylib"] {
-            assert_eq!(mac_firmware_name(Path::new(name)), "libkrunfw.6.dylib");
-        }
-    }
-    #[test]
-    fn guest_architecture_and_host_library_names() {
+    fn guest_architecture_and_host_firmware_names() {
         assert_eq!(
             HostPlatform::LinuxX86_64.guest_target(),
             "x86_64-unknown-linux-musl"
@@ -176,9 +113,14 @@ mod tests {
             HostPlatform::MacOsArm64.image_arch()
         );
         for p in [HostPlatform::LinuxArm64, HostPlatform::LinuxX86_64] {
-            let (lib, fw) = p.libraries();
-            assert!(lib.iter().all(|p| p.ends_with("libkrun.so.2")));
+            let fw = p.firmware_candidates();
             assert!(fw.iter().all(|p| p.ends_with("libkrunfw.so.6")));
         }
+        assert!(
+            HostPlatform::MacOsArm64
+                .firmware_candidates()
+                .iter()
+                .all(|p| p.ends_with("libkrunfw.6.dylib"))
+        );
     }
 }

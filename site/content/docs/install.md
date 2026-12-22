@@ -17,16 +17,16 @@ The [getting started guide](/getting-started) uses the installer. These are all 
 | TypeScript SDK | `npm install kumoba` |
 | Rust library | `cargo add kumoba` |
 
-The release and Nix flake include the patched libkrun, libkrun_init and libkrunfw. On macOS they also include a signed `kumoba-worker` and `kumoba-view-host`.
+The release and Nix flake include Kumoba's built-in VMM inside `kumoba-worker` and the bundled `libkrunfw` guest kernel. On macOS they also include a signed `kumoba-worker` and `kumoba-view-host`.
 
 ## Requirements
 
 | Host | Needs |
 | --- | --- |
-| macOS 14 or later, Apple silicon | `brew install zstd` |
-| Linux, x86_64 or arm64, glibc 2.28 or later (RHEL 8, Ubuntu 20.04 and newer) | Write access to `/dev/kvm`, and `zstd`. The release includes the libkrun build kumoba needs. |
+| macOS 14 or later, Apple silicon | `brew install zstd` (macOS 15 or later for Linux hibernation and fork) |
+| Linux, x86_64 or arm64, glibc 2.28 or later (RHEL 8, Ubuntu 20.04 and newer) | Write access to `/dev/kvm`, and `zstd`. The release bundles `libkrunfw`. |
 
-For a manual installation on a Mac, libkrun 2 requires `libkrun_init.0.dylib` next to `libkrun.2.dylib` and libkrunfw 6. You can keep an existing libkrun 1.x installation with libkrunfw 5 for ordinary boots. To hibernate or fork Linux sandboxes on ARM, use the bundled libraries on a host with a kernel GICv3. On Apple silicon that requires macOS 15 or later.
+For a manual installation, keep `kumoba-worker` and `libkrunfw` (ABI 6) from the same release together. To hibernate or fork Linux sandboxes on ARM, run on a host with a kernel GICv3 (macOS 15 or later on Apple silicon).
 
 > [!WARNING]
 > Before [upgrading](/guide/upgrade), resume hibernated guests on the original host and save work to disk. An incompatible local x86_64 Linux snapshot can fall back to the existing disk, losing running processes and files held only in RAM.

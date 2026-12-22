@@ -5,18 +5,18 @@
 | Host | Needs |
 | --- | --- |
 | macOS 14 or later, Apple silicon | `brew install e2fsprogs rustup` |
-| Linux, x86_64 or arm64 | `/dev/kvm`, Rust 1.99, and `scripts/prepare-linux-host.sh`, which builds the patched libkrun |
+| Linux, x86_64 or arm64 | `/dev/kvm`, Rust 1.99, and `scripts/prepare-linux-host.sh`, which fetches `libkrunfw` |
 
-The [libkrun patch series](patches/libkrun-2.0.0/README.md) targets libkrun 2.0.0. Its separate libkrun_init library must sit beside libkrun, and libkrunfw must provide ABI 6. Existing Apple silicon installations with libkrun 1.x and libkrunfw 5 can keep using the original worker bindings.
+`kumoba-worker` embeds Kumoba's in-tree Rust VMM (`crates/kumoba-vmm`) and only needs `libkrunfw` (ABI 6) for the guest Linux kernel payload.
 
-With Nix flakes enabled, `nix develop` provides the pinned Rust toolchain (with the musl guest target), Node.js, lint tools, and the patched libkrun and libkrunfw already exported as `KUMOBAD_LIBKRUN` and `KUMOBAD_LIBKRUNFW`.
+With Nix flakes enabled, `nix develop` provides the pinned Rust toolchain (with the musl guest target), Node.js, lint tools, and `libkrunfw` already exported as `KUMOBAD_LIBKRUNFW`.
 
 ```sh
 git clone https://github.com/Parassharmaa/kumoba
 cd kumoba
 scripts/build.sh                 # binaries into .local/bin
-# On Apple silicon, build the private VM libraries before running Linux guests.
-if [ "$(uname -s)" = Darwin ]; then scripts/prepare-macos-libkrun.sh; fi
+# On Apple silicon, fetch the guest kernel payload before running Linux guests.
+if [ "$(uname -s)" = Darwin ]; then scripts/prepare-macos-libkrunfw.sh; fi
 scripts/build-image.sh default   # the default image; needs Docker
 scripts/serve.sh                 # kumobad with the built images
 ```
@@ -28,8 +28,9 @@ scripts/serve.sh                 # kumobad with the built images
 | Path | What |
 | --- | --- |
 | `crates/kumoba` | Runtime library |
+| `crates/kumoba-vmm` | In-tree Verus-verified Rust VMM (Linux KVM `x86_64`/`arm64` and macOS Apple silicon HVF) |
 | `crates/kumobad` | Daemon, HTTP API, `kumoba` CLI and `kumoba-worker` |
-| `crates/kumoba-guest` | Agent inside every VM |
+| `crates/kumoba-guest` | PID 1 bootstrap and agent inside every VM |
 | `crates/kumoba-protocol` | Host-guest wire protocol |
 | `crates/kumoba-view` | Live view engine and its browser viewer. It runs in a Linux guest, and on the host for a macOS sandbox |
 | `crates/kumoba-view-codec` | Screen codec the engine encodes with and the viewer decodes with |
@@ -38,7 +39,6 @@ scripts/serve.sh                 # kumobad with the built images
 | `images/` | Guest image recipes |
 | `site/` | The kumoba.dev site: Next.js and Fumadocs, with the pages in `site/content/docs` |
 | `docs/` | Repository docs read on GitHub, such as `docs/releasing.md`, which the site also includes |
-| `patches/` | libkrun patches |
 | `scripts/` | Build, test, release and CI entry points |
 
 ## Build and test locally
@@ -58,13 +58,13 @@ scripts/ci-lint.sh               # everything the lint CI job checks
 
 To run the SDK against a real daemon: `scripts/serve.sh` in one terminal, then in another `set -a; source .local/serve/env; set +a; cd sdk/typescript && npm run test:live`.
 
-On Apple silicon, run `scripts/prepare-macos-libkrun.sh` after installing the Rust toolchain and its `aarch64-unknown-linux-musl` target. It installs private libraries into `.local/lib`. `scripts/test-vm.sh` uses these files automatically. For direct Cargo integration tests, set `KUMOBAD_LIBKRUN` and `KUMOBAD_LIBKRUNFW` to the absolute paths of `.local/lib/libkrun.2.dylib` and `.local/lib/libkrunfw.6.dylib`. The [patch notes](patches/libkrun-2.0.0/README.md) describe the ARM hardware requirements.
+On Apple silicon, run `scripts/prepare-macos-libkrunfw.sh` after installing the Rust toolchain and its `aarch64-unknown-linux-musl` target. It installs `libkrunfw.6.dylib` into `.local/lib`. `scripts/test-vm.sh` uses this file automatically. For direct Cargo integration tests, set `KUMOBAD_LIBKRUNFW` to the absolute path of `.local/lib/libkrunfw.6.dylib`. Hibernation and fork on ARM require a kernel GICv3 (macOS 15 or later on Apple silicon).
 
 On Linux run `scripts/prepare-linux-host.sh` once and `source .local/linux-host.env` before the commands above. `scripts/ci-linux.sh` is what CI runs.
 
 ### Proofs
 
-Some security rules are proved with [Verus](https://github.com/verus-lang/verus) rather than only tested: the code inside a `verus!` block carries its specification, and `scripts/verify.sh` checks that the code meets it. It downloads the pinned Verus release into `.local/verus`, installs the Rust toolchain that release needs, and verifies `crates/kumoba`, `crates/kumoba-view-codec` and `crates/kumobad`. A normal `cargo build` ignores the proofs, so you need Verus only when you change code inside a `verus!` block.
+Some security rules are proved with [Verus](https://github.com/verus-lang/verus) rather than only tested: the code inside a `verus!` block carries its specification, and `scripts/verify.sh` checks that the code meets it. It downloads the pinned Verus release into `.local/verus`, installs the Rust toolchain that release needs, and verifies `crates/kumoba`, `crates/kumoba-vmm`, `crates/kumoba-view-codec` and `crates/kumobad`. A normal `cargo build` ignores the proofs, so you need Verus only when you change code inside a `verus!` block.
 
 The first proof is the always-blocked address list in `crates/kumoba/src/egress/address.rs`. Its specification restates the address ranges of the [Always blocked](site/content/docs/http-api.md#always-blocked) table, and the proof shows three things: the checks refuse exactly those ranges, except IPv4-mapped IPv6 addresses; an IPv4-mapped address gets the same answer as the IPv4 address it embeds; and the IPv4-compatible, SIIT, NAT64 and 6to4 forms of any IPv4 address are always refused. The host's own addresses, the last row of the table, are checked outside the proof. A change to the checks fails the proof until the specification says the same, so change the docs table with it.
 

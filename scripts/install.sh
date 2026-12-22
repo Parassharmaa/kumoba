@@ -104,11 +104,6 @@ fi
 
 say ""
 say "kumoba $version is installed in $home"
-if [[ "$platform" == macos-* && ! -f "$home/lib/libkrun.2.dylib" && ! -f /opt/homebrew/opt/libkrun/lib/libkrun.1.dylib && ! -f /opt/homebrew/opt/libkrun/lib/libkrun.2.dylib ]]; then
-  say ""
-  say "libkrun is missing. Install it with Homebrew first:"
-  say "  brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw"
-fi
 if [[ "$platform" == linux-* && ! -w /dev/kvm ]]; then
   say ""
   say "/dev/kvm is not writable by $(id -un). Add yourself to its group and log in again:"

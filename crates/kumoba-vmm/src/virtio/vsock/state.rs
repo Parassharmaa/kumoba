@@ -15,8 +15,8 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Default host receive buffer window advertised to the guest (64 KiB).
-pub const HOST_BUF_ALLOC: u32 = 64 * 1024;
+/// Default host receive buffer window advertised to the guest (256 KiB).
+pub const HOST_BUF_ALLOC: u32 = 256 * 1024;
 
 /// `VIRTIO_VSOCK_SHUTDOWN_RCV` flag bit: peer will not receive further data.
 pub const SHUTDOWN_RCV: u32 = 1;

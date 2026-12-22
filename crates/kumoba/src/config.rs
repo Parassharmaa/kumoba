@@ -8,7 +8,6 @@ pub const SANDBOX_MEMORY_MIB: std::ops::RangeInclusive<u32> = 256..=16384;
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
     pub worker: PathBuf,
-    pub library: PathBuf,
     pub firmware: PathBuf,
     pub state_dir: PathBuf,
     pub max_running: usize,
@@ -114,13 +113,11 @@ impl std::fmt::Debug for ExitSink {
 impl RuntimeConfig {
     pub fn new(
         worker: impl Into<PathBuf>,
-        library: impl Into<PathBuf>,
         firmware: impl Into<PathBuf>,
         state_dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
             worker: worker.into(),
-            library: library.into(),
             firmware: firmware.into(),
             state_dir: state_dir.into(),
             max_running: 2,

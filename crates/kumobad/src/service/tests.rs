@@ -1016,12 +1016,11 @@ fn snapshot(activity_ms: u64, stopped_at_ms: u64, operations: usize) -> EntrySna
 const MINUTE: u64 = 60_000;
 
 async fn stopped_entry(root: &std::path::Path) -> Arc<Entry> {
-    for name in ["worker", "library", "firmware", "image.raw"] {
+    for name in ["worker", "firmware", "image.raw"] {
         std::fs::write(root.join(name), b"x").unwrap();
     }
     let runtime = Runtime::open(kumoba::RuntimeConfig::new(
         root.join("worker"),
-        root.join("library"),
         root.join("firmware"),
         root.join("state"),
     ))
@@ -1036,18 +1035,13 @@ async fn stopped_entry(root: &std::path::Path) -> Arc<Entry> {
 
 async fn booting_service(root: &std::path::Path, boot_timeout: Duration) -> (Arc<Service>, String) {
     use std::os::unix::fs::PermissionsExt;
-    for name in ["library", "firmware", "image.raw"] {
+    for name in ["firmware", "image.raw"] {
         std::fs::write(root.join(name), b"x").unwrap();
     }
     let worker = root.join("worker");
     std::fs::write(&worker, "#!/bin/sh\nexec /bin/sleep 600\n").unwrap();
     std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut config = kumoba::RuntimeConfig::new(
-        worker,
-        root.join("library"),
-        root.join("firmware"),
-        root.join("state"),
-    );
+    let mut config = kumoba::RuntimeConfig::new(worker, root.join("firmware"), root.join("state"));
     config.boot_timeout = boot_timeout;
     let runtime = Runtime::open(config).await.unwrap();
     let (_access, receiver) = tokio::sync::mpsc::channel(1);

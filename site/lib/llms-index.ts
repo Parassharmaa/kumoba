@@ -5,7 +5,7 @@ import { source } from "./source";
 
 const intro = `# kumoba
 
-> Fast sandboxes for AI agents. Each sandbox is a real VM with its own kernel. Linux sandboxes run on libkrun and boot in under a second on an Apple silicon Mac or a Linux machine with KVM; on an Apple silicon Mac a sandbox can also run macOS, through Apple's Virtualization framework. It is self-hosted: one daemon on your laptop, your servers or your cloud, with no account and no hosted service. The default image comes with a Linux desktop and Chromium that an agent can see and use.
+> Fast sandboxes for AI agents. Each sandbox is a real VM with its own kernel. Linux sandboxes run on Kumoba's built-in Rust VMM and boot in under a second on an Apple silicon Mac or a Linux machine with KVM; on an Apple silicon Mac a sandbox can also run macOS, through Apple's Virtualization framework. It is self-hosted: one daemon on your laptop, your servers or your cloud, with no account and no hosted service. The default image comes with a Linux desktop and Chromium that an agent can see and use.
 
 Version ${version}, alpha, Apache-2.0. Source: ${repoUrl}
 

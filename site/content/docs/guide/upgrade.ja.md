@@ -36,7 +36,7 @@ description: サンドボックスを残したままインストーラーでkumo
 
 | 利用する機能 | 確認すること |
 | --- | --- |
-| 手動インストール | `kumobad`、`kumoba-worker`、libkrun、libkrun_init、ファームウェアを同じリリースのものにそろえます。[ホストの要件](/ja/install)も確認してください。Appleシリコンでは従来のlibkrun 1.xでもLinuxゲストを起動できます。メモリーの保存と復元には同梱のライブラリを使います。 |
+| 手動インストール | `kumobad`、`kumoba-worker`、`libkrunfw`を同じリリースのものにそろえます。[ホストの要件](/ja/install)も確認してください。 |
 | 休止中のゲスト | 手動で休止した場合も、コマンド、シェル、ファイル操作で復元が始まり、実行枠を使います。自動休止の初期設定は無効です。x86_64のLinuxで`autoHibernateMinutes`を正の値にすると、自動停止より優先されます。自動削除の時間は休止時点から数え、ディスクと保存済みメモリーの両方を削除します。解除するには`autoDeleteMinutes`を`null`にします。 |
 | [フリート](/ja/guide/fleet) | メモリーを移す前に、転送専用の認証情報を設定し、各ホストのビルドをそろえます。通常のフォークは同じホストで実行します。更新後に移動する場合は、転送元で改めてメモリーを保存します。 |
 | [TypeScript SDK](/typescript#find-sandboxes-and-read-the-access-log) | 件数を制限した場合も`list_truncated`を処理します。アクセスログの反復処理では、一部の項目を返した後に`AccessLogIncompleteError`が発生することがあります。カーソルと一緒に`since`と`until`を保存します。休止で切断された接続の結果は`reset`になります。 |

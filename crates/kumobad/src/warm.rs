@@ -95,12 +95,8 @@ mod tests {
         let image = root.join("image.raw");
         std::fs::write(&image, b"disk").unwrap();
         let runtime = |state: &str, min_free_disk_bytes: u64| {
-            let mut config = kumoba::RuntimeConfig::new(
-                "/usr/bin/false",
-                "/usr/bin/false",
-                "/usr/bin/false",
-                root.join(state),
-            );
+            let mut config =
+                kumoba::RuntimeConfig::new("/usr/bin/false", "/usr/bin/false", root.join(state));
             config.disk_mode = Some(kumoba::DiskMode::Layer);
             config.min_free_disk_bytes = min_free_disk_bytes;
             kumoba::Runtime::open(config)

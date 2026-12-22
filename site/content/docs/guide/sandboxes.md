@@ -114,7 +114,7 @@ The bundled ARM kernel has no VMGenID driver. On x86_64 Linux, each restore from
 
 Only x86_64 Linux supports hibernation and fork with host folders. If you use the Rust API to mount host folders, each child shares those folders with the parent and siblings. **Writes to a writable folder affect the host and every copy.** Use read-only mounts for shared inputs and keep private output on the sandbox disk. Stop applications that rely on exclusive access before you fork.
 
-On x86_64 Linux, use an unprivileged worker, the patched libkrun, Landlock ABI 3 or later and a filesystem that records creation times. Set `SandboxConfig.mounts` or call `set_mounts` while stopped. Choose separate canonical host directories outside the runtime store and targets below `/workspace`. The HTTP API does not accept host paths.
+On x86_64 Linux, use an unprivileged worker, Landlock ABI 3 or later and a filesystem that records creation times. Set `SandboxConfig.mounts` or call `set_mounts` while stopped. Choose separate canonical host directories outside the runtime store and targets below `/workspace`. The HTTP API does not accept host paths.
 
 Keep the original folders and files in place. A restore reopens guest-held files by identity and preserves their offsets. It does not roll back host edits. If a file is missing, replaced or inaccessible, put the original back, check its permissions and retry the restore. To abandon the saved memory, stop the sandbox before changing mounts. Close deleted files before hibernating or forking. Nested mounts, hard-linked files, special files and extended attributes are unsupported.
 
