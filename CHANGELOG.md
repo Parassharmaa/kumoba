@@ -10,6 +10,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Fixed
 
+- CI retries the macOS ARM job at most twice when it is cancelled before a runner is assigned, while leaving test failures and other jobs untouched.
 - Upstream proxy tunnels now use the IP address Kumoba checked, preventing a separate proxy DNS lookup from selecting a blocked destination.
 - Bounded per-request virtio buffer allocations and validated FUSE batch-forget counts against the request body.
 - Bounded queued vsock control replies when guest RX buffers are withheld, resuming TX as RX drains.
