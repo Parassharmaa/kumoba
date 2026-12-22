@@ -1099,7 +1099,14 @@ impl VirtioDevice for VirtioVsock {
             connect_ports,
             connections: HashMap::new(),
             pending_ctrl: VecDeque::new(),
-            pending_resets: VecDeque::new(),
+            pending_resets: self
+                .stale_connections
+                .iter()
+                .map(|&(host_port, guest_port)| ConnKey {
+                    host_port,
+                    guest_port,
+                })
+                .collect(),
             next_host_port: EPHEMERAL_HOST_PORT_START,
         }));
 
@@ -1219,15 +1226,10 @@ impl VirtioDevice for VirtioVsock {
     }
 
     fn on_post_restore(&mut self) -> Result<()> {
-        let stale = std::mem::take(&mut self.stale_connections);
+        self.stale_connections.clear();
         if let Some(active) = self.active.as_ref() {
             if let Ok(mut eng) = active.engine.lock() {
                 eng.inject_transport_reset()?;
-                eng.pending_resets
-                    .extend(stale.into_iter().map(|(host_port, guest_port)| ConnKey {
-                        host_port,
-                        guest_port,
-                    }));
                 eng.drive_rx()?;
             }
             active.wake.wake();
@@ -1268,7 +1270,7 @@ mod tests {
         mem.write_slice(&packet_addr.to_le_bytes(), GuestAddress(desc_addr))
             .unwrap();
         mem.write_slice(
-            &(packet.len() as u32).to_le_bytes(),
+            &u32::try_from(packet.len()).unwrap().to_le_bytes(),
             GuestAddress(desc_addr + 8),
         )
         .unwrap();
@@ -1420,7 +1422,7 @@ mod tests {
 
     #[test]
     fn oversized_tx_descriptor_is_used_without_dispatching_packet() {
-        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 128 * 1024)]).unwrap());
+        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 256 * 1024)]).unwrap());
         let mut eng = VsockEngine {
             mem: Arc::clone(&mem),
             rx_queue: test_queue(0x4000, 0x5000, 0x6000),
@@ -1451,13 +1453,62 @@ mod tests {
             fwd_cnt: 0,
         };
         post_packet(&mem, 0, 0, hdr);
-        mem.write_slice(&u32::MAX.to_le_bytes(), GuestAddress(0x1000 + 8))
+        // Both guest buffers are valid; only their combined length exceeds the cap.
+        mem.write_slice(
+            &u32::try_from(MAX_TX_CHAIN_BYTES).unwrap().to_le_bytes(),
+            GuestAddress(0x1000 + 8),
+        )
+        .unwrap();
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(0x1000 + 12))
+            .unwrap();
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(0x1000 + 14))
+            .unwrap();
+        mem.write_slice(&0x21000u64.to_le_bytes(), GuestAddress(0x1010))
+            .unwrap();
+        mem.write_slice(&1u32.to_le_bytes(), GuestAddress(0x1010 + 8))
+            .unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(0x1010 + 12))
+            .unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(0x1010 + 14))
             .unwrap();
         mem.write_slice(&1u16.to_le_bytes(), GuestAddress(0x2002))
             .unwrap();
         eng.drive_tx().unwrap();
         assert_eq!(eng.tx_queue.next_used(), 1);
         assert!(eng.pending_ctrl.is_empty());
+    }
+
+    #[test]
+    fn restored_resets_are_seeded_before_post_restore_without_duplicates() {
+        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 128 * 1024)]).unwrap());
+        let mut device = VirtioVsock::new(GUEST_CID, Vec::new());
+        device
+            .restore_device_state(&serde_json::json!({"active_connections": [[10_000, 9000]]}))
+            .unwrap();
+        device
+            .activate(
+                mem,
+                vec![
+                    test_queue(0x4000, 0x5000, 0x6000),
+                    test_queue(0x1000, 0x2000, 0x3000),
+                ],
+                Arc::new(InterruptTrigger::new(
+                    0,
+                    Arc::new(NoopIrq),
+                    Arc::new(Mutex::new(0)),
+                )),
+                0,
+            )
+            .unwrap();
+        device.pause().unwrap();
+        let eng = device.active.as_ref().unwrap().engine.lock().unwrap();
+        assert_eq!(eng.pending_ctrl.len() + eng.pending_resets.len(), 1);
+        drop(eng);
+        device.on_post_restore().unwrap();
+        let eng = device.active.as_ref().unwrap().engine.lock().unwrap();
+        assert!(eng.pending_resets.is_empty());
+        assert_eq!(eng.pending_ctrl.len(), 1);
+        assert_eq!(eng.pending_ctrl.front().unwrap().0.op, OP_RST);
     }
 
     #[test]

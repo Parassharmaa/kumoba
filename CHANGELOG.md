@@ -7,6 +7,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 ### Fixed
 
 - Bounded per-request virtio buffer allocations and validated FUSE batch-forget counts against the request body.
+- Bounded queued vsock control replies when guest RX buffers are withheld, resuming TX as RX drains.
 
 ## [0.23.0] - 2026-12-22
 
