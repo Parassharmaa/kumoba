@@ -446,6 +446,22 @@ impl VirtioDevice for VirtioBlk {
         self.active = None;
         self.paused = false;
     }
+
+    fn pause(&mut self) -> Result<()> {
+        self.pause_and_sync()
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        Self::resume(self);
+        Ok(())
+    }
+
+    fn queue_indices(&self) -> Vec<(u16, u16)> {
+        self.active
+            .as_ref()
+            .map(|a| vec![(a.queue.next_avail(), a.queue.next_used())])
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

@@ -416,12 +416,15 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         sandbox.snapshot().await,
         Err(kumoba::Error::InvalidInput(_))
     ));
-    std::fs::remove_file(&init)?;
-    let error = sandbox.resume().await.unwrap_err();
-    assert!(error.to_string().contains("libkrun_init"), "{error}");
-    assert!(sandbox.is_hibernated());
-    assert_eq!(sandbox.take_restore_error(), None);
-    std::os::unix::fs::symlink(&installed_init, &init)?;
+    let using_kumoba_vmm = std::env::var("KUMOBAD_VMM").as_deref() == Ok("kumoba");
+    if !using_kumoba_vmm {
+        std::fs::remove_file(&init)?;
+        let error = sandbox.resume().await.unwrap_err();
+        assert!(error.to_string().contains("libkrun_init"), "{error}");
+        assert!(sandbox.is_hibernated());
+        assert_eq!(sandbox.take_restore_error(), None);
+        std::os::unix::fs::symlink(&installed_init, &init)?;
+    }
     tokio::time::sleep(Duration::from_secs(2)).await;
     let timer = std::time::Instant::now();
     sandbox.resume().await?;
@@ -588,7 +591,42 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     }
 
     #[cfg(not(target_arch = "aarch64"))]
-    {
+    if using_kumoba_vmm {
+        // kumoba-vmm validates memory.img, manifest.json (v4), and vmstate.json
+        // behind its Verus-verified restore barrier before RESTORE_READY, so any
+        // damaged checkpoint is rejected with saved memory retained intact.
+        for file in ["memory.img", "manifest.json", "vmstate.json"] {
+            let path = image.with_file_name(file);
+            let original = image.with_file_name("original");
+            std::fs::rename(&path, &original)?;
+            if file == "manifest.json" {
+                let mut header: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&original)?)?;
+                assert_eq!(header["manifest_version"], 4);
+                assert_eq!(header["vmm"], "kumoba-vmm");
+                header["manifest_version"] = 3.into();
+                std::fs::write(&path, serde_json::to_vec(&header)?)?;
+            } else if file == "vmstate.json" {
+                let mut state: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&original)?)?;
+                state["vcpus"] = serde_json::json!([]);
+                std::fs::write(&path, serde_json::to_vec(&state)?)?;
+            } else {
+                std::fs::File::create(&path)?.set_len(4096)?;
+            }
+            let error = sandbox.resume().await.unwrap_err();
+            assert!(
+                error.to_string().contains("saved memory retained"),
+                "{error}"
+            );
+            assert!(sandbox.is_hibernated());
+            std::fs::rename(original, &path)?;
+        }
+        sandbox.resume().await?;
+        assert_eq!(sandbox.take_restore_error(), None);
+        assert_eq!(read(&mut sandbox, "cat /mnt/ram/marker").await?, "parent");
+        assert!(number(&read(&mut sandbox, &alive).await?) > after);
+    } else {
         std::fs::OpenOptions::new()
             .write(true)
             .open(&image)?

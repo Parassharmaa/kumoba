@@ -154,4 +154,16 @@ impl VirtioDevice for VirtioConsole {
     fn reset(&mut self) {
         self.active = None;
     }
+
+    fn queue_indices(&self) -> Vec<(u16, u16)> {
+        self.active
+            .as_ref()
+            .map(|a| {
+                a.queues
+                    .iter()
+                    .map(|q| (q.next_avail(), q.next_used()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }

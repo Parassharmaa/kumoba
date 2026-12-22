@@ -210,7 +210,9 @@ fn configure_fpu(vcpu: &VcpuFd) -> Result<()> {
     Ok(())
 }
 
-fn configure_cpuid(kvm: &Kvm, vcpu: &VcpuFd, vcpu_id: u8, vcpu_count: u8) -> Result<()> {
+/// Configures host-supported CPUID leaves (including hypervisor bit, TSC-deadline,
+/// and per-vCPU APIC/x2APIC topology) for an `x86_64` KVM vCPU.
+pub fn configure_cpuid(kvm: &Kvm, vcpu: &VcpuFd, vcpu_id: u8, vcpu_count: u8) -> Result<()> {
     let mut cpuid = kvm
         .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
         .map_err(|e| VmmError::Hypervisor(format!("KVM_GET_SUPPORTED_CPUID: {e}")))?;
