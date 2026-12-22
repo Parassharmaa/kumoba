@@ -592,6 +592,9 @@ mod runtime {
                 Ok(KvmExit::IoIn(port, data)) => {
                     if (COM1_BASE..=COM1_END).contains(&port) && data.len() == 1 {
                         data[0] = serial.lock().map(|s| s.read(port - COM1_BASE)).unwrap_or(0);
+                    } else if port == 0x70 || port == 0x71 {
+                        // Return 0 so Linux's rtc_cmos probe does not spin ~1.3s on UIP=0xff.
+                        data.fill(0);
                     } else {
                         data.fill(0xff);
                     }
@@ -666,26 +669,18 @@ mod runtime {
             let sink: Arc<Mutex<Box<dyn Write + Send>>> =
                 Arc::new(Mutex::new(Box::new(SharedBuffer(Arc::clone(&captured)))));
 
-            let vm = X86MicroVm::build(
-                256,
-                2,
-                &kernel,
-                false,
-                b"earlycon=uart,io,0x3f8 loglevel=7",
-                sink,
-                Vec::new(),
-            )
-            .expect("build X86MicroVm");
+            let vm = X86MicroVm::build(256, 2, &kernel, false, b"loglevel=7", sink, Vec::new())
+                .expect("build X86MicroVm");
             vm.run().expect("run X86MicroVm until clean shutdown");
 
             let log = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
             assert!(
-                log.contains("Linux version"),
-                "expected Linux banner in console output, got:\n{log}"
+                log.contains("ACPI:") || log.contains("ACPI "),
+                "expected ACPI initialization on virtio-console output, got:\n{log}"
             );
             assert!(
-                log.contains("ACPI:") || log.contains("ACPI "),
-                "expected ACPI initialization in console output, got:\n{log}"
+                log.contains("VFS:") || log.contains("NET: Registered PF_VSOCK"),
+                "expected full Linux kernel init through VFS on virtio-console output, got:\n{log}"
             );
         }
     }
