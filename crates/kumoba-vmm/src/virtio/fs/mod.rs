@@ -10,7 +10,9 @@ pub mod policy;
 use crate::{
     Result, VmmError,
     virtio::{
-        VIRTIO_F_VERSION_1, device_id,
+        VIRTIO_F_VERSION_1,
+        descriptor::append_guest_bytes,
+        device_id,
         mmio::{InterruptTrigger, VirtioDevice},
         queue::DescriptorWalkBudget,
     },
@@ -49,6 +51,7 @@ const QUEUE_SIZES: &[u16] = &[256, 256];
 const TAG_BYTES: usize = 36;
 const MAX_WRITE_BYTES: u32 = 128 * 1024;
 const MAX_READ_BYTES: usize = 256 * 1024;
+const MAX_REQUEST_CHAIN_BYTES: usize = 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 fn batch_forget_entries(body: &[u8]) -> Option<&[u8]> {
@@ -1499,17 +1502,23 @@ impl VirtioDevice for VirtioFs {
         let interrupt = Arc::clone(&active.interrupt);
         for (head, descs) in chains {
             let mut req = Vec::new();
+            let mut valid = true;
             for &(addr, len, write_only) in &descs {
-                if !write_only {
-                    let n = usize::try_from(len).unwrap_or(0);
-                    let mut chunk = vec![0u8; n];
-                    if mem.read_slice(&mut chunk, addr).is_ok() {
-                        req.extend_from_slice(&chunk);
-                    }
+                if !write_only
+                    && !append_guest_bytes(
+                        mem.as_ref(),
+                        &mut req,
+                        addr,
+                        len,
+                        MAX_REQUEST_CHAIN_BYTES,
+                    )
+                {
+                    valid = false;
+                    break;
                 }
             }
             let mut written: u32 = 0;
-            if let Some(resp) = self.dispatch_fuse(req) {
+            if let Some(resp) = valid.then(|| self.dispatch_fuse(req)).flatten() {
                 let mut rem = resp.as_slice();
                 for &(addr, len, write_only) in &descs {
                     if !write_only || rem.is_empty() {

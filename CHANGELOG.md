@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Bounded per-request virtio buffer allocations and validated FUSE batch-forget counts against the request body.
+
 ## [0.23.0] - 2026-12-22
 
 ### Before upgrading

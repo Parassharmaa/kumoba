@@ -6,7 +6,9 @@ pub mod state;
 use crate::{
     Result, VmmError,
     virtio::{
-        VIRTIO_F_VERSION_1, device_id,
+        VIRTIO_F_VERSION_1,
+        descriptor::append_guest_bytes,
+        device_id,
         mmio::{InterruptTrigger, VirtioDevice},
         queue::DescriptorWalkBudget,
         vsock::state::{ConnPhase, HostReadAction, SHUTDOWN_SEND, VsockConnState},
@@ -50,6 +52,7 @@ const RX_QUEUE: usize = 0;
 const TX_QUEUE: usize = 1;
 const QUEUE_SIZES: &[u16] = &[256, 256, 16];
 const MAX_RX_PAYLOAD: usize = 64 * 1024;
+const MAX_TX_CHAIN_BYTES: usize = VSOCK_HDR_LEN + MAX_RX_PAYLOAD;
 const MAX_WRITE_BUF: usize = 512 * 1024;
 const EPHEMERAL_HOST_PORT_START: u32 = 10_000;
 
@@ -1048,6 +1051,7 @@ impl VirtioDevice for VirtioVsock {
                     let head = chain.head_index();
                     let mut budget = DescriptorWalkBudget::new(queue_size);
                     let mut raw = Vec::new();
+                    let mut valid = true;
                     for desc in chain {
                         if !budget.step(head) {
                             break;
@@ -1055,13 +1059,18 @@ impl VirtioDevice for VirtioVsock {
                         if desc.is_write_only() {
                             continue;
                         }
-                        let len = usize::try_from(desc.len()).unwrap_or(0);
-                        let mut buf = vec![0u8; len];
-                        if mem.read_slice(&mut buf, desc.addr()).is_ok() {
-                            raw.extend_from_slice(&buf);
+                        if !append_guest_bytes(
+                            mem,
+                            &mut raw,
+                            desc.addr(),
+                            desc.len(),
+                            MAX_TX_CHAIN_BYTES,
+                        ) {
+                            valid = false;
+                            break;
                         }
                     }
-                    if raw.len() >= VSOCK_HDR_LEN {
+                    if valid && raw.len() >= VSOCK_HDR_LEN {
                         let mut hdr_bytes = [0u8; VSOCK_HDR_LEN];
                         hdr_bytes.copy_from_slice(&raw[..VSOCK_HDR_LEN]);
                         let hdr = VsockHeader::from_bytes(&hdr_bytes);
