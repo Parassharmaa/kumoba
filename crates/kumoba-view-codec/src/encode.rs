@@ -34,7 +34,7 @@ pub struct Budget {
 }
 
 impl Budget {
-    pub const UNLIMITED: Budget = Budget {
+    pub const UNLIMITED: Self = Self {
         now: usize::MAX,
         steady: usize::MAX,
     };
@@ -126,12 +126,12 @@ fn encode_band(
     let mut cache = [0u32; 64];
     let mut prev = 0u32;
     for y in rect.y..rect.y + rect.height {
-        let (before, rest) = reference.split_at_mut(y * width);
+        let (before, tail) = reference.split_at_mut(y * width);
         let above = (y > rect.y).then(|| {
             let start = (y - 1) * width + rect.x;
             &before[start..start + rect.width]
         });
-        let target = &mut rest[rect.x..rect.x + rect.width];
+        let target = &mut tail[rect.x..rect.x + rect.width];
         let source = &current[y * width + rect.x..y * width + rect.x + rect.width];
         let mut x = 0;
         while x < rect.width {
@@ -203,6 +203,7 @@ fn encode_band(
 }
 
 impl Encoder {
+    #[must_use]
     pub fn new(width: usize, height: usize) -> Option<Self> {
         if !fits(width, height) {
             return None;
@@ -233,10 +234,12 @@ impl Encoder {
         self.fresh = true;
     }
 
+    #[must_use]
     pub fn reference(&self) -> &[u32] {
         &self.reference
     }
 
+    #[must_use]
     pub fn pending(&self) -> bool {
         self.pending > 0
     }
@@ -264,6 +267,12 @@ impl Encoder {
         *previous = Some(index);
     }
 
+    /// Encodes a frame delta (or key frame) into `out` and returns frame statistics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `current.len()` does not equal `width * height`.
+    #[allow(clippy::too_many_lines)]
     pub fn encode(
         &mut self,
         current: &[u32],

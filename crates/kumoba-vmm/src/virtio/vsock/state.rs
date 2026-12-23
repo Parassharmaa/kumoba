@@ -115,6 +115,7 @@ pub open spec fn peer_credit_spec(s: VsockConnState) -> u32 {
 
 impl VsockConnState {
     /// Creates a connection initiated by the host (`Connecting`, awaiting `OP_RESPONSE`).
+    #[must_use]
     pub fn new_connecting() -> (s: Self)
         ensures
             s.phase == ConnPhase::Connecting,
@@ -142,6 +143,7 @@ impl VsockConnState {
 
     /// Creates a connection initiated by the guest (`Established`, after host
     /// connects to the target Unix socket and replies `OP_RESPONSE`).
+    #[must_use]
     pub fn new_established(peer_buf_alloc: u32, peer_fwd_cnt: u32) -> (s: Self)
         ensures
             s.phase == ConnPhase::Established,
@@ -169,6 +171,7 @@ impl VsockConnState {
 
     /// Computes remaining peer receive credit using wrapping 32-bit Virtio
     /// counters (`peer_buf_alloc.saturating_sub(tx_cnt.wrapping_sub(peer_fwd_cnt))`).
+    #[must_use]
     pub fn peer_credit(&self) -> (credit: u32)
         ensures
             credit == peer_credit_spec(*self),
@@ -218,6 +221,7 @@ impl VsockConnState {
     /// - When `peer_credit == 0` on an established, open stream, returns
     ///   `PeekForZeroCreditEof` so empty EOFs still emit `SHUTDOWN_SEND` without
     ///   losing queued data.
+    #[must_use]
     pub fn plan_host_read(&self, rx_buf_cap: u32) -> (action: HostReadAction)
         ensures
             match action {

@@ -1,4 +1,4 @@
-//! Minimal ARM PrimeCell PL031 RTC (`0x0901_0000`) for ARM64 wall-clock boot
+//! Minimal ARM `PrimeCell` PL031 RTC (`0x0901_0000`) for ARM64 wall-clock boot
 //! and snapshot/restore.
 
 use serde::{Deserialize, Serialize};
@@ -30,13 +30,14 @@ pub struct Pl031Snapshot {
     pub ris: u32,
 }
 
-/// ARM PrimeCell PL031 real-time clock.
+/// ARM `PrimeCell` PL031 real-time clock.
 pub struct Pl031Rtc {
     state: Pl031Snapshot,
 }
 
 impl Pl031Rtc {
     /// Creates a new PL031 RTC initialized to current host UTC time.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             state: Pl031Snapshot::default(),
@@ -44,6 +45,7 @@ impl Pl031Rtc {
     }
 
     /// Captures PL031 register state.
+    #[must_use]
     pub fn snapshot(&self) -> Pl031Snapshot {
         self.state
     }

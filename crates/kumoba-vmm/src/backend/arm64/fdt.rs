@@ -153,10 +153,99 @@ impl FdtWriter {
         out.extend_from_slice(&self.strings_block);
         out
     }
+    fn write_peripherals(&mut self, vcpus: u8, mmio_slots: &[MmioSlot]) {
+        // /apb-pclk (24 MHz reference clock for PL011 / PL031)
+        self.begin_node("apb-pclk");
+        self.prop_str("compatible", "fixed-clock");
+        self.prop_u32("#clock-cells", 0);
+        self.prop_u32("clock-frequency", 24_000_000);
+        self.prop_str("clock-output-names", "clk24mhz");
+        self.prop_u32("phandle", CLK_PHANDLE);
+        self.end_node();
+
+        // /intc (GICv3)
+        let gicr_size = u64::from(vcpus) * ARM64_GICR_STRIDE;
+        self.begin_node(&format!("intc@{ARM64_GICD_BASE:x}"));
+        self.prop_str("compatible", "arm,gic-v3");
+        self.prop_empty("interrupt-controller");
+        self.prop_u32("#interrupt-cells", 3);
+        self.prop_u32("#address-cells", 2);
+        self.prop_u32("#size-cells", 2);
+        self.prop_u32("phandle", GIC_PHANDLE);
+        self.prop_u64_list(
+            "reg",
+            &[ARM64_GICD_BASE, ARM64_GICD_SIZE, ARM64_GICR_BASE, gicr_size],
+        );
+        self.end_node();
+
+        // /timer (ARMv8 generic arch timer PPIs: 13=sec, 14=non-sec, 11=virt, 10=hyp)
+        self.begin_node("timer");
+        self.prop_str("compatible", "arm,armv8-timer");
+        self.prop_empty("always-on");
+        self.prop_u32_list(
+            "interrupts",
+            &[
+                GIC_FDT_IRQ_TYPE_PPI,
+                13,
+                IRQ_TYPE_LEVEL_LOW,
+                GIC_FDT_IRQ_TYPE_PPI,
+                14,
+                IRQ_TYPE_LEVEL_LOW,
+                GIC_FDT_IRQ_TYPE_PPI,
+                11,
+                IRQ_TYPE_LEVEL_LOW,
+                GIC_FDT_IRQ_TYPE_PPI,
+                10,
+                IRQ_TYPE_LEVEL_LOW,
+            ],
+        );
+        self.end_node();
+
+        // /pl011 (PrimeCell UART)
+        self.begin_node(&format!("pl011@{ARM64_PL011_BASE:x}"));
+        self.prop_str_list("compatible", &["arm,pl011", "arm,primecell"]);
+        self.prop_u64_list("reg", &[ARM64_PL011_BASE, PAGE_SIZE]);
+        self.prop_u32_list(
+            "interrupts",
+            &[GIC_FDT_IRQ_TYPE_SPI, ARM64_PL011_SPI, IRQ_TYPE_LEVEL_HIGH],
+        );
+        self.prop_u32_list("clocks", &[CLK_PHANDLE, CLK_PHANDLE]);
+        self.prop_str_list("clock-names", &["uartclk", "apb_pclk"]);
+        self.end_node();
+
+        // /pl031 (PrimeCell RTC)
+        self.begin_node(&format!("pl031@{ARM64_PL031_BASE:x}"));
+        self.prop_str_list("compatible", &["arm,pl031", "arm,primecell"]);
+        self.prop_u64_list("reg", &[ARM64_PL031_BASE, PAGE_SIZE]);
+        self.prop_u32_list(
+            "interrupts",
+            &[GIC_FDT_IRQ_TYPE_SPI, ARM64_PL031_SPI, IRQ_TYPE_LEVEL_HIGH],
+        );
+        self.prop_u32("clocks", CLK_PHANDLE);
+        self.prop_str("clock-names", "apb_pclk");
+        self.end_node();
+
+        // /virtio_mmio@... nodes
+        for slot in mmio_slots {
+            self.begin_node(&format!("virtio_mmio@{:x}", slot.addr));
+            self.prop_str("compatible", "virtio,mmio");
+            self.prop_u64_list("reg", &[slot.addr, slot.size]);
+            self.prop_u32_list(
+                "interrupts",
+                &[GIC_FDT_IRQ_TYPE_SPI, slot.gsi, IRQ_TYPE_EDGE_RISING],
+            );
+            self.prop_empty("dma-coherent");
+            self.end_node();
+        }
+    }
 }
 
 /// Builds a complete ARM64 Linux Flattened Device Tree (DTB v17) for a VM with
 /// `vcpus` CPUs, `ram_layout`, kernel `cmdline`, and `mmio_slots`.
+///
+/// # Errors
+/// Returns [`VmmError::InvalidConfig`] if `vcpus == 0` or the serialized DTB
+/// exceeds [`ARM64_FDT_MAX_SIZE`].
 pub fn build_arm64_fdt(
     vcpus: u8,
     ram_layout: Arm64RamLayout,
@@ -205,89 +294,7 @@ pub fn build_arm64_fdt(
     fdt.prop_str("method", "hvc");
     fdt.end_node();
 
-    // /apb-pclk (24 MHz reference clock for PL011 / PL031)
-    fdt.begin_node("apb-pclk");
-    fdt.prop_str("compatible", "fixed-clock");
-    fdt.prop_u32("#clock-cells", 0);
-    fdt.prop_u32("clock-frequency", 24_000_000);
-    fdt.prop_str("clock-output-names", "clk24mhz");
-    fdt.prop_u32("phandle", CLK_PHANDLE);
-    fdt.end_node();
-
-    // /intc (GICv3)
-    let gicr_size = u64::from(vcpus) * ARM64_GICR_STRIDE;
-    fdt.begin_node(&format!("intc@{ARM64_GICD_BASE:x}"));
-    fdt.prop_str("compatible", "arm,gic-v3");
-    fdt.prop_empty("interrupt-controller");
-    fdt.prop_u32("#interrupt-cells", 3);
-    fdt.prop_u32("#address-cells", 2);
-    fdt.prop_u32("#size-cells", 2);
-    fdt.prop_u32("phandle", GIC_PHANDLE);
-    fdt.prop_u64_list(
-        "reg",
-        &[ARM64_GICD_BASE, ARM64_GICD_SIZE, ARM64_GICR_BASE, gicr_size],
-    );
-    fdt.end_node();
-
-    // /timer (ARMv8 generic arch timer PPIs: 13=sec, 14=non-sec, 11=virt, 10=hyp)
-    fdt.begin_node("timer");
-    fdt.prop_str("compatible", "arm,armv8-timer");
-    fdt.prop_empty("always-on");
-    fdt.prop_u32_list(
-        "interrupts",
-        &[
-            GIC_FDT_IRQ_TYPE_PPI,
-            13,
-            IRQ_TYPE_LEVEL_LOW,
-            GIC_FDT_IRQ_TYPE_PPI,
-            14,
-            IRQ_TYPE_LEVEL_LOW,
-            GIC_FDT_IRQ_TYPE_PPI,
-            11,
-            IRQ_TYPE_LEVEL_LOW,
-            GIC_FDT_IRQ_TYPE_PPI,
-            10,
-            IRQ_TYPE_LEVEL_LOW,
-        ],
-    );
-    fdt.end_node();
-
-    // /pl011 (PrimeCell UART)
-    fdt.begin_node(&format!("pl011@{ARM64_PL011_BASE:x}"));
-    fdt.prop_str_list("compatible", &["arm,pl011", "arm,primecell"]);
-    fdt.prop_u64_list("reg", &[ARM64_PL011_BASE, PAGE_SIZE]);
-    fdt.prop_u32_list(
-        "interrupts",
-        &[GIC_FDT_IRQ_TYPE_SPI, ARM64_PL011_SPI, IRQ_TYPE_LEVEL_HIGH],
-    );
-    fdt.prop_u32_list("clocks", &[CLK_PHANDLE, CLK_PHANDLE]);
-    fdt.prop_str_list("clock-names", &["uartclk", "apb_pclk"]);
-    fdt.end_node();
-
-    // /pl031 (PrimeCell RTC)
-    fdt.begin_node(&format!("pl031@{ARM64_PL031_BASE:x}"));
-    fdt.prop_str_list("compatible", &["arm,pl031", "arm,primecell"]);
-    fdt.prop_u64_list("reg", &[ARM64_PL031_BASE, PAGE_SIZE]);
-    fdt.prop_u32_list(
-        "interrupts",
-        &[GIC_FDT_IRQ_TYPE_SPI, ARM64_PL031_SPI, IRQ_TYPE_LEVEL_HIGH],
-    );
-    fdt.prop_u32("clocks", CLK_PHANDLE);
-    fdt.prop_str("clock-names", "apb_pclk");
-    fdt.end_node();
-
-    // /virtio_mmio@... nodes
-    for slot in mmio_slots {
-        fdt.begin_node(&format!("virtio_mmio@{:x}", slot.addr));
-        fdt.prop_str("compatible", "virtio,mmio");
-        fdt.prop_u64_list("reg", &[slot.addr, slot.size]);
-        fdt.prop_u32_list(
-            "interrupts",
-            &[GIC_FDT_IRQ_TYPE_SPI, slot.gsi, IRQ_TYPE_EDGE_RISING],
-        );
-        fdt.prop_empty("dma-coherent");
-        fdt.end_node();
-    }
+    fdt.write_peripherals(vcpus, mmio_slots);
 
     fdt.end_node();
     let blob = fdt.finish();

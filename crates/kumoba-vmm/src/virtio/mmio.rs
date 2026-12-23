@@ -11,11 +11,10 @@ use crate::{
 use std::sync::{Arc, Mutex};
 use virtio_queue::{Queue, QueueT};
 use vm_memory::GuestMemoryMmap;
-use vstd::prelude::*;
 
 /// Verus-verified Virtio-MMIO v2 register state machine.
 pub mod state {
-    use super::*;
+    use vstd::prelude::*;
 
     verus! {
 
@@ -93,6 +92,7 @@ pub mod state {
 
     impl MmioRegisterState {
         /// Constructs a fresh, reset MMIO register state for a device.
+        #[must_use]
         pub fn new(device_id: u32, device_features: u64, num_queues: u32) -> (s: Self)
             ensures
                 valid_mmio_state(s),
@@ -121,6 +121,7 @@ pub mod state {
         }
 
         /// Reads the currently selected 32-bit half of `device_features`.
+        #[must_use]
         pub fn read_device_features(&self) -> (val: u32)
             requires
                 valid_mmio_state(*self),
@@ -136,6 +137,7 @@ pub mod state {
 
         /// Writes a 32-bit half of `driver_features`, masking against `device_features`
         /// and ignoring writes once `FEATURES_OK` or `DRIVER_OK` has been reached.
+        #[allow(clippy::cast_lossless)]
         pub fn write_driver_features(&mut self, value: u32)
             requires
                 valid_mmio_state(*old(self)),
@@ -175,6 +177,7 @@ pub mod state {
         }
 
         /// Returns whether `queue_sel` points to an existing queue (`< num_queues`).
+        #[must_use]
         pub fn queue_selected_valid(&self) -> (ok: bool)
             ensures
                 ok == (self.queue_sel < self.num_queues),
@@ -295,6 +298,7 @@ pub mod state {
         /// Reconstructs an `MmioRegisterState` from untrusted snapshot registers,
         /// rejecting any state that violates `valid_mmio_state` or mismatches
         /// `expected_device_id` / `expected_device_features` / `expected_num_queues`.
+        #[must_use]
         #[allow(clippy::too_many_arguments)]
         pub fn from_snapshot(
             expected_device_id: u32,
@@ -379,6 +383,9 @@ impl InterruptTrigger {
     }
 
     /// Signals a used-buffer interrupt to the guest.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying [`IrqController`] fails to inject the interrupt.
     pub fn signal_used_queue(&self) -> Result<()> {
         if let Ok(mut status) = self.interrupt_status.lock() {
             *status |= IRQ_USED_BUFFER;
@@ -406,6 +413,9 @@ pub trait VirtioDevice: Send {
 
     /// Activates the device once the guest sets `DRIVER_OK` and all ready queues
     /// pass Verus-verified geometry validation.
+    ///
+    /// # Errors
+    /// Returns an error if the queue count is invalid or device worker startup fails.
     fn activate(
         &mut self,
         mem: Arc<GuestMemoryMmap>,
@@ -415,6 +425,9 @@ pub trait VirtioDevice: Send {
     ) -> Result<()>;
 
     /// Notifies the device that the guest kicked `queue_index` via `QUEUE_NOTIFY`.
+    ///
+    /// # Errors
+    /// Returns an error if handling the virtqueue or signaling an interrupt fails.
     fn process_queue(&mut self, queue_index: usize) -> Result<()>;
 
     /// Resets device runtime state when the guest writes `0` to `Status`.
@@ -422,11 +435,17 @@ pub trait VirtioDevice: Send {
 
     /// Quiesces the device (flushes storage, stops background pollers) before a
     /// snapshot capture. Must be idempotent.
+    ///
+    /// # Errors
+    /// Returns an error if flushing or pausing device activity fails.
     fn pause(&mut self) -> Result<()> {
         Ok(())
     }
 
     /// Resumes device activity after a pause. Must be idempotent.
+    ///
+    /// # Errors
+    /// Returns an error if resuming device workers fails.
     fn resume(&mut self) -> Result<()> {
         Ok(())
     }
@@ -438,6 +457,9 @@ pub trait VirtioDevice: Send {
     }
 
     /// Captures any device-specific state beyond MMIO registers and virtqueues.
+    ///
+    /// # Errors
+    /// Returns an error if capturing or serializing device state fails.
     fn snapshot_device_state(&self) -> Result<serde_json::Value> {
         Ok(serde_json::Value::Null)
     }
@@ -445,17 +467,26 @@ pub trait VirtioDevice: Send {
     /// Validates and stages device-specific snapshot state behind the restore
     /// barrier (before `RESTORE_READY`), e.g. verifying and reopening confined
     /// `virtio-fs` host descriptors.
+    ///
+    /// # Errors
+    /// Returns an error if saved device state is invalid or cannot be staged.
     fn validate_and_stage_restore(&mut self, _state: &serde_json::Value) -> Result<()> {
         Ok(())
     }
 
     /// Restores device-specific state prior to post-restore activation.
+    ///
+    /// # Errors
+    /// Returns an error if restoring saved device state fails.
     fn restore_device_state(&mut self, _state: &serde_json::Value) -> Result<()> {
         Ok(())
     }
 
     /// Invoked immediately after post-restore `activate()` (e.g. for
     /// `virtio-vsock` to inject a transport reset event).
+    ///
+    /// # Errors
+    /// Returns an error if post-restore device notification fails.
     fn on_post_restore(&mut self) -> Result<()> {
         Ok(())
     }
@@ -544,27 +575,38 @@ impl MmioTransport {
     }
 
     /// Returns the Virtio device ID.
+    #[must_use]
     pub fn device_id(&self) -> u32 {
         self.regs.device_id
     }
 
     /// Returns the assigned GSI line.
+    #[must_use]
     pub fn gsi(&self) -> u32 {
         self.gsi
     }
 
     /// Pauses and quiesces the underlying device synchronously.
+    ///
+    /// # Errors
+    /// Propagates any error returned by [`VirtioDevice::pause`].
     pub fn pause(&mut self) -> Result<()> {
         self.device.pause()
     }
 
     /// Resumes the underlying device synchronously.
+    ///
+    /// # Errors
+    /// Propagates any error returned by [`VirtioDevice::resume`].
     pub fn resume(&mut self) -> Result<()> {
         self.device.resume()
     }
 
     /// Captures a complete serializable snapshot of this MMIO transport and device.
     /// Caller must pause the VM and device before calling this method.
+    ///
+    /// # Errors
+    /// Propagates any error returned by [`VirtioDevice::snapshot_device_state`].
     pub fn snapshot_state(&self) -> Result<MmioTransportSnapshot> {
         let indices = self.device.queue_indices();
         let interrupt_status = self
@@ -610,6 +652,10 @@ impl MmioTransport {
 
     /// Validates and stages a snapshot behind the restore barrier without
     /// activating queues, binding sockets, or spawning device threads.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::InvalidConfig`] if saved register, queue, or device
+    /// state fails validation, or [`VmmError::Hypervisor`] if queue creation fails.
     pub fn prepare_restore(&mut self, snap: &MmioTransportSnapshot) -> Result<()> {
         if snap.queues.len() != self.queues.len() {
             return Err(VmmError::InvalidConfig(format!(
@@ -713,6 +759,10 @@ impl MmioTransport {
 
     /// Commits a previously staged restore after `COMMIT_RESTORE` arrives:
     /// restores device-specific state, activates queues, and runs post-restore hooks.
+    ///
+    /// # Errors
+    /// Propagates any error from restoring device state, activating the device,
+    /// or running post-restore hooks.
     pub fn commit_restore(&mut self) -> Result<()> {
         let Some(pending) = self.pending_restore.take() else {
             return Ok(());

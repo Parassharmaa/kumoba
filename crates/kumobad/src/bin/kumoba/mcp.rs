@@ -85,7 +85,7 @@ fn hint(failure: &Failure, context: &Context) -> Option<String> {
     })
 }
 
-fn error_reply(id: Value, rpc: Rpc) -> Value {
+fn error_reply(id: &Value, rpc: Rpc) -> Value {
     let mut error = json!({"code": rpc.code, "message": rpc.message});
     if let Some(data) = rpc.data {
         error["data"] = data;
@@ -95,7 +95,7 @@ fn error_reply(id: Value, rpc: Rpc) -> Value {
 
 fn parse_error() -> String {
     line(
-        &error_reply(Value::Null, Rpc::new(-32700, "Parse error")),
+        &error_reply(&Value::Null, Rpc::new(-32700, "Parse error")),
         None,
     )
 }
@@ -589,7 +589,7 @@ impl Server {
         let items: Vec<&RawValue> = serde_json::from_str(raw.get()).expect("a JSON array");
         if items.is_empty() {
             return Some(line(
-                &error_reply(Value::Null, Rpc::invalid_request()),
+                &error_reply(&Value::Null, Rpc::invalid_request()),
                 None,
             ));
         }
@@ -611,7 +611,7 @@ impl Server {
 
     async fn respond(&self, message: Value) -> Option<Value> {
         let Value::Object(request) = message else {
-            return Some(error_reply(Value::Null, Rpc::invalid_request()));
+            return Some(error_reply(&Value::Null, Rpc::invalid_request()));
         };
         let method = request.get("method").and_then(Value::as_str);
         let id = request.get("id")?;
@@ -619,8 +619,8 @@ impl Server {
             return None;
         }
         let id = match id {
-            Value::String(_) | Value::Number(_) => id.clone(),
-            _ => return Some(error_reply(Value::Null, Rpc::invalid_request())),
+            Value::String(_) | Value::Number(_) => id,
+            _ => return Some(error_reply(&Value::Null, Rpc::invalid_request())),
         };
         let (Some(method), Some("2.0")) = (method, request.get("jsonrpc").and_then(Value::as_str))
         else {
@@ -692,7 +692,7 @@ impl Server {
         };
         let mut context = Context::default();
         match self.run(name, arguments, &mut context).await {
-            Ok(Some(content)) => Ok(json!({"content": content})),
+            Ok(Some(items)) => Ok(json!({"content": items})),
             Ok(None) if args::plain(name) => Err(Rpc::new(-32602, format!("Unknown tool: {name}"))),
             Ok(None) => Err(Rpc::new(-32602, "Unknown tool")),
             Err(failure) => {
@@ -734,7 +734,7 @@ impl Server {
         let response = connection
             .send(method, &prepared.path, prepared.payload)
             .await?;
-        let content = match (spec["output"].as_str(), spec["render"].as_str()) {
+        let items = match (spec["output"].as_str(), spec["render"].as_str()) {
             (Some("events"), _) => events(response).await?,
             (Some("bytes"), Some("image")) => {
                 let may_retry =
@@ -757,7 +757,7 @@ impl Server {
                 }
             }
         };
-        Ok(Some(content))
+        Ok(Some(items))
     }
 }
 

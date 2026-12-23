@@ -251,6 +251,12 @@ pub enum ExecEvent {
     },
 }
 
+/// Serializes and writes a length-prefixed JSON protocol frame.
+///
+/// # Errors
+///
+/// Returns an error if serialization fails, the encoded frame exceeds
+/// [`MAX_FRAME`], or writing to `writer` fails.
 pub async fn send<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
@@ -267,10 +273,24 @@ pub async fn send<W: AsyncWrite + Unpin, T: Serialize>(
     writer.flush().await
 }
 
+/// Reads and deserializes a length-prefixed JSON protocol frame up to
+/// [`MAX_FRAME`] bytes.
+///
+/// # Errors
+///
+/// Returns an error if reading from `reader` fails, the frame exceeds
+/// [`MAX_FRAME`], or deserialization fails.
 pub async fn receive<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
     receive_limited(reader, MAX_FRAME).await
 }
 
+/// Reads and deserializes a length-prefixed JSON protocol frame capped at
+/// `limit.min(MAX_FRAME)` bytes.
+///
+/// # Errors
+///
+/// Returns an error if reading from `reader` fails, the frame exceeds the
+/// effective limit, or deserialization fails.
 pub async fn receive_limited<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
     limit: usize,

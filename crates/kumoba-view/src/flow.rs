@@ -50,7 +50,7 @@ impl Flow {
         let elapsed = now.saturating_sub(self.updated).as_secs_f64();
         self.updated = now;
         let limit = self.rate / 8.0 * BURST;
-        self.tokens = (self.tokens + self.rate / 8.0 * elapsed).min(limit);
+        self.tokens = (self.rate / 8.0).mul_add(elapsed, self.tokens).min(limit);
     }
 
     #[cfg(test)]
@@ -82,6 +82,7 @@ impl Flow {
         Duration::from_secs_f64(-self.tokens / (self.rate / 8.0))
     }
 
+    #[allow(clippy::cast_precision_loss)]
     pub fn sent(&mut self, bytes: usize, limited: bool) {
         self.tokens -= bytes as f64;
         self.limited |= limited;

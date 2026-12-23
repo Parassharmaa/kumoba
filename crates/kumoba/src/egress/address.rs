@@ -151,6 +151,7 @@ pub(crate) fn never_allowed_v4(ip: u32) -> (r: bool)
         || in_prefix_v4(ip, 0x6464_64c8, 32)
 }
 
+#[allow(clippy::cast_lossless)]
 fn in_prefix_v6(ip: u128, network: u128, prefix: u32) -> (r: bool)
     requires
         1 <= prefix <= 128,

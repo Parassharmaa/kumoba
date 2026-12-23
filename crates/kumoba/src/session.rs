@@ -32,7 +32,7 @@ const OUTDATED_MACOS_AGENT: &str = "this macOS sandbox's guest agent is from ano
 const MACOS_STOP_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_LIMIT_EXIT: i32 = 75;
 const NO_PROXY: &str = "localhost,127.0.0.1,::1,0.0.0.0,sandbox";
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(900);
+const CONTROL_TIMEOUT: Duration = Duration::from_mins(15);
 pub(crate) const MEMORY_DIR: &str = "memory";
 
 pub type Tunnel = UnixStream;
@@ -44,12 +44,15 @@ pub struct Export {
 }
 
 impl Export {
+    #[must_use]
     pub fn info(&self) -> &crate::ArchiveInfo {
         &self.info
     }
+    #[must_use]
     pub fn len(&self) -> u64 {
         self.length
     }
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
@@ -74,6 +77,7 @@ enum Phase {
     Running(Box<Running>),
     Deleted,
 }
+#[allow(clippy::struct_excessive_bools)]
 struct Running {
     producer: Option<crate::transfer::Producer>,
     owner: Option<ChildStdin>,
@@ -132,7 +136,7 @@ impl Running {
         let result = tokio::time::timeout(timeout, async {
             tokio::select! {
                 result = crate::execution::drive(stream, request, output_limit, stdout, stderr, progress) => result,
-                _ = async {
+                () = async {
                     loop {
                         if exit.borrow().is_some() { break; }
                         if exit.changed().await.is_err() { break; }
@@ -191,12 +195,19 @@ impl Sandbox {
             restore_error: None,
         }
     }
+    #[must_use]
     pub fn id(&self) -> SandboxId {
         self.manifest.id
     }
+    #[must_use]
     pub fn config(&self) -> &crate::SandboxConfig {
         &self.manifest.config
     }
+    /// Returns the current lifecycle [`State`] of the sandbox, refreshing exit status if running.
+    ///
+    /// # Errors
+    ///
+    /// This method currently never returns an error, but returns [`Result`] for forward compatibility.
     pub fn state(&mut self) -> Result<State> {
         if let Phase::Running(vm) = &self.phase
             && matches!(&*vm.exit.borrow(), Some(exit) if exit.status.is_ok())
@@ -220,12 +231,18 @@ impl Sandbox {
     pub fn take_exit(&mut self) -> Option<crate::VmExit> {
         self.last_exit.take()
     }
+    /// Returns the allocated disk usage in bytes for this sandbox's state directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if traversing the sandbox directory fails.
     pub fn disk_bytes(&self) -> Result<u64> {
         if matches!(self.phase, Phase::Deleted) {
             return Ok(0);
         }
         Ok(crate::disk_space::directory_bytes(&self.directory)?)
     }
+    #[must_use]
     pub fn worker_log_modified(&self) -> Option<std::time::SystemTime> {
         std::fs::metadata(self.directory.join("worker.log"))
             .and_then(|metadata| metadata.modified())
@@ -240,22 +257,37 @@ impl Sandbox {
         }
         Ok(())
     }
+    /// Starts (or resumes from hibernation) the sandbox VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is deleted or busy, validation or admission fails,
+    /// or the worker fails to boot or reach readiness.
     pub async fn start(&mut self) -> Result<()> {
         self.boot(None, None).await
     }
+    /// Starts the sandbox VM using a previously acquired [`Reservation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reservation does not match this runtime or sandbox, or if
+    /// booting fails.
     pub async fn start_reserved(&mut self, reservation: Reservation) -> Result<()> {
         self.boot(Some(reservation), None).await
     }
+    #[must_use]
     pub fn is_paused(&self) -> bool {
         matches!(&self.phase, Phase::Running(vm) if vm.paused && !vm.tainted)
     }
     /// A native VM can be running while its agent still needs to reconnect
     /// after a cancelled or failed clock exchange.
+    #[must_use]
     pub fn needs_resume(&self) -> bool {
         self.is_paused()
             || matches!(&self.phase, Phase::Running(vm)
             if !vm.tainted && vm.os == "macos" && vm.agent.is_none())
     }
+    #[must_use]
     pub fn is_hibernated(&self) -> bool {
         matches!(self.phase, Phase::Stopped) && self.manifest.memory.is_some()
     }
@@ -421,6 +453,11 @@ impl Sandbox {
             _ => Err(Error::Protocol("unexpected identity response".into())),
         }
     }
+    /// Checks whether this sandbox can be forked on the current host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if forking is unsupported for this sandbox or host.
     pub fn check_fork_support(&self) -> Result<()> {
         if crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput("forking macOS sandboxes is unsupported: kumoba cannot safely duplicate a Mac identity".into()));
@@ -491,6 +528,12 @@ impl Sandbox {
             ))),
         }
     }
+    /// Pauses execution of a running sandbox VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if pausing is unsupported, the sandbox is not running, or the worker
+    /// control command fails.
     pub async fn pause(&mut self) -> Result<()> {
         self.memory_supported("pausing")?;
         if self.state()? != State::Running {
@@ -508,6 +551,12 @@ impl Sandbox {
         }
         Ok(())
     }
+    /// Resumes a paused or hibernated sandbox VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is not paused/hibernated, booting/resuming fails,
+    /// or synchronizing the guest clock fails.
     pub async fn resume(&mut self) -> Result<()> {
         if self.is_hibernated() || self.manifest.version == crate::runtime::MACOS_SAVED {
             return self.boot(None, None).await;
@@ -527,6 +576,12 @@ impl Sandbox {
         }
         self.set_guest_clock().await
     }
+    /// Checkpoints memory to disk and stops the running sandbox VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if hibernation is unsupported, the sandbox is not running,
+    /// checkpointing fails, or saving the manifest fails.
     pub async fn hibernate(&mut self) -> Result<()> {
         self.memory_supported("hibernating")?;
         self.check_checkpoint_mounts()?;
@@ -707,6 +762,7 @@ impl Sandbox {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn boot_with(
         &mut self,
         reservation: Option<Reservation>,
@@ -1021,6 +1077,12 @@ impl Sandbox {
         Ok(())
     }
 
+    /// Updates the host directory mounts configured for a stopped, non-hibernated sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is deleted, running, or hibernated, if mounts are
+    /// invalid or unsupported, or if saving the manifest fails.
     pub fn set_mounts(&mut self, mounts: Vec<crate::HostMount>) -> Result<()> {
         self.available()?;
         if self.state()? != State::Stopped {
@@ -1050,10 +1112,22 @@ impl Sandbox {
         Ok(())
     }
 
+    /// Updates the sandbox's egress network policy, returning the number of revoked tunnels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is unavailable, the policy conflicts with bound secrets
+    /// or trust state, or persisting the manifest fails.
     pub fn set_network(&mut self, network: Network) -> Result<usize> {
         self.replace_network(network, None)
     }
 
+    /// Atomically updates both the sandbox's egress network policy and its secret bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is unavailable, validation of the network or secret
+    /// bindings fails, or persisting the manifest fails.
     pub fn set_network_and_secrets(
         &mut self,
         network: Network,
@@ -1157,6 +1231,7 @@ impl Sandbox {
         Ok(())
     }
 
+    #[must_use]
     pub fn screen_socket(&self) -> Option<PathBuf> {
         match &self.phase {
             Phase::Running(vm) if !vm.tainted && crate::runtime::is_machine(&self.directory) => {
@@ -1197,6 +1272,12 @@ impl Sandbox {
             .await
     }
 
+    /// Replaces the sandbox's secret bindings and persists the updated manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is unavailable, bindings are invalid or unreachable,
+    /// persisting the manifest fails, or updating live bindings fails.
     pub async fn update_secret_bindings(
         &mut self,
         bindings: std::collections::BTreeMap<String, crate::SecretId>,
@@ -1269,6 +1350,7 @@ impl Sandbox {
             _ => Err(Error::NotRunning),
         }
     }
+    #[must_use]
     pub fn supports_shell(&self) -> bool {
         matches!(&self.phase, Phase::Running(vm) if vm.shell_available)
     }
@@ -1285,6 +1367,12 @@ impl Sandbox {
             Err(Error::NotRunning)
         }
     }
+    /// Returns metadata for the running desktop session inside the sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is not running, lacks desktop support, or the desktop
+    /// session has not been started.
     pub fn desktop_info(&mut self) -> Result<crate::DesktopInfo> {
         self.require_desktop_capability()?;
         if let Phase::Running(vm) = &self.phase {
@@ -1295,6 +1383,12 @@ impl Sandbox {
         }
     }
 
+    /// Executes `command` inside the running sandbox and collects its stdout and stderr.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command is invalid, the sandbox is not running, or guest
+    /// execution fails.
     pub async fn exec(&mut self, command: Command) -> Result<ExecOutput> {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -1309,6 +1403,13 @@ impl Sandbox {
         })
     }
 
+    /// Validates `command` and injects sandbox proxy, desktop, CA trust, and secret placeholder
+    /// environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command is invalid, the sandbox is unavailable, or the command
+    /// overrides a mounted secret variable.
     pub fn prepare_command(&mut self, mut command: Command) -> Result<Command> {
         command.validate()?;
         self.available()?;
@@ -1368,6 +1469,12 @@ impl Sandbox {
         Ok(command)
     }
 
+    /// Returns a cloneable [`crate::Agent`] handle for direct communication with the guest agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Deleted`], [`Error::Busy`], or [`Error::NotRunning`] if the sandbox
+    /// is not currently running and healthy.
     pub fn agent(&mut self) -> Result<crate::agent::Agent> {
         self.available()?;
         self.state()?;
@@ -1384,6 +1491,12 @@ impl Sandbox {
         ))
     }
 
+    /// Executes `command` in the running sandbox, streaming stdout and stderr to the given writers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if command preparation fails, the sandbox is not running, or the guest
+    /// execution protocol fails.
     pub async fn exec_streamed<O, E>(
         &mut self,
         command: Command,
@@ -1440,6 +1553,12 @@ impl Sandbox {
             truncated,
         })
     }
+    /// Reads up to `max_bytes` from `path` inside the running sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `max_bytes` exceeds 1 MiB, the sandbox is not running, or the guest
+    /// RPC fails.
     pub async fn read_file(&mut self, path: &GuestPath, max_bytes: usize) -> Result<Vec<u8>> {
         if max_bytes > kumoba_protocol::MAX_DATA {
             return Err(Error::InvalidInput("maximum file transfer is 1 MiB".into()));
@@ -1459,6 +1578,12 @@ impl Sandbox {
             _ => Err(Error::Protocol("unexpected file response".into())),
         }
     }
+    /// Writes `data` to `path` inside the running sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `data` exceeds 1 MiB, the sandbox is not running, or the guest RPC
+    /// fails.
     pub async fn write_file(&mut self, path: &GuestPath, data: &[u8]) -> Result<()> {
         if data.len() > kumoba_protocol::MAX_DATA {
             return Err(Error::InvalidInput("maximum file transfer is 1 MiB".into()));
@@ -1478,6 +1603,12 @@ impl Sandbox {
             _ => Err(Error::Protocol("unexpected file response".into())),
         }
     }
+    /// Opens a tunneled [`Tunnel`] connection to `port` inside the running sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `port` is zero, the sandbox is not running, or the guest refuses
+    /// the connection.
     pub async fn connect(&mut self, port: u16) -> Result<Tunnel> {
         self.available()?;
         self.state()?;
@@ -1492,6 +1623,12 @@ impl Sandbox {
         }
         connect_guest(&vm.socket, port).await
     }
+    /// Gracefully stops the sandbox, falling back to a forced stop if shutdown times out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is deleted or busy, resuming a paused sandbox fails,
+    /// or saving the manifest fails.
     pub async fn stop(&mut self) -> Result<StopOutcome> {
         self.available()?;
         if self.state()? == State::Stopped {
@@ -1534,6 +1671,12 @@ impl Sandbox {
         save_manifest(&self.directory, &self.manifest)?;
         Ok(StopOutcome::Graceful)
     }
+    /// Immediately terminates the sandbox worker process and marks the disk unclean.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is deleted or busy, waiting for the worker fails, or
+    /// saving the manifest fails.
     pub async fn force_stop(&mut self) -> Result<()> {
         self.available()?;
         if let Phase::Running(vm) = &mut self.phase {
@@ -1548,6 +1691,12 @@ impl Sandbox {
         save_manifest(&self.directory, &self.manifest)?;
         Ok(())
     }
+    /// Creates a point-in-time [`Snapshot`] from a cleanly stopped sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is unavailable, macOS, not cleanly stopped, hibernated,
+    /// or copying the disk fails.
     pub async fn snapshot(&mut self) -> Result<Snapshot> {
         self.available()?;
         if crate::runtime::is_machine(&self.directory) {
@@ -1573,10 +1722,16 @@ impl Sandbox {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let _lock = lock;
-            crate::runtime::snapshot(inner, &directory, disk, config)
+            crate::runtime::snapshot(&inner, &directory, disk, config)
         })
         .await?
     }
+    /// Streams a stopped, non-hibernated sandbox's disk as an archive [`Export`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is unavailable, macOS, running, or hibernated, or if
+    /// preparing the archive stream fails.
     pub async fn export(
         &mut self,
         host: serde_json::Map<String, serde_json::Value>,
@@ -1640,13 +1795,15 @@ impl Sandbox {
             receiver,
         })
     }
+    /// Stops (if running) and permanently deletes this sandbox and its disk state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is busy, stopping fails, or moving/removing the sandbox
+    /// directory fails.
     pub async fn delete(&mut self) -> Result<()> {
-        let trash = self
-            .inner
-            .config
-            .state_dir
-            .join("trash")
-            .join(self.id().to_string());
+        let trash_dir = self.inner.config.state_dir.join("trash");
+        let trash = trash_dir.join(self.id().to_string());
         if !matches!(self.phase, Phase::Deleted) {
             self.available()?;
             // Deleting a stopped save needs neither a working disk nor space
@@ -1656,8 +1813,10 @@ impl Sandbox {
             }
             std::fs::rename(&self.directory, &trash)?;
             self.phase = Phase::Deleted;
-            File::open(self.directory.parent().unwrap())?.sync_all()?;
-            File::open(trash.parent().unwrap())?.sync_all()?;
+            if let Some(parent) = self.directory.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+            File::open(&trash_dir)?.sync_all()?;
         }
         crate::runtime::remove_trash(&trash)
     }
@@ -1865,7 +2024,7 @@ mod tests {
         sandbox.stop().await.unwrap();
         assert!(!ram.exists());
         sandbox.set_mounts(Vec::new()).unwrap();
-        assert!(sandbox.config().mounts.is_empty());
+        assert_eq!(sandbox.config().mounts, Vec::new());
     }
 
     #[tokio::test]
@@ -2006,6 +2165,7 @@ exit 125
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn moved_restore_rolls_back_after_worker_commit_and_keeps_memory_on_enospc() {
         let state = tempfile::tempdir().unwrap();
         let worker = state.path().join("worker");
@@ -2411,6 +2571,7 @@ exit 125
         narrow_with_a_request_in_flight(true).await;
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn narrow_with_a_request_in_flight(widen_again: bool) {
         use crate::secret_https::{Authority, Inspection};
         const VALUE: &str = "DroppedSecretValue1234";

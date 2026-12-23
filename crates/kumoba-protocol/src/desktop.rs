@@ -47,14 +47,17 @@ pub const MIN_WIDTH: u16 = 320;
 pub const MAX_WIDTH: u16 = 4096;
 pub const MIN_HEIGHT: u16 = 240;
 pub const MAX_HEIGHT: u16 = 4096;
+#[must_use]
 pub fn valid_size(width: u16, height: u16) -> bool {
     (MIN_WIDTH..=MAX_WIDTH).contains(&width) && (MIN_HEIGHT..=MAX_HEIGHT).contains(&height)
 }
+#[must_use]
 pub fn size_rule() -> String {
     format!(
         "the desktop must be {MIN_WIDTH} to {MAX_WIDTH} pixels wide and {MIN_HEIGHT} to {MAX_HEIGHT} pixels high"
     )
 }
+#[must_use]
 pub fn valid_action(action: &Action, width: u16, height: u16) -> bool {
     match action {
         Action::Move { x, y } => *x < width && *y < height,
@@ -138,9 +141,11 @@ mod tests {
     }
 }
 
+#[must_use]
 pub fn default_startup_timeout_ms() -> u64 {
     20_000
 }
+#[must_use]
 pub fn valid_startup_timeout_ms(value: u64) -> bool {
     (1_000..=180_000).contains(&value)
 }

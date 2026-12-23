@@ -752,6 +752,7 @@ async fn broker_records_denied_and_tunnelled_connections_with_byte_counts() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn egress_config_parses_allowlists_and_proxy_urls() {
     let config = EgressConfig::parse(
         "gitlab.corp.example, 10.20.0.0/16,192.168.7.9",
@@ -932,6 +933,7 @@ fn private_allowlist_opens_intranet_ranges_but_never_the_host_itself() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn upstream_proxy_receives_connect_with_credentials_and_relays() {
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_address = target.local_addr().unwrap();
@@ -1338,6 +1340,7 @@ fn policies_round_trip_and_older_manifests_load_unchanged() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn address_targets_keep_every_host_rule() {
     let local = BTreeSet::from([
         "93.184.216.40".parse().unwrap(),
@@ -1606,18 +1609,29 @@ async fn broker_reaches_a_listed_range_and_a_host_port_and_nothing_else() {
     assert_eq!(accepted.load(Ordering::SeqCst), 3);
     let seen = settled(&records, 8).await;
     broker.shutdown().await.unwrap();
-    use AccessDecision::{Allowed, Denied};
     assert_eq!(
         seen,
         [
-            ("10.20.1.5".to_string(), 22, Denied),
-            ("10.20.1.5".to_string(), 443, Allowed),
-            ("10.20.1.5".to_string(), 443, Allowed),
-            ("10.30.0.1".to_string(), 443, Denied),
-            ("93.184.216.50".to_string(), 7999, Denied),
-            ("git.ranges.example".to_string(), 443, Denied),
-            ("git.ranges.example".to_string(), 7999, Allowed),
-            ("other.ranges.example".to_string(), 443, Denied),
+            ("10.20.1.5".to_string(), 22, AccessDecision::Denied),
+            ("10.20.1.5".to_string(), 443, AccessDecision::Allowed),
+            ("10.20.1.5".to_string(), 443, AccessDecision::Allowed),
+            ("10.30.0.1".to_string(), 443, AccessDecision::Denied),
+            ("93.184.216.50".to_string(), 7999, AccessDecision::Denied),
+            (
+                "git.ranges.example".to_string(),
+                443,
+                AccessDecision::Denied
+            ),
+            (
+                "git.ranges.example".to_string(),
+                7999,
+                AccessDecision::Allowed
+            ),
+            (
+                "other.ranges.example".to_string(),
+                443,
+                AccessDecision::Denied
+            ),
         ]
     );
 }
@@ -2038,17 +2052,16 @@ async fn swapped_policy_rules_the_next_connection_and_closes_what_it_no_longer_a
 
     let seen = settled(&records, 7).await;
     broker.shutdown().await.unwrap();
-    use AccessDecision::{Allowed, Denied, Revoked};
     assert_eq!(
         seen,
         [
-            ("93.184.216.90".to_string(), 443, Allowed),
-            ("93.184.216.90".to_string(), 443, Denied),
-            ("93.184.216.90".to_string(), 443, Revoked),
-            ("93.184.216.91".to_string(), 443, Denied),
-            ("93.184.216.91".to_string(), 443, Revoked),
-            ("93.184.216.91".to_string(), 443, Revoked),
-            ("web.swap.example".to_string(), 443, Revoked),
+            ("93.184.216.90".to_string(), 443, AccessDecision::Allowed),
+            ("93.184.216.90".to_string(), 443, AccessDecision::Denied),
+            ("93.184.216.90".to_string(), 443, AccessDecision::Revoked),
+            ("93.184.216.91".to_string(), 443, AccessDecision::Denied),
+            ("93.184.216.91".to_string(), 443, AccessDecision::Revoked),
+            ("93.184.216.91".to_string(), 443, AccessDecision::Revoked),
+            ("web.swap.example".to_string(), 443, AccessDecision::Revoked),
         ]
     );
 }

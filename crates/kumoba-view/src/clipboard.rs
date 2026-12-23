@@ -108,6 +108,7 @@ impl Clipboard {
             || target == xproto::Atom::from(xproto::AtomEnum::STRING)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn handle(&mut self, conn: &RustConnection, event: &Event) -> Result<(), Failure> {
         match event {
             Event::SelectionRequest(request) if request.owner == self.window => {

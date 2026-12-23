@@ -40,6 +40,7 @@ fn from_canvas(pixel: u32) -> u32 {
 }
 
 impl Decoder {
+    #[must_use]
     pub fn new(width: usize, height: usize) -> Option<Self> {
         if !fits(width, height) {
             return None;
@@ -60,6 +61,7 @@ impl Decoder {
         self.height as int
     }
 
+    #[must_use]
     pub fn width(&self) -> (r: usize)
         ensures
             r == self.spec_width(),
@@ -67,6 +69,7 @@ impl Decoder {
         self.width
     }
 
+    #[must_use]
     pub fn height(&self) -> (r: usize)
         ensures
             r == self.spec_height(),
@@ -74,10 +77,17 @@ impl Decoder {
         self.height
     }
 
+    #[must_use]
     pub fn pixels(&self) -> &[u32] {
         self.pixels.as_slice()
     }
 
+    /// Decodes a frame into the internal pixel buffer and returns the dirty rectangle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] if the frame is truncated, contains out-of-bounds
+    /// moves or bands, or has invalid bitstream data.
     pub fn decode(&mut self, data: &[u8]) -> (r: Result<Rect, DecodeError>)
         ensures
             r matches Ok(dirty) ==> within(dirty, old(self).spec_width(), old(self).spec_height()),
@@ -97,6 +107,7 @@ impl Decoder {
     }
 }
 
+#[allow(clippy::too_many_lines, clippy::similar_names)]
 fn decode_frame(
     width: usize,
     height: usize,
@@ -269,7 +280,7 @@ fn decode_frame(
     Ok(dirty)
 }
 
-#[allow(clippy::manual_range_contains)]
+#[allow(clippy::manual_range_contains, clippy::too_many_lines)]
 fn decode_band(pixels: &mut [u32], width: usize, rect: Rect, tokens: &[u8]) -> (r: Result<(), DecodeError>)
     requires
         width >= 1,

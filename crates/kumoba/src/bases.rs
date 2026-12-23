@@ -47,12 +47,14 @@ impl Bases {
     }
 
     fn key(source: &Path, stamp: &Stamp) -> Result<String> {
+        use std::fmt::Write as _;
+
         let identity = serde_json::to_vec(&(source, stamp))?;
-        Ok(Sha256::digest(identity)
-            .iter()
-            .take(16)
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
+        let mut key = String::with_capacity(32);
+        for byte in Sha256::digest(identity).iter().take(16) {
+            let _ = write!(key, "{byte:02x}");
+        }
+        Ok(key)
     }
 
     fn file(&self, key: &str, extension: &str) -> PathBuf {
@@ -314,15 +316,19 @@ mod tests {
 
     #[test]
     fn a_failed_copy_leaves_no_base() {
-        let (_dir, bases, image) = store();
         fn failing(_: &Path, target: &Path) -> Result<u64> {
             std::fs::write(target, b"partial")?;
             Err(std::io::Error::from_raw_os_error(libc::EIO).into())
         }
+        let (_dir, bases, image) = store();
         assert!(bases.with_base(&image, &mut failing, |_| Ok(())).is_err());
         assert!(!bases.ready(&image));
         assert!(
-            names(&bases.dir).iter().all(|name| name.ends_with(".lock")),
+            names(&bases.dir).iter().all(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+            }),
             "{:?}",
             names(&bases.dir)
         );

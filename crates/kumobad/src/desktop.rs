@@ -231,7 +231,7 @@ async fn as_user(guest: &impl Guest, id: &str, user: Option<String>) -> ApiResul
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Guarded<T> {
-    /// Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.
+    /// Latest screenshot or ui-tree `stateId`. Observe again after input or a `stale_state` error.
     state_id: Option<String>,
     #[serde(flatten)]
     input: T,
@@ -786,7 +786,7 @@ impl Rows {
                 0 => byte,
                 1 => byte.wrapping_add(left),
                 2 => byte.wrapping_add(up),
-                3 => byte.wrapping_add(u8::try_from((u16::from(left) + u16::from(up)) / 2).ok()?),
+                3 => byte.wrapping_add(left.midpoint(up)),
                 4 => byte.wrapping_add(paeth(left, up, corner)),
                 _ => return None,
             };
@@ -1105,7 +1105,7 @@ async fn check_key_names(guest: &impl Guest, id: &str, actions: &[Action]) -> Ap
         for part in request.key.split('+') {
             let lower = part.to_ascii_lowercase();
             if (part.len() == 1
-                && (part.as_bytes()[0].is_ascii_alphanumeric() || r#"=-,./;'[]\`"#.contains(part)))
+                && (part.as_bytes()[0].is_ascii_alphanumeric() || r"=-,./;'[]\`".contains(part)))
                 || modifier(&lower).is_some()
                 || named(&lower).is_some()
                 || function_key(&lower).is_some()
@@ -1419,6 +1419,7 @@ mod tests {
         fn session(&self) -> &OnceLock<String> {
             &self.session
         }
+        #[allow(clippy::unused_async_trait_impl)]
         async fn run(&self, invocation: Invocation) -> ApiResult<Ran> {
             self.calls.lock().unwrap().push(invocation.clone());
             let script = invocation.argv.get(2).cloned().unwrap_or_default();
@@ -2065,7 +2066,7 @@ mod tests {
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0],
         ];
         assert!(blank(&encoded(2, 4, 6, &sub_up_average_paeth)));
-        let mut changed = sub_up_average_paeth.clone();
+        let mut changed = sub_up_average_paeth;
         changed[3][8] = 1;
         assert!(!blank(&encoded(2, 4, 6, &changed)));
         let grey: Vec<Vec<u8>> = vec![vec![0, 0, 0, 0], vec![2, 0, 0, 0]];

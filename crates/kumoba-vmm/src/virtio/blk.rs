@@ -24,13 +24,12 @@ use std::{
 };
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
-use vstd::prelude::*;
 
 const IO_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Verus-verified sector and byte-range geometry validation for `virtio-blk`.
 pub mod geometry {
-    use super::*;
+    use vstd::prelude::*;
 
     verus! {
 
@@ -59,6 +58,7 @@ pub mod geometry {
     ///
     /// Formally verified to guarantee no `u64` overflow, 512-byte sector alignment,
     /// and strict containment `sector * 512 + byte_len <= disk_bytes`.
+    #[must_use]
     pub fn validate_blk_request(
         sector: u64,
         byte_len: u64,
@@ -225,6 +225,10 @@ pub struct VirtioBlk {
 
 impl VirtioBlk {
     /// Opens a raw or qcow2 disk image for the guest root block device.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::Io`] if opening or parsing the disk image fails, or
+    /// [`VmmError::InvalidConfig`] if a qcow2 path is not valid UTF-8.
     pub fn open(path: &Path, format: &DiskFormat) -> Result<Self> {
         let backend = DiskBackend::open(path, format)?;
         Ok(Self {
@@ -235,6 +239,9 @@ impl VirtioBlk {
     }
 
     /// Flushes and syncs all pending disk state and prevents new queue I/O until resumed.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::Io`] if flushing the disk backend fails.
     pub fn pause_and_sync(&mut self) -> Result<()> {
         self.paused = true;
         self.backend.flush()?;
@@ -244,6 +251,94 @@ impl VirtioBlk {
     /// Resumes processing block requests after a pause.
     pub fn resume(&mut self) {
         self.paused = false;
+    }
+
+    fn handle_read(
+        &self,
+        mem: &GuestMemoryMmap,
+        sector: u64,
+        data_descs: &[(GuestAddress, u32, bool)],
+    ) -> (u8, u32) {
+        let mut total: u64 = 0;
+        for &(_, len, write_only) in data_descs {
+            if !write_only {
+                return (VIRTIO_BLK_S_IOERR, 1);
+            }
+            total = total.saturating_add(u64::from(len));
+        }
+        let Some(range) = validate_blk_request(sector, total, self.backend.size()) else {
+            return (VIRTIO_BLK_S_IOERR, 1);
+        };
+        let mut cur = range.offset;
+        let mut written: u32 = 0;
+        for &(addr, len, _) in data_descs {
+            let mut remaining = u64::from(len);
+            let mut guest_addr = addr.0;
+            let mut buf = vec![0u8; IO_CHUNK_BYTES.min(usize::try_from(len).unwrap_or(0))];
+            while remaining != 0 {
+                let n = usize::try_from(remaining.min(IO_CHUNK_BYTES as u64)).unwrap();
+                if self.backend.read_at(&mut buf[..n], cur).is_err()
+                    || mem
+                        .write_slice(&buf[..n], GuestAddress(guest_addr))
+                        .is_err()
+                {
+                    return (VIRTIO_BLK_S_IOERR, 1);
+                }
+                cur += n as u64;
+                guest_addr += n as u64;
+                remaining -= n as u64;
+            }
+            written = written.saturating_add(len);
+        }
+        (VIRTIO_BLK_S_OK, written.saturating_add(1))
+    }
+
+    fn handle_write(
+        &self,
+        mem: &GuestMemoryMmap,
+        sector: u64,
+        data_descs: &[(GuestAddress, u32, bool)],
+    ) -> (u8, u32) {
+        let mut total: u64 = 0;
+        for &(_, len, write_only) in data_descs {
+            if write_only {
+                return (VIRTIO_BLK_S_IOERR, 1);
+            }
+            total = total.saturating_add(u64::from(len));
+        }
+        let Some(range) = validate_blk_request(sector, total, self.backend.size()) else {
+            return (VIRTIO_BLK_S_IOERR, 1);
+        };
+        let mut cur = range.offset;
+        for &(addr, len, _) in data_descs {
+            let mut remaining = u64::from(len);
+            let mut guest_addr = addr.0;
+            let mut buf = vec![0u8; IO_CHUNK_BYTES.min(usize::try_from(len).unwrap_or(0))];
+            while remaining != 0 {
+                let n = usize::try_from(remaining.min(IO_CHUNK_BYTES as u64)).unwrap();
+                if mem
+                    .read_slice(&mut buf[..n], GuestAddress(guest_addr))
+                    .is_err()
+                {
+                    return (VIRTIO_BLK_S_IOERR, 1);
+                }
+                let write_result = if remaining == n as u64 {
+                    self.backend.write_at(&buf[..n], cur)
+                } else {
+                    self.backend.write_chunk(&buf[..n], cur)
+                };
+                if write_result.is_err() {
+                    return (VIRTIO_BLK_S_IOERR, 1);
+                }
+                cur += n as u64;
+                guest_addr += n as u64;
+                remaining -= n as u64;
+            }
+            if len == 0 && self.backend.sync_written().is_err() {
+                return (VIRTIO_BLK_S_IOERR, 1);
+            }
+        }
+        (VIRTIO_BLK_S_OK, 1)
     }
 
     fn handle_chain(
@@ -276,103 +371,8 @@ impl VirtioBlk {
         }
 
         let (status, written_bytes): (u8, u32) = match req_type {
-            VIRTIO_BLK_T_IN => {
-                let mut total: u64 = 0;
-                for &(_, len, write_only) in data_descs {
-                    if !write_only {
-                        let _ = mem.write_slice(&[VIRTIO_BLK_S_IOERR], status_addr);
-                        return (VIRTIO_BLK_S_IOERR, 1);
-                    }
-                    total = total.saturating_add(u64::from(len));
-                }
-                let Some(range) = validate_blk_request(sector, total, self.backend.size()) else {
-                    let _ = mem.write_slice(&[VIRTIO_BLK_S_IOERR], status_addr);
-                    return (VIRTIO_BLK_S_IOERR, 1);
-                };
-                let mut cur = range.offset;
-                let mut written: u32 = 0;
-                let mut ok = true;
-                for &(addr, len, _) in data_descs {
-                    let mut remaining = u64::from(len);
-                    let mut guest_addr = addr.0;
-                    let mut buf = vec![0u8; IO_CHUNK_BYTES.min(usize::try_from(len).unwrap_or(0))];
-                    while remaining != 0 {
-                        let n = usize::try_from(remaining.min(IO_CHUNK_BYTES as u64)).unwrap();
-                        if self.backend.read_at(&mut buf[..n], cur).is_err()
-                            || mem
-                                .write_slice(&buf[..n], GuestAddress(guest_addr))
-                                .is_err()
-                        {
-                            ok = false;
-                            break;
-                        }
-                        cur += n as u64;
-                        guest_addr += n as u64;
-                        remaining -= n as u64;
-                    }
-                    if !ok {
-                        break;
-                    }
-                    written = written.saturating_add(len);
-                }
-                if ok {
-                    (VIRTIO_BLK_S_OK, written.saturating_add(1))
-                } else {
-                    (VIRTIO_BLK_S_IOERR, 1)
-                }
-            }
-            VIRTIO_BLK_T_OUT => {
-                let mut total: u64 = 0;
-                for &(_, len, write_only) in data_descs {
-                    if write_only {
-                        let _ = mem.write_slice(&[VIRTIO_BLK_S_IOERR], status_addr);
-                        return (VIRTIO_BLK_S_IOERR, 1);
-                    }
-                    total = total.saturating_add(u64::from(len));
-                }
-                let Some(range) = validate_blk_request(sector, total, self.backend.size()) else {
-                    let _ = mem.write_slice(&[VIRTIO_BLK_S_IOERR], status_addr);
-                    return (VIRTIO_BLK_S_IOERR, 1);
-                };
-                let mut cur = range.offset;
-                let mut ok = true;
-                for &(addr, len, _) in data_descs {
-                    let mut remaining = u64::from(len);
-                    let mut guest_addr = addr.0;
-                    let mut buf = vec![0u8; IO_CHUNK_BYTES.min(usize::try_from(len).unwrap_or(0))];
-                    while remaining != 0 {
-                        let n = usize::try_from(remaining.min(IO_CHUNK_BYTES as u64)).unwrap();
-                        if mem
-                            .read_slice(&mut buf[..n], GuestAddress(guest_addr))
-                            .is_err()
-                        {
-                            ok = false;
-                            break;
-                        }
-                        let write_result = if remaining == n as u64 {
-                            self.backend.write_at(&buf[..n], cur)
-                        } else {
-                            self.backend.write_chunk(&buf[..n], cur)
-                        };
-                        if write_result.is_err() {
-                            ok = false;
-                            break;
-                        }
-                        cur += n as u64;
-                        guest_addr += n as u64;
-                        remaining -= n as u64;
-                    }
-                    if !ok || (len == 0 && self.backend.sync_written().is_err()) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    (VIRTIO_BLK_S_OK, 1)
-                } else {
-                    (VIRTIO_BLK_S_IOERR, 1)
-                }
-            }
+            VIRTIO_BLK_T_IN => self.handle_read(mem, sector, data_descs),
+            VIRTIO_BLK_T_OUT => self.handle_write(mem, sector, data_descs),
             VIRTIO_BLK_T_FLUSH => match self.backend.flush() {
                 Ok(()) => (VIRTIO_BLK_S_OK, 1),
                 Err(_) => (VIRTIO_BLK_S_IOERR, 1),
@@ -448,6 +448,8 @@ impl VirtioDevice for VirtioBlk {
     }
 
     fn process_queue(&mut self, queue_index: usize) -> Result<()> {
+        type CollectedChain = (u16, Vec<(GuestAddress, u32, bool)>);
+
         if queue_index != 0 || self.paused {
             return Ok(());
         }
@@ -458,7 +460,6 @@ impl VirtioDevice for VirtioBlk {
         let queue_size = active.queue.size();
         let mut used_any = false;
 
-        type CollectedChain = (u16, Vec<(GuestAddress, u32, bool)>);
         let mut collected: Vec<CollectedChain> = Vec::new();
         while let Some(chain) = active.queue.pop_descriptor_chain(mem.as_ref()) {
             let head = chain.head_index();

@@ -266,6 +266,7 @@ pub fn start<S: Screen>(
     opened
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn run<S: Screen>(
     mut stream: impl Link,
     settings: Settings,
@@ -786,11 +787,11 @@ mod tests {
         match body.len() {
             short @ ..126 => frame.push(0x80 | short as u8),
             wide @ ..=0xffff => {
-                frame.push(0x80 | 126);
+                frame.push(0x80 | 0x7e);
                 frame.extend_from_slice(&(wide as u16).to_be_bytes());
             }
             long => {
-                frame.push(0x80 | 127);
+                frame.push(0x80 | 0x7f);
                 frame.extend_from_slice(&(long as u64).to_be_bytes());
             }
         }

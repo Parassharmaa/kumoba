@@ -161,7 +161,7 @@ async fn a_layer_sandbox_exports_the_disk_its_guest_sees() {
         .finish(SandboxConfig::new("unused"))
         .await
         .unwrap();
-    assert!(guest_disk(&mut imported).await == expected);
+    assert_eq!(guest_disk(&mut imported).await, expected);
     assert_eq!(&expected[at(40 * MIB + 5)..][..20], b"written by the guest");
     assert!(
         expected[at(20 * MIB)..][..65536]
@@ -321,7 +321,7 @@ async fn an_import_that_does_not_fit_on_disk_is_refused_before_writing() {
         "{:?}",
         result.err()
     );
-    assert!(sandboxes(&host.root.path().join("b")).is_empty());
+    assert_eq!(sandboxes(&host.root.path().join("b")), Vec::<String>::new());
 }
 
 #[tokio::test]

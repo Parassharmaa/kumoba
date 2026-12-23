@@ -104,7 +104,7 @@ async fn move_installs_private_sparse_files_and_verifies_a_reused_base() {
             .pop()
             .unwrap();
         assert!(copy.is_hibernated());
-        assert!(copy.export(Default::default()).await.is_err());
+        assert!(copy.export(serde_json::Map::default()).await.is_err());
         let (_, path) = copy.disk_files();
         let ram = File::open(path.join("memory/memory.img")).unwrap();
         let mut word = [0; 7];
@@ -165,7 +165,7 @@ async fn invalid_incomplete_and_over_capacity_transfers_publish_nothing() {
     let bytes = transfer(root, Disk::Raw, false, true).await;
     // /usr/bin/false stands in for a worker that refuses to restore.
     assert!(install(bytes, 1).await.is_err());
-    assert!(runtime.list().await.unwrap().is_empty());
+    assert_eq!(runtime.list().await.unwrap(), Vec::new());
     assert_eq!(runtime.capacity().running, 0);
     let mut large = MAGIC.to_vec();
     large.extend_from_slice(&u32::MAX.to_be_bytes());
@@ -188,9 +188,11 @@ fn cpu_build_protocol_layout_and_manifest_mismatches_fail_closed() {
         assert!(error.to_string().contains("incompatible"));
     }
     let check = |data| {
-        serde_json::from_value::<Vmm>(data)
-            .unwrap()
-            .check(&profile(), &shape(Path::new(".")), RAM)
+        serde_json::from_value::<VmmManifest>(data).unwrap().check(
+            &profile(),
+            &shape(Path::new(".")),
+            RAM,
+        )
     };
     check(manifest()).unwrap();
     for (field, value) in [

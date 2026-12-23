@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-pub const RETENTION: Duration = Duration::from_secs(72 * 3600);
+pub const RETENTION: Duration = Duration::from_hours(72);
 pub const MAX_PAGE: usize = 10_000;
 pub const DEFAULT_PAGE: usize = 1_000;
 
@@ -58,6 +58,7 @@ pub enum Reason {
     Resume(ResumeReason),
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if requires &T
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
@@ -247,7 +248,12 @@ fn log_id(dir: &Path) -> std::io::Result<String> {
     }
     let mut bytes = [0u8; 8];
     crate::preview::getrandom(&mut bytes)?;
-    let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let id = bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+            out
+        });
     write_durably(dir, "log-id", &id)?;
     Ok(id)
 }
@@ -425,18 +431,18 @@ mod tests {
             [(EventKind::Created, "a"), (EventKind::Created, "b")]
         );
         assert!(first.truncated);
-        let rest = log.page(first.next_cursor.clone(), 2).unwrap();
+        let rest = log.page(first.next_cursor, 2).unwrap();
         assert_eq!(kinds(&rest), [(EventKind::Created, "c")]);
         assert!(!rest.truncated);
         let idle = log.page(rest.next_cursor.clone(), 2).unwrap();
-        assert!(idle.events.is_empty());
+        assert_eq!(idle.events, []);
         assert_eq!(idle.next_cursor, rest.next_cursor);
         log.record(
             Event::stopped("c", BTreeMap::new(), 7, StopReason::AutoStop),
             2 * HOUR_MS,
         );
         let reopened = EventLog::open(dir.path().join("events")).unwrap();
-        let next = reopened.page(idle.next_cursor.clone(), 2).unwrap();
+        let next = reopened.page(idle.next_cursor, 2).unwrap();
         assert_eq!(kinds(&next), [(EventKind::Stopped, "c")]);
         assert_eq!(next.events[0].stop_reason(), Some(StopReason::AutoStop));
         assert_eq!(log.page(None, 0).unwrap().events.len(), 1);
@@ -501,7 +507,7 @@ mod tests {
             80 * HOUR_MS,
         );
         log.prune(80 * HOUR_MS).unwrap();
-        let page = log.page(Some(mine.clone()), 10).unwrap();
+        let page = log.page(Some(mine), 10).unwrap();
         assert!(
             !page.gap && !page.reset,
             "nothing after the cursor was pruned"

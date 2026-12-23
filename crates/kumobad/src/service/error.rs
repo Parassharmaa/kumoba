@@ -25,27 +25,25 @@ pub enum ApiError {
 impl ApiError {
     pub fn status(&self) -> u16 {
         match self {
-            ApiError::Status(status, _)
-            | ApiError::Coded { status, .. }
-            | ApiError::Reasoned { status, .. } => *status,
-            ApiError::Sandbox(kumoba::Error::InvalidInput(_)) => 400,
-            ApiError::Sandbox(
+            Self::Status(status, _)
+            | Self::Coded { status, .. }
+            | Self::Reasoned { status, .. } => *status,
+            Self::Sandbox(kumoba::Error::InvalidInput(_)) => 400,
+            Self::Sandbox(
                 kumoba::Error::NotRunning | kumoba::Error::Busy | kumoba::Error::InUse,
             ) => 409,
-            ApiError::Sandbox(kumoba::Error::Deleted) => 404,
-            ApiError::Sandbox(kumoba::Error::Capacity) => 429,
-            ApiError::Sandbox(
-                kumoba::Error::ExceedsHostMemory { .. } | kumoba::Error::Guest(_),
-            ) => 422,
-            ApiError::Sandbox(kumoba::Error::DiskFull { .. }) => 507,
+            Self::Sandbox(kumoba::Error::Deleted) => 404,
+            Self::Sandbox(kumoba::Error::Capacity) => 429,
+            Self::Sandbox(kumoba::Error::ExceedsHostMemory { .. } | kumoba::Error::Guest(_)) => 422,
+            Self::Sandbox(kumoba::Error::DiskFull { .. }) => 507,
             _ => 500,
         }
     }
 
     pub fn code(&self) -> &'static str {
         match self {
-            ApiError::Coded { code, .. } => return code,
-            ApiError::Sandbox(kumoba::Error::ExceedsHostMemory { .. }) => {
+            Self::Coded { code, .. } => return code,
+            Self::Sandbox(kumoba::Error::ExceedsHostMemory { .. }) => {
                 return "exceeds_host_memory";
             }
             _ => {}
@@ -70,17 +68,17 @@ impl ApiError {
 
     pub fn reason(&self) -> Option<&'static str> {
         match self {
-            ApiError::Reasoned { reason, .. } => Some(reason),
-            ApiError::Sandbox(kumoba::Error::NotRunning) => Some("not_started"),
-            ApiError::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => Some("busy"),
-            ApiError::Sandbox(kumoba::Error::Deleted) => Some("sandbox_not_found"),
-            ApiError::Sandbox(kumoba::Error::OutcomeUnknown(_)) => Some("outcome_unknown"),
+            Self::Reasoned { reason, .. } => Some(reason),
+            Self::Sandbox(kumoba::Error::NotRunning) => Some("not_started"),
+            Self::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => Some("busy"),
+            Self::Sandbox(kumoba::Error::Deleted) => Some("sandbox_not_found"),
+            Self::Sandbox(kumoba::Error::OutcomeUnknown(_)) => Some("outcome_unknown"),
             _ => None,
         }
     }
 
     pub fn sandbox_not_found(id: &str) -> Self {
-        ApiError::Reasoned {
+        Self::Reasoned {
             status: 404,
             reason: "sandbox_not_found",
             message: format!("sandbox {id} not found"),
@@ -88,7 +86,7 @@ impl ApiError {
     }
 
     pub fn not_started(id: &str) -> Self {
-        ApiError::Reasoned {
+        Self::Reasoned {
             status: 409,
             reason: "not_started",
             message: format!("sandbox {id} is not started"),
@@ -101,7 +99,7 @@ impl ApiError {
         } else {
             available.join(", ")
         };
-        ApiError::Reasoned {
+        Self::Reasoned {
             status: 400,
             reason: "unknown_image",
             message: format!("unknown image {name}; the images here are: {available}"),
@@ -109,7 +107,7 @@ impl ApiError {
     }
 
     pub fn invalid_cursor() -> Self {
-        ApiError::Reasoned {
+        Self::Reasoned {
             status: 400,
             reason: "invalid_cursor",
             message: "invalid cursor".into(),
@@ -117,11 +115,11 @@ impl ApiError {
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
-        ApiError::Status(400, message.into())
+        Self::Status(400, message.into())
     }
 
     pub fn draining(message: &str) -> Self {
-        ApiError::Coded {
+        Self::Coded {
             status: 409,
             code: "draining",
             message: message.into(),
@@ -129,7 +127,7 @@ impl ApiError {
     }
 
     pub fn not_idle(idle_ms: u64) -> Self {
-        ApiError::Coded {
+        Self::Coded {
             status: 409,
             code: "not_idle",
             message: format!(
@@ -150,11 +148,11 @@ pub enum Drain {
 
 impl Drain {
     pub fn is_on(self) -> bool {
-        matches!(self, Drain::On { .. })
+        matches!(self, Self::On { .. })
     }
 
     pub fn is_strict(self) -> bool {
-        self == Drain::On { strict: true }
+        self == Self::On { strict: true }
     }
 
     pub(super) fn log(self, source: &str) {

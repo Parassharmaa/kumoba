@@ -85,6 +85,8 @@ pub open spec fn valid_queue_geometry_spec(
 ///
 /// Formally verified to check power-of-two sizing, alignment, non-overflow, and
 /// containment of all three rings inside guest RAM.
+#[must_use]
+#[allow(clippy::cast_lossless)]
 pub fn validate_queue_geometry(
     size: u16,
     max_size: u16,
@@ -166,6 +168,7 @@ impl DescriptorWalkBudget {
     }
 
     /// Creates a walk budget bounded by `queue_size`.
+    #[must_use]
     pub fn new(queue_size: u16) -> (budget: Self)
         ensures
             budget.remaining_spec() == queue_size,
@@ -178,6 +181,7 @@ impl DescriptorWalkBudget {
     }
 
     /// Remaining descriptor steps allowed in the current chain.
+    #[must_use]
     pub fn remaining(&self) -> (rem: u16)
         ensures
             rem == self.remaining_spec(),

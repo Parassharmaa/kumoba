@@ -386,6 +386,7 @@ impl Borders {
         forall|i: int| 0 <= i < self.table.len() ==> #[trigger] self.table@[i] <= i
     }
 
+    #[allow(clippy::use_self)]
     pub(crate) fn new(pattern: &[u8]) -> (r: Self)
         ensures
             failure(pattern@, r@),
@@ -1290,6 +1291,7 @@ struct Window {
     longest: usize,
 }
 
+#[allow(clippy::too_many_lines)]
 fn fill(values: &[&[u8]], borders: &[Borders], input: &[u8], base: usize, stop: usize, longest: usize) -> (table: Vec<usize>)
     requires
         base < stop <= input.len(),
@@ -1501,6 +1503,7 @@ pub(crate) open spec fn carried(text: Seq<u8>, patterns: Seq<Seq<u8>>, held: Seq
     &&& window(text, patterns, table, 0)
 }
 
+#[allow(clippy::too_many_lines)]
 fn extend(values: &[&[u8]], borders: &[Borders], input: &[u8], from: usize, held: &mut Vec<usize>, codes: &mut Vec<usize>, base: usize)
     requires
         from <= input.len(),
@@ -1875,7 +1878,7 @@ fn recall(values: &[&[u8]], input: &[u8], known: &[usize], from: usize, stop: us
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn emit(
     matcher: Option<&AhoCorasick>,
     values: &[&[u8]],
@@ -2369,6 +2372,7 @@ impl Stream {
         }
     }
 
+    #[allow(clippy::use_self)]
     pub(crate) fn new(capacity: usize) -> (r: Self)
         ensures
             forall|patterns: Seq<Seq<u8>>| #[trigger] r.sound(patterns),
@@ -2463,7 +2467,7 @@ impl Stream {
         };
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn push(
         &mut self,
         matcher: Option<&AhoCorasick>,

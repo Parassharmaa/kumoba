@@ -37,7 +37,7 @@ const HEADER_LIMIT: usize = 16 * 1024;
 const HEADER_COUNT: usize = 64;
 const REQUEST_LIMIT: usize = 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const SESSION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const SESSION_TIMEOUT: Duration = Duration::from_mins(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 type HttpBody = Full<Bytes>;
@@ -84,7 +84,7 @@ impl Authority {
             issuer,
             upstream: Arc::new(client_config(roots)),
             #[cfg(test)]
-            test_routes: Default::default(),
+            test_routes: std::collections::BTreeMap::default(),
         })
     }
 
@@ -123,7 +123,7 @@ impl Authority {
     }
 
     #[cfg(test)]
-    pub(crate) fn trust_test_authority(&mut self, authority: &Authority) {
+    pub(crate) fn trust_test_authority(&mut self, authority: &Self) {
         let mut roots = RootCertStore::empty();
         roots.add(authority.issuer.der().clone()).unwrap();
         self.upstream = Arc::new(client_config(roots));
@@ -303,7 +303,7 @@ async fn process(
             }
         }
     };
-    transform_response(response, secrets, connection, sender)
+    transform_response(response, &secrets, connection, sender)
 }
 
 fn validate_request(request: &Request<Incoming>, endpoint: &EgressEndpoint) -> io::Result<()> {
@@ -330,9 +330,9 @@ fn validate_request(request: &Request<Incoming>, endpoint: &EgressEndpoint) -> i
         return Err(failure());
     }
     let explicit = format!("{}:{}", endpoint.host(), endpoint.port());
-    if !host.eq_ignore_ascii_case(&explicit)
-        && !(endpoint.port() == 443 && host.eq_ignore_ascii_case(endpoint.host()))
-    {
+    let allowed_host = host.eq_ignore_ascii_case(&explicit)
+        || (endpoint.port() == 443 && host.eq_ignore_ascii_case(endpoint.host()));
+    if !allowed_host {
         return Err(failure());
     }
     for name in ["upgrade", "expect", "trailer", "range", "if-range"] {
@@ -460,7 +460,7 @@ async fn body_bytes(mut body: Incoming, limit: usize) -> io::Result<Bytes> {
 
 fn transform_response(
     response: Response<Incoming>,
-    secrets: Arc<RequestSecrets>,
+    secrets: &Arc<RequestSecrets>,
     connection: crate::secret_stream::Driver,
     sender: hyper::client::conn::http1::SendRequest<HttpBody>,
 ) -> io::Result<Response<ResponseBody>> {
@@ -478,7 +478,7 @@ fn transform_response(
         return Err(failure());
     }
     let mut response = Response::new(
-        crate::secret_stream::RedactedBody::new(body, connection, sender, secrets.clone())
+        crate::secret_stream::RedactedBody::new(body, connection, sender, Arc::clone(secrets))
             .boxed_unsync(),
     );
     *response.status_mut() = parts.status;
@@ -964,8 +964,8 @@ mod tests {
     #[tokio::test]
     async fn upstream_certificate_validation_is_required() {
         let exchange = run(get, Vec::new(), false, false).await;
-        assert!(exchange.upstream.is_empty());
-        assert!(exchange.guest.is_empty());
+        assert_eq!(exchange.upstream, b"");
+        assert_eq!(exchange.guest, b"");
     }
 
     #[tokio::test]
@@ -983,7 +983,7 @@ mod tests {
                 false,
             )
             .await;
-            assert!(exchange.upstream.is_empty());
+            assert_eq!(exchange.upstream, b"");
             assert!(
                 String::from_utf8(exchange.guest)
                     .unwrap()
@@ -1030,7 +1030,7 @@ mod tests {
         let _ = client.write_all(get("opaque").as_bytes()).await;
         let mut response = Vec::new();
         let _ = client.read_to_end(&mut response).await;
-        assert!(response.is_empty());
+        assert_eq!(response, b"");
         assert!(task.await.unwrap().is_err());
     }
 
@@ -1151,6 +1151,7 @@ mod tests {
         assert!(running.await.unwrap_err().is_cancelled());
         upstream.await.unwrap();
     }
+    #[allow(clippy::too_many_lines)]
     async fn streaming_exchange(delay: Duration, cancel_after_first: bool) {
         let endpoint = EgressEndpoint::new("api.example.com", 443).unwrap();
         let store = SecretStore::new();

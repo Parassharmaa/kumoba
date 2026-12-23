@@ -77,6 +77,7 @@ fn psnr(decoded: &[u32], frame: &[u32]) -> f64 {
     10.0 * (255.0f64 * 255.0 * 3.0 * frame.len() as f64 / error as f64).log10()
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() {
     let mut paths = Vec::new();
     let mut mbps = 0.0f64;

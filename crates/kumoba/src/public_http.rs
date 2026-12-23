@@ -775,7 +775,7 @@ mod tests {
         );
         let (head, body) = read_response(&mut client, Duration::from_secs(5)).await;
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        assert!(body.len() < 1000000);
+        assert!(body.len() < 1_000_000);
         assert!(started.elapsed() >= Duration::from_millis(800));
         assert!(task.await.unwrap().is_err());
         origin.task.abort();

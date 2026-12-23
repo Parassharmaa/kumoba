@@ -20,7 +20,7 @@ use vstd::prelude::*;
 
 pub const CODE_PREFIX: &str = "kfp1.";
 pub const TOKEN_LIFETIME_MS: u64 = 60 * 60 * 1000;
-const CLIENT_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const CLIENT_LIFETIME: Duration = Duration::from_hours(365 * 24);
 const FAILURE_WINDOW: Duration = Duration::from_nanos(WINDOW_NS);
 const STORE_FILE: &str = "pairing-tokens.json";
 const LOCK_FILE: &str = "pairing.lock";
@@ -53,7 +53,12 @@ pub fn decode(text: &str) -> Result<Code, String> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+            out
+        })
 }
 
 pub fn fingerprint(cert: &Path) -> Result<String, String> {
@@ -1013,7 +1018,7 @@ mod tests {
                 ParsedExtension::ExtendedKeyUsage(usage) => {
                     assert!(usage.client_auth);
                     assert!(!usage.server_auth && !usage.code_signing && !usage.any);
-                    assert!(usage.other.is_empty());
+                    assert_eq!(usage.other, []);
                 }
                 ParsedExtension::SubjectAlternativeName(_) => panic!("the CSR's SANs were copied"),
                 ParsedExtension::AuthorityKeyIdentifier(_)
@@ -1457,12 +1462,12 @@ mod listener_tests {
             "a certificate from another CA was let in, as an anonymous pairing connection or otherwise"
         );
 
-        let issuer = Issuer::from_ca_cert_pem(&leaf, leaf_key).unwrap();
+        let signing_ca = Issuer::from_ca_cert_pem(&leaf, leaf_key).unwrap();
         let child_key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, "child");
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let child = params.signed_by(&child_key, &issuer).unwrap();
+        let child = params.signed_by(&child_key, &signing_ca).unwrap();
         let chain = format!("{}{leaf}", child.pem());
         let child_key = child_key.serialize_pem();
         let chained = host.client(Some((&chain, &child_key)));

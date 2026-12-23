@@ -734,6 +734,12 @@ fn saved_network(daemon: &crate::testing::Daemon, id: &str) -> NetworkMode {
 #[tokio::test]
 async fn a_failed_settings_save_leaves_the_old_settings_or_says_the_outcome_is_unknown() {
     use PersistFault::{After, Before};
+    type Case = (
+        &'static str,
+        fn() -> UpdateRequest,
+        Vec<Option<PersistFault>>,
+        u16,
+    );
     let daemon = crate::testing::Daemon::with_guest();
     let runtime = daemon
         .runtime_tuned(Duration::from_secs(60), |config| {
@@ -750,12 +756,6 @@ async fn a_failed_settings_save_leaves_the_old_settings_or_says_the_outcome_is_u
     let entry = service.entry(&id).await.unwrap();
     let open = || serde_json::from_str(r#"{"network":{"mode":"open"}}"#).unwrap();
     let labels = || serde_json::from_str(r#"{"labels":{"team":"a"}}"#).unwrap();
-    type Case = (
-        &'static str,
-        fn() -> UpdateRequest,
-        Vec<Option<PersistFault>>,
-        u16,
-    );
     let cases: [Case; 5] = [
         ("switch refused", open, vec![None, None], 422),
         (
@@ -1736,9 +1736,20 @@ fn summary_json(service: &Service, entry: &Arc<Entry>) -> serde_json::Value {
     serde_json::to_value(service.summary(entry).unwrap()).unwrap()
 }
 
+async fn assert_closed(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    use tokio::io::AsyncReadExt;
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn narrowing_a_started_sandbox_records_one_network_change_at_the_summary_time() {
-    use tokio::io::AsyncReadExt;
     let proxy = holding_proxy().await;
     let records = Records::default();
     let daemon = crate::testing::Daemon::with_guest();
@@ -1770,14 +1781,7 @@ async fn narrowing_a_started_sandbox_records_one_network_change_at_the_summary_t
     let before = now_ms();
     let updated = service.update(&id, narrower()).await.unwrap();
     let after = now_ms();
-    let mut byte = [0u8; 1];
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), dropped.read(&mut byte))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
+    assert_closed(&mut dropped).await;
     let events = all_events(&service).await;
     assert_eq!(events.len(), seen + 1, "{events:?}");
     let event = serde_json::to_value(&events[seen]).unwrap();
@@ -1816,13 +1820,7 @@ async fn narrowing_a_started_sandbox_records_one_network_change_at_the_summary_t
 
     let blocked = serde_json::from_str(r#"{"network":{"mode":"blocked"}}"#).unwrap();
     let blocked_at = service.update(&id, blocked).await.unwrap().summary.meta;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), kept.read(&mut byte))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
+    assert_closed(&mut kept).await;
     let event = next_event(&service, seen + 1).await;
     assert_eq!(
         (event.kind, event.previous_mode, event.mode, event.revoked),

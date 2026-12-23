@@ -74,6 +74,7 @@ proof fn ceil_bounds(a: int, b: int)
     assert((q + 1) * b == q * b + b) by (nonlinear_arith);
 }
 
+#[allow(clippy::bool_to_int_with_if)]
 fn div_ceil(a: u64, b: u64) -> (r: u64)
     requires
         b > 0,
@@ -152,6 +153,7 @@ impl Layout {
         ceil(self.size as int, CLUSTER as int)
     }
 
+    #[allow(clippy::use_self)]
     pub(crate) fn for_size(size: u64) -> (r: Option<Layout>)
         ensures
             r is Some == (0 < size <= MAX_SIZE),
@@ -212,6 +214,7 @@ impl Layout {
         ceil_bounds(self.refblocks * ENTRY_BYTES, CLUSTER as int);
     }
 
+    #[allow(clippy::unused_self)]
     pub(crate) fn reftable(&self) -> (r: u64)
         ensures
             r == 1,
@@ -354,6 +357,7 @@ impl Mapper {
         self.consistent()
     }
 
+    #[allow(clippy::use_self)]
     pub(crate) fn new(layout: Layout) -> (r: Option<Mapper>)
         ensures
             r matches Some(mapper) ==> mapper.layout == layout && mapper.tables == 0 && mapper.mappings@.len() == 0,
@@ -369,6 +373,7 @@ impl Mapper {
         Some(Mapper { layout, tables: 0, referenced, mappings: Vec::new() })
     }
 
+    #[allow(clippy::use_self)]
     pub(crate) fn table(self, entries: &[u64]) -> (r: Result<Mapper, Damage>)
         ensures
             r matches Ok(next) ==> next.layout == self.layout && next.tables == self.tables + 1
@@ -457,6 +462,7 @@ impl Mapper {
         Ok(Mapper { layout, tables: tables + 1, referenced, mappings })
     }
 
+    #[allow(clippy::bool_to_int_with_if)]
     pub(crate) fn refcounts(&self) -> (r: (Vec<u16>, u64))
         ensures
             r.0@.len() == self.layout.covered(),

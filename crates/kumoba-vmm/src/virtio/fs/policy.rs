@@ -87,7 +87,7 @@ pub const FUSE_COPY_FILE_RANGE: u32 = 47;
 pub const FUSE_ROOT_ID: u64 = 1;
 
 /// Portable POSIX open-flag bit masks used in FUSE `open`/`create` messages
-/// (Linux x86_64 & aarch64 ABI values for access mode and creation flags).
+/// (Linux `x86_64` & aarch64 ABI values for access mode and creation flags).
 pub const LINUX_O_ACCMODE: u32 = 0o3;
 /// Read-only access mode (`0`).
 pub const LINUX_O_RDONLY: u32 = 0o0;
@@ -119,6 +119,7 @@ pub open spec fn safe_component_spec(name: Seq<u8>) -> bool {
 ///
 /// Formally verified to return `true` **if and only if** `safe_component_spec`
 /// holds (rejecting empty names, `"."`, `".."`, slashes, NUL bytes, and >255 bytes).
+#[must_use]
 pub fn is_safe_single_component(name: &[u8]) -> (ok: bool)
     ensures
         ok <==> safe_component_spec(name@),
@@ -172,6 +173,7 @@ pub open spec fn is_write_opcode_spec(opcode: u32) -> bool {
 ///
 /// Formally verified to reject every mutating opcode when `read_only == true`,
 /// regardless of guest mount flags (even after `mount -o remount,rw`).
+#[must_use]
 pub fn opcode_permitted(opcode: u32, read_only: bool) -> (ok: bool)
     ensures
         read_only ==> (!ok <==> is_write_opcode_spec(opcode)),
@@ -209,6 +211,7 @@ pub open spec fn has_write_open_flags_spec(flags: u32) -> bool {
 ///
 /// Formally verified to reject `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_EXCL`,
 /// `O_TRUNC`, and `O_APPEND` on any read-only share.
+#[must_use]
 pub fn open_flags_permitted(flags: u32, read_only: bool) -> (ok: bool)
     ensures
         read_only ==> (ok <==> !has_write_open_flags_spec(flags)),
@@ -234,6 +237,7 @@ pub fn open_flags_permitted(flags: u32, read_only: bool) -> (ok: bool)
 ///    returned access mode is strictly `O_RDONLY`.
 /// 3. Only the safe access mode (`O_RDONLY`/`O_WRONLY`/`O_RDWR`), `O_APPEND`,
 ///    and `O_NONBLOCK` bits are preserved.
+#[must_use]
 pub fn sanitize_restore_open_flags(flags: u32, read_only: bool) -> (res: Option<u32>)
     ensures
         match res {
@@ -301,6 +305,7 @@ pub struct InodeRefCount {
 
 impl InodeRefCount {
     /// Creates a new inode counter with initial `lookups = 1`.
+    #[must_use]
     pub fn new(nodeid: u64) -> (rc: Self)
         ensures
             rc.nodeid == nodeid,
@@ -345,6 +350,7 @@ impl InodeRefCount {
 
 /// Validates a multi-segment relative path stored in snapshots (empty for root,
 /// or `/`-separated segments each passing Verus-verified [`is_safe_single_component`]).
+#[must_use]
 pub fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty() {
         return true;

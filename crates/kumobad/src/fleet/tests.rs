@@ -164,10 +164,19 @@ fn serve_api(socket: &std::path::Path, service: &Arc<Service>) -> tokio::task::J
     })
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+            out
+        })
+}
+
 struct TestFleet {
     fleet: Arc<Fleet>,
     sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl TestFleet {
@@ -192,11 +201,7 @@ impl TestFleet {
         let fleet = Arc::new(fleet);
         *fleet.public_url.write().unwrap() = Some("https://fleet.example:7799".into());
         let sender = connect(fleet.clone(), Listener::Api).await;
-        Self {
-            fleet,
-            sender,
-            _dir: dir,
-        }
+        Self { fleet, sender, dir }
     }
 
     async fn poll(&self) {
@@ -400,8 +405,7 @@ async fn mixed_fleet_places_auto_hibernation_only_on_x86_linux() {
             json!({"running": 0, "maxRunning": slots}),
             200,
             json!({"id": "sbx"}),
-        )
-        .await;
+        );
         dirs.push(dir);
         hosts.push(NewHost {
             host_id: id.into(),
@@ -604,8 +608,7 @@ async fn a_host_that_refuses_the_memory_passes_the_create_to_the_next_one() {
         json!({"running": 0, "maxRunning": 10}),
         422,
         json!({"error": "exceeds_host_memory", "message": "too big"}),
-    )
-    .await;
+    );
     let tiny = || NewHost {
         host_id: "tiny".into(),
         url: format!("unix://{}", socket.display()),
@@ -819,13 +822,13 @@ async fn placement_follows_labels_images_and_drains() {
         "{body}"
     );
     let (_, _, hosts) = fleet.call("GET", "/v1/fleet/hosts", Value::Null).await;
-    let states: Vec<&str> = hosts["hosts"]
+    let host_states: Vec<&str> = hosts["hosts"]
         .as_array()
         .unwrap()
         .iter()
         .map(|host| host["state"].as_str().unwrap())
         .collect();
-    assert_eq!(states, ["draining", "draining"]);
+    assert_eq!(host_states, ["draining", "draining"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -879,11 +882,11 @@ async fn a_host_that_stops_answering_is_host_unavailable_while_the_other_works()
         .await;
     assert_eq!(status, 200);
     assert!(created["id"].as_str().unwrap().starts_with(&kept.id));
-    let (status, _, list) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
+    let (status, _, sandboxes) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
     assert_eq!(status, 200);
-    assert_eq!(list["truncated"], true);
-    assert_eq!(list["unavailableHosts"], json!([lost.id]));
-    assert_eq!(list["sandboxes"].as_array().unwrap().len(), 1);
+    assert_eq!(sandboxes["truncated"], true);
+    assert_eq!(sandboxes["unavailableHosts"], json!([lost.id]));
+    assert_eq!(sandboxes["sandboxes"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1034,7 +1037,10 @@ async fn fake_preview() -> (String, tokio::sync::mpsc::UnboundedReceiver<(String
                                     .header("upgrade", "websocket")
                                     .body(Full::new(Bytes::new()));
                             }
-                            if request.uri().path().ends_with(".html") {
+                            if std::path::Path::new(request.uri().path())
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
+                            {
                                 return hyper::Response::builder()
                                     .status(200)
                                     .header("content-type", "text/html")
@@ -1060,41 +1066,19 @@ async fn fake_preview() -> (String, tokio::sync::mpsc::UnboundedReceiver<(String
     (format!("http://{address}"), requests)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn previews_go_to_their_host_with_websockets_and_redirects() {
+async fn assert_websocket_echo(fleet: Arc<Fleet>, host_id: &str) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let host = TestHost::new(1, &[]).await;
-    let (preview_url, mut requests) = fake_preview().await;
-    let mut fleet = TestFleet::new(&[host.new_host(Some(preview_url))]).await;
-    let mut browser = connect(fleet.fleet.clone(), Listener::Browser).await;
-    let request = Request::get(format!("/v1/preview/{}/tok/page?q=2", host.id))
-        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let response = browser.send_request(request).await.unwrap();
-    assert_eq!(response.status(), 302);
-    assert_eq!(
-        response.headers()["location"],
-        format!("/v1/preview/{}/tok/next?x=1", host.id).as_str()
-    );
-    assert_eq!(
-        requests.recv().await.unwrap(),
-        ("/v1/preview/tok/page?q=2".to_string(), false),
-        "the host saw another path, or the fleet token"
-    );
-    let (server, client) = UnixStream::pair().unwrap();
+    let (server, mut client) = UnixStream::pair().unwrap();
     crate::listen::serve(
         server,
-        fleet.fleet.clone(),
+        fleet,
         Listener::Browser,
         crate::listen::Limits::default(),
     );
-    let mut client = client;
     client
         .write_all(
             format!(
-                "GET /v1/preview/{}/tok/stream HTTP/1.1\r\nhost: fleet\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-                host.id
+                "GET /v1/preview/{host_id}/tok/stream HTTP/1.1\r\nhost: fleet\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
             )
             .as_bytes(),
         )
@@ -1118,6 +1102,30 @@ async fn previews_go_to_their_host_with_websockets_and_redirects() {
         .unwrap()
         .unwrap();
     assert_eq!(&echoed, b"frame");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn previews_go_to_their_host_with_websockets_and_redirects() {
+    let host = TestHost::new(1, &[]).await;
+    let (preview_url, mut requests) = fake_preview().await;
+    let mut fleet = TestFleet::new(&[host.new_host(Some(preview_url))]).await;
+    let mut browser = connect(fleet.fleet.clone(), Listener::Browser).await;
+    let request = Request::get(format!("/v1/preview/{}/tok/page?q=2", host.id))
+        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = browser.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 302);
+    assert_eq!(
+        response.headers()["location"],
+        format!("/v1/preview/{}/tok/next?x=1", host.id).as_str()
+    );
+    assert_eq!(
+        requests.recv().await.unwrap(),
+        ("/v1/preview/tok/page?q=2".to_string(), false),
+        "the host saw another path, or the fleet token"
+    );
+    assert_websocket_echo(fleet.fleet.clone(), &host.id).await;
     let (status, _, body) = fleet
         .call("GET", "/v1/preview/nohost/tok/", Value::Null)
         .await;
@@ -1187,8 +1195,8 @@ async fn hosts_file_changes_reach_a_running_fleet() {
     let second = TestHost::new(1, &[]).await;
     let fleet = TestFleet::new(&[first.new_host(None)]).await;
     let store = Store::open(
-        fleet._dir.path().join("hosts.json"),
-        &fleet._dir.path().join("key"),
+        fleet.dir.path().join("hosts.json"),
+        &fleet.dir.path().join("key"),
     )
     .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1266,10 +1274,7 @@ impl TlsHost {
         use rustls::pki_types::{CertificateDer, pem::PemObject};
         use sha2::Digest;
         let der = CertificateDer::from_pem_slice(self.server.pem.as_bytes()).unwrap();
-        sha2::Sha256::digest(der.as_ref())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        hex(&sha2::Sha256::digest(der.as_ref()))
     }
 
     fn new_host(&self, credentials: Credentials) -> NewHost {
@@ -1487,15 +1492,15 @@ async fn a_shell_is_forwarded_as_an_upgrade() {
     );
 }
 
-async fn old_host(info: Option<Value>) -> (PathBuf, tempfile::TempDir) {
-    fake_host(info, 404).await
+fn old_host(info: Option<Value>) -> (PathBuf, tempfile::TempDir) {
+    fake_host(info, 404)
 }
 
-async fn fake_host(info: Option<Value>, create_status: u16) -> (PathBuf, tempfile::TempDir) {
-    fake_host_serving(info, create_status, None).await
+fn fake_host(info: Option<Value>, create_status: u16) -> (PathBuf, tempfile::TempDir) {
+    fake_host_serving(info, create_status, None)
 }
 
-async fn fake_host_serving(
+fn fake_host_serving(
     info: Option<Value>,
     create_status: u16,
     metrics: Option<(&'static str, &'static str)>,
@@ -1551,7 +1556,7 @@ async fn fake_host_serving(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hosts_outside_the_version_window_are_refused_with_the_versions() {
-    let (socket, _dir) = old_host(None).await;
+    let (socket, _dir) = old_host(None);
     let credentials = Credentials {
         token: "t".into(),
         ..Credentials::default()
@@ -1576,8 +1581,7 @@ async fn hosts_outside_the_version_window_are_refused_with_the_versions() {
 
     let (socket, _dir) = old_host(Some(json!({
         "hostId": "ancient", "version": "0.1.0", "images": [{"name": "default"}], "labels": {}
-    })))
-    .await;
+    })));
     let url = format!("unix://{}", socket.display());
     let error = super::identify(&url, None, &credentials).await.unwrap_err();
     assert!(
@@ -1611,8 +1615,7 @@ async fn a_host_shutting_down_sends_the_create_to_the_next() {
             "images": [{"name": "default"}], "labels": {}, "draining": false
         })),
         503,
-    )
-    .await;
+    );
     let kept = TestHost::new(1, &[]).await;
     let closing = NewHost {
         host_id: "closing".into(),
@@ -1726,7 +1729,7 @@ async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
         host("idle", Some("macos"), 0, 3, 0),
         host("older", None, 0, 1, 2),
     ] {
-        let (socket, dir) = macos_host(info, capacity).await;
+        let (socket, dir) = macos_host(info, capacity);
         dirs.push(dir);
         hosts.push(NewHost {
             host_id: id,
@@ -1768,7 +1771,7 @@ async fn reporting_fleet(hosts: Vec<(&str, Value, Value)>) -> (TestFleet, Vec<te
             "hostId": id, "version": super::health::VERSION, "labels": {}, "draining": false,
             "images": [image]
         });
-        let (socket, dir) = macos_host(info, capacity).await;
+        let (socket, dir) = macos_host(info, capacity);
         dirs.push(dir);
         added.push(NewHost {
             host_id: id.to_string(),
@@ -1868,11 +1871,11 @@ async fn the_fleet_capacity_total_stops_at_the_largest_number() {
     );
 }
 
-async fn macos_host(info: Value, capacity: Value) -> (PathBuf, tempfile::TempDir) {
-    scripted_host(info, capacity, 200, json!({"ok": true})).await
+fn macos_host(info: Value, capacity: Value) -> (PathBuf, tempfile::TempDir) {
+    scripted_host(info, capacity, 200, json!({"ok": true}))
 }
 
-async fn scripted_host(
+fn scripted_host(
     info: Value,
     capacity: Value,
     create_status: u16,
@@ -1915,57 +1918,100 @@ struct PairingHost {
     previews: Arc<std::sync::Mutex<Vec<bool>>>,
 }
 
+fn build_pairing_tls() -> (
+    String,
+    Arc<rcgen::CertifiedIssuer<'static, rcgen::KeyPair>>,
+    tokio_rustls::TlsAcceptor,
+) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair,
+        KeyUsagePurpose, SanType,
+    };
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sha2::Digest;
+    let server_key = KeyPair::generate().unwrap();
+    let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    server_params
+        .subject_alt_names
+        .push(SanType::IpAddress([127, 0, 0, 1].into()));
+    let server = server_params.self_signed(&server_key).unwrap();
+    let fingerprint = hex(&sha2::Sha256::digest(server.der().as_ref()));
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "client CA");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca =
+        Arc::new(CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.der().clone()).unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        crate::dial::provider(),
+    )
+    .allow_unauthenticated()
+    .build()
+    .unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::dial::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![server.der().clone()],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    (
+        fingerprint,
+        ca,
+        tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+    )
+}
+
+fn handle_pair_body(
+    body: &Value,
+    unused: &std::sync::Mutex<std::collections::HashSet<String>>,
+    ca: &rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
+    id: &str,
+) -> (u16, Value) {
+    use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa};
+    let token = body["pairingToken"].as_str().unwrap_or("").to_string();
+    if unused.lock().unwrap().remove(&token) {
+        let csr = rcgen::CertificateSigningRequestParams::from_pem(body["csr"].as_str().unwrap())
+            .unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(
+            DnType::CommonName,
+            body["name"].as_str().unwrap_or("kumobad-fleet"),
+        );
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.signed_by(&csr.public_key, ca).unwrap();
+        (
+            200,
+            json!({
+                "certificate": cert.pem(), "caCertificate": ca.pem(),
+                "token": "paired-token", "hostId": id,
+                "name": body["name"], "notAfterMs": 1_900_000_000_000u64
+            }),
+        )
+    } else {
+        (
+            403,
+            json!({"error": "forbidden", "message": "pairing token is invalid, used or expired"}),
+        )
+    }
+}
+
 impl PairingHost {
     async fn new(host_id: &str) -> Self {
         Self::running(host_id, super::health::VERSION).await
     }
 
     async fn running(host_id: &str, version: &'static str) -> Self {
-        use rcgen::{
-            BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
-            IsCa, KeyPair, KeyUsagePurpose, SanType,
-        };
-        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-        use sha2::Digest;
-        let server_key = KeyPair::generate().unwrap();
-        let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-        server_params
-            .subject_alt_names
-            .push(SanType::IpAddress([127, 0, 0, 1].into()));
-        let server = server_params.self_signed(&server_key).unwrap();
-        let fingerprint: String = sha2::Sha256::digest(server.der().as_ref())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca_params
-            .distinguished_name
-            .push(DnType::CommonName, "client CA");
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let ca = Arc::new(
-            CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap(),
-        );
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ca.der().clone()).unwrap();
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            crate::dial::provider(),
-        )
-        .allow_unauthenticated()
-        .build()
-        .unwrap();
-        let mut config = rustls::ServerConfig::builder_with_provider(crate::dial::provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(
-                vec![server.der().clone()],
-                PrivateKeyDer::from(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
-            )
-            .unwrap();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (fingerprint, ca, acceptor) = build_pairing_tls();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let tokens = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -1980,8 +2026,8 @@ impl PairingHost {
                 let verified = stream.get_ref().1.peer_certificates().is_some();
                 let seen = seen.clone();
                 let (ca, unused, id) = (ca.clone(), unused.clone(), id.clone());
-                let service = hyper::service::service_fn(
-                    move |request: Request<hyper::body::Incoming>| {
+                let service =
+                    hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
                         let (ca, unused, id) = (ca.clone(), unused.clone(), id.clone());
                         let seen = seen.clone();
                         async move {
@@ -2001,35 +2047,7 @@ impl PairingHost {
                                     &request.into_body().collect().await.unwrap().to_bytes(),
                                 )
                                 .unwrap();
-                                let token = body["pairingToken"].as_str().unwrap_or("").to_string();
-                                if !unused.lock().unwrap().remove(&token) {
-                                    (
-                                        403,
-                                        json!({"error": "forbidden", "message": "pairing token is invalid, used or expired"}),
-                                    )
-                                } else {
-                                    let csr = rcgen::CertificateSigningRequestParams::from_pem(
-                                        body["csr"].as_str().unwrap(),
-                                    )
-                                    .unwrap();
-                                    let mut params = CertificateParams::default();
-                                    params.distinguished_name.push(
-                                        DnType::CommonName,
-                                        body["name"].as_str().unwrap_or("kumobad-fleet"),
-                                    );
-                                    params.is_ca = IsCa::ExplicitNoCa;
-                                    params.extended_key_usages =
-                                        vec![ExtendedKeyUsagePurpose::ClientAuth];
-                                    let cert = params.signed_by(&csr.public_key, &*ca).unwrap();
-                                    (
-                                        200,
-                                        json!({
-                                            "certificate": cert.pem(), "caCertificate": ca.pem(),
-                                            "token": "paired-token", "hostId": id,
-                                            "name": body["name"], "notAfterMs": 1_900_000_000_000u64
-                                        }),
-                                    )
-                                }
+                                handle_pair_body(&body, &unused, &ca, &id)
                             } else if !verified || !bearer {
                                 (401, json!({"error": "unauthorized"}))
                             } else {
@@ -2050,8 +2068,7 @@ impl PairingHost {
                                 .status(status)
                                 .body(Full::new(Bytes::from(body.to_string())))
                         }
-                    },
-                );
+                    });
                 tokio::spawn(
                     hyper::server::conn::http1::Builder::new()
                         .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
@@ -2224,7 +2241,7 @@ fn explicit_flags_then_the_new_code_then_the_saved_entry_set_a_repairs_urls() {
     );
     let with_preview = super::pairing::Code {
         preview_url: Some("https://new:7789".into()),
-        ..code.clone()
+        ..code
     };
     assert_eq!(
         super::endpoints(&options(None, None), &with_preview, Some(&saved))
@@ -2256,10 +2273,7 @@ async fn slow_pairing_host(reply: &'static [u8], stall: bool) -> (String, String
         .subject_alt_names
         .push(SanType::IpAddress([127, 0, 0, 1].into()));
     let cert = params.self_signed(&key).unwrap();
-    let fingerprint: String = sha2::Sha256::digest(cert.der().as_ref())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let fingerprint = hex(&sha2::Sha256::digest(cert.der().as_ref()));
     let mut config = rustls::ServerConfig::builder_with_provider(crate::dial::provider())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -2337,7 +2351,7 @@ async fn a_pairing_code_whose_fingerprint_does_not_match_spends_nothing() {
         1,
         "the token was spent on the wrong host"
     );
-    assert!(store.load().unwrap().is_empty());
+    assert_eq!(store.load().unwrap(), Vec::new());
     super::add_host(&store, pairing_options(code))
         .await
         .unwrap();
@@ -2402,10 +2416,120 @@ struct RawHost {
     _dir: tempfile::TempDir,
 }
 
+async fn read_raw_head(stream: &mut UnixStream) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        let count = stream.read(&mut chunk).await.ok()?;
+        if count == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..count]);
+        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+    let length: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buffer.len() < head_end + length {
+        let count = stream.read(&mut chunk).await.ok()?;
+        if count == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..count]);
+    }
+    Some(head)
+}
+
+async fn serve_raw_connection(
+    mut stream: UnixStream,
+    state: Arc<std::sync::atomic::AtomicBool>,
+    counted: Arc<std::sync::atomic::AtomicUsize>,
+    recorded: Arc<std::sync::Mutex<Vec<String>>>,
+    id: String,
+    misbehave: Misbehave,
+    on: &'static str,
+) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
+    let Some(head) = read_raw_head(&mut stream).await else {
+        return;
+    };
+    let mut words = head.split_whitespace();
+    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let target = path.to_string();
+    let path = path.split('?').next().unwrap_or("");
+    if path == on {
+        recorded.lock().unwrap().push(target.clone());
+        if method == "POST" {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        match misbehave {
+            Misbehave::Hang => {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                return;
+            }
+            Misbehave::ReadAndDrop => return,
+            Misbehave::NotJson => {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 8\r\nconnection: close\r\n\r\nnot json")
+                    .await;
+                return;
+            }
+            Misbehave::HeadersOnly => {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                return;
+            }
+            Misbehave::Late => {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let asked = target.contains("dryRun=true");
+                let _ = stream.write_all(prune_reply(asked, 7).as_bytes()).await;
+                return;
+            }
+            Misbehave::Contrary => {
+                let asked = target.contains("dryRun=true");
+                let _ = stream.write_all(prune_reply(!asked, 0).as_bytes()).await;
+                return;
+            }
+        }
+    }
+    let body = match path {
+        "/healthz" if !state.load(Ordering::SeqCst) => {
+            let _ = stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .await;
+            return;
+        }
+        "/v1/info" => json!({
+            "hostId": id, "version": super::health::VERSION, "labels": {},
+            "draining": false,
+            "images": [{"name": "default", "kind": "linux"}, {"name": "special", "kind": "linux"}]
+        }),
+        "/v1/capacity" => json!({"running": 0, "maxRunning": 50}),
+        _ => json!({"ok": true}),
+    }
+    .to_string();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(reply.as_bytes()).await;
+}
+
 impl RawHost {
-    async fn new(id: &str, misbehave: Misbehave, on: &'static str) -> Self {
-        use std::sync::atomic::Ordering;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    fn new(id: &str, misbehave: Misbehave, on: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("raw.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -2415,106 +2539,16 @@ impl RawHost {
         let (state, counted, id) = (healthy.clone(), posts.clone(), id.to_string());
         let recorded = targets.clone();
         tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let (state, counted, id) = (state.clone(), counted.clone(), id.clone());
-                let recorded = recorded.clone();
-                tokio::spawn(async move {
-                    let mut buffer = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    let head_end = loop {
-                        let Ok(count) = stream.read(&mut chunk).await else {
-                            return;
-                        };
-                        if count == 0 {
-                            return;
-                        }
-                        buffer.extend_from_slice(&chunk[..count]);
-                        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break end + 4;
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
-                    let length: usize = head
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    while buffer.len() < head_end + length {
-                        let Ok(count) = stream.read(&mut chunk).await else {
-                            return;
-                        };
-                        if count == 0 {
-                            return;
-                        }
-                        buffer.extend_from_slice(&chunk[..count]);
-                    }
-                    let mut words = head.split_whitespace();
-                    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-                    let target = path.to_string();
-                    let path = path.split('?').next().unwrap_or("");
-                    if path == on {
-                        recorded.lock().unwrap().push(target.clone());
-                        if method == "POST" {
-                            counted.fetch_add(1, Ordering::SeqCst);
-                        }
-                        match misbehave {
-                            Misbehave::Hang => {
-                                tokio::time::sleep(Duration::from_secs(600)).await;
-                                return;
-                            }
-                            Misbehave::ReadAndDrop => return,
-                            Misbehave::NotJson => {
-                                let _ = stream
-                                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 8\r\nconnection: close\r\n\r\nnot json")
-                                    .await;
-                                return;
-                            }
-                            Misbehave::HeadersOnly => {
-                                let _ = stream
-                                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{")
-                                    .await;
-                                tokio::time::sleep(Duration::from_secs(600)).await;
-                                return;
-                            }
-                            Misbehave::Late => {
-                                tokio::time::sleep(Duration::from_millis(1500)).await;
-                                let asked = target.contains("dryRun=true");
-                                let _ = stream.write_all(prune_reply(asked, 7).as_bytes()).await;
-                                return;
-                            }
-                            Misbehave::Contrary => {
-                                let asked = target.contains("dryRun=true");
-                                let _ = stream.write_all(prune_reply(!asked, 0).as_bytes()).await;
-                                return;
-                            }
-                        }
-                    }
-                    let body = match path {
-                        "/healthz" if !state.load(Ordering::SeqCst) => {
-                            let _ = stream
-                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
-                                .await;
-                            return;
-                        }
-                        "/v1/info" => json!({
-                            "hostId": id, "version": super::health::VERSION, "labels": {},
-                            "draining": false,
-                            "images": [{"name": "default", "kind": "linux"}, {"name": "special", "kind": "linux"}]
-                        }),
-                        "/v1/capacity" => json!({"running": 0, "maxRunning": 50}),
-                        _ => json!({"ok": true}),
-                    }
-                    .to_string();
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(reply.as_bytes()).await;
-                });
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_raw_connection(
+                    stream,
+                    state.clone(),
+                    counted.clone(),
+                    recorded.clone(),
+                    id.clone(),
+                    misbehave,
+                    on,
+                ));
             }
         });
         Self {
@@ -2542,7 +2576,7 @@ impl RawHost {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_that_hangs_on_a_merged_read_is_left_out_after_the_read_timeout() {
-    let hung = RawHost::new("hung", Misbehave::Hang, "/v1/sandboxes").await;
+    let hung = RawHost::new("hung", Misbehave::Hang, "/v1/sandboxes");
     let kept = TestHost::new(1, &[]).await;
     let mut fleet = TestFleet::new(&[hung.new_host("hung"), kept.new_host(None)]).await;
     let (status, _, list) = tokio::time::timeout(
@@ -2557,7 +2591,7 @@ async fn a_host_that_hangs_on_a_merged_read_is_left_out_after_the_read_timeout()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_waiting_on_a_host_ends_once_the_host_turns_unhealthy() {
-    let hung = RawHost::new("hung", Misbehave::Hang, "/v1/sandboxes").await;
+    let hung = RawHost::new("hung", Misbehave::Hang, "/v1/sandboxes");
     let fleet = TestFleet::new(&[hung.new_host("hung")]).await;
     let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
     let creating = tokio::spawn(async move {
@@ -2591,7 +2625,7 @@ async fn a_call_waiting_on_a_host_ends_once_the_host_turns_unhealthy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_create_the_host_read_but_never_answered_is_not_placed_again() {
-    let dropping = RawHost::new("dropping", Misbehave::ReadAndDrop, "/v1/sandboxes").await;
+    let dropping = RawHost::new("dropping", Misbehave::ReadAndDrop, "/v1/sandboxes");
     let other = TestHost::new(1, &[]).await;
     let mut fleet = TestFleet::new(&[dropping.new_host("dropping"), other.new_host(None)]).await;
     let (status, _, body) = fleet
@@ -2644,8 +2678,7 @@ async fn a_forwarded_call_the_host_read_but_never_answered_may_have_run() {
         "dropping",
         Misbehave::ReadAndDrop,
         "/v1/sandboxes/sbx-1/start",
-    )
-    .await;
+    );
     let mut fleet = TestFleet::new(&[start.new_host("dropping")]).await;
     let (status, _, body) = fleet
         .call("POST", "/v1/sandboxes/dropping.sbx-1/start", Value::Null)
@@ -2663,7 +2696,7 @@ async fn a_forwarded_call_the_host_read_but_never_answered_may_have_run() {
         "{body}"
     );
 
-    let read = RawHost::new("reading", Misbehave::ReadAndDrop, "/v1/sandboxes/sbx-1").await;
+    let read = RawHost::new("reading", Misbehave::ReadAndDrop, "/v1/sandboxes/sbx-1");
     let mut fleet = TestFleet::new(&[read.new_host("reading")]).await;
     let (status, _, body) = fleet
         .call("GET", "/v1/sandboxes/reading.sbx-1", Value::Null)
@@ -2682,8 +2715,7 @@ async fn a_forwarded_call_the_host_read_but_never_answered_may_have_run() {
         "stalling",
         Misbehave::HeadersOnly,
         "/v1/sandboxes/sbx-1/stop",
-    )
-    .await;
+    );
     let fleet = TestFleet::new(&[stalling.new_host("stalling")]).await;
     let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
     let stopping = tokio::spawn(async move {
@@ -2716,7 +2748,7 @@ async fn a_forwarded_call_the_host_read_but_never_answered_may_have_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_the_host_answered_with_something_other_than_json_may_have_run() {
-    let start = RawHost::new("garbled", Misbehave::NotJson, "/v1/sandboxes/sbx-1/start").await;
+    let start = RawHost::new("garbled", Misbehave::NotJson, "/v1/sandboxes/sbx-1/start");
     let mut fleet = TestFleet::new(&[start.new_host("garbled")]).await;
     let (status, _, body) = fleet
         .call("POST", "/v1/sandboxes/garbled.sbx-1/start", Value::Null)
@@ -2726,7 +2758,7 @@ async fn a_change_the_host_answered_with_something_other_than_json_may_have_run(
         (503, Some("host_unavailable"), Some("outcome_unknown")),
         "{body}"
     );
-    let read = RawHost::new("garbled", Misbehave::NotJson, "/v1/sandboxes/sbx-1").await;
+    let read = RawHost::new("garbled", Misbehave::NotJson, "/v1/sandboxes/sbx-1");
     let mut fleet = TestFleet::new(&[read.new_host("garbled")]).await;
     let (status, _, body) = fleet
         .call("GET", "/v1/sandboxes/garbled.sbx-1", Value::Null)
@@ -2740,7 +2772,7 @@ async fn a_change_the_host_answered_with_something_other_than_json_may_have_run(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_import_the_host_read_but_never_answered_may_exist() {
-    let dropping = RawHost::new("dropping", Misbehave::ReadAndDrop, "/v1/sandboxes/import").await;
+    let dropping = RawHost::new("dropping", Misbehave::ReadAndDrop, "/v1/sandboxes/import");
     let mut fleet = TestFleet::new(&[dropping.new_host("dropping")]).await;
     let (status, _, body) = fleet.call("POST", "/v1/sandboxes/import", json!({})).await;
     assert_eq!(
@@ -2831,7 +2863,7 @@ async fn a_call_whose_tls_handshake_never_finished_never_left_the_fleet() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_create_or_import_answered_with_something_other_than_json_may_exist() {
     for (on, body) in [("/v1/sandboxes", STOPPED), ("/v1/sandboxes/import", "{}")] {
-        let garbled = RawHost::new("garbled", Misbehave::NotJson, on).await;
+        let garbled = RawHost::new("garbled", Misbehave::NotJson, on);
         let mut fleet = TestFleet::new(&[garbled.new_host("garbled")]).await;
         let (status, _, answer) = fleet
             .call("POST", on, serde_json::from_str(body).unwrap())
@@ -2856,7 +2888,7 @@ async fn a_create_or_import_answered_with_something_other_than_json_may_exist() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_create_whose_answer_stalls_after_its_headers_ends_and_may_exist() {
-    let stalling = RawHost::new("stalling", Misbehave::HeadersOnly, "/v1/sandboxes").await;
+    let stalling = RawHost::new("stalling", Misbehave::HeadersOnly, "/v1/sandboxes");
     let fleet = TestFleet::new(&[stalling.new_host("stalling")]).await;
     let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
     let creating = tokio::spawn(async move {
@@ -2945,8 +2977,8 @@ async fn merged_cursors_forget_a_host_removed_from_the_fleet() {
     assert!(expected[&first.id].is_some());
     assert!(expected.remove(&second.id).flatten().is_some());
     let store = Store::open(
-        fleet._dir.path().join("hosts.json"),
-        &fleet._dir.path().join("key"),
+        fleet.dir.path().join("hosts.json"),
+        &fleet.dir.path().join("key"),
     )
     .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3188,7 +3220,7 @@ async fn a_shell_reaches_101_through_the_fleet_and_relays_frames() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_secrets_says_which_hosts_did_and_did_not() {
-    let hung = RawHost::new("hung", Misbehave::Hang, "/v1/secrets/delete").await;
+    let hung = RawHost::new("hung", Misbehave::Hang, "/v1/secrets/delete");
     let kept = TestHost::new(1, &[]).await;
     let mut fleet = TestFleet::new(&[hung.new_host("hung"), kept.new_host(None)]).await;
     let (status, _, body) = fleet
@@ -3206,7 +3238,7 @@ async fn deleting_secrets_says_which_hosts_did_and_did_not() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_image_only_an_unhealthy_host_serves_is_host_unavailable() {
-    let lost = RawHost::new("lost", Misbehave::Hang, "/never").await;
+    let lost = RawHost::new("lost", Misbehave::Hang, "/never");
     let kept = TestHost::new(1, &[]).await;
     let mut fleet = TestFleet::new(&[lost.new_host("lost"), kept.new_host(None)]).await;
     lost.healthy
@@ -3231,78 +3263,13 @@ async fn an_image_only_an_unhealthy_host_serves_is_host_unavailable() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn fleet_metrics_show_each_host_and_relay_what_the_hosts_report() {
-    let full = TestHost::new(1, &[]).await;
-    let gone = TestHost::new(1, &[]).await;
-    let (socket, _dir) = fake_host(
-        Some(json!({
-            "hostId": "older", "version": super::health::VERSION,
-            "images": [{"name": "default"}], "labels": {}, "draining": false
-        })),
-        503,
-    )
-    .await;
-    let older = NewHost {
-        host_id: "older".into(),
-        url: format!("unix://{}", socket.display()),
-        preview_url: None,
-        labels: BTreeMap::new(),
-        credentials: Credentials {
-            token: "t".into(),
-            ..Credentials::default()
-        },
-    };
-    let mut fleet = TestFleet::new(&[full.new_host(None), older, gone.new_host(None)]).await;
-    gone.stop();
-    fleet.poll().await;
-    fleet.poll().await;
-    let _slot = full
-        .runtime
-        .reserve(
-            &kumoba::SandboxConfig::new(full.daemon.image()),
-            Duration::ZERO,
-        )
-        .await
-        .unwrap();
-    fleet.poll().await;
-    let (status, _, refused) = fleet
-        .call(
-            "POST",
-            "/v1/sandboxes",
-            json!({"image": "default", "start": true}),
-        )
-        .await;
-    assert_eq!(status, 429, "{refused}");
-    let stopped = full
-        .service
-        .create(serde_json::from_str(STOPPED).unwrap(), false)
-        .await
-        .unwrap();
-    let (status, _, forwarded) = fleet
-        .call(
-            "POST",
-            &format!("/v1/sandboxes/{}.{}/start", full.id, stopped.meta.id),
-            Value::Null,
-        )
-        .await;
-    assert_eq!(status, 429, "{forwarded}");
-
-    let mut stranger = connect(fleet.fleet.clone(), Listener::Api).await;
-    let unauthorized = Request::get("/metrics")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    assert_eq!(reply(&mut stranger, unauthorized).await.0, 401);
-    let (status, _, text) = fleet.call("GET", "/metrics", Value::Null).await;
-    assert_eq!(status, 200);
-    let text = text.as_str().unwrap().to_string();
-    crate::metrics::tests::check_format(&text);
+fn assert_fleet_metrics(text: &str, full_id: &str, gone_id: &str) {
+    crate::metrics::tests::check_format(text);
     let samples: BTreeMap<&str, &str> = text
         .lines()
         .filter(|line| !line.starts_with('#'))
         .map(|line| line.rsplit_once(' ').unwrap())
         .collect();
-    let (full_id, gone_id) = (full.id.as_str(), gone.id.as_str());
     for (series, value) in [
         (
             format!("kumobad_fleet_host_state{{host=\"{full_id}\",state=\"active\"}}"),
@@ -3374,6 +3341,72 @@ async fn fleet_metrics_show_each_host_and_relay_what_the_hosts_report() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn fleet_metrics_show_each_host_and_relay_what_the_hosts_report() {
+    let full = TestHost::new(1, &[]).await;
+    let gone = TestHost::new(1, &[]).await;
+    let (socket, _dir) = fake_host(
+        Some(json!({
+            "hostId": "older", "version": super::health::VERSION,
+            "images": [{"name": "default"}], "labels": {}, "draining": false
+        })),
+        503,
+    );
+    let older = NewHost {
+        host_id: "older".into(),
+        url: format!("unix://{}", socket.display()),
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials: Credentials {
+            token: "t".into(),
+            ..Credentials::default()
+        },
+    };
+    let mut fleet = TestFleet::new(&[full.new_host(None), older, gone.new_host(None)]).await;
+    gone.stop();
+    fleet.poll().await;
+    fleet.poll().await;
+    let _slot = full
+        .runtime
+        .reserve(
+            &kumoba::SandboxConfig::new(full.daemon.image()),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    fleet.poll().await;
+    let (status, _, refused) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "start": true}),
+        )
+        .await;
+    assert_eq!(status, 429, "{refused}");
+    let stopped = full
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    let (status, _, forwarded) = fleet
+        .call(
+            "POST",
+            &format!("/v1/sandboxes/{}.{}/start", full.id, stopped.meta.id),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 429, "{forwarded}");
+
+    let mut stranger = connect(fleet.fleet.clone(), Listener::Api).await;
+    let unauthorized = Request::get("/metrics")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(reply(&mut stranger, unauthorized).await.0, 401);
+    let (status, _, text) = fleet.call("GET", "/metrics", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_fleet_metrics(text.as_str().unwrap(), &full.id, &gone.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_host_with_a_broken_metrics_body_is_dropped_and_the_fleet_scrape_still_parses() {
     let good = TestHost::new(1, &[]).await;
     let text = "text/plain; version=0.0.4";
@@ -3408,8 +3441,7 @@ async fn a_host_with_a_broken_metrics_body_is_dropped_and_the_fleet_scrape_still
             })),
             503,
             Some((content_type, body)),
-        )
-        .await;
+        );
         held.push(dir);
         hosts.push(NewHost {
             host_id: host_id.into(),
@@ -3952,6 +3984,75 @@ fn a_code_file_or_stdin_gives_its_text_without_a_bom_or_surrounding_space() {
     assert_eq!(untouched.code.as_deref(), Some("kfp1.argument"));
 }
 
+async fn assert_bad_codes_rejected(
+    lookup: &impl Fn(&str) -> Option<std::ffi::OsString>,
+    hosts: &std::path::Path,
+    key: &std::path::Path,
+    file: &std::path::Path,
+    code: &str,
+    host: &PairingHost,
+) {
+    let stdin = std::io::Cursor::new;
+    for bad in ["", "\n", "\u{feff}", "not-a-code\n", "kfp1.!!!\n"] {
+        let error = super::add(
+            lookup,
+            &strings(&["--code-file", "-"]),
+            stdin(bad.to_string()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("not a pairing code"), "{bad:?}: {error}");
+    }
+    let error = super::add(lookup, &strings(&["kfp1.!!!"]), std::io::empty(), false)
+        .await
+        .unwrap_err();
+    assert!(error.contains("not a pairing code"), "{error}");
+    let oversized = format!("{code}{}", " ".repeat(64 * 1024));
+    let error = super::add(
+        lookup,
+        &strings(&["--code-file", "-"]),
+        stdin(oversized),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("too large"), "{error}");
+    std::fs::write(file, " ".repeat(64 * 1024 + 1)).unwrap();
+    let error = super::add(
+        lookup,
+        &strings(&["--code-file", file.to_str().unwrap()]),
+        std::io::empty(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("too large"), "{error}");
+    assert!(!key.exists(), "a bad code created the fleet key");
+    assert!(!hosts.exists(), "a bad code created the hosts file");
+    let error = super::add(
+        lookup,
+        &strings(&["--code-file", "-", "--url", "http://127.0.0.1:1"]),
+        stdin(code.to_string()),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("https://"), "{error}");
+    assert_eq!(
+        host.tokens.lock().unwrap().len(),
+        1,
+        "a refused code was spent"
+    );
+    assert_eq!(
+        Store::open(hosts.to_path_buf(), key)
+            .unwrap()
+            .load()
+            .unwrap(),
+        Vec::new()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_from_stdin_or_a_file_pairs_and_repairs_as_the_argument_does() {
     let host = PairingHost::new("piped").await;
@@ -3963,62 +4064,11 @@ async fn a_code_from_stdin_or_a_file_pairs_and_repairs_as_the_argument_does() {
         _ => None,
     };
     let store = || Store::open(hosts.clone(), &key).unwrap();
-    let stdin = |text: String| std::io::Cursor::new(text);
+    let stdin = std::io::Cursor::new;
 
     let code = host.code();
-    for bad in ["", "\n", "\u{feff}", "not-a-code\n", "kfp1.!!!\n"] {
-        let error = super::add(
-            &lookup,
-            &strings(&["--code-file", "-"]),
-            stdin(bad.into()),
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.contains("not a pairing code"), "{bad:?}: {error}");
-    }
-    let error = super::add(&lookup, &strings(&["kfp1.!!!"]), std::io::empty(), false)
-        .await
-        .unwrap_err();
-    assert!(error.contains("not a pairing code"), "{error}");
-    let oversized = format!("{code}{}", " ".repeat(64 * 1024));
-    let error = super::add(
-        &lookup,
-        &strings(&["--code-file", "-"]),
-        stdin(oversized),
-        false,
-    )
-    .await
-    .unwrap_err();
-    assert!(error.contains("too large"), "{error}");
     let file = dir.path().join("code");
-    std::fs::write(&file, " ".repeat(64 * 1024 + 1)).unwrap();
-    let error = super::add(
-        &lookup,
-        &strings(&["--code-file", file.to_str().unwrap()]),
-        std::io::empty(),
-        false,
-    )
-    .await
-    .unwrap_err();
-    assert!(error.contains("too large"), "{error}");
-    assert!(!key.exists(), "a bad code created the fleet key");
-    assert!(!hosts.exists(), "a bad code created the hosts file");
-    let error = super::add(
-        &lookup,
-        &strings(&["--code-file", "-", "--url", "http://127.0.0.1:1"]),
-        stdin(code.clone()),
-        false,
-    )
-    .await
-    .unwrap_err();
-    assert!(error.contains("https://"), "{error}");
-    assert_eq!(
-        host.tokens.lock().unwrap().len(),
-        1,
-        "a refused code was spent"
-    );
-    assert!(store().load().unwrap().is_empty());
+    assert_bad_codes_rejected(&lookup, &hosts, &key, &file, &code, &host).await;
 
     let added = super::add(
         &lookup,
@@ -4280,51 +4330,12 @@ async fn a_create_goes_to_a_host_with_disk_room_before_one_that_would_prune() {
     assert_eq!(full.sandboxes(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn pruning_every_host_reports_the_hosts_that_did_not() {
-    let hung = RawHost::new("hung", Misbehave::Hang, PRUNE).await;
-    let dropped = RawHost::new("dropped", Misbehave::ReadAndDrop, PRUNE).await;
-    let late = RawHost::new("late", Misbehave::Late, PRUNE).await;
-    let contrary = RawHost::new("contrary", Misbehave::Contrary, PRUNE).await;
-    let (older_socket, _older_dir) = fake_host(
-        Some(json!({
-            "hostId": "older", "version": super::health::VERSION,
-            "images": [{"name": "default"}], "labels": {}, "draining": false
-        })),
-        503,
-    )
-    .await;
-    let older = NewHost {
-        host_id: "older".into(),
-        url: format!("unix://{}", older_socket.display()),
-        preview_url: None,
-        labels: BTreeMap::new(),
-        credentials: Credentials {
-            token: "t".into(),
-            ..Credentials::default()
-        },
-    };
-    let kept = TestHost::new(1, &[("zone", "k")]).await;
-    let gone = TestHost::new(1, &[]).await;
-    let mut fleet = TestFleet::new(&[
-        hung.new_host("hung"),
-        dropped.new_host("dropped"),
-        late.new_host("late"),
-        contrary.new_host("contrary"),
-        older,
-        kept.new_host(None),
-        gone.new_host(None),
-    ])
-    .await;
-    gone.stop();
-    let (status, _, kept_id) = fleet
-        .call(
-            "POST",
-            "/v1/sandboxes",
-            json!({"image": "default", "placement": {"zone": "k"}}),
-        )
-        .await;
-    assert_eq!(status, 200, "{kept_id}");
+async fn assert_fleet_wide_prune(
+    fleet: &mut TestFleet,
+    kept: &TestHost,
+    gone: &TestHost,
+    kept_id: &str,
+) {
     let (status, _, body) = tokio::time::timeout(
         Duration::from_secs(5),
         fleet.call("POST", &format!("{PRUNE}?olderThanMs=0"), Value::Null),
@@ -4332,7 +4343,7 @@ async fn pruning_every_host_reports_the_hosts_that_did_not() {
     .await
     .expect("a hung host holds the prune past the read timeout");
     assert_eq!(status, 200, "{body}");
-    assert_eq!(pruned_ids(&body), [kept_id["id"].as_str().unwrap()]);
+    assert_eq!(pruned_ids(&body), [kept_id]);
     assert_eq!(body["hosts"][0]["hostId"], kept.id);
     assert_eq!(body["hosts"].as_array().unwrap().len(), 1, "{body}");
     assert_eq!(failed(&body, "hung")["mayHavePruned"], true);
@@ -4371,6 +4382,9 @@ async fn pruning_every_host_reports_the_hosts_that_did_not() {
             "a dry run deletes nothing: {body}"
         );
     }
+}
+
+async fn assert_single_host_prunes(fleet: &mut TestFleet, late: &RawHost, gone: &TestHost) {
     let (status, _, body) = fleet
         .call(
             "POST",
@@ -4461,6 +4475,54 @@ async fn pruning_every_host_reports_the_hosts_that_did_not() {
         (404, Some("not_found")),
         "an older host's own answer is relayed: {body}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pruning_every_host_reports_the_hosts_that_did_not() {
+    let hung = RawHost::new("hung", Misbehave::Hang, PRUNE);
+    let dropped = RawHost::new("dropped", Misbehave::ReadAndDrop, PRUNE);
+    let late = RawHost::new("late", Misbehave::Late, PRUNE);
+    let contrary = RawHost::new("contrary", Misbehave::Contrary, PRUNE);
+    let (older_socket, _older_dir) = fake_host(
+        Some(json!({
+            "hostId": "older", "version": super::health::VERSION,
+            "images": [{"name": "default"}], "labels": {}, "draining": false
+        })),
+        503,
+    );
+    let older = NewHost {
+        host_id: "older".into(),
+        url: format!("unix://{}", older_socket.display()),
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials: Credentials {
+            token: "t".into(),
+            ..Credentials::default()
+        },
+    };
+    let kept = TestHost::new(1, &[("zone", "k")]).await;
+    let gone = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[
+        hung.new_host("hung"),
+        dropped.new_host("dropped"),
+        late.new_host("late"),
+        contrary.new_host("contrary"),
+        older,
+        kept.new_host(None),
+        gone.new_host(None),
+    ])
+    .await;
+    gone.stop();
+    let (status, _, kept_id) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "placement": {"zone": "k"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{kept_id}");
+    assert_fleet_wide_prune(&mut fleet, &kept, &gone, kept_id["id"].as_str().unwrap()).await;
+    assert_single_host_prunes(&mut fleet, &late, &gone).await;
     let mut lost = TestFleet::new(&[dropped.new_host("dropped")]).await;
     let (status, _, body) = lost
         .call("POST", &format!("{PRUNE}?olderThanMs=0"), Value::Null)
@@ -4523,18 +4585,18 @@ async fn a_network_update_through_the_fleet_drops_the_secrets_it_no_longer_reach
         (400, Some("invalid_request")),
         "{refused}"
     );
-    let (status, _, narrowed) = fleet
+    let (status, _, updated) = fleet
         .call(
             "PATCH",
             &format!("/v1/sandboxes/{id}"),
             json!({"network": narrower, "dropUnreachableSecrets": true}),
         )
         .await;
-    assert_eq!(status, 200, "{narrowed}");
-    assert_eq!(narrowed["id"], id);
-    assert_eq!(narrowed["network"], narrower);
-    assert_eq!(narrowed["droppedSecrets"], json!(["api"]));
-    assert!(!narrowed.to_string().contains("secret-value"));
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["id"], id);
+    assert_eq!(updated["network"], narrower);
+    assert_eq!(updated["droppedSecrets"], json!(["api"]));
+    assert!(!updated.to_string().contains("secret-value"));
     let (status, _, page) = fleet.call("GET", "/v1/events", Value::Null).await;
     assert_eq!(status, 200, "{page}");
     let dropped: Vec<&Value> = page["events"]

@@ -8,6 +8,8 @@ use kumoba::{
 use std::sync::atomic::Ordering;
 use std::{collections::BTreeMap, sync::Arc};
 
+type StagedSecret = (String, HttpConnectPolicy, SecretValue, Vec<String>);
+
 impl Service {
     pub(super) fn refuse_unreachable(&self, entry: &Entry, policy: &Network) -> ApiResult<()> {
         let secrets = entry.secrets.lock().expect("secrets lock").clone();
@@ -52,7 +54,7 @@ impl Service {
         Ok((revoked, gone.into_keys().collect()))
     }
 
-    pub async fn put_secrets(&self, id: &str, specs: Vec<SecretSpec>) -> ApiResult<Vec<String>> {
+    fn stage_secrets(specs: Vec<SecretSpec>) -> ApiResult<Vec<StagedSecret>> {
         let mut staged = Vec::with_capacity(specs.len());
         let mut names = std::collections::BTreeSet::new();
         for spec in specs {
@@ -86,6 +88,11 @@ impl Service {
             }
         }
         SecretStore::check_env_names(claimed)?;
+        Ok(staged)
+    }
+
+    pub async fn put_secrets(&self, id: &str, specs: Vec<SecretSpec>) -> ApiResult<Vec<String>> {
+        let staged = Self::stage_secrets(specs)?;
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
         if staged.iter().any(|(.., env_vars)| !env_vars.is_empty()) {

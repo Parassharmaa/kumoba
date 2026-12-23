@@ -70,7 +70,7 @@ mod tests {
             u32::MAX,
             usize::MAX
         ));
-        assert!(output.is_empty());
+        assert_eq!(output, b"");
     }
 
     #[test]

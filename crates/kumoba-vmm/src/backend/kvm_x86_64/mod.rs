@@ -67,6 +67,7 @@ mod runtime {
 
     impl KvmIrqController {
         /// Creates an interrupt controller backed by `vm`.
+        #[must_use]
         pub fn new(vm: Arc<VmFd>) -> Self {
             Self { vm }
         }
@@ -157,6 +158,7 @@ mod runtime {
 
     impl MmioBus {
         /// Creates an empty MMIO bus.
+        #[must_use]
         pub fn new() -> Self {
             Self {
                 devices: Vec::new(),
@@ -169,11 +171,13 @@ mod runtime {
         }
 
         /// Returns all allocated slots (used to emit ACPI DSDT `VRT*` nodes).
+        #[must_use]
         pub fn slots(&self) -> Vec<MmioSlot> {
             self.devices.iter().map(|(slot, _)| *slot).collect()
         }
 
         /// Returns ordered Virtio device IDs attached to this bus.
+        #[must_use]
         pub fn device_ids(&self) -> Vec<u32> {
             self.devices
                 .iter()
@@ -182,6 +186,9 @@ mod runtime {
         }
 
         /// Pauses all devices synchronously, rolling back on error.
+        ///
+        /// # Errors
+        /// Returns an error if any device fails to pause or its mutex is poisoned.
         pub fn pause_all(&self) -> Result<()> {
             for (paused, (_, transport)) in self.devices.iter().enumerate() {
                 let res = transport
@@ -201,6 +208,9 @@ mod runtime {
         }
 
         /// Resumes all devices synchronously.
+        ///
+        /// # Errors
+        /// Returns an error if any device fails to resume or its mutex is poisoned.
         pub fn resume_all(&self) -> Result<()> {
             for (_, transport) in &self.devices {
                 let mut dev = transport
@@ -212,6 +222,9 @@ mod runtime {
         }
 
         /// Captures snapshots for all registered transports in bus order.
+        ///
+        /// # Errors
+        /// Returns an error if any device fails to snapshot or its mutex is poisoned.
         pub fn snapshot_all(&self) -> Result<Vec<MmioTransportSnapshot>> {
             let mut out = Vec::with_capacity(self.devices.len());
             for (_, transport) in &self.devices {
@@ -224,6 +237,10 @@ mod runtime {
         }
 
         /// Validates and stages saved transport snapshots behind the restore barrier.
+        ///
+        /// # Errors
+        /// Returns [`VmmError::InvalidConfig`] if `snaps.len()` does not match the
+        /// bus device count, or propagates any device restore validation error.
         pub fn prepare_restore_all(&self, snaps: &[MmioTransportSnapshot]) -> Result<()> {
             if snaps.len() != self.devices.len() {
                 return Err(VmmError::InvalidConfig(format!(
@@ -242,6 +259,9 @@ mod runtime {
         }
 
         /// Commits all staged device restores after `COMMIT_RESTORE`.
+        ///
+        /// # Errors
+        /// Returns an error if any device fails to commit restore or its mutex is poisoned.
         pub fn commit_restore_all(&self) -> Result<()> {
             for (_, transport) in &self.devices {
                 let mut dev = transport
@@ -291,6 +311,9 @@ mod runtime {
 
     impl KvmHypervisor {
         /// Opens `/dev/kvm`.
+        ///
+        /// # Errors
+        /// Returns [`VmmError::Hypervisor`] if opening `/dev/kvm` fails.
         pub fn open() -> Result<Self> {
             let kvm =
                 Kvm::new().map_err(|e| VmmError::Hypervisor(format!("open /dev/kvm: {e}")))?;
@@ -314,6 +337,7 @@ mod runtime {
 
     impl KvmX86Vcpu {
         /// Accesses the underlying `kvm_ioctls::VcpuFd`.
+        #[must_use]
         pub fn fd(&self) -> &VcpuFd {
             &self.fd
         }
@@ -353,21 +377,25 @@ mod runtime {
 
     impl KvmX86Vm {
         /// Accesses the underlying `kvm_ioctls::VmFd`.
+        #[must_use]
         pub fn fd(&self) -> &Arc<VmFd> {
             &self.vm
         }
 
         /// Accesses the underlying `kvm_ioctls::Kvm`.
+        #[must_use]
         pub fn kvm(&self) -> &Arc<Kvm> {
             &self.kvm
         }
 
         /// Returns a cloned `Arc<dyn IrqController>` for virtio devices.
+        #[must_use]
         pub fn irq_arc(&self) -> Arc<dyn IrqController> {
             Arc::clone(&self.irq) as Arc<dyn IrqController>
         }
 
         /// Returns configured vCPU count.
+        #[must_use]
         pub fn vcpu_count(&self) -> u8 {
             self.vcpu_count
         }
@@ -511,7 +539,7 @@ mod runtime {
             }
         }
 
-        fn kick_others(&self, tids: &[libc::pthread_t], skip_self: bool) {
+        fn kick_others(tids: &[libc::pthread_t], skip_self: bool) {
             // SAFETY: `pthread_self()` is always safe to call on the current thread.
             let me = unsafe { libc::pthread_self() };
             for &tid in tids {
@@ -533,7 +561,7 @@ mod runtime {
                 let tids = st.tids.clone();
                 self.cv.notify_all();
                 drop(st);
-                self.kick_others(&tids, true);
+                Self::kick_others(&tids, true);
             }
         }
     }
@@ -551,6 +579,10 @@ mod runtime {
 
     impl X86VmHandle {
         /// Executes a synchronous [`ControlCommand`] (`pause`, `resume`, or `snapshot`).
+        ///
+        /// # Errors
+        /// Propagates any error from [`Self::pause`], [`Self::resume`], or
+        /// [`Self::snapshot`].
         pub fn handle_command(&self, cmd: ControlCommand) -> Result<()> {
             match cmd {
                 ControlCommand::Pause => self.pause(),
@@ -560,6 +592,10 @@ mod runtime {
         }
 
         /// Synchronously pauses all vCPUs and quiesces all devices. Idempotent.
+        ///
+        /// # Errors
+        /// Returns [`VmmError::Hypervisor`] if the VM is not in a pausable
+        /// phase, stops while pausing, or any device fails to pause.
         pub fn pause(&self) -> Result<()> {
             {
                 let mut st = self
@@ -582,7 +618,7 @@ mod runtime {
                 while st.paused_count < self.coord.vcpu_count && !st.shutdown {
                     let tids = st.tids.clone();
                     drop(st);
-                    self.coord.kick_others(&tids, false);
+                    VcpuCoordinator::kick_others(&tids, false);
                     st =
                         self.coord.state.lock().map_err(|_| {
                             VmmError::Hypervisor("coordinator mutex poisoned".into())
@@ -633,6 +669,10 @@ mod runtime {
         }
 
         /// Synchronously resumes all devices and vCPUs. Fail-closed on resume error.
+        ///
+        /// # Errors
+        /// Returns [`VmmError::Hypervisor`] if the VM is not paused or if
+        /// resuming any device fails.
         pub fn resume(&self) -> Result<()> {
             {
                 let st = self
@@ -677,6 +717,10 @@ mod runtime {
         ///
         /// Leaves the VM `Paused` on success. On failure, restores the previous
         /// running/paused state (or fails closed if rollback fails).
+        ///
+        /// # Errors
+        /// Returns an error if pausing the VM, capturing vCPU/device state, or
+        /// writing snapshot files to `dir` fails.
         pub fn snapshot(&self, dir: &Path) -> Result<()> {
             let already_paused = {
                 let st = self
@@ -872,6 +916,10 @@ mod runtime {
 
         /// Builds a cold-boot `x86_64` KVM microVM with `virtio-console`,
         /// `virtio-rng`, `virtio-balloon`, plus any additional `extra_devices`.
+        ///
+        /// # Errors
+        /// Returns an error if RAM/kernel validation, KVM setup, ACPI/boot
+        /// table writing, or vCPU initialization fails.
         pub fn build(
             memory_mib: u32,
             vcpu_count: u8,
@@ -946,6 +994,10 @@ mod runtime {
         ///
         /// Neither vCPUs nor device worker threads run until [`Self::commit_restore`]
         /// is called. Call [`Self::complete_check_restore`] for `check-restore` mode.
+        ///
+        /// # Errors
+        /// Returns an error if snapshot manifest/state validation, private RAM
+        /// mapping, or KVM/device restore fails.
         pub fn build_restore(
             snapshot_dir: &Path,
             memory_mib: u32,
@@ -1026,6 +1078,10 @@ mod runtime {
 
         /// Transitions a parked restored VM into `CheckOnlyValidated` without
         /// ever activating device queues or executing any vCPU instruction.
+        ///
+        /// # Errors
+        /// Returns [`VmmError::Hypervisor`] if the VM is not currently in
+        /// `RestoringBarrier` or the coordinator mutex is poisoned.
         pub fn complete_check_restore(&mut self) -> Result<()> {
             let mut st = self
                 .coord
@@ -1042,7 +1098,11 @@ mod runtime {
         }
 
         /// Releases the restore barrier after `COMMIT_RESTORE`: activates
-        /// restored device queues, rotates VMGenID, and pulses ACPI GED GSI 23.
+        /// restored device queues, rotates `VMGenID`, and pulses ACPI GED GSI 23.
+        ///
+        /// # Errors
+        /// Returns an error if the VM is not in `RestoringBarrier`, if committing
+        /// restored devices fails, or if updating `VMGenID` fails.
         pub fn commit_restore(&mut self) -> Result<()> {
             {
                 let mut st = self
@@ -1065,6 +1125,7 @@ mod runtime {
 
         /// Returns a thread-safe synchronous control handle for pause, resume,
         /// and snapshot commands.
+        #[must_use]
         pub fn handle(&self) -> X86VmHandle {
             X86VmHandle {
                 vm: Arc::clone(&self.vm),
@@ -1077,16 +1138,22 @@ mod runtime {
         }
 
         /// Returns a reference to guest memory.
+        #[must_use]
         pub fn memory(&self) -> &Arc<GuestMemoryMmap> {
             &self.mem
         }
 
         /// Returns the planned RAM layout.
+        #[must_use]
         pub fn ram_layout(&self) -> X86RamLayout {
             self.ram_layout
         }
 
         /// Runs all vCPUs until the guest shuts down or resets.
+        ///
+        /// # Errors
+        /// Returns an error if the VM lifecycle prohibits execution, spawning
+        /// vCPU threads fails, or a vCPU encounters a fatal KVM error.
         pub fn run(mut self) -> Result<()> {
             {
                 let st = self
@@ -1121,7 +1188,7 @@ mod runtime {
                             st.started_count += 1;
                             coord.cv.notify_all();
                         }
-                        run_vcpu_loop(vm, vcpu, bus, serial, coord)
+                        run_vcpu_loop(&vm, vcpu, &bus, &serial, &coord)
                     })
                     .map_err(VmmError::Io)?;
                 handles.push(handle);
@@ -1175,7 +1242,12 @@ mod runtime {
         coord.cv.notify_all();
 
         while st.pause_requested && !st.shutdown {
-            if st.capture_epoch != seen_epoch {
+            if st.capture_epoch == seen_epoch {
+                let Ok(next_st) = coord.cv.wait(st) else {
+                    return true;
+                };
+                st = next_st;
+            } else {
                 seen_epoch = st.capture_epoch;
                 drop(st);
                 let captured = capture_vcpu_state(vm.kvm(), vm.fd(), vcpu.id(), vcpu.fd());
@@ -1185,11 +1257,6 @@ mod runtime {
                 re_st.captured_vcpus.push(captured);
                 coord.cv.notify_all();
                 st = re_st;
-            } else {
-                let Ok(next_st) = coord.cv.wait(st) else {
-                    return true;
-                };
-                st = next_st;
             }
         }
 
@@ -1199,16 +1266,16 @@ mod runtime {
     }
 
     fn run_vcpu_loop(
-        vm: Arc<KvmX86Vm>,
+        vm: &KvmX86Vm,
         mut vcpu: KvmX86Vcpu,
-        bus: Arc<MmioBus>,
-        serial: Arc<Mutex<SerialCom1>>,
-        coord: Arc<VcpuCoordinator>,
+        bus: &MmioBus,
+        serial: &Mutex<SerialCom1>,
+        coord: &VcpuCoordinator,
     ) -> Result<()> {
         let mut loop_err: Option<VmmError> = None;
         while !coord.shutdown_flag.load(Ordering::Acquire) {
             if coord.pause_flag.load(Ordering::Acquire) {
-                if park_vcpu_while_paused(&vm, &vcpu, &coord) {
+                if park_vcpu_while_paused(vm, &vcpu, coord) {
                     break;
                 }
                 continue;
@@ -1343,6 +1410,10 @@ mod runtime {
     ///   and runs the guest (returning `Ok(false)` on clean guest shutdown).
     /// - Before vCPUs start running, invokes `on_running(handle)` so the caller
     ///   can spawn its synchronous control loop (`pause`, `resume`, `snapshot`).
+    ///
+    /// # Errors
+    /// Returns an error if device initialization, kernel loading, snapshot
+    /// restoration, `on_restore_ready`, or VM execution fails.
     pub fn run_x86_64_controlled<FReady, FControl>(
         config: &VmmConfig,
         on_restore_ready: FReady,
@@ -1390,6 +1461,9 @@ mod runtime {
 
     /// Boots and runs a single Linux `x86_64` sandbox VM from [`crate::VmmConfig`]
     /// until the guest shuts down (without a control pipe or restore barrier).
+    ///
+    /// # Errors
+    /// Propagates any error from [`run_x86_64_controlled`].
     pub fn run_x86_64(config: &VmmConfig) -> Result<()> {
         let _ = run_x86_64_controlled(config, || Ok(RestoreDecision::Commit), |_| {})?;
         Ok(())

@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn fingerprints_take_hex_with_or_without_colons() {
         let bytes = [0xabu8; 32];
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = "ab".repeat(32);
         assert_eq!(parse_fingerprint(&hex).unwrap(), bytes);
         assert_eq!(parse_fingerprint(&format!("sha256:{hex}")).unwrap(), bytes);
         let colons: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();

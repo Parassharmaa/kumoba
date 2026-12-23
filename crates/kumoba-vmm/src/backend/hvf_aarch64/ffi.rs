@@ -1,5 +1,5 @@
 //! Raw FFI bindings to Apple `Hypervisor.framework` (`aarch64-apple-darwin`)
-//! including our C SIMD Q0–Q31 pointer-ABI shim and macOS 15+ kernel GICv3 APIs.
+//! including our C SIMD Q0–Q31 pointer-ABI shim and macOS 15+ kernel `GICv3` APIs.
 
 #![allow(non_camel_case_types)]
 
@@ -77,7 +77,7 @@ pub const SAVED_SYS_REGS: &[hv_sys_reg_t] = &[
     0xdf1a, // CNTV_CVAL_EL0
 ];
 
-/// Saved macOS 15+ kernel GICv3 ICC CPU-interface registers per vCPU.
+/// Saved macOS 15+ kernel `GICv3` ICC CPU-interface registers per vCPU.
 pub const SAVED_ICC_REGS: &[hv_gic_icc_reg_t] = &[
     0xc665, // ICC_SRE_EL1
     0xc664, // ICC_CTLR_EL1
@@ -138,7 +138,7 @@ unsafe extern "C" {
     pub fn kumoba_hvf_set_q(cpu: hv_vcpu_t, reg: u32, bytes: *const u8) -> hv_return_t;
 }
 
-/// Dynamically resolved macOS 15+ kernel GICv3 functions from `Hypervisor.framework`.
+/// Dynamically resolved macOS 15+ kernel `GICv3` functions from `Hypervisor.framework`.
 pub struct HvfGicApi {
     _lib: Library,
     create_config: unsafe extern "C" fn() -> hv_gic_config_t,
@@ -155,7 +155,12 @@ pub struct HvfGicApi {
 }
 
 impl HvfGicApi {
-    /// Loads the macOS 15+ HVF GICv3 symbols from the system `Hypervisor.framework`.
+    /// Loads the macOS 15+ HVF `GICv3` symbols from the system `Hypervisor.framework`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `Hypervisor.framework` cannot be opened or any required
+    /// `GICv3` symbol is missing.
     pub fn load() -> Result<Self> {
         let path = "/System/Library/Frameworks/Hypervisor.framework/Hypervisor";
         // SAFETY: Loads the system Apple Hypervisor framework and resolves documented GICv3 C symbols.
@@ -214,6 +219,11 @@ impl HvfGicApi {
         }
     }
 
+    /// Creates and configures the in-kernel `GICv3` distributor and redistributor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if HVF fails to allocate the config object or initialize the GIC.
     pub fn create(&self, dist_base: u64, redist_base: u64) -> Result<()> {
         // SAFETY: Creates and releases an HVF GIC config object around `hv_gic_create`.
         unsafe {
@@ -235,6 +245,11 @@ impl HvfGicApi {
         }
     }
 
+    /// Pulses the given SPI line high then low in the in-kernel GIC.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `hv_gic_set_spi` reports a non-success return code.
     pub fn pulse_spi(&self, spi: u32) -> Result<()> {
         let intid = spi + 32;
         // SAFETY: Valid SPI INTID `>= 32` passed to `hv_gic_set_spi`.
@@ -244,6 +259,11 @@ impl HvfGicApi {
         }
     }
 
+    /// Captures the opaque in-kernel GIC state blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if HVF fails to allocate or serialize the GIC state.
     pub fn save_state(&self) -> Result<Vec<u8>> {
         // SAFETY: Allocates, queries, reads, and releases an opaque HVF GIC state blob.
         unsafe {
@@ -269,6 +289,10 @@ impl HvfGicApi {
 
     /// Restores GIC state. All vCPUs must exist with their affinity, created in the
     /// same order as in the saved VM, and none may have run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `hv_gic_set_state` rejects the serialized state blob.
     pub fn restore_state(&self, blob: &[u8]) -> Result<()> {
         // SAFETY: Passes validated snapshot GIC blob to `hv_gic_set_state`.
         unsafe {
@@ -279,6 +303,11 @@ impl HvfGicApi {
         }
     }
 
+    /// Reads all saved GIC ICC CPU-interface registers for `vcpu`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `hv_gic_get_icc_reg` fails for any register.
     pub fn save_icc(&self, vcpu: hv_vcpu_t) -> Result<Vec<(u16, u64)>> {
         let mut out = Vec::with_capacity(SAVED_ICC_REGS.len());
         for &reg in SAVED_ICC_REGS {
@@ -291,6 +320,12 @@ impl HvfGicApi {
         Ok(out)
     }
 
+    /// Restores saved GIC ICC CPU-interface registers onto `vcpu`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `regs` contains an unknown ICC register ID or
+    /// `hv_gic_set_icc_reg` fails.
     pub fn restore_icc(&self, vcpu: hv_vcpu_t, regs: &[(u16, u64)]) -> Result<()> {
         for &(reg, val) in regs {
             if !SAVED_ICC_REGS.contains(&reg) {
@@ -306,6 +341,11 @@ impl HvfGicApi {
     }
 }
 
+/// Converts a raw `Hypervisor.framework` return code into a [`Result`].
+///
+/// # Errors
+///
+/// Returns [`VmmError::Hypervisor`] when `rc != HV_SUCCESS`.
 pub fn hv_check(call: &str, rc: hv_return_t) -> Result<()> {
     if rc == HV_SUCCESS {
         Ok(())

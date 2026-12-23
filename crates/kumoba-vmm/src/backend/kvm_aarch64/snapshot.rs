@@ -1,4 +1,4 @@
-//! Linux ARM64 KVM vCPU (`KVM_GET_REG_LIST`/`ONE_REG`), VGICv3, and continuous
+//! Linux ARM64 KVM vCPU (`KVM_GET_REG_LIST`/`ONE_REG`), `VGICv3`, and continuous
 //! virtual timer state capture and restore.
 
 use crate::{
@@ -21,16 +21,20 @@ use kvm_ioctls::{DeviceFd, VcpuFd};
 use serde::{Deserialize, Serialize};
 use vmm_sys_util::{ioctl::ioctl_with_mut_ptr, ioctl_iowr_nr};
 
-/// `KVM_REG_ARM_TIMER_CNT` (CNTVCT_EL0) encoding (historically swapped with CVAL in KVM UAPI).
+/// `KVM_REG_ARM_TIMER_CNT` (`CNTVCT_EL0`) encoding (historically swapped with CVAL in KVM UAPI).
+#[allow(clippy::cast_lossless)]
 pub const KVM_REG_ARM64_TIMER_CNT: u64 =
     KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM64_SYSREG as u64) | 0xdf1a;
 /// `CNTPCT_EL0` encoding.
+#[allow(clippy::cast_lossless)]
 pub const KVM_REG_ARM64_TIMER_PCNT: u64 =
     KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM64_SYSREG as u64) | 0xdf01;
 /// `MPIDR_EL1` system register encoding.
+#[allow(clippy::cast_lossless)]
 pub const KVM_REG_ARM64_MPIDR_EL1: u64 =
     KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM64_SYSREG as u64) | 0xc005;
 
+#[allow(clippy::cast_lossless)]
 const KVM_REG_ARM64_SVE_VLS: u64 =
     KVM_REG_ARM64 | (KVM_REG_ARM64_SVE as u64) | KVM_REG_SIZE_U512 | 0xffff;
 
@@ -57,7 +61,7 @@ pub struct Arm64KvmVcpuState {
     pub ext_dabt_pending: u8,
 }
 
-/// One VGICv3 register `(group, attr, value)` entry.
+/// One `VGICv3` register `(group, attr, value)` entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VgicReg {
     /// KVM device attribute group (`DIST`, `REDIST`, `ICC`, or `LEVEL`).
@@ -75,7 +79,7 @@ pub struct Arm64KvmVmState {
     pub virtual_counter: u64,
     /// Per-vCPU KVM state ordered by `id`.
     pub vcpus: Vec<Arm64KvmVcpuState>,
-    /// KVM VGICv3 distributor, redistributor, ICC, and level-info state.
+    /// KVM `VGICv3` distributor, redistributor, ICC, and level-info state.
     pub gic: Vec<VgicReg>,
     /// PL011 UART state.
     pub pl011: Pl011Snapshot,
@@ -86,6 +90,11 @@ pub struct Arm64KvmVmState {
 }
 
 /// Reads the full sorted, duplicate-free `KVM_GET_REG_LIST` for `vcpu`.
+///
+/// # Errors
+///
+/// Returns an error if the `KVM_GET_REG_LIST` ioctl fails or returns a list
+/// that is missing the virtual timer counter or contains duplicates.
 pub fn get_reg_list(vcpu: &VcpuFd) -> Result<Vec<u64>> {
     let mut words = vec![0u64; 513];
     loop {
@@ -105,7 +114,7 @@ pub fn get_reg_list(vcpu: &VcpuFd) -> Result<Vec<u64>> {
             return Ok(list);
         }
         let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::E2BIG) || n <= cap || n > 65536 {
+        if err.raw_os_error() != Some(libc::E2BIG) || n <= cap || n > 65_536 {
             return Err(VmmError::Hypervisor(format!("KVM_GET_REG_LIST: {err}")));
         }
         words.resize(n + 1, 0);
@@ -113,6 +122,10 @@ pub fn get_reg_list(vcpu: &VcpuFd) -> Result<Vec<u64>> {
 }
 
 /// Reads a single 64-bit `MPIDR_EL1` register from `vcpu`.
+///
+/// # Errors
+///
+/// Returns an error if `KVM_GET_ONE_REG` fails for `MPIDR_EL1`.
 pub fn read_mpidr(vcpu: &VcpuFd) -> Result<u64> {
     let mut bytes = [0u8; 8];
     vcpu.get_one_reg(KVM_REG_ARM64_MPIDR_EL1, &mut bytes)
@@ -121,6 +134,11 @@ pub fn read_mpidr(vcpu: &VcpuFd) -> Result<u64> {
 }
 
 /// Captures complete KVM register, MP state, and exception state for one parked ARM64 vCPU.
+///
+/// # Errors
+///
+/// Returns an error if querying the register list, register values, `MPIDR_EL1`,
+/// vCPU events, or MP state fails.
 pub fn capture_vcpu_state(id: u8, vcpu: &VcpuFd) -> Result<Arm64KvmVcpuState> {
     let reg_ids = get_reg_list(vcpu)?;
     let mut regs = Vec::with_capacity(reg_ids.len());
@@ -155,6 +173,11 @@ pub fn capture_vcpu_state(id: u8, vcpu: &VcpuFd) -> Result<Arm64KvmVcpuState> {
 }
 
 /// Restores complete KVM register, MP state, and exception state for one parked ARM64 vCPU.
+///
+/// # Errors
+///
+/// Returns an error if the saved affinity or register list is incompatible with
+/// the host vCPU or any KVM state-restore ioctl fails.
 pub fn restore_vcpu_state(vcpu: &VcpuFd, state: &Arm64KvmVcpuState) -> Result<()> {
     let host_mpidr = read_mpidr(vcpu)?;
     let host_regs = get_reg_list(vcpu)?;
@@ -210,6 +233,10 @@ pub fn restore_vcpu_state(vcpu: &VcpuFd, state: &Arm64KvmVcpuState) -> Result<()
 
 /// Writes the VM-wide virtual counter (`CNTVCT_EL0`) onto `vcpu0` so uptime
 /// remains continuous without advancing across hibernation.
+///
+/// # Errors
+///
+/// Returns an error if `KVM_SET_ONE_REG` fails for `CNTVCT_EL0`.
 pub fn restore_virtual_counter(vcpu0: &VcpuFd, virtual_counter: u64) -> Result<()> {
     vcpu0
         .set_one_reg(KVM_REG_ARM64_TIMER_CNT, &virtual_counter.to_le_bytes())
@@ -266,12 +293,12 @@ fn vgic_register_layout(gic: &DeviceFd, mpidrs: &[u64]) -> Result<Vec<(u32, u64)
     for &mpidr in mpidrs {
         let a = pack_vgic_mpidr_affinity(mpidr);
         for off in [
-            0x10u64, 0x14, 0x70, 0x74, 0x78, 0x7c, 0, 0x10080, 0x10c00, 0x10c04, 0x10300, 0x10200,
-            0x10100,
+            0x10u64, 0x14, 0x70, 0x74, 0x78, 0x7c, 0, 0x1_0080, 0x1_0c00, 0x1_0c04, 0x1_0300,
+            0x1_0200, 0x1_0100,
         ] {
             layout.push((REDIST, a | off));
         }
-        for off in (0x10400u64..0x10420).step_by(4) {
+        for off in (0x1_0400u64..0x1_0420).step_by(4) {
             layout.push((REDIST, a | off));
         }
         layout.push((LEVEL, a));
@@ -298,7 +325,12 @@ fn vgic_register_layout(gic: &DeviceFd, mpidrs: &[u64]) -> Result<Vec<(u32, u64)
     Ok(layout)
 }
 
-/// Captures complete KVM VGICv3 distributor, redistributor, ICC, and level-info state.
+/// Captures complete KVM `VGICv3` distributor, redistributor, ICC, and level-info state.
+///
+/// # Errors
+///
+/// Returns an error if reading any `VGICv3` device attribute fails or the ICC
+/// priority width is unsupported.
 pub fn capture_vgic_state(gic: &DeviceFd, mpidrs: &[u64]) -> Result<Vec<VgicReg>> {
     let layout = vgic_register_layout(gic, mpidrs)?;
     let mut out = Vec::with_capacity(layout.len());
@@ -309,8 +341,13 @@ pub fn capture_vgic_state(gic: &DeviceFd, mpidrs: &[u64]) -> Result<Vec<VgicReg>
     Ok(out)
 }
 
-/// Validates and restores KVM VGICv3 state using the destination VM's trusted
+/// Validates and restores KVM `VGICv3` state using the destination VM's trusted
 /// register layout (never trusting arbitrary snapshot attribute IDs).
+///
+/// # Errors
+///
+/// Returns an error if the saved register list does not match the destination
+/// `VGICv3` layout or writing any device attribute fails.
 pub fn restore_vgic_state(gic: &DeviceFd, mpidrs: &[u64], saved: &[VgicReg]) -> Result<()> {
     let expected = vgic_register_layout(gic, mpidrs)?;
     if saved.len() != expected.len() {

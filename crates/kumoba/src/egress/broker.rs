@@ -27,6 +27,7 @@ pub(crate) struct Broker {
 }
 
 impl Broker {
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub(crate) async fn bind(
         path: &Path,
         policy: impl Into<Option<HttpConnectPolicy>>,
@@ -286,6 +287,51 @@ fn web(policy: Option<&HttpConnectPolicy>) -> bool {
     policy.is_some_and(HttpConnectPolicy::is_public_web)
 }
 
+const HTTP_400: &[u8] =
+    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const HTTP_403: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const HTTP_405: &[u8] =
+    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const HTTP_502: &[u8] =
+    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+async fn dial_remote(
+    client: &mut UnixStream,
+    target: &Target,
+    inspection: Option<crate::secret_https::Inspection>,
+    scope: &AccessScope,
+    egress: &Egress,
+) -> io::Result<
+    Option<(
+        TcpStream,
+        Option<(crate::secret_https::Inspection, EgressEndpoint)>,
+    )>,
+> {
+    let (remote, inspection) = match target {
+        Target::Name(endpoint) => (
+            remote_for(endpoint, inspection.as_ref(), egress).await,
+            inspection
+                .filter(|inspection| inspection.covers(endpoint))
+                .map(|inspection| (inspection, endpoint.clone())),
+        ),
+        Target::Address(address) => (connect_address(*address, egress).await, None),
+    };
+    let (host, port) = (target.host(), target.port());
+    match remote {
+        Ok(remote) => Ok(Some((remote, inspection))),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            scope.record(&host, port, AccessDecision::Denied);
+            response(client, HTTP_403).await?;
+            Ok(None)
+        }
+        Err(_) => {
+            scope.record(&host, port, AccessDecision::Failed);
+            response(client, HTTP_502).await?;
+            Ok(None)
+        }
+    }
+}
+
 async fn connection(
     mut client: UnixStream,
     mut policies: Policies,
@@ -318,19 +364,19 @@ async fn connection(
                 {
                     scope.record(&host, port, AccessDecision::Denied);
                 }
-                let status: &[u8] = if error.kind() == io::ErrorKind::Unsupported {
-                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let status = if error.kind() == io::ErrorKind::Unsupported {
+                    HTTP_405
                 } else {
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    HTTP_400
                 };
                 response(&mut client, status).await?;
                 return Ok(());
             }
         },
         result => {
-            let status: &[u8] = match result {
-                Ok(Err(error)) if error.kind() == io::ErrorKind::Unsupported => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                _ => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            let status = match result {
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Unsupported => HTTP_405,
+                _ => HTTP_400,
             };
             response(&mut client, status).await?;
             return Ok(());
@@ -344,42 +390,13 @@ async fn connection(
         if policy.is_some() {
             scope.record(&host, port, AccessDecision::Denied);
         }
-        response(
-            &mut client,
-            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
+        response(&mut client, HTTP_403).await?;
         return Ok(());
     }
-    let (remote, inspection) = match &target {
-        Target::Name(endpoint) => (
-            remote_for(endpoint, &inspection, egress).await,
-            inspection
-                .filter(|inspection| inspection.covers(endpoint))
-                .map(|inspection| (inspection, endpoint.clone())),
-        ),
-        Target::Address(address) => (connect_address(*address, egress).await, None),
-    };
-    let remote = match remote {
-        Ok(remote) => remote,
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            scope.record(&host, port, AccessDecision::Denied);
-            response(
-                &mut client,
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
-            return Ok(());
-        }
-        Err(_) => {
-            scope.record(&host, port, AccessDecision::Failed);
-            response(
-                &mut client,
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
-            return Ok(());
-        }
+    let Some((remote, inspection)) =
+        dial_remote(&mut client, &target, inspection, &scope, egress).await?
+    else {
+        return Ok(());
     };
     let open = target.clone();
     let mut opened = tunnels.open(
@@ -395,11 +412,7 @@ async fn connection(
         if policy.is_some() {
             scope.record(&host, port, AccessDecision::Denied);
         }
-        response(
-            &mut client,
-            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
+        response(&mut client, HTTP_403).await?;
         return Ok(());
     }
     response(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
@@ -437,15 +450,13 @@ impl Drop for Established<'_> {
 
 fn remote_for(
     endpoint: &EgressEndpoint,
-    inspection: &Option<crate::secret_https::Inspection>,
+    inspection: Option<&crate::secret_https::Inspection>,
     egress: &Egress,
 ) -> impl Future<Output = io::Result<TcpStream>> + use<> {
     let endpoint = endpoint.clone();
     let egress = egress.clone();
     #[cfg(test)]
-    let test_route = inspection
-        .as_ref()
-        .and_then(|inspection| inspection.test_route(&endpoint));
+    let test_route = inspection.and_then(|inspection| inspection.test_route(&endpoint));
     #[cfg(not(test))]
     let test_route: Option<SocketAddr> = {
         let _ = inspection;

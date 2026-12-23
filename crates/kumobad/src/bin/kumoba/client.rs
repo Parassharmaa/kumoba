@@ -198,12 +198,10 @@ pub fn shown_url(url: &str) -> String {
     };
     let userless = parsed.username().is_empty() && parsed.password().is_none();
     match parsed.host_str() {
-        Some(host) if !host.is_empty() && !(userless && rest.contains('@')) => {
-            match parsed.port() {
-                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
-                None => format!("{}://{host}", parsed.scheme()),
-            }
-        }
+        Some(host) if !(host.is_empty() || userless && rest.contains('@')) => match parsed.port() {
+            Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+            None => format!("{}://{host}", parsed.scheme()),
+        },
         _ => hidden,
     }
 }
@@ -265,7 +263,7 @@ impl Connection {
         let mut reason = error.to_string();
         let mut source = std::error::Error::source(error);
         while let Some(cause) = source {
-            reason.push_str(&format!(": {cause}"));
+            let _ = std::fmt::Write::write_fmt(&mut reason, format_args!(": {cause}"));
             source = cause.source();
         }
         Failure::unreachable(format!(

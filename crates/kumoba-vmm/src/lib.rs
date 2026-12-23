@@ -46,7 +46,7 @@ pub enum VmmError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuestArch {
-    /// 64-bit x86 Linux guest (KVM on Linux x86_64).
+    /// 64-bit x86 Linux guest (KVM on Linux `x86_64`).
     X86_64,
     /// 64-bit ARM Linux guest (KVM on Linux aarch64 or HVF on macOS arm64).
     Aarch64,
@@ -54,6 +54,10 @@ pub enum GuestArch {
 
 impl GuestArch {
     /// Returns the native guest architecture for the current host.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::Unsupported`] if the host CPU architecture is not
+    /// `x86_64` or `aarch64`.
     pub fn host_native() -> Result<Self> {
         match std::env::consts::ARCH {
             "x86_64" => Ok(Self::X86_64),

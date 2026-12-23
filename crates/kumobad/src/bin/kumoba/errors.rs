@@ -116,7 +116,7 @@ pub fn plain(failure: &Failure, hint: Option<&str>) -> String {
         text.push('\n');
     }
     if let Some(hint) = hint {
-        text.push_str(&format!("hint: {}\n", printable(hint)));
+        let _ = std::fmt::Write::write_fmt(&mut text, format_args!("hint: {}\n", printable(hint)));
     }
     text
 }
@@ -160,10 +160,10 @@ first line and indents the rest by two spaces.\n\n",
                 "<token>",
                 "KUMOBA_TOKEN, KUMOBA_TOKEN_FILE or $KUMOBA_HOME/token",
             );
-        text.push_str(&format!(
-            "  {name}\n      {}\n      Next: {next}.\n",
-            entry.meaning
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!("  {name}\n      {}\n      Next: {next}.\n", entry.meaning),
+        );
     }
     text
 }

@@ -85,6 +85,7 @@ pub fn closest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) ->
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Parsed {
     pub values: Map<String, Value>,
     pub bytes: Option<Payload>,
@@ -653,6 +654,99 @@ impl<'a> Command<'a> {
         Ok(parsed)
     }
 
+    fn parse_long_flag(
+        &self,
+        token: &str,
+        flag: &str,
+        before: &[String],
+        index: &mut usize,
+        echo: &mut Vec<String>,
+        parsed: &mut Parsed,
+    ) -> Result<(), Mistake> {
+        let (key, inline) = match flag.split_once('=') {
+            Some((key, value)) => (key, Some(value.to_string())),
+            None => (flag, None),
+        };
+        let Some(path) = self.path_of(key) else {
+            return Err(Mistake {
+                message: if plain(key) {
+                    format!("unknown option --{key}")
+                } else {
+                    "unknown option".to_string()
+                },
+                suggestion: self.unknown_key(key, |name| format!("--{name}")),
+            });
+        };
+        let schema = property(self.schema, &path).expect("known property");
+        let raw = match inline {
+            Some(value) => {
+                echo.push(format!("--{key}=..."));
+                value
+            }
+            None if primary(schema) == "boolean"
+                && !before
+                    .get(*index)
+                    .is_some_and(|next| BOOLEAN_WORDS.contains(&next.as_str())) =>
+            {
+                echo.push(token.to_string());
+                "true".to_string()
+            }
+            None => {
+                let value = before
+                    .get(*index)
+                    .ok_or_else(|| format!("--{key} needs a value"))?;
+                *index += 1;
+                echo.extend([token.to_string(), "...".to_string()]);
+                value.clone()
+            }
+        };
+        self.set(parsed, &path, &raw).map_err(Into::into)
+    }
+
+    fn parse_builtin(
+        token: &str,
+        before: &[String],
+        index: &mut usize,
+        echo: &mut Vec<String>,
+        parsed: &mut Parsed,
+    ) -> Result<bool, Mistake> {
+        match token {
+            "--help" | "-h" => parsed.help = true,
+            "--quiet" | "-q" => parsed.quiet = true,
+            "--json" => parsed.json = true,
+            "--open" => parsed.open = true,
+            "--output" | "-o" => {
+                let file = before.get(*index).ok_or("--output needs a file path")?;
+                parsed.output = Some(file.clone());
+                echo.extend([token.to_string(), said(file).to_string()]);
+                *index += 1;
+                return Ok(true);
+            }
+            "--args" => {
+                let raw = text(before.get(*index).ok_or("--args needs a JSON object")?)?;
+                *index += 1;
+                let Value::Object(object) =
+                    serde_json::from_str(&raw).map_err(|_| not_json("--args"))?
+                else {
+                    return Err("--args must be a JSON object".into());
+                };
+                parsed.values.extend(object);
+                echo.extend([token.to_string(), "...".to_string()]);
+                return Ok(true);
+            }
+            _ => {
+                if let Some(file) = token.strip_prefix("--output=") {
+                    parsed.output = Some(file.to_string());
+                    echo.push(format!("--output={}", said(file)));
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+        echo.push(token.to_string());
+        Ok(true)
+    }
+
     fn parse_with(&self, tokens: &[String], positional: &[&str]) -> Result<Parsed, Mistake> {
         let mut parsed = Parsed::default();
         let (before, rest) = match tokens.iter().position(|token| token == "--") {
@@ -665,92 +759,11 @@ impl<'a> Command<'a> {
         while index < before.len() {
             let token = &before[index];
             index += 1;
-            match token.as_str() {
-                "--help" | "-h" => {
-                    parsed.help = true;
-                    echo.push(token.clone());
-                    continue;
-                }
-                "--quiet" | "-q" => {
-                    parsed.quiet = true;
-                    echo.push(token.clone());
-                    continue;
-                }
-                "--json" => {
-                    parsed.json = true;
-                    echo.push(token.clone());
-                    continue;
-                }
-                "--open" => {
-                    parsed.open = true;
-                    echo.push(token.clone());
-                    continue;
-                }
-                "--output" | "-o" => {
-                    let file = before.get(index).ok_or("--output needs a file path")?;
-                    parsed.output = Some(file.clone());
-                    echo.extend([token.clone(), said(file).to_string()]);
-                    index += 1;
-                    continue;
-                }
-                "--args" => {
-                    let raw = text(before.get(index).ok_or("--args needs a JSON object")?)?;
-                    index += 1;
-                    let Value::Object(object) =
-                        serde_json::from_str(&raw).map_err(|_| not_json("--args"))?
-                    else {
-                        return Err("--args must be a JSON object".into());
-                    };
-                    parsed.values.extend(object);
-                    echo.extend([token.clone(), "...".to_string()]);
-                    continue;
-                }
-                _ => {}
-            }
-            if let Some(file) = token.strip_prefix("--output=") {
-                parsed.output = Some(file.to_string());
-                echo.push(format!("--output={}", said(file)));
+            if Self::parse_builtin(token, before, &mut index, &mut echo, &mut parsed)? {
                 continue;
             }
             if let Some(flag) = token.strip_prefix("--") {
-                let (key, inline) = match flag.split_once('=') {
-                    Some((key, value)) => (key, Some(value.to_string())),
-                    None => (flag, None),
-                };
-                let Some(path) = self.path_of(key) else {
-                    return Err(Mistake {
-                        message: if plain(key) {
-                            format!("unknown option --{key}")
-                        } else {
-                            "unknown option".to_string()
-                        },
-                        suggestion: self.unknown_key(key, |name| format!("--{name}")),
-                    });
-                };
-                let schema = property(self.schema, &path).expect("known property");
-                let raw = match inline {
-                    Some(value) => {
-                        echo.push(format!("--{key}=..."));
-                        value
-                    }
-                    None if primary(schema) == "boolean"
-                        && !before
-                            .get(index)
-                            .is_some_and(|next| BOOLEAN_WORDS.contains(&next.as_str())) =>
-                    {
-                        echo.push(token.clone());
-                        "true".to_string()
-                    }
-                    None => {
-                        let value = before
-                            .get(index)
-                            .ok_or_else(|| format!("--{key} needs a value"))?;
-                        index += 1;
-                        echo.extend([token.clone(), "...".to_string()]);
-                        value.clone()
-                    }
-                };
-                self.set(&mut parsed, &path, &raw)?;
+                self.parse_long_flag(token, flag, before, &mut index, &mut echo, &mut parsed)?;
                 continue;
             }
             if let Some((key, value)) = token.split_once('=')
@@ -935,7 +948,7 @@ mod tests {
             "env=K=@@literal",
         ])
         .unwrap();
-        assert_eq!(parsed.bytes, Some(Payload::File(file.clone())));
+        assert_eq!(parsed.bytes, Some(Payload::File(file)));
         assert_eq!(parsed.values["id"], "sbx-2");
         assert_eq!(parsed.values["env"], json!({"K": "@literal"}));
         let spec = spec();
@@ -1164,6 +1177,53 @@ mod tests {
         assert_eq!(kebab("autoStopMinutes"), "auto-stop-minutes");
     }
 
+    fn check_fixture_result(
+        command: &Command<'_>,
+        case: &Value,
+        name: &str,
+        result: Result<Parsed, Mistake>,
+    ) -> Option<Parsed> {
+        if let Some(error) = case.get("error").and_then(Value::as_str) {
+            let mistake = result
+                .err()
+                .unwrap_or_else(|| panic!("{name}: expected error"));
+            assert_eq!(mistake.message, error, "{name}");
+            assert_eq!(
+                mistake.suggestion.as_deref(),
+                case.get("suggestion").and_then(Value::as_str),
+                "{name}"
+            );
+            return None;
+        }
+        let parsed = result.unwrap_or_else(|mistake| panic!("{name}: {}", mistake.message));
+        assert_eq!(
+            Value::Object(parsed.values.clone()),
+            case["values"],
+            "{name}"
+        );
+        let expected_bytes = case
+            .get("bytes")
+            .and_then(Value::as_str)
+            .map(|text| Payload::Bytes(text.as_bytes().to_vec()));
+        assert_eq!(parsed.bytes, expected_bytes, "{name}");
+        let expected_missing: Vec<String> = case
+            .get("missing")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|value| value.as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            command.missing(&parsed),
+            expected_missing,
+            "{name}: missing"
+        );
+        Some(parsed)
+    }
+
     #[test]
     fn argument_parsing_matches_the_shared_fixture() {
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1194,31 +1254,9 @@ mod tests {
                 .collect();
             let sandbox = case.get("sandbox").and_then(Value::as_str);
             let result = command.parse_defaulted(&tokens, sandbox);
-
-            if let Some(error) = case.get("error").and_then(Value::as_str) {
-                let mistake = result
-                    .err()
-                    .unwrap_or_else(|| panic!("{name}: expected error"));
-                assert_eq!(mistake.message, error, "{name}");
-                assert_eq!(
-                    mistake.suggestion.as_deref(),
-                    case.get("suggestion").and_then(Value::as_str),
-                    "{name}"
-                );
+            let Some(parsed) = check_fixture_result(&command, case, name, result) else {
                 continue;
-            }
-
-            let parsed = result.unwrap_or_else(|mistake| panic!("{name}: {}", mistake.message));
-            assert_eq!(
-                Value::Object(parsed.values.clone()),
-                case["values"],
-                "{name}"
-            );
-            let expected_bytes = case
-                .get("bytes")
-                .and_then(Value::as_str)
-                .map(|text| Payload::Bytes(text.as_bytes().to_vec()));
-            assert_eq!(parsed.bytes, expected_bytes, "{name}");
+            };
             let flags = case.get("flags").and_then(Value::as_object);
             let flag_bool = |key: &str| {
                 flags
@@ -1242,21 +1280,6 @@ mod tests {
                     .and_then(Value::as_str),
                 "{name}: output"
             );
-            let expected_missing: Vec<String> = case
-                .get("missing")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|value| value.as_str().unwrap().to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            assert_eq!(
-                command.missing(&parsed),
-                expected_missing,
-                "{name}: missing"
-            );
         }
 
         for case in fixture["objectCases"].as_array().unwrap() {
@@ -1265,31 +1288,9 @@ mod tests {
             let input = case["input"].as_object().unwrap().clone();
             let sandbox = case.get("sandbox").and_then(Value::as_str);
             let result = command.parse_object(input, sandbox);
-
-            if let Some(error) = case.get("error").and_then(Value::as_str) {
-                let mistake = result
-                    .err()
-                    .unwrap_or_else(|| panic!("{name}: expected error"));
-                assert_eq!(mistake.message, error, "{name}");
-                assert_eq!(
-                    mistake.suggestion.as_deref(),
-                    case.get("suggestion").and_then(Value::as_str),
-                    "{name}"
-                );
+            let Some(parsed) = check_fixture_result(&command, case, name, result) else {
                 continue;
-            }
-
-            let parsed = result.unwrap_or_else(|mistake| panic!("{name}: {}", mistake.message));
-            assert_eq!(
-                Value::Object(parsed.values.clone()),
-                case["values"],
-                "{name}"
-            );
-            let expected_bytes = case
-                .get("bytes")
-                .and_then(Value::as_str)
-                .map(|text| Payload::Bytes(text.as_bytes().to_vec()));
-            assert_eq!(parsed.bytes, expected_bytes, "{name}");
+            };
             let expected_defaulted = case
                 .get("defaultedId")
                 .and_then(Value::as_bool)
@@ -1297,21 +1298,6 @@ mod tests {
             assert_eq!(
                 parsed.defaulted_id, expected_defaulted,
                 "{name}: defaultedId"
-            );
-            let expected_missing: Vec<String> = case
-                .get("missing")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|value| value.as_str().unwrap().to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            assert_eq!(
-                command.missing(&parsed),
-                expected_missing,
-                "{name}: missing"
             );
         }
     }

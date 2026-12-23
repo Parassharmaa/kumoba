@@ -101,6 +101,7 @@ fn extension<T>(asked: Result<T, ConnectionError>, name: &str) -> Result<T, Fail
 }
 
 impl X11 {
+    #[allow(clippy::too_many_lines)]
     pub fn open() -> Result<Self, Failure> {
         let (conn, number) = RustConnection::connect(None)
             .map_err(|error| format!("could not connect to the X display: {error}"))?;
@@ -209,7 +210,7 @@ impl X11 {
         })
     }
 
-    fn foreign(&self, change: &xproto::MappingNotifyEvent) -> bool {
+    fn foreign(&self, change: xproto::MappingNotifyEvent) -> bool {
         let layout = self.layout();
         (0..change.count).any(|offset| {
             !layout
@@ -314,7 +315,7 @@ impl Screen for X11 {
                 Event::DamageNotify(_) => self.dirty = true,
                 Event::XfixesCursorNotify(_) => self.cursor_changed = true,
                 Event::MappingNotify(change)
-                    if change.request == xproto::Mapping::KEYBOARD && self.foreign(&change) =>
+                    if change.request == xproto::Mapping::KEYBOARD && self.foreign(change) =>
                 {
                     let fresh = read_keys(&self.conn, self.root, self.codes)?;
                     self.shift = [

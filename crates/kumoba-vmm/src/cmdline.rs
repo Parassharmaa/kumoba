@@ -26,6 +26,7 @@ pub open spec fn valid_cmdline_bytes(bytes: Seq<u8>) -> bool {
 
 /// Validates that `bytes` is a NUL-terminated kernel command-line buffer
 /// fitting within `MAX_CMDLINE_BYTES` with no embedded NUL bytes.
+#[must_use]
 pub fn validate_cmdline_bytes(bytes: &[u8]) -> (ok: bool)
     ensures
         ok == valid_cmdline_bytes(bytes@),
@@ -57,6 +58,8 @@ pub fn validate_cmdline_bytes(bytes: &[u8]) -> (ok: bool)
 /// `/dev/vda` boot.
 ///
 /// Formally verified to always return a buffer satisfying `valid_cmdline_bytes`.
+#[must_use]
+#[allow(clippy::bool_to_int_with_if)]
 pub fn build_linux_cmdline(egress_enabled: bool, extra_args: &[u8]) -> (result: Option<Vec<u8>>)
     ensures
         match result {

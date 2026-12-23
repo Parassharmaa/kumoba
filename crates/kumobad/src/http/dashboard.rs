@@ -9,7 +9,7 @@ use hyper::{Method, Response};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
-pub(super) fn mint(service: &Service, request: DashboardRequest) -> Response<Body> {
+pub(super) fn mint(service: &Service, request: &DashboardRequest) -> Response<Body> {
     let exp = desktop::link_expiry(request.ttl_seconds);
     let path = |access| {
         format!(

@@ -200,6 +200,7 @@ async fn curl(
 
 #[tokio::test]
 #[ignore = "requires signed worker and dev image; scripts/test-local.sh"]
+#[allow(clippy::too_many_lines)]
 async fn real_guest_network_secrets_are_host_only_and_scoped()
 -> Result<(), Box<dyn std::error::Error>> {
     let state = tempfile::Builder::new()
@@ -554,7 +555,7 @@ async fn real_browser_uses_scoped_network_secrets() -> Result<(), Box<dyn std::e
     sandbox
         .desktop_start(crate::DesktopConfig::default())
         .await?;
-    let script = r#"
+    let script = r"
 const assert=require('node:assert/strict');
 const {chromium}=require('playwright-core');
 (async()=>{
@@ -572,7 +573,7 @@ const {chromium}=require('playwright-core');
  console.log('browser TLS trust, header injection, response redaction and deny rule verified');
  await browser.close();
 })().catch(e=>{console.error(e);process.exitCode=1});
-"#;
+";
     sandbox
         .write_file(
             &guest_path("/workspace/browser-secrets.cjs"),

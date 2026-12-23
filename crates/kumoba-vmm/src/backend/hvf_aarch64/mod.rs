@@ -1,5 +1,5 @@
 //! macOS Apple Silicon (`aarch64-apple-darwin`) `Hypervisor.framework` backend
-//! with macOS 15+ kernel GICv3, Verus-verified MMIO decoder & vtimer continuity,
+//! with macOS 15+ kernel `GICv3`, Verus-verified MMIO decoder & vtimer continuity,
 //! C SIMD Q0–Q31 state preservation, and parked-vCPU pause/snapshot/restore.
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -72,9 +72,9 @@ mod runtime {
     const PSR_EL1H_DAIF: u64 = 0x3c5;
     const PSCI_VERSION_1_0: u64 = 0x0001_0000;
     const PSCI_RET_SUCCESS: u64 = 0;
-    const PSCI_RET_NOT_SUPPORTED: u64 = (-1i64) as u64;
-    const PSCI_RET_INVALID_PARAMS: u64 = (-2i64) as u64;
-    const PSCI_RET_ALREADY_ON: u64 = (-4i64) as u64;
+    const PSCI_RET_NOT_SUPPORTED: u64 = (-1i64).cast_unsigned();
+    const PSCI_RET_INVALID_PARAMS: u64 = (-2i64).cast_unsigned();
+    const PSCI_RET_ALREADY_ON: u64 = (-4i64).cast_unsigned();
 
     /// `MPIDR_EL1` affinity of vCPU `id`: `Aff0 = id`, all other levels zero.
     ///
@@ -246,7 +246,7 @@ mod runtime {
             }
         }
 
-        fn kick_all_vcpus(&self, handles: &[hv_vcpu_t]) {
+        fn kick_all_vcpus(handles: &[hv_vcpu_t]) {
             if !handles.is_empty() {
                 let count = u32::try_from(handles.len()).unwrap_or(0);
                 // SAFETY: `handles` are live `hv_vcpu_t` handles in this process.
@@ -264,7 +264,7 @@ mod runtime {
                 let handles: Vec<hv_vcpu_t> = st.vcpu_handles.iter().flatten().copied().collect();
                 self.cv.notify_all();
                 drop(st);
-                self.kick_all_vcpus(&handles);
+                Self::kick_all_vcpus(&handles);
             }
         }
     }
@@ -282,6 +282,10 @@ mod runtime {
 
     impl HvfVmHandle {
         /// Executes a synchronous [`ControlCommand`].
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the requested pause, resume, or snapshot operation fails.
         pub fn handle_command(&self, cmd: ControlCommand) -> Result<()> {
             match cmd {
                 ControlCommand::Pause => self.pause(),
@@ -291,6 +295,11 @@ mod runtime {
         }
 
         /// Synchronously pauses all HVF vCPUs and freezes the guest virtual counter.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM is in an incompatible lifecycle phase, stops
+        /// while pausing, or device quiesce fails.
         pub fn pause(&self) -> Result<()> {
             {
                 let mut st = self
@@ -313,7 +322,7 @@ mod runtime {
                     let handles: Vec<hv_vcpu_t> =
                         st.vcpu_handles.iter().flatten().copied().collect();
                     drop(st);
-                    self.coord.kick_all_vcpus(&handles);
+                    HvfCoordinator::kick_all_vcpus(&handles);
                     st = self
                         .coord
                         .state
@@ -365,6 +374,10 @@ mod runtime {
         }
 
         /// Synchronously resumes all devices and vCPUs with continuous `CNTVCT`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM is not paused or device resume fails.
         pub fn resume(&self) -> Result<()> {
             {
                 let st = self
@@ -411,6 +424,11 @@ mod runtime {
         }
 
         /// Captures a sparse macOS HVF snapshot into `dir`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if pausing the VM, capturing vCPU/GIC/device state,
+        /// or writing the snapshot files fails.
         pub fn snapshot(&self, dir: &Path) -> Result<()> {
             let already_paused = {
                 let st = self
@@ -774,6 +792,11 @@ mod runtime {
         }
 
         /// Builds a cold-boot macOS Apple Silicon HVF microVM.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM configuration is invalid, HVF or `GICv3`
+        /// initialization fails, or loading the kernel/FDT/vCPUs fails.
         pub fn build(
             memory_mib: u32,
             vcpu_count: u8,
@@ -827,6 +850,11 @@ mod runtime {
         }
 
         /// Loads and validates a macOS HVF snapshot behind `VmPhase::RestoringBarrier`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the snapshot is missing, invalid, or incompatible,
+        /// or if restoring guest RAM, `GICv3`, vCPU, or device state fails.
         pub fn build_restore(
             snapshot_dir: &Path,
             memory_mib: u32,
@@ -913,7 +941,7 @@ mod runtime {
                 let coord = Arc::clone(&self.coord);
                 let handle = std::thread::Builder::new()
                     .name(format!("kumoba-hvf-vcpu-{id}"))
-                    .spawn(move || run_hvf_vcpu_thread(id, init, gic, bus, coord))
+                    .spawn(move || run_hvf_vcpu_thread(id, init, &gic, &bus, &coord))
                     .map_err(VmmError::Io)?;
                 self.vcpu_threads.push(handle);
                 // HVF saves and restores redistributors in vCPU creation order, not
@@ -952,6 +980,12 @@ mod runtime {
             result
         }
 
+        /// Transitions a parked restored HVF VM into `CheckOnlyValidated`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM is not in the restoring barrier phase or the
+        /// coordinator mutex is poisoned.
         pub fn complete_check_restore(&mut self) -> Result<()> {
             let mut st = self
                 .coord
@@ -967,6 +1001,12 @@ mod runtime {
             Ok(())
         }
 
+        /// Commits a parked restored HVF VM and activates restored virtio queues.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM is not in the restoring barrier phase or
+        /// activating restored device queues fails.
         pub fn commit_restore(&mut self) -> Result<()> {
             {
                 let mut st = self
@@ -984,6 +1024,8 @@ mod runtime {
             self.bus.commit_restore_all()
         }
 
+        /// Returns a thread-safe synchronous control handle.
+        #[must_use]
         pub fn handle(&self) -> HvfVmHandle {
             HvfVmHandle {
                 gic: Arc::clone(&self.gic),
@@ -995,6 +1037,11 @@ mod runtime {
             }
         }
 
+        /// Releases all parked HVF vCPUs to run until shutdown or error.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM lifecycle forbids execution or any vCPU thread fails.
         pub fn run(mut self) -> Result<()> {
             {
                 let st = self
@@ -1032,13 +1079,13 @@ mod runtime {
     fn run_hvf_vcpu_thread(
         id: u8,
         init: VcpuInitMode,
-        gic: Arc<HvfGicApi>,
-        bus: Arc<Arm64MmioBus>,
-        coord: Arc<HvfCoordinator>,
+        gic: &HvfGicApi,
+        bus: &Arm64MmioBus,
+        coord: &HvfCoordinator,
     ) -> Result<()> {
         // A vCPU that fails or panics must release the peers that wait for it.
-        let _stop = ShutdownOnExit(&coord);
-        run_hvf_vcpu(id, init, &gic, &bus, &coord)
+        let _stop = ShutdownOnExit(coord);
+        run_hvf_vcpu(id, init, gic, bus, coord)
     }
 
     /// Shuts the VM down when a vCPU thread ends for any reason.
@@ -1050,6 +1097,7 @@ mod runtime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_hvf_vcpu(
         id: u8,
         init: VcpuInitMode,
@@ -1072,11 +1120,7 @@ mod runtime {
             coord.cv.notify_all();
         }
 
-        let initial_offset = coord
-            .state
-            .lock()
-            .map(|s| s.active_vtimer_offset)
-            .unwrap_or(0);
+        let initial_offset = coord.state.lock().map_or(0, |s| s.active_vtimer_offset);
         // SAFETY: Valid `hv_vcpu_t` on its owning thread, before any vCPU runs.
         let affinity_res = unsafe {
             hv_check(
@@ -1436,6 +1480,11 @@ mod runtime {
 
     /// Boots or restores a macOS Apple Silicon HVF sandbox VM with restore-barrier
     /// and synchronous control callbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if configuring devices, building/restoring the VM,
+    /// `on_restore_ready`, or running the vCPU loop fails.
     pub fn run_hvf_controlled<FReady, FControl>(
         config: &VmmConfig,
         on_restore_ready: FReady,

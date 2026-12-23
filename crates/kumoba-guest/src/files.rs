@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use kumoba_protocol::{Entry, EntryKind, MAX_DATA, MAX_FRAME, Response};
 use std::{
-    io,
+    io::{self, Read, Seek, Write},
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -370,7 +370,6 @@ pub(crate) async fn read_at(
         as_account(owner.as_ref(), || {
             let mut file = open_regular(std::fs::OpenOptions::new().read(true), 0, &target)?;
             let metadata = file.metadata()?;
-            use std::io::{Read, Seek};
             file.seek(io::SeekFrom::Start(offset))?;
             let mut data =
                 Vec::with_capacity(len.min(
@@ -412,7 +411,6 @@ pub(crate) async fn write_at(
                 libc::O_NOFOLLOW,
                 target,
             )?;
-            use std::io::{Seek, Write};
             file.seek(io::SeekFrom::Start(offset))?;
             file.write_all(&data)?;
             file.flush()
@@ -577,7 +575,7 @@ impl Upload {
             if truncate {
                 file.set_len(0)?;
             }
-            io::Write::write_all(&mut file, &data)
+            Write::write_all(&mut file, &data)
         })
         .await
         .map_err(io::Error::other)?
@@ -617,11 +615,11 @@ impl Upload {
     }
 }
 
-pub(crate) fn list(path: &str, owner: Option<Owner>) -> io::Result<Vec<Entry>> {
+pub(crate) fn list(path: &str, owner: Option<&Owner>) -> io::Result<Vec<Entry>> {
     if !path_valid(path) {
         return Err(invalid("invalid guest path"));
     }
-    as_account(owner.as_ref(), || list_entries(path))
+    as_account(owner, || list_entries(path))
 }
 
 fn list_entries(path: &str) -> io::Result<Vec<Entry>> {
@@ -754,7 +752,7 @@ mod tests {
             "only regular files are supported"
         );
         let mut buffer = [0u8; 8];
-        assert_eq!(io::Read::read(&mut reader, &mut buffer).unwrap_or(0), 0);
+        assert_eq!(Read::read(&mut reader, &mut buffer).unwrap_or(0), 0);
     }
 
     #[tokio::test]
@@ -1019,7 +1017,7 @@ mod tests {
         assert_eq!(begun.err().unwrap().kind(), io::ErrorKind::InvalidInput);
         let written = write_at(&path, 0, &STANDARD.encode(b"x"), true, None).await;
         assert_eq!(written.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(names_in(dir.path()).is_empty());
+        assert_eq!(names_in(dir.path()), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -1036,7 +1034,7 @@ mod tests {
         let begun = Upload::begin(locked.join("a/c.txt").to_str().unwrap(), None).await;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(begun.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
-        assert!(names_in(&locked).is_empty());
+        assert_eq!(names_in(&locked), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -1389,7 +1387,7 @@ mod tests {
             );
         }
         assert_eq!(names_in(dir.path()), ["link", "private"]);
-        assert!(names_in(&private).is_empty());
+        assert_eq!(names_in(&private), Vec::<String>::new());
     }
 
     #[cfg(target_os = "linux")]
@@ -1464,7 +1462,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(data, b"for the group");
-        let names: Vec<String> = list(shared.to_str().unwrap(), member)
+        let names: Vec<String> = list(shared.to_str().unwrap(), member.as_ref())
             .unwrap()
             .into_iter()
             .map(|entry| entry.name)
@@ -1516,7 +1514,7 @@ mod tests {
         )
         .await;
         assert_eq!(read.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        let listed = list(shared.to_str().unwrap(), outsider);
+        let listed = list(shared.to_str().unwrap(), outsider.as_ref());
         assert_eq!(listed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(names_in(&shared), ["secret.txt"]);
     }

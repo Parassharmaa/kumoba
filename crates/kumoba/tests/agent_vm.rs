@@ -18,6 +18,7 @@ fn shell(script: &str) -> Command {
 
 #[tokio::test]
 #[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
+#[allow(clippy::too_many_lines)]
 async fn agent_operations_survive_timeouts_aborts_and_run_concurrently()
 -> Result<(), Box<dyn std::error::Error>> {
     let state = tempfile::Builder::new()
@@ -422,8 +423,10 @@ fn number(text: &str) -> f64 {
 
 #[tokio::test]
 #[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
+#[allow(clippy::too_many_lines)]
 async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
 -> Result<(), Box<dyn std::error::Error>> {
+    const CYCLES: usize = 10;
     let state = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
@@ -446,7 +449,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
     )
     .await?;
     let pid = read(&mut sandbox, "cat /mnt/ram/pid").await?;
-    assert!(!pid.is_empty());
+    assert_ne!(pid, "");
     let alive = format!("kill -0 {pid} && cat /mnt/ram/count");
 
     let timer = std::time::Instant::now();
@@ -534,7 +537,6 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         .await?,
         "written"
     );
-    const CYCLES: usize = 10;
     for cycle in 1..=CYCLES {
         eprintln!("memory cycle {cycle}: hibernating");
         sandbox.hibernate().await?;
@@ -689,6 +691,7 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 #[ignore = "requires x86_64 KVM and Landlock ABI 3; run scripts/test-vm.sh"]
+#[allow(clippy::too_many_lines)]
 async fn mounted_folders_keep_handles_and_access_across_restore_and_fork()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::fs;

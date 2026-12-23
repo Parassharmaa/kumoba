@@ -195,8 +195,8 @@ async fn write_events(
     loop {
         let chunk = tokio::select! {
             chunk = receiver.recv() => chunk,
-            received = stream.read_u8() => {
-                return Err(match received {
+            byte = stream.read_u8() => {
+                return Err(match byte {
                     Ok(_) => io::Error::new(io::ErrorKind::InvalidData, "unsolicited execution input"),
                     Err(error) => error,
                 });
@@ -217,6 +217,7 @@ async fn write_events(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn exec(stream: &mut UnixStream, request: ExecRequest) -> io::Result<()> {
     let mut wire_idle = true;
     let input_bytes = match validate(&request) {
@@ -356,7 +357,7 @@ pub(crate) async fn exec(stream: &mut UnixStream, request: ExecRequest) -> io::R
     };
     let outcome = tokio::select! {
         outcome = completed => Some(outcome),
-        _ = tokio::time::sleep(Duration::from_millis(request.timeout_ms)) => None,
+        () = tokio::time::sleep(Duration::from_millis(request.timeout_ms)) => None,
     };
     match outcome {
         Some(Ok(())) => {
@@ -532,7 +533,7 @@ mod tests {
         let result = run_bounded("printf abc; sleep 2 &", 1024, Duration::ZERO).await;
         assert!(!result.truncated);
         assert_eq!(result.stdout, b"abc");
-        assert!(result.stderr.is_empty());
+        assert_eq!(result.stderr, [] as [u8; 0]);
     }
 
     #[tokio::test]
@@ -543,7 +544,11 @@ mod tests {
             Duration::from_millis(1500),
         )
         .await;
-        let expected = (1..=40).map(|i| format!("{i},")).collect::<String>() + "end";
+        let mut expected = String::new();
+        for i in 1..=40 {
+            let _ = std::fmt::Write::write_fmt(&mut expected, format_args!("{i},"));
+        }
+        expected.push_str("end");
         assert!(!result.truncated);
         assert_eq!(String::from_utf8(result.stdout).unwrap(), expected);
     }

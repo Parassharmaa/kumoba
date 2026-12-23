@@ -414,7 +414,7 @@ mod tests {
 
     fn control(first: u8, body: &[u8]) -> Reader {
         let mask = [5u8, 6, 7, 8];
-        let mut buffer = vec![first, 0x80 | 126];
+        let mut buffer = vec![first, 0x80 | 0x7e];
         buffer.extend_from_slice(&(body.len() as u16).to_be_bytes());
         buffer.extend_from_slice(&mask);
         buffer.extend(body.iter().enumerate().map(|(i, b)| b ^ mask[i & 3]));

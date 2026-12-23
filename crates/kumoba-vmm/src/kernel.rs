@@ -4,14 +4,13 @@
 use crate::{Result, VmmError};
 use libloading::Library;
 use std::path::Path;
-use vstd::prelude::*;
 
 /// Expected `libkrunfw` ABI version returned by `krunfw_get_version()`.
 pub const LIBKRUNFW_ABI_VERSION: i32 = 6;
 
 /// Verus-verified guest physical placement checks for kernel image and cmdline.
 pub mod placement {
-    use super::*;
+    use vstd::prelude::*;
 
     verus! {
 
@@ -73,6 +72,7 @@ pub mod placement {
     /// `valid_placement_spec` holds, guaranteeing no `u64` overflows, page
     /// alignment of `load_addr`, containment of both regions and `entry_addr`
     /// within guest RAM, and strict disjointness of kernel and command line.
+    #[must_use]
     pub fn validate_kernel_placement(
         ram_base: u64,
         ram_size: u64,
@@ -202,13 +202,18 @@ impl std::fmt::Debug for KernelPayload {
             .field("load_addr", &format_args!("{:#x}", self.load_addr))
             .field("entry_addr", &format_args!("{:#x}", self.entry_addr))
             .field("size", &self.bytes().len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl KernelPayload {
     /// Loads a kernel image from a `libkrunfw` ABI 6 shared library
     /// (`libkrunfw.so.6` on Linux or `libkrunfw.6.dylib` on macOS).
+    ///
+    /// # Errors
+    /// Returns [`VmmError::Library`] if loading or symbol lookup fails, or
+    /// [`VmmError::InvalidConfig`] if the ABI version, kernel pointer, or
+    /// addresses are invalid.
     pub fn from_libkrunfw(path: &Path) -> Result<Self> {
         type GetVersion = unsafe extern "C" fn() -> libc::c_int;
         type GetKernel = unsafe extern "C" fn(*mut usize, *mut usize, *mut usize) -> *const u8;
@@ -262,6 +267,10 @@ impl KernelPayload {
 
     /// Loads a raw uncompressed kernel image from disk (`vmlinux` flat binary or
     /// ARM64 `Image`) with explicit guest physical load and entry addresses.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::Io`] if reading the file fails, or
+    /// [`VmmError::InvalidConfig`] if the image is empty.
     pub fn from_raw_image(path: &Path, load_addr: u64, entry_addr: u64) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         if bytes.is_empty() {
@@ -276,6 +285,7 @@ impl KernelPayload {
     }
 
     /// Returns the uncompressed kernel bytes.
+    #[must_use]
     pub fn bytes(&self) -> &[u8] {
         match &self.backing {
             Backing::Owned(buf) => buf.as_slice(),
@@ -288,22 +298,29 @@ impl KernelPayload {
     }
 
     /// Returns the guest physical load address.
+    #[must_use]
     pub fn load_addr(&self) -> u64 {
         self.load_addr
     }
 
     /// Returns the guest physical entry point address.
+    #[must_use]
     pub fn entry_addr(&self) -> u64 {
         self.entry_addr
     }
 
     /// Returns the payload format metadata.
+    #[must_use]
     pub fn format(&self) -> KernelFormat {
         self.format
     }
 
     /// Validates that this kernel and a command-line buffer at `cmdline_addr`
     /// fit safely and disjointly within `[ram_base, ram_base + ram_size)`.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::InvalidConfig`] if the kernel or command line does
+    /// not satisfy [`validate_kernel_placement`].
     pub fn validate_placement(
         &self,
         ram_base: u64,

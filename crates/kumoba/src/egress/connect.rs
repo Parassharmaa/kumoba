@@ -154,6 +154,8 @@ pub(super) fn looks_internal(host: &str) -> bool {
 }
 
 async fn connect_via_proxy(proxy: &UpstreamProxy, target: SocketAddr) -> io::Result<TcpStream> {
+    use std::fmt::Write as _;
+
     let mut stream = timeout(
         SETUP_TIMEOUT,
         TcpStream::connect((proxy.host.as_str(), proxy.port)),
@@ -161,7 +163,7 @@ async fn connect_via_proxy(proxy: &UpstreamProxy, target: SocketAddr) -> io::Res
     .await??;
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(authorization) = &proxy.authorization {
-        request.push_str(&format!("Proxy-Authorization: {authorization}\r\n"));
+        let _ = write!(request, "Proxy-Authorization: {authorization}\r\n");
     }
     request.push_str("\r\n");
     timeout(SETUP_TIMEOUT, stream.write_all(request.as_bytes())).await??;
@@ -220,6 +222,13 @@ pub(super) fn resolve(
     endpoint: &EgressEndpoint,
     egress: &EgressConfig,
 ) -> io::Result<Vec<SocketAddrV4>> {
+    struct Addresses(*mut libc::addrinfo);
+    impl Drop for Addresses {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by a successful `getaddrinfo` call and is freed once on drop.
+            unsafe { libc::freeaddrinfo(self.0) };
+        }
+    }
     #[cfg(test)]
     if let Some(candidates) = test_answer(&endpoint.host) {
         return checked_addresses(
@@ -248,13 +257,6 @@ pub(super) fn resolve(
     };
     if code != 0 {
         return Err(io::Error::other(format!("host DNS failed ({code})")));
-    }
-    struct Addresses(*mut libc::addrinfo);
-    impl Drop for Addresses {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` was returned by a successful `getaddrinfo` call and is freed once on drop.
-            unsafe { libc::freeaddrinfo(self.0) };
-        }
     }
     let _addresses = Addresses(addresses);
     let mut candidates = Vec::new();
@@ -285,6 +287,11 @@ pub(super) fn resolve(
     )
 }
 
+/// Returns the set of IPv4 addresses currently assigned to local host network interfaces.
+///
+/// # Errors
+///
+/// Returns an I/O error if querying host interfaces via `getifaddrs` fails.
 pub fn local_ipv4_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
     Ok(local_addresses()?
         .into_iter()
@@ -296,17 +303,17 @@ pub fn local_ipv4_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
 }
 
 pub(crate) fn local_addresses() -> io::Result<BTreeSet<IpAddr>> {
-    let mut interfaces = std::ptr::null_mut();
-    // SAFETY: `interfaces` is a valid writable pointer to receive the allocated `ifaddrs` list.
-    if unsafe { libc::getifaddrs(&raw mut interfaces) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
     struct Interfaces(*mut libc::ifaddrs);
     impl Drop for Interfaces {
         fn drop(&mut self) {
             // SAFETY: `self.0` was returned by a successful `getifaddrs` call and is freed once on drop.
             unsafe { libc::freeifaddrs(self.0) };
         }
+    }
+    let mut interfaces = std::ptr::null_mut();
+    // SAFETY: `interfaces` is a valid writable pointer to receive the allocated `ifaddrs` list.
+    if unsafe { libc::getifaddrs(&raw mut interfaces) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     let _interfaces = Interfaces(interfaces);
     let mut result = BTreeSet::new();
@@ -316,7 +323,7 @@ pub(crate) fn local_addresses() -> io::Result<BTreeSet<IpAddr>> {
         let interface = unsafe { &*current };
         if !interface.ifa_addr.is_null() {
             // SAFETY: `interface.ifa_addr` was checked non-null and points to a valid `sockaddr` header.
-            match unsafe { (*interface.ifa_addr).sa_family as i32 } {
+            match i32::from(unsafe { (*interface.ifa_addr).sa_family }) {
                 libc::AF_INET => {
                     // SAFETY: `sa_family == AF_INET` guarantees `ifa_addr` points to a valid `sockaddr_in`.
                     let address = unsafe { &*(interface.ifa_addr.cast::<libc::sockaddr_in>()) };
@@ -443,8 +450,8 @@ pub(crate) async fn idle(mut changes: watch::Receiver<Instant>, limit: Duration)
     loop {
         let expires = *changes.borrow_and_update() + limit;
         tokio::select! {
-            _ = tokio::time::sleep_until(expires) => return Err(io::Error::new(io::ErrorKind::TimedOut, "egress tunnel idle")),
-            changed = changes.changed() => { if changed.is_err() { return Ok(()); } }
+            () = tokio::time::sleep_until(expires) => return Err(io::Error::new(io::ErrorKind::TimedOut, "egress tunnel idle")),
+            update = changes.changed() => { if update.is_err() { return Ok(()); } }
         }
     }
 }

@@ -151,7 +151,7 @@ pub(super) fn link_expiry(ttl_seconds: u32) -> u64 {
     crate::service::now_ms() + u64::from(ttl_seconds.clamp(1, 3600)) * 1000
 }
 
-pub(super) fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -> Response<Body> {
+pub(super) fn desktop_link(service: &Service, id: &str, link: &DesktopLink<'_>) -> Response<Body> {
     let DesktopLink {
         view,
         host_view,
@@ -160,7 +160,7 @@ pub(super) fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -
         processes,
         painted,
         size,
-    } = link;
+    } = *link;
     let (port, name) = view;
     let exp_ms = link_expiry(ttl_seconds);
     let path = |access| {
@@ -212,6 +212,38 @@ pub(super) fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -
     json_response(200, body)
 }
 
+async fn live_view_desktop(
+    service: &Service,
+    id: &str,
+    live: &std::path::Path,
+    requested: Option<(u16, u16)>,
+    ttl_seconds: u32,
+) -> ApiResult<Response<Body>> {
+    if requested.is_some() {
+        return Err(ApiError::bad_request(
+            "this sandbox runs macOS, whose screen size is fixed by its image; leave out width and height",
+        ));
+    }
+    let tokens = service.preview_key.view_tokens(id);
+    let watch = match tokio::net::UnixStream::connect(live).await {
+        Ok(engine) => grants_watching(engine, &tokens.watch).await,
+        Err(_) => false,
+    };
+    Ok(desktop_link(
+        service,
+        id,
+        &DesktopLink {
+            view: STREAM_VIEW,
+            host_view: true,
+            watch,
+            ttl_seconds,
+            processes: &json!({"view": true}),
+            painted: None,
+            size: None,
+        },
+    ))
+}
+
 pub(super) async fn desktop(
     service: &Arc<Service>,
     id: String,
@@ -219,29 +251,7 @@ pub(super) async fn desktop(
 ) -> ApiResult<Response<Body>> {
     let requested = requested_size(body.width, body.height)?;
     if let Some((_operation, live)) = service.live_view(&id).await? {
-        if requested.is_some() {
-            return Err(ApiError::bad_request(
-                "this sandbox runs macOS, whose screen size is fixed by its image; leave out width and height",
-            ));
-        }
-        let tokens = service.preview_key.view_tokens(&id);
-        let watch = match tokio::net::UnixStream::connect(&live).await {
-            Ok(engine) => grants_watching(engine, &tokens.watch).await,
-            Err(_) => false,
-        };
-        return Ok(desktop_link(
-            service,
-            &id,
-            DesktopLink {
-                view: STREAM_VIEW,
-                host_view: true,
-                watch,
-                ttl_seconds: body.ttl_seconds,
-                processes: &json!({"view": true}),
-                painted: None,
-                size: None,
-            },
-        ));
+        return live_view_desktop(service, &id, &live, requested, body.ttl_seconds).await;
     }
     let entry = service.entry(&id).await?;
     let mut observation = entry.desktop.lock().await;
@@ -316,7 +326,7 @@ pub(super) async fn desktop(
     Ok(desktop_link(
         service,
         &id,
-        DesktopLink {
+        &DesktopLink {
             view,
             host_view: false,
             watch: offers_watch(view, &processes),

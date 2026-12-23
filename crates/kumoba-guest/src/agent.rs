@@ -40,6 +40,7 @@ pub(crate) fn pid_of(child: &tokio::process::Child) -> io::Result<libc::pid_t> {
     libc::pid_t::try_from(id).map_err(io::Error::other)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn serve(
     stream: &mut UnixStream,
     desktop: std::sync::Arc<tokio::sync::Mutex<crate::desktop::Desktop>>,
@@ -180,7 +181,7 @@ pub(crate) async fn serve(
             }
             Request::List { path, user } => {
                 let response = match owner_of(user.as_deref())
-                    .and_then(|owner| crate::files::list(&path, owner))
+                    .and_then(|owner| crate::files::list(&path, owner.as_ref()))
                 {
                     Ok(entries) => Response::Entries(entries),
                     Err(e) => Response::Error(e.to_string()),
@@ -338,7 +339,10 @@ fn new_identity(entropy: &str) -> io::Result<()> {
     if std::fs::read_to_string(machine_id).is_ok_and(|id| !id.trim().is_empty()) {
         let mut id = [0u8; 16];
         (&random).read_exact(&mut id)?;
-        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let mut hex = String::with_capacity(id.len() * 2);
+        for byte in id {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+        }
         let staged = machine_id.with_extension("new");
         let mut file = std::fs::File::create(&staged)?;
         file.write_all(format!("{hex}\n").as_bytes())?;

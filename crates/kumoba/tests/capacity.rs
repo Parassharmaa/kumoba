@@ -323,7 +323,7 @@ async fn a_sandbox_larger_than_the_budget_is_refused_before_any_disk_is_copied()
         runtime.create(store.sized(8448)).await,
         Err(Error::ExceedsHostMemory { .. })
     ));
-    assert!(runtime.list().await.unwrap().is_empty());
+    assert_eq!(runtime.list().await.unwrap(), Vec::new());
     assert_eq!(runtime.capacity().running, 0);
 }
 

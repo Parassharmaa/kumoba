@@ -304,18 +304,17 @@ async fn run(
             print_overview(Some((&catalog, &connection)), None);
             Ok(0)
         }
-        Some("help") => match topic {
-            Some(name) => {
+        Some("help") => {
+            if let Some(name) = topic {
                 let command = find(&catalog, name)
                     .ok_or_else(|| unknown_command(&catalog, name, words.get(1).copied()))?;
                 print_command(command);
                 Ok(0)
-            }
-            None => {
+            } else {
                 print_overview(Some((&catalog, &connection)), None);
                 Ok(0)
             }
-        },
+        }
         Some("commands") if find(&catalog, "commands").is_some() => {
             if tokens.iter().any(|token| token == "--json") {
                 say!("{}", serde_json::to_string_pretty(&catalog).expect("json"));
@@ -343,35 +342,32 @@ async fn run(
 fn print_overview(found: Option<(&Value, &Connection)>, failure: Option<&Failure>) {
     say!("kumoba {VERSION}: command line for a kumobad sandbox daemon\n");
     say!("Usage: kumoba <command> [arguments]   kumoba <command> --help\n");
-    match found {
-        Some((catalog, connection)) => {
-            say!(
-                "Commands served by kumobad {} at {}:",
-                catalog["version"].as_str().unwrap_or("unknown"),
-                connection.display
-            );
-            for command in catalog["commands"].as_array().into_iter().flatten() {
-                let name = command["name"].as_str().unwrap_or("");
-                if name == "commands" {
-                    continue;
-                }
-                say!(
-                    "  {:<16} {}",
-                    name,
-                    command["summary"].as_str().unwrap_or("")
-                );
+    if let Some((catalog, connection)) = found {
+        say!(
+            "Commands served by kumobad {} at {}:",
+            catalog["version"].as_str().unwrap_or("unknown"),
+            connection.display
+        );
+        for command in catalog["commands"].as_array().into_iter().flatten() {
+            let name = command["name"].as_str().unwrap_or("");
+            if name == "commands" {
+                continue;
             }
-        }
-        None => {
-            let message = failure.map_or("", Failure::message);
-            let hint = failure
-                .and_then(|failure| errors::hint(failure, &Context::default()))
-                .map(|hint| format!("\n  hint: {hint}"))
-                .unwrap_or_default();
             say!(
-                "The command list comes from the daemon, which is not reachable now:\n  {message}{hint}\n"
+                "  {:<16} {}",
+                name,
+                command["summary"].as_str().unwrap_or("")
             );
         }
+    } else {
+        let message = failure.map_or("", Failure::message);
+        let hint = failure
+            .and_then(|failure| errors::hint(failure, &Context::default()))
+            .map(|hint| format!("\n  hint: {hint}"))
+            .unwrap_or_default();
+        say!(
+            "The command list comes from the daemon, which is not reachable now:\n  {message}{hint}\n"
+        );
     }
     say!("\n{LOCAL_HELP}");
 }
@@ -443,11 +439,15 @@ fn print_command(spec: &Value) {
     );
     let mut usage = format!("kumoba {name}");
     for positional in spec["positional"].as_array().into_iter().flatten() {
-        usage.push_str(&format!(" <{}>", positional.as_str().unwrap_or("")));
+        let _ = std::fmt::Write::write_fmt(
+            &mut usage,
+            format_args!(" <{}>", positional.as_str().unwrap_or("")),
+        );
     }
     usage.push_str(" [--flag value | key=value ...]");
     if let Some(rest) = spec["rest"].as_str() {
-        usage.push_str(&format!(" -- <{}...>", args::kebab(rest)));
+        let _ =
+            std::fmt::Write::write_fmt(&mut usage, format_args!(" -- <{}...>", args::kebab(rest)));
     }
     say!("Usage\n  {usage}\n");
     let required: Vec<&str> = spec["inputSchema"]["required"]
@@ -882,14 +882,13 @@ async fn save_image(
         width,
         height,
     } = read_image(response).await?;
-    let path = match &parsed.output {
-        Some(file) => std::path::PathBuf::from(file),
-        None => {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_millis());
-            screenshot_path(home, id, now_ms, format)
-        }
+    let path = if let Some(file) = &parsed.output {
+        std::path::PathBuf::from(file)
+    } else {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis());
+        screenshot_path(home, id, now_ms, format)
     };
     let shown = path.display().to_string();
     write_image(&path, &png, parsed.output.is_none()).map_err(|error| {
@@ -1779,7 +1778,7 @@ mod tests {
             hoist(tokens("help browser snapshot")),
             tokens("help browser-snapshot")
         );
-        assert!(hoist(tokens("--json")).is_empty());
+        assert_eq!(hoist(tokens("--json")), Vec::<String>::new());
     }
 
     #[test]

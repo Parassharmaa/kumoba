@@ -29,6 +29,9 @@ pub struct VirtioRng {
 
 impl VirtioRng {
     /// Opens `/dev/urandom` and constructs a new `virtio-rng` device.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::Io`] if `/dev/urandom` cannot be opened.
     pub fn new() -> Result<Self> {
         let random = File::open("/dev/urandom")?;
         Ok(Self {

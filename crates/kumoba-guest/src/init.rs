@@ -177,14 +177,14 @@ fn setup_loopback() -> io::Result<()> {
             size_of::<libc::sockaddr_in>(),
         );
     }
-    let siocsifaddr = ioctl_request(libc::SIOCSIFADDR)?;
-    let siocsifnetmask = ioctl_request(libc::SIOCSIFNETMASK)?;
-    let siocgifflags = ioctl_request(libc::SIOCGIFFLAGS)?;
-    let siocsifflags = ioctl_request(libc::SIOCSIFFLAGS)?;
+    let set_addr_req = ioctl_request(libc::SIOCSIFADDR)?;
+    let set_mask_req = ioctl_request(libc::SIOCSIFNETMASK)?;
+    let get_flags_req = ioctl_request(libc::SIOCGIFFLAGS)?;
+    let set_flags_req = ioctl_request(libc::SIOCSIFFLAGS)?;
 
     // Ignore EEXIST if the kernel already configured 127.0.0.1 on lo.
     // SAFETY: Valid ioctl on AF_INET socket with initialized `ifreq`.
-    if unsafe { libc::ioctl(sock.as_raw_fd(), siocsifaddr, &ifr) } < 0 {
+    if unsafe { libc::ioctl(sock.as_raw_fd(), set_addr_req, &ifr) } < 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EEXIST) {
             return Err(io::Error::new(
@@ -210,13 +210,13 @@ fn setup_loopback() -> io::Result<()> {
         );
     }
     // SAFETY: Valid ioctl on AF_INET socket with initialized `ifreq`.
-    if unsafe { libc::ioctl(sock.as_raw_fd(), siocsifnetmask, &ifr) } < 0 {
+    if unsafe { libc::ioctl(sock.as_raw_fd(), set_mask_req, &ifr) } < 0 {
         return Err(io::Error::last_os_error());
     }
 
     // Bring lo UP
     // SAFETY: Valid ioctl on AF_INET socket.
-    if unsafe { libc::ioctl(sock.as_raw_fd(), siocgifflags, &mut ifr) } < 0 {
+    if unsafe { libc::ioctl(sock.as_raw_fd(), get_flags_req, &mut ifr) } < 0 {
         return Err(io::Error::last_os_error());
     }
     let up_flags =
@@ -224,7 +224,7 @@ fn setup_loopback() -> io::Result<()> {
     // SAFETY: `ifru_flags` is active after `SIOCGIFFLAGS`.
     unsafe {
         ifr.ifr_ifru.ifru_flags |= up_flags;
-        if libc::ioctl(sock.as_raw_fd(), siocsifflags, &ifr) < 0 {
+        if libc::ioctl(sock.as_raw_fd(), set_flags_req, &ifr) < 0 {
             return Err(io::Error::last_os_error());
         }
     }
@@ -281,6 +281,7 @@ fn ioctl_request(request: libc::c_ulong) -> io::Result<libc::Ioctl> {
 }
 
 #[cfg(not(target_env = "musl"))]
+#[allow(clippy::unnecessary_wraps)]
 fn ioctl_request(request: libc::c_ulong) -> io::Result<libc::Ioctl> {
     Ok(request)
 }

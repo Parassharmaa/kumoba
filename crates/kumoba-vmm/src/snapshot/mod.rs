@@ -82,6 +82,9 @@ pub struct SerialSnapshot {
 }
 
 /// Writes `bytes` to `path` and calls `sync_all()` before returning.
+///
+/// # Errors
+/// Returns [`VmmError::Io`] if creating, writing, or syncing the file fails.
 pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     let file = File::create(path)?;
     file.write_all_at(bytes, 0)?;
@@ -91,6 +94,10 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Writes a complete snapshot (`memory.img`, `vmstate.json`, `manifest.json`) into
 /// `dir` and syncs the directory entry.
+///
+/// # Errors
+/// Returns [`VmmError::Io`] on filesystem or sync failures, or
+/// [`VmmError::InvalidConfig`] if memory size validation or JSON serialization fails.
 pub fn write_snapshot_dir<S: Serialize>(
     dir: &Path,
     manifest: &SnapshotManifest,
@@ -117,6 +124,10 @@ pub fn write_snapshot_dir<S: Serialize>(
 
 /// Loads and validates `manifest.json`, `vmstate.json`, and opens `memory.img`
 /// from `dir`.
+///
+/// # Errors
+/// Returns [`VmmError::Io`] if reading snapshot files fails, or
+/// [`VmmError::InvalidConfig`] if JSON parsing or manifest compatibility validation fails.
 pub fn load_snapshot_dir<S: for<'de> Deserialize<'de>>(
     dir: &Path,
     expected: &SnapshotManifest,
@@ -142,6 +153,10 @@ pub fn load_snapshot_dir<S: for<'de> Deserialize<'de>>(
 /// Maps `memory.img` privately (`MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE`) over
 /// each region of `mem` so restored and forked guests share clean pages via OS
 /// copy-on-write without touching the snapshot file on disk.
+///
+/// # Errors
+/// Returns [`VmmError::Io`] if `mmap` or fallback file reads fail, or
+/// [`VmmError::InvalidConfig`] if region sizes or offsets overflow platform types.
 #[cfg(unix)]
 pub fn map_memory_image_private(mem: &GuestMemoryMmap, mem_file: &File) -> Result<()> {
     use std::os::fd::AsRawFd;

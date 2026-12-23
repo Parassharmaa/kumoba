@@ -370,8 +370,7 @@ impl Daemon {
                     .read(true)
                     .write(true)
                     .open(&lock)
-                    .ok()
-                    .is_some_and(|file| {
+                    .is_ok_and(|file| {
                         if file.try_lock_exclusive().is_ok() {
                             let _ = file.unlock();
                             true

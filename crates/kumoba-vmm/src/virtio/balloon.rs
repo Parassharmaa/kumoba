@@ -41,6 +41,7 @@ pub struct VirtioBalloon {
 
 impl VirtioBalloon {
     /// Creates a new balloon device with zero initial inflation target.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             num_pages: 0,

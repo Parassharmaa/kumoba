@@ -36,6 +36,7 @@ pub struct VirtioConsole {
 
 impl VirtioConsole {
     /// Creates a console device backed by any `Write + Send` sink.
+    #[must_use]
     pub fn new(sink: Box<dyn Write + Send>) -> Self {
         Self {
             sink: Arc::new(Mutex::new(sink)),

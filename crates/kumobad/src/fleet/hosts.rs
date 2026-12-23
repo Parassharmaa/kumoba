@@ -365,7 +365,7 @@ mod tests {
         assert!(error.contains("already in this fleet"), "{error}");
         assert!(hosts.add(host("bad.id")).is_err());
         hosts.remove("alpha").unwrap();
-        assert!(hosts.load().unwrap().is_empty());
+        assert_eq!(hosts.load().unwrap(), Vec::new());
         assert!(hosts.remove("alpha").unwrap_err().contains("no host alpha"));
     }
 }

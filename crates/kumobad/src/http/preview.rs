@@ -252,13 +252,16 @@ where
             continue;
         }
         if let Ok(value) = value.to_str() {
-            head.push_str(&format!("{name}: {value}\r\n"));
+            let _ = std::fmt::Write::write_fmt(&mut head, format_args!("{name}: {value}\r\n"));
         }
     }
     if framed || !body.is_empty() {
-        head.push_str(&format!("content-length: {}\r\n", body.len()));
+        let _ = std::fmt::Write::write_fmt(
+            &mut head,
+            format_args!("content-length: {}\r\n", body.len()),
+        );
     }
-    head.push_str(&format!("host: 127.0.0.1:{port}\r\n\r\n"));
+    let _ = std::fmt::Write::write_fmt(&mut head, format_args!("host: 127.0.0.1:{port}\r\n\r\n"));
     let mut tunnel = connect().await?;
     tunnel.write_all(head.as_bytes()).await?;
     if !body.is_empty() {

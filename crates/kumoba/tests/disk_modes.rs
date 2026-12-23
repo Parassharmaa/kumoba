@@ -249,7 +249,7 @@ async fn copy_mode_keeps_full_copies_and_no_bases() {
     );
     assert_eq!(manifest(&directory)["disk"], "raw");
     assert_eq!(manifest(&directory)["version"], 2);
-    assert!(names(&host.state.join("bases")).is_empty());
+    assert_eq!(names(&host.state.join("bases")), Vec::<String>::new());
     sandbox.delete().await.unwrap();
 }
 
@@ -271,7 +271,7 @@ async fn a_prepared_base_makes_the_first_create_free_of_copies() {
     std::fs::write(&host.image, b"replaced in place").unwrap();
     let runtime = open_runtime(&host, Some(DiskMode::Layer)).await;
     assert_eq!(runtime.base_ready(&host.image), Some(false));
-    assert!(names(&host.state.join("bases")).is_empty());
+    assert_eq!(names(&host.state.join("bases")), Vec::<String>::new());
 }
 
 #[tokio::test]

@@ -77,6 +77,11 @@ fn write_e820_entry(zero_page: &mut [u8; 4096], index: usize, addr: u64, size: u
 
 /// Writes Linux `boot_params` ("zero page"), GDT, 64-bit identity page tables
 /// (0..4 GiB via 2 MiB pages), and kernel command line into guest memory.
+///
+/// # Errors
+/// Returns [`VmmError::InvalidConfig`] if command-line parameters overflow
+/// 32-bit boot protocol fields, or [`VmmError::Hypervisor`] if writing into
+/// guest memory fails.
 pub fn write_boot_structures(
     mem: &GuestMemoryMmap,
     ram: X86RamLayout,
@@ -182,6 +187,10 @@ pub fn write_boot_structures(
 
 /// Configures CPUID, base MSRs, FPU, and (for BSP `vcpu_id == 0`) 64-bit
 /// long-mode segment registers and entry point for an `x86_64` KVM vCPU.
+///
+/// # Errors
+/// Returns [`VmmError::Hypervisor`] if any KVM ioctl for CPUID, MSR, FPU, or
+/// register configuration fails.
 pub fn configure_vcpu(
     kvm: &Kvm,
     vcpu: &VcpuFd,
@@ -212,6 +221,10 @@ fn configure_fpu(vcpu: &VcpuFd) -> Result<()> {
 
 /// Configures host-supported CPUID leaves (including hypervisor bit, TSC-deadline,
 /// and per-vCPU APIC/x2APIC topology) for an `x86_64` KVM vCPU.
+///
+/// # Errors
+/// Returns [`VmmError::Hypervisor`] if querying host CPUID or calling
+/// `KVM_SET_CPUID2` fails.
 pub fn configure_cpuid(kvm: &Kvm, vcpu: &VcpuFd, vcpu_id: u8, vcpu_count: u8) -> Result<()> {
     let mut cpuid = kvm
         .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)

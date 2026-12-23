@@ -207,6 +207,9 @@ fn read_all_readable_msrs(kvm: &Kvm, vcpu: &VcpuFd) -> Result<Vec<(u32, u64)>> {
 }
 
 /// Captures complete state for one paused `x86_64` vCPU.
+///
+/// # Errors
+/// Returns [`VmmError::Hypervisor`] if any KVM state-capture ioctl fails.
 pub fn capture_vcpu_state(kvm: &Kvm, vm: &VmFd, id: u8, vcpu: &VcpuFd) -> Result<X86VcpuState> {
     let regs = vcpu
         .get_regs()
@@ -248,6 +251,10 @@ pub fn capture_vcpu_state(kvm: &Kvm, vm: &VmFd, id: u8, vcpu: &VcpuFd) -> Result
 
 /// Restores complete KVM state for one parked `x86_64` vCPU (must be called
 /// after `set_cpuid2`).
+///
+/// # Errors
+/// Returns [`VmmError::InvalidConfig`] if saved register blobs or MSRs are
+/// invalid or rejected, or [`VmmError::Hypervisor`] if a KVM ioctl fails.
 pub fn restore_vcpu_state(vm: &VmFd, vcpu: &VcpuFd, state: &X86VcpuState) -> Result<()> {
     let mp_state: kvm_mp_state = bytes_to_pod(&state.mp_state, "mp_state")?;
     let regs: kvm_regs = bytes_to_pod(&state.regs, "regs")?;
@@ -347,6 +354,9 @@ fn set_irqchip(vm: &VmFd, bytes: &[u8], expected_chip_id: u32) -> Result<()> {
 }
 
 /// Captures VM-wide KVM state (PIC master/slave, IOAPIC, PIT2, KVM clock).
+///
+/// # Errors
+/// Returns [`VmmError::Hypervisor`] if any KVM irqchip, PIT2, or clock ioctl fails.
 pub fn capture_vm_wide_state(vm: &VmFd) -> Result<X86VmWideState> {
     let pic_master = get_irqchip(vm, KVM_IRQCHIP_PIC_MASTER)?;
     let pic_slave = get_irqchip(vm, KVM_IRQCHIP_PIC_SLAVE)?;
@@ -367,6 +377,10 @@ pub fn capture_vm_wide_state(vm: &VmFd) -> Result<X86VmWideState> {
 }
 
 /// Restores VM-wide KVM state (PIC master/slave, IOAPIC, PIT2, KVM clock).
+///
+/// # Errors
+/// Returns [`VmmError::InvalidConfig`] if serialized blob sizes or irqchip IDs
+/// are invalid, or [`VmmError::Hypervisor`] if a KVM ioctl fails.
 pub fn restore_vm_wide_state(vm: &VmFd, state: &X86VmWideState) -> Result<()> {
     set_irqchip(vm, &state.pic_master, KVM_IRQCHIP_PIC_MASTER)?;
     set_irqchip(vm, &state.pic_slave, KVM_IRQCHIP_PIC_SLAVE)?;

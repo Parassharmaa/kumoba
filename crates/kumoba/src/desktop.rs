@@ -101,6 +101,12 @@ impl DesktopAction {
     }
 }
 impl Sandbox {
+    /// Starts the desktop session inside the sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid, memory is insufficient, the guest
+    /// lacks desktop support, or the guest RPC fails.
     pub async fn desktop_start(&mut self, config: DesktopConfig) -> Result<DesktopInfo> {
         if !desktop::valid_size(config.width, config.height) {
             return Err(Error::InvalidInput(desktop::size_rule()));
@@ -158,6 +164,11 @@ impl Sandbox {
             _ => Err(Error::Protocol("invalid desktop startup response".into())),
         }
     }
+    /// Stops the desktop session inside the sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the guest lacks desktop support or the guest RPC fails.
     pub async fn desktop_stop(&mut self) -> Result<()> {
         self.require_desktop_capability()?;
         match self
@@ -175,6 +186,12 @@ impl Sandbox {
             _ => Err(Error::Protocol("invalid desktop stop response".into())),
         }
     }
+    /// Sends an input action to the running desktop session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the desktop is not running, the action is out of bounds or invalid,
+    /// or the guest RPC fails.
     pub async fn desktop_action(&mut self, action: DesktopAction) -> Result<()> {
         let info = self.desktop_info()?;
         let action = action.wire();
@@ -193,6 +210,12 @@ impl Sandbox {
             _ => Err(Error::Protocol("invalid desktop action response".into())),
         }
     }
+    /// Captures a PNG screenshot from the running desktop session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the desktop is not running, the guest RPC fails, or the returned
+    /// PNG payload is invalid or exceeds the screenshot size limit.
     pub async fn desktop_screenshot(&mut self) -> Result<DesktopScreenshot> {
         let info = self.desktop_info()?;
         match self
@@ -215,8 +238,8 @@ impl Sandbox {
                     || png.len() < 33
                     || &png[..8] != b"\x89PNG\r\n\x1a\n"
                     || &png[12..16] != b"IHDR"
-                    || u32::from_be_bytes(png[16..20].try_into().unwrap()) != u32::from(width)
-                    || u32::from_be_bytes(png[20..24].try_into().unwrap()) != u32::from(height)
+                    || u32::from_be_bytes([png[16], png[17], png[18], png[19]]) != u32::from(width)
+                    || u32::from_be_bytes([png[20], png[21], png[22], png[23]]) != u32::from(height)
                 {
                     return Err(Error::Protocol(
                         "invalid screenshot dimensions or PNG header".into(),

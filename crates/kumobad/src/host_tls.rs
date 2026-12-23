@@ -11,9 +11,9 @@ use std::{
 
 pub const DEFAULT_HOST_LISTEN: &str = "0.0.0.0:7788";
 pub const DEFAULT_HOST_PREVIEW_LISTEN: &str = "0.0.0.0:7789";
-const SERVER_LIFETIME: Duration = Duration::from_secs(825 * 24 * 60 * 60);
-const CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
-const CLOCK_SKEW: Duration = Duration::from_secs(60 * 60);
+const SERVER_LIFETIME: Duration = Duration::from_hours(825 * 24);
+const CA_LIFETIME: Duration = Duration::from_hours(10 * 365 * 24);
+const CLOCK_SKEW: Duration = Duration::from_hours(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostFiles {
@@ -275,7 +275,7 @@ fn recover(files: &HostFiles) -> Result<(), String> {
     Ok(())
 }
 
-fn replace(files: &HostFiles, contents: [(PathBuf, String); 5]) -> Result<(), String> {
+fn replace(files: &HostFiles, contents: &[(PathBuf, String)]) -> Result<(), String> {
     let staged = HostFiles {
         dir: beside(&files.dir, ".new"),
     };
@@ -284,7 +284,7 @@ fn replace(files: &HostFiles, contents: [(PathBuf, String); 5]) -> Result<(), St
         std::fs::create_dir_all(parent).map_err(io("create", parent))?;
     }
     private_dir(&staged.dir)?;
-    for (path, text) in &contents {
+    for (path, text) in contents {
         write(&staged.dir.join(path.file_name().unwrap_or_default()), text)?;
     }
     if files.dir.exists() {
@@ -360,7 +360,7 @@ pub fn init(
     );
     replace(
         files,
-        [
+        &[
             (files.server_key(), server_key),
             (files.server_cert(), server_pem),
             (files.client_ca_key(), ca_key),

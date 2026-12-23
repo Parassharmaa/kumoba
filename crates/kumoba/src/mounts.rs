@@ -1,5 +1,11 @@
 use crate::{Error, GuestPath, HostMount, Result};
 
+/// Validates host mount configurations for safety, canonical paths, and non-overlap.
+///
+/// # Errors
+///
+/// Returns an error if host mounts are unsupported on this host, exceed the mount limit,
+/// target invalid paths, reference non-canonical or disallowed host directories, or overlap.
 pub fn validate_host_mounts(mounts: &[HostMount]) -> Result<()> {
     if mounts.is_empty() {
         return Ok(());

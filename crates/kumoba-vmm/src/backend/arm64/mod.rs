@@ -57,6 +57,9 @@ impl Arm64MmioBus {
     }
 
     /// Captures PL011 and PL031 peripheral states.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::Hypervisor`] if a peripheral mutex is poisoned.
     pub fn snapshot_peripherals(&self) -> Result<(Pl011Snapshot, Pl031Snapshot)> {
         let p11 = self
             .pl011
@@ -72,6 +75,9 @@ impl Arm64MmioBus {
     }
 
     /// Restores PL011 and PL031 peripheral states.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::Hypervisor`] if a peripheral mutex is poisoned.
     pub fn restore_peripherals(&self, p11: Pl011Snapshot, p31: Pl031Snapshot) -> Result<()> {
         self.pl011
             .lock()
@@ -85,6 +91,9 @@ impl Arm64MmioBus {
     }
 
     /// Pauses all virtio devices synchronously, rolling back on error.
+    ///
+    /// # Errors
+    /// Returns an error if any device fails to pause or its mutex is poisoned.
     pub fn pause_all(&self) -> Result<()> {
         for (paused, (_, transport)) in self.devices.iter().enumerate() {
             let res = transport
@@ -104,6 +113,9 @@ impl Arm64MmioBus {
     }
 
     /// Resumes all virtio devices synchronously.
+    ///
+    /// # Errors
+    /// Returns an error if any device fails to resume or its mutex is poisoned.
     pub fn resume_all(&self) -> Result<()> {
         for (_, transport) in &self.devices {
             let mut dev = transport
@@ -115,6 +127,9 @@ impl Arm64MmioBus {
     }
 
     /// Captures snapshots for all registered `virtio-mmio` transports.
+    ///
+    /// # Errors
+    /// Returns an error if any device fails to snapshot or its mutex is poisoned.
     pub fn snapshot_all(&self) -> Result<Vec<MmioTransportSnapshot>> {
         let mut out = Vec::with_capacity(self.devices.len());
         for (_, transport) in &self.devices {
@@ -127,6 +142,10 @@ impl Arm64MmioBus {
     }
 
     /// Validates and stages saved transport snapshots behind the restore barrier.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::InvalidConfig`] if `snaps.len()` does not match the
+    /// bus device count, or propagates any device restore validation error.
     pub fn prepare_restore_all(&self, snaps: &[MmioTransportSnapshot]) -> Result<()> {
         if snaps.len() != self.devices.len() {
             return Err(VmmError::InvalidConfig(format!(
@@ -145,6 +164,9 @@ impl Arm64MmioBus {
     }
 
     /// Commits all staged device restores after `COMMIT_RESTORE`.
+    ///
+    /// # Errors
+    /// Returns an error if any device fails to commit restore or its mutex is poisoned.
     pub fn commit_restore_all(&self) -> Result<()> {
         for (_, transport) in &self.devices {
             let mut dev = transport
