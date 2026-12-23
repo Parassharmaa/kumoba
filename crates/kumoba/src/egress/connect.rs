@@ -374,7 +374,7 @@ async fn copy_active<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut writer: W,
     activity: watch::Sender<Instant>,
 ) -> io::Result<()> {
-    let mut buffer = [0u8; 16 * 1024];
+    let mut buffer = vec![0u8; 16 * 1024];
     loop {
         let length = reader.read(&mut buffer).await?;
         if length == 0 {

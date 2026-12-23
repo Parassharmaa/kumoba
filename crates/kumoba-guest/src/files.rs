@@ -479,7 +479,7 @@ fn stage_beside(
         Staged {
             path,
             parent,
-            mode: existing.map_or(0o644 & !umask(), |metadata| metadata.mode() & 0o7777),
+            mode: existing.map_or_else(|| 0o644 & !umask(), |metadata| metadata.mode() & 0o7777),
         },
     )))
 }

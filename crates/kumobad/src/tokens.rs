@@ -159,7 +159,7 @@ impl Tokens {
         let next = accepted
             .next
             .as_ref()
-            .map_or(Choice::from(0), |next| presented.ct_eq(next));
+            .map_or_else(|| Choice::from(0), |next| presented.ct_eq(next));
         (presented.ct_eq(&accepted.current) | next).into()
     }
 }

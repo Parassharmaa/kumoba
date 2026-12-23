@@ -175,8 +175,7 @@ async fn forward(
     parts.uri = parts
         .uri
         .path_and_query()
-        .map(hyper::http::uri::PathAndQuery::as_str)
-        .unwrap_or("/")
+        .map_or("/", hyper::http::uri::PathAndQuery::as_str)
         .parse()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     strip_hop_headers(&mut parts.headers)?;

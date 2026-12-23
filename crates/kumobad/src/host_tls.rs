@@ -254,7 +254,7 @@ fn io(what: &str, path: &Path) -> impl FnOnce(std::io::Error) -> String {
 }
 
 fn sync_parent(dir: &Path) -> Result<(), String> {
-    let parent = dir.parent().unwrap_or(Path::new("."));
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
     std::fs::File::open(parent)
         .and_then(|parent| parent.sync_all())
         .map_err(io("sync", parent))
@@ -384,8 +384,7 @@ pub fn url_host(address: &str) -> String {
 pub fn https_url(address: &str, listen: &str) -> String {
     let port = listen
         .parse::<std::net::SocketAddr>()
-        .map(|address| address.port())
-        .unwrap_or(7788);
+        .map_or(7788, |address| address.port());
     format!("https://{}:{port}", url_host(address))
 }
 

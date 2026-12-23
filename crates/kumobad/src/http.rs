@@ -336,7 +336,7 @@ pub async fn handle(
             crate::metrics::host(&service).await,
         ));
     }
-    let response = route(request, service.clone())
+    let response = Box::pin(route(request, service.clone()))
         .await
         .unwrap_or_else(error_response);
     if response.status() == 429 {
@@ -450,13 +450,11 @@ async fn dispatch(
             let params = query(&request);
             let now = crate::service::now_ms();
             let number = |name: &str, default: u64| -> ApiResult<u64> {
-                optional_param(&params, name)
-                    .map(|value| {
-                        value
-                            .parse()
-                            .map_err(|_| ApiError::Status(400, format!("invalid {name}")))
-                    })
-                    .unwrap_or(Ok(default))
+                optional_param(&params, name).map_or(Ok(default), |value| {
+                    value
+                        .parse()
+                        .map_err(|_| ApiError::Status(400, format!("invalid {name}")))
+                })
             };
             let since_ms = number("sinceMs", now.saturating_sub(2 * 3_600_000))?;
             let until_ms = number("untilMs", now)?;

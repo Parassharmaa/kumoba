@@ -29,13 +29,15 @@ impl ApiError {
             | ApiError::Coded { status, .. }
             | ApiError::Reasoned { status, .. } => *status,
             ApiError::Sandbox(kumoba::Error::InvalidInput(_)) => 400,
-            ApiError::Sandbox(kumoba::Error::NotRunning) => 409,
+            ApiError::Sandbox(
+                kumoba::Error::NotRunning | kumoba::Error::Busy | kumoba::Error::InUse,
+            ) => 409,
             ApiError::Sandbox(kumoba::Error::Deleted) => 404,
             ApiError::Sandbox(kumoba::Error::Capacity) => 429,
-            ApiError::Sandbox(kumoba::Error::ExceedsHostMemory { .. }) => 422,
+            ApiError::Sandbox(
+                kumoba::Error::ExceedsHostMemory { .. } | kumoba::Error::Guest(_),
+            ) => 422,
             ApiError::Sandbox(kumoba::Error::DiskFull { .. }) => 507,
-            ApiError::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => 409,
-            ApiError::Sandbox(kumoba::Error::Guest(_)) => 422,
             _ => 500,
         }
     }

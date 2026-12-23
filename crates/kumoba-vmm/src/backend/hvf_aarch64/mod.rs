@@ -1220,7 +1220,7 @@ mod runtime {
                 // SAFETY: `exit_ptr` is populated by `hv_vcpu_run`.
                 let exit = unsafe { *exit_ptr };
                 match exit.reason {
-                    HV_EXIT_REASON_CANCELED => continue,
+                    HV_EXIT_REASON_CANCELED => {}
                     HV_EXIT_REASON_VTIMER_ACTIVATED => {
                         // SAFETY: Unmask vtimer so next virtual timer interrupt fires.
                         unsafe {

@@ -160,14 +160,15 @@ fn detail(ran: &Ran) -> String {
         &ran.stderr
     };
     let text = String::from_utf8_lossy(text);
-    let tail: Vec<String> = text
+    let mut tail: Vec<String> = text
         .trim()
         .lines()
         .rev()
         .take(5)
         .map(|line| cut(printable(line).trim(), LINE_LIMIT))
         .collect();
-    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+    tail.reverse();
+    tail.join("\n")
 }
 
 fn failed(what: &str, ran: &Ran) -> ApiError {

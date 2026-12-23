@@ -198,7 +198,7 @@ impl Store {
         &self,
         change: impl FnOnce(&mut Vec<HostRecord>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let parent = self.path.parent().unwrap_or(Path::new("."));
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         let lock_path = self.path.with_extension("lock");

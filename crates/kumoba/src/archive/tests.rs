@@ -209,7 +209,7 @@ impl Forge {
         }
         let (offset, length) = self
             .end
-            .unwrap_or((self.info["diskBytes"].as_u64().unwrap(), 0));
+            .unwrap_or_else(|| (self.info["diskBytes"].as_u64().unwrap(), 0));
         bytes.extend_from_slice(&offset.to_be_bytes());
         bytes.extend_from_slice(&length.to_be_bytes());
         let digest = Sha256::digest(&bytes);

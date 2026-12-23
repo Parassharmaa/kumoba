@@ -105,7 +105,7 @@ impl Snapshot {
                 "legacy snapshot lacks architecture metadata; restore and snapshot it locally before export".into(),
             ))?;
             let file_name = destination.file_name().ok_or_else(|| Error::InvalidInput("snapshot destination needs a directory name".into()))?;
-            let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
             let parent = std::fs::canonicalize(parent)?;
             let destination = parent.join(file_name);
             if destination.try_exists()? {

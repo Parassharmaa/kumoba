@@ -375,9 +375,7 @@ impl Upstream {
         let headers = request.headers_mut();
         headers.insert(hyper::header::HOST, host);
         headers.insert(hyper::header::AUTHORIZATION, authorization);
-        let mut sender = self
-            .api
-            .connect()
+        let mut sender = Box::pin(self.api.connect())
             .await
             .map_err(|why| unreached(unavailable(&self.host_id, &why)))?;
         connected.store(true, Ordering::SeqCst);

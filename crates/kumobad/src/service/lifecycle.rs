@@ -139,7 +139,7 @@ impl Service {
             auto_delete_minutes: archived.auto_delete_minutes,
             network: archived.network,
             created_at_ms: archived.created_at_ms.unwrap_or(now).min(now),
-            started_at_ms: stopped_at_ms.and(archived.started_at_ms.map(|at| at.min(now))),
+            started_at_ms: stopped_at_ms.and_then(|_| archived.started_at_ms.map(|at| at.min(now))),
             stopped_at_ms,
             ephemeral: false,
             moved_from,

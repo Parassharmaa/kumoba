@@ -21,7 +21,7 @@ const VIRTIO_BALLOON_F_REPORTING: u64 = 1 << 5;
 
 const QUEUE_SIZES: &[u16] = &[256, 256, 256];
 const INFLATE_QUEUE: usize = 0;
-const DEFLATE_QUEUE: usize = 1;
+// Queue 1 is deflate: pages are demand-faulted back in automatically on guest write.
 const REPORTING_QUEUE: usize = 2;
 const BALLOON_PAGE_SHIFT: u32 = 12;
 const MAX_INFLATE_CHAIN_BYTES: usize = 1024 * 1024;
@@ -183,9 +183,7 @@ impl VirtioDevice for VirtioBalloon {
                             Self::advise_dontneed(mem, desc.addr().0, len);
                         }
                     }
-                    DEFLATE_QUEUE => {
-                        // Pages are demand-faulted back in automatically on guest write.
-                    }
+                    // Deflate pages are demand-faulted back in automatically on guest write.
                     _ => {}
                 }
             }

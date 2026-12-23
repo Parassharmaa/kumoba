@@ -859,7 +859,7 @@ mod runtime {
                     break;
                 }
                 Ok(_) => {}
-                Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => continue,
+                Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {}
                 Err(e) => {
                     coord.signal_shutdown();
                     loop_err = Some(VmmError::Hypervisor(format!("ARM64 KVM_RUN: {e}")));

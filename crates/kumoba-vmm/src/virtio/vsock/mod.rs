@@ -168,7 +168,7 @@ impl UnixConn {
                     flushed += n;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
@@ -832,9 +832,9 @@ impl VsockEngine {
                         Ok(
                             SocketReadOutcome::WaitForCredit
                             | SocketReadOutcome::WouldBlock
-                            | SocketReadOutcome::Skip,
+                            | SocketReadOutcome::Skip
+                            | SocketReadOutcome::Data(_),
                         ) => break,
-                        Ok(SocketReadOutcome::Data(_)) => break,
                         Err(_) => {
                             closed_keys.push(key);
                             self.enqueue_ctrl(VsockHeader::control(key, OP_RST, 0, 0, 0));
@@ -1176,15 +1176,7 @@ impl VirtioDevice for VirtioVsock {
             return Ok(());
         };
         match queue_index {
-            RX_QUEUE => {
-                if let Ok(mut eng) = active.engine.lock() {
-                    eng.drive_rx()?;
-                    eng.drive_tx()?;
-                    eng.drive_rx()?;
-                }
-                active.wake.wake();
-            }
-            TX_QUEUE => {
+            RX_QUEUE | TX_QUEUE => {
                 if let Ok(mut eng) = active.engine.lock() {
                     eng.drive_rx()?;
                     eng.drive_tx()?;

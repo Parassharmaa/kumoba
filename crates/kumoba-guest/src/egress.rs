@@ -51,7 +51,7 @@ pub(crate) async fn run(listener: TcpListener) {
                             let _ = tokio::io::copy_bidirectional(&mut tcp, &mut vsock).await;
                         }
                     }); }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => return,
                 }
             }

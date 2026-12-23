@@ -570,8 +570,7 @@ impl MmioTransport {
         let interrupt_status = self
             .interrupt_status
             .lock()
-            .map(|s| *s)
-            .unwrap_or(self.regs.interrupt_status);
+            .map_or(self.regs.interrupt_status, |s| *s);
         let queues = self
             .queues
             .iter()
@@ -757,8 +756,7 @@ impl MmioTransport {
             0x060 => self
                 .interrupt_status
                 .lock()
-                .map(|s| *s)
-                .unwrap_or(self.regs.interrupt_status),
+                .map_or(self.regs.interrupt_status, |s| *s),
             0x070 => self.regs.status,
             // Virtio 1.2 §4.2.2: `SHMLenLow`/`SHMLenHigh` MUST return `0xffff_ffff`
             // (`-1` as `u64`) when the selected shared memory region does not exist.

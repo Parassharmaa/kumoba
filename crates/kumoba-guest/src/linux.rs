@@ -47,9 +47,9 @@ async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<UnixStream> {
         });
         match result {
             Ok(Ok(stream)) => return UnixStream::from_std(stream),
-            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
             Ok(Err(error)) => return Err(error),
-            Err(_) => continue,
+            Err(_) => {}
         }
     }
 }

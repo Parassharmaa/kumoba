@@ -96,9 +96,8 @@ async fn released(keep: &Arc<()>) {
 
 async fn next_data(body: &mut Incoming) -> Option<Bytes> {
     loop {
-        match body.frame().await?.ok()?.into_data() {
-            Ok(data) => return Some(data),
-            Err(_) => continue,
+        if let Ok(data) = body.frame().await?.ok()?.into_data() {
+            return Some(data);
         }
     }
 }
