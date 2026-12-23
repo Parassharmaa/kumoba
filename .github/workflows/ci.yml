@@ -112,11 +112,12 @@ jobs:
             exit 0
           fi
           echo "available=true" >> "$GITHUB_OUTPUT"
-      - name: Pause, hibernate, restore and fork two-vCPU Linux guests
+      - name: Boot, pause, hibernate, restore and fork Linux guests
         if: steps.hardware.outputs.available == 'true'
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then source .local/linux-host.env; fi
-          bash scripts/test-vm.sh paused_hibernated_and_forked_sandboxes_keep_their_memory
+          bash scripts/test-vm.sh paused_hibernated_and_forked_sandboxes_keep_their_memory \
+            every_arm_vcpu_boots a_guest_reset
 
   release-build:
     name: release tarball runs on glibc 2.28 (linux x86_64)

@@ -327,6 +327,73 @@ fn saved_generation(
     Ok(id)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[tokio::test]
+#[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
+async fn every_arm_vcpu_boots_and_takes_its_own_timer_interrupts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let state = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let runtime = Runtime::open(RuntimeConfig::for_host(
+        required("KUMOBA_TEST_WORKER"),
+        state.path(),
+    )?)
+    .await?;
+    for vcpus in [1u8, 2, 4] {
+        let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
+        config.vcpus = vcpus;
+        config.memory_mib = 512;
+        let mut sandbox = runtime.create(config).await?;
+        sandbox.start().await?;
+        assert_eq!(read(&mut sandbox, "nproc").await?, vcpus.to_string());
+        let timers = read(
+            &mut sandbox,
+            "awk '/arch_timer/ { print; exit }' /proc/interrupts",
+        )
+        .await?;
+        let counts: Vec<u64> = timers
+            .split_whitespace()
+            .skip(1)
+            .map_while(|field| field.parse().ok())
+            .collect();
+        assert_eq!(counts.len(), usize::from(vcpus), "{timers}");
+        assert!(counts.iter().all(|&count| count > 0), "{timers}");
+        sandbox.stop().await?;
+        assert!(sandbox.take_exit().is_some_and(|exit| exit.clean()));
+        sandbox.delete().await?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
+async fn a_guest_reset_is_not_a_clean_exit() -> Result<(), Box<dyn std::error::Error>> {
+    let state = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let runtime = Runtime::open(RuntimeConfig::for_host(
+        required("KUMOBA_TEST_WORKER"),
+        state.path(),
+    )?)
+    .await?;
+    let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
+    config.memory_mib = 512;
+    let mut sandbox = runtime.create(config).await?;
+    sandbox.start().await?;
+    // The guest is gone before it can answer.
+    assert!(sandbox.exec(shell("reboot -f; sleep 10")).await.is_err());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sandbox.state()? == kumoba::State::Running && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let exit = sandbox.take_exit().expect("the worker did not exit");
+    assert!(!exit.clean(), "{exit:?}");
+    sandbox.delete().await?;
+    Ok(())
+}
+
 fn number(text: &str) -> f64 {
     text.split_whitespace().next().unwrap().parse().unwrap()
 }
@@ -558,6 +625,23 @@ async fn paused_hibernated_and_forked_sandboxes_keep_their_memory()
         );
         assert!(sandbox.is_hibernated());
         std::fs::rename(original, &path)?;
+    }
+    // Kumoba 0.24.0 did not save the pointer-authentication keys on macOS.
+    #[cfg(target_os = "macos")]
+    {
+        let path = image.with_file_name("vmstate.json");
+        let original = std::fs::read(&path)?;
+        let mut state: serde_json::Value = serde_json::from_slice(&original)?;
+        for vcpu in state["vcpus"].as_array_mut().unwrap() {
+            let registers = vcpu["sys_regs"].as_array_mut().unwrap();
+            registers
+                .retain(|register| !(0xc108..=0xc119).contains(&register[0].as_u64().unwrap()));
+        }
+        std::fs::write(&path, serde_json::to_vec(&state)?)?;
+        let error = sandbox.resume().await.unwrap_err().to_string();
+        assert!(error.contains("saved memory retained"), "{error}");
+        assert!(sandbox.is_hibernated());
+        std::fs::write(&path, original)?;
     }
     sandbox.resume().await?;
     assert_eq!(sandbox.take_restore_error(), None);

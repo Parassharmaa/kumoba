@@ -4,6 +4,16 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Before upgrading
+
+- On Apple silicon, Linux sandboxes hibernated with 0.24.0 or older cannot be resumed from memory. Those snapshots lack state the guest needs, so Kumoba refuses them before the guest runs and keeps the saved memory. Stop the sandbox to discard the saved memory, then start it to boot from its disk. Anything held only in memory is lost.
+
+### Fixed
+
+- Linux sandboxes boot again on macOS 27. Each vCPU now gets its interrupt affinity before any vCPU runs; without it the guest kernel panicked before the agent was ready.
+- On Apple silicon, resuming a hibernated Linux sandbox and forking a running one now restore the guest's memory, pointer-authentication keys and interrupt state correctly. Restored guests hung or panicked before.
+- On Apple silicon, a Linux guest that resets, for example after a kernel panic, now makes the worker exit with an error that names the reset instead of reporting success. kumobad records the stop as `crash`, not `guest_exit`; this includes a `reboot` run inside the guest.
+
 ## [0.24.0] - 2026-12-22
 
 ### Before upgrading

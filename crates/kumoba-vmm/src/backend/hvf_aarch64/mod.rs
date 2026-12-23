@@ -10,11 +10,11 @@ mod runtime {
     use super::ffi::{
         HV_EXIT_REASON_CANCELED, HV_EXIT_REASON_EXCEPTION, HV_EXIT_REASON_VTIMER_ACTIVATED,
         HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE, HV_REG_CPSR, HV_REG_FPCR, HV_REG_FPSR,
-        HV_REG_PC, HV_REG_X0, HvfGicApi, SAVED_SYS_REGS, hv_check, hv_vcpu_create, hv_vcpu_destroy,
-        hv_vcpu_exit_t, hv_vcpu_get_reg, hv_vcpu_get_sys_reg, hv_vcpu_get_vtimer_offset,
-        hv_vcpu_run, hv_vcpu_set_reg, hv_vcpu_set_sys_reg, hv_vcpu_set_vtimer_mask,
-        hv_vcpu_set_vtimer_offset, hv_vcpu_t, hv_vcpus_exit, hv_vm_create, hv_vm_destroy,
-        hv_vm_map, kumoba_hvf_get_q, kumoba_hvf_set_q, mach_absolute_time,
+        HV_REG_PC, HV_REG_X0, HV_SYS_REG_MPIDR_EL1, HvfGicApi, SAVED_SYS_REGS, hv_check,
+        hv_vcpu_create, hv_vcpu_destroy, hv_vcpu_exit_t, hv_vcpu_get_reg, hv_vcpu_get_sys_reg,
+        hv_vcpu_get_vtimer_offset, hv_vcpu_run, hv_vcpu_set_reg, hv_vcpu_set_sys_reg,
+        hv_vcpu_set_vtimer_mask, hv_vcpu_set_vtimer_offset, hv_vcpu_t, hv_vcpus_exit, hv_vm_create,
+        hv_vm_destroy, hv_vm_map, kumoba_hvf_get_q, kumoba_hvf_set_q, mach_absolute_time,
     };
     use crate::{
         ControlCommand, Result, VmmConfig, VmmError,
@@ -62,6 +62,7 @@ mod runtime {
             Arc, Condvar, Mutex,
             atomic::{AtomicBool, Ordering},
         },
+        thread::JoinHandle,
         time::Duration,
     };
     use vm_memory::{
@@ -74,6 +75,14 @@ mod runtime {
     const PSCI_RET_NOT_SUPPORTED: u64 = (-1i64) as u64;
     const PSCI_RET_INVALID_PARAMS: u64 = (-2i64) as u64;
     const PSCI_RET_ALREADY_ON: u64 = (-4i64) as u64;
+
+    /// `MPIDR_EL1` affinity of vCPU `id`: `Aff0 = id`, all other levels zero.
+    ///
+    /// Must match the FDT `cpu@N/reg` value and the PSCI target decoding. It is
+    /// derived from the vCPU index, so snapshots do not need to carry it.
+    fn vcpu_mpidr(id: u8) -> u64 {
+        u64::from(id)
+    }
 
     /// Decision returned by the host across the macOS HVF restore barrier.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +135,23 @@ mod runtime {
         context_id: u64,
     }
 
+    /// Setup stages every vCPU passes together before any of them runs.
+    ///
+    /// `Hypervisor.framework` treats the GIC topology as final once a vCPU runs,
+    /// and accepts saved GIC state only after all vCPUs exist with their affinity.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum SetupStage {
+        /// vCPUs are being created and given their `MPIDR_EL1` affinity.
+        Create,
+        /// The GIC is complete. vCPUs load their initial or saved registers.
+        LoadRegisters,
+        /// Every vCPU is loaded and may enter the guest.
+        Run,
+    }
+
     struct HvfCoordState {
+        stage: SetupStage,
+        stage_done_count: usize,
         lifecycle: VmLifecycle,
         pause_requested: bool,
         shutdown: bool,
@@ -161,6 +186,8 @@ mod runtime {
                 pause_flag: AtomicBool::new(false),
                 shutdown_flag: AtomicBool::new(false),
                 state: Mutex::new(HvfCoordState {
+                    stage: SetupStage::Create,
+                    stage_done_count: 0,
                     lifecycle,
                     pause_requested: false,
                     shutdown: false,
@@ -175,6 +202,47 @@ mod runtime {
                     cpu_start_req: vec![None; n],
                 }),
                 cv: Condvar::new(),
+            }
+        }
+
+        /// vCPU side: reports the current stage done, then waits for `next`.
+        /// Returns `false` when the VM shut down instead.
+        fn finish_stage(&self, next: SetupStage) -> bool {
+            let Ok(mut st) = self.state.lock() else {
+                return false;
+            };
+            st.stage_done_count += 1;
+            self.cv.notify_all();
+            while st.stage < next && !st.shutdown {
+                let Ok(woken) = self.cv.wait(st) else {
+                    return false;
+                };
+                st = woken;
+            }
+            !st.shutdown
+        }
+
+        /// Builder side: waits until `vcpus` vCPUs finished the current stage.
+        /// Returns `false` when a vCPU failed and shut the VM down.
+        fn wait_stage_done(&self, vcpus: usize) -> bool {
+            let Ok(mut st) = self.state.lock() else {
+                return false;
+            };
+            while st.stage_done_count < vcpus && !st.shutdown {
+                let Ok(woken) = self.cv.wait(st) else {
+                    return false;
+                };
+                st = woken;
+            }
+            !st.shutdown
+        }
+
+        /// Builder side: releases every vCPU into `stage`.
+        fn enter_stage(&self, stage: SetupStage) {
+            if let Ok(mut st) = self.state.lock() {
+                st.stage = stage;
+                st.stage_done_count = 0;
+                self.cv.notify_all();
             }
         }
 
@@ -519,6 +587,11 @@ mod runtime {
         })
     }
 
+    /// Returns the first register a restore needs that `saved` does not hold.
+    fn missing_sys_reg(saved: &[(u16, u64)]) -> Option<u16> {
+        (SAVED_SYS_REGS.iter().copied()).find(|reg| !saved.iter().any(|(id, _)| id == reg))
+    }
+
     fn restore_hvf_vcpu(
         vcpu: hv_vcpu_t,
         state: &HvfVcpuState,
@@ -529,6 +602,12 @@ mod runtime {
             return Err(VmmError::InvalidConfig(format!(
                 "HVF snapshot expected 32 Q registers, found {}",
                 state.q_regs.len()
+            )));
+        }
+        if let Some(missing) = missing_sys_reg(&state.sys_regs) {
+            return Err(VmmError::InvalidConfig(format!(
+                "HVF snapshot lacks system register {missing:#x}; Kumoba 0.24.0 and older \
+                 did not save the guest's pointer-authentication keys"
             )));
         }
         // SAFETY: Valid `hv_vcpu_t` accessed from its owning thread before running.
@@ -590,11 +669,16 @@ mod runtime {
         vcpu_count: u8,
         bus: Arc<Arm64MmioBus>,
         coord: Arc<HvfCoordinator>,
-        vcpu_inits: Vec<VcpuInitMode>,
+        vcpu_threads: Vec<JoinHandle<Result<()>>>,
     }
 
     impl Drop for HvfMicroVm {
         fn drop(&mut self) {
+            // vCPUs may still be parked before their first run (check-restore, setup error).
+            if !self.vcpu_threads.is_empty() {
+                self.coord.signal_shutdown();
+                let _ = self.join_vcpus();
+            }
             // SAFETY: Releases process-global HVF VM instance after all vCPU threads exit.
             unsafe {
                 let _ = hv_vm_destroy();
@@ -621,11 +705,26 @@ mod runtime {
                 GuestMemoryMmap::from_ranges(&[(GuestAddress(ram_layout.ram.base), size)])
                     .map_err(|e| VmmError::Hypervisor(format!("allocate HVF RAM: {e}")))?,
             );
-            // SAFETY: Creates the process-wide HVF VM and maps guest RAM.
+            // SAFETY: Creates the process-wide HVF VM.
             unsafe {
                 hv_check("hv_vm_create", hv_vm_create(std::ptr::null_mut()))?;
-                for region in mem.iter() {
-                    let len = usize::try_from(region.len()).unwrap_or(0);
+            }
+            let gic = Arc::new(HvfGicApi::load()?);
+            gic.create(ARM64_GICD_BASE, ARM64_GICR_BASE)?;
+            Ok((gic, mem, ram_layout))
+        }
+
+        /// Maps guest RAM into the VM.
+        ///
+        /// HVF binds the host pages present at this call, so a snapshot image must
+        /// already be mapped over `mem`: later `MAP_FIXED` remaps never reach the guest.
+        fn map_guest_ram(mem: &GuestMemoryMmap) -> Result<()> {
+            for region in mem.iter() {
+                let len = usize::try_from(region.len())
+                    .map_err(|_| VmmError::InvalidConfig("HVF RAM size exceeds usize".into()))?;
+                // SAFETY: `region` is a live host mapping of `len` bytes owned by `mem`,
+                // which `HvfMicroVm` keeps until after `hv_vm_destroy`.
+                unsafe {
                     hv_check(
                         "hv_vm_map",
                         hv_vm_map(
@@ -637,9 +736,7 @@ mod runtime {
                     )?;
                 }
             }
-            let gic = Arc::new(HvfGicApi::load()?);
-            gic.create(ARM64_GICD_BASE, ARM64_GICR_BASE)?;
-            Ok((gic, mem, ram_layout))
+            Ok(())
         }
 
         fn build_bus(
@@ -716,15 +813,17 @@ mod runtime {
                 })
                 .collect();
 
-            Ok(Self {
+            let mut vm = Self {
                 gic,
                 mem,
                 memory_mib,
                 vcpu_count,
                 bus: Arc::new(bus),
                 coord: Arc::new(HvfCoordinator::new(vcpu_count, lifecycle, 0)),
-                vcpu_inits,
-            })
+                vcpu_threads: Vec::new(),
+            };
+            vm.prepare_vcpus(vcpu_inits, None)?;
+            Ok(vm)
         }
 
         /// Loads and validates a macOS HVF snapshot behind `VmPhase::RestoringBarrier`.
@@ -755,8 +854,16 @@ mod runtime {
                     vmstate.vcpus.len()
                 )));
             }
+            // A vCPU's index selects its affinity and therefore its redistributor.
+            if let Some((idx, cpu)) =
+                (vmstate.vcpus.iter().enumerate()).find(|(idx, cpu)| usize::from(cpu.id) != *idx)
+            {
+                return Err(VmmError::InvalidConfig(format!(
+                    "HVF snapshot has vCPU {} at index {idx}",
+                    cpu.id
+                )));
+            }
             map_memory_image_private(&mem, &mem_file)?;
-            gic.restore_state(&vmstate.gic_state)?;
             bus.restore_peripherals(vmstate.pl011, vmstate.pl031)?;
             bus.prepare_restore_all(&vmstate.devices)?;
 
@@ -778,15 +885,71 @@ mod runtime {
                 .map(VcpuInitMode::Restored)
                 .collect();
 
-            Ok(Self {
+            let mut vm = Self {
                 gic,
                 mem,
                 memory_mib,
                 vcpu_count,
                 bus: Arc::new(bus),
                 coord,
-                vcpu_inits,
-            })
+                vcpu_threads: Vec::new(),
+            };
+            vm.prepare_vcpus(vcpu_inits, Some(&vmstate.gic_state))?;
+            Ok(vm)
+        }
+
+        /// Maps the final guest RAM, creates every vCPU on its own thread, restores saved GIC state once all
+        /// affinities are set, loads registers, and leaves the vCPUs parked for
+        /// [`Self::run`].
+        fn prepare_vcpus(
+            &mut self,
+            inits: Vec<VcpuInitMode>,
+            gic_state: Option<&[u8]>,
+        ) -> Result<()> {
+            Self::map_guest_ram(&self.mem)?;
+            for (id, init) in (0u8..).zip(inits) {
+                let gic = Arc::clone(&self.gic);
+                let bus = Arc::clone(&self.bus);
+                let coord = Arc::clone(&self.coord);
+                let handle = std::thread::Builder::new()
+                    .name(format!("kumoba-hvf-vcpu-{id}"))
+                    .spawn(move || run_hvf_vcpu_thread(id, init, gic, bus, coord))
+                    .map_err(VmmError::Io)?;
+                self.vcpu_threads.push(handle);
+                // HVF saves and restores redistributors in vCPU creation order, not
+                // by affinity. Create vCPUs one by one in ID order, or a restore can
+                // give a vCPU the pending and active interrupts of another one.
+                if !self.coord.wait_stage_done(self.vcpu_threads.len()) {
+                    return Err(self.setup_error());
+                }
+            }
+            if let Some(state) = gic_state {
+                self.gic.restore_state(state)?;
+            }
+            self.coord.enter_stage(SetupStage::LoadRegisters);
+            if !self.coord.wait_stage_done(self.coord.vcpu_count) {
+                return Err(self.setup_error());
+            }
+            Ok(())
+        }
+
+        fn setup_error(&mut self) -> VmmError {
+            self.coord.signal_shutdown();
+            self.join_vcpus()
+                .err()
+                .unwrap_or_else(|| VmmError::Hypervisor("HVF vCPU setup stopped".into()))
+        }
+
+        /// Waits for every vCPU thread and returns the first failure.
+        fn join_vcpus(&mut self) -> Result<()> {
+            let mut result = Ok(());
+            for thread in self.vcpu_threads.drain(..) {
+                let outcome = thread.join().unwrap_or_else(|_| {
+                    Err(VmmError::Hypervisor("HVF vCPU thread panicked".into()))
+                });
+                result = result.and(outcome);
+            }
+            result
         }
 
         pub fn complete_check_restore(&mut self) -> Result<()> {
@@ -846,33 +1009,8 @@ mod runtime {
                     )));
                 }
             }
-            let mut handles = Vec::with_capacity(self.vcpu_inits.len());
-            for (idx, init) in self.vcpu_inits.drain(..).enumerate() {
-                let id = u8::try_from(idx).unwrap_or(0);
-                let gic = Arc::clone(&self.gic);
-                let bus = Arc::clone(&self.bus);
-                let coord = Arc::clone(&self.coord);
-                let handle = std::thread::Builder::new()
-                    .name(format!("kumoba-hvf-vcpu-{id}"))
-                    .spawn(move || run_hvf_vcpu_thread(id, init, gic, bus, coord))
-                    .map_err(VmmError::Io)?;
-                handles.push(handle);
-            }
-            let mut first_err = None;
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
-                    Err(_) if first_err.is_none() => {
-                        first_err = Some(VmmError::Hypervisor("HVF vCPU thread panicked".into()));
-                    }
-                    _ => {}
-                }
-            }
-            match first_err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
+            self.coord.enter_stage(SetupStage::Run);
+            self.join_vcpus()
         }
     }
 
@@ -898,6 +1036,27 @@ mod runtime {
         bus: Arc<Arm64MmioBus>,
         coord: Arc<HvfCoordinator>,
     ) -> Result<()> {
+        // A vCPU that fails or panics must release the peers that wait for it.
+        let _stop = ShutdownOnExit(&coord);
+        run_hvf_vcpu(id, init, &gic, &bus, &coord)
+    }
+
+    /// Shuts the VM down when a vCPU thread ends for any reason.
+    struct ShutdownOnExit<'a>(&'a HvfCoordinator);
+
+    impl Drop for ShutdownOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.signal_shutdown();
+        }
+    }
+
+    fn run_hvf_vcpu(
+        id: u8,
+        init: VcpuInitMode,
+        gic: &HvfGicApi,
+        bus: &Arm64MmioBus,
+        coord: &HvfCoordinator,
+    ) -> Result<()> {
         let mut vcpu: hv_vcpu_t = 0;
         let mut exit_ptr: *mut hv_vcpu_exit_t = std::ptr::null_mut();
         // SAFETY: HVF requires `hv_vcpu_create` on the thread that runs the vCPU.
@@ -918,36 +1077,53 @@ mod runtime {
             .lock()
             .map(|s| s.active_vtimer_offset)
             .unwrap_or(0);
-        let init_res = match init {
-            VcpuInitMode::ColdBoot {
-                fdt_addr,
-                entry_addr,
-            } => {
-                if id == 0 {
-                    // SAFETY: Configure BSP entry state on owning thread.
-                    unsafe {
-                        hv_check(
-                            "set CPSR",
-                            hv_vcpu_set_reg(vcpu, HV_REG_CPSR, PSR_EL1H_DAIF),
-                        )
-                        .and_then(|()| {
-                            hv_check("set X0", hv_vcpu_set_reg(vcpu, HV_REG_X0, fdt_addr))
-                        })
-                        .and_then(|()| {
-                            hv_check("set PC", hv_vcpu_set_reg(vcpu, HV_REG_PC, entry_addr))
-                        })
-                        .and_then(|()| {
-                            hv_check("set vtimer_offset", hv_vcpu_set_vtimer_offset(vcpu, 0))
-                        })
+        // SAFETY: Valid `hv_vcpu_t` on its owning thread, before any vCPU runs.
+        let affinity_res = unsafe {
+            hv_check(
+                "hv_vcpu_set_sys_reg(MPIDR_EL1)",
+                hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, vcpu_mpidr(id)),
+            )
+        };
+        let init_res = affinity_res.and_then(|()| {
+            if !coord.finish_stage(SetupStage::LoadRegisters) {
+                return Ok(());
+            }
+            match init {
+                VcpuInitMode::ColdBoot {
+                    fdt_addr,
+                    entry_addr,
+                } => {
+                    if id == 0 {
+                        // SAFETY: Configure BSP entry state on owning thread.
+                        unsafe {
+                            hv_check(
+                                "set CPSR",
+                                hv_vcpu_set_reg(vcpu, HV_REG_CPSR, PSR_EL1H_DAIF),
+                            )
+                            .and_then(|()| {
+                                hv_check("set X0", hv_vcpu_set_reg(vcpu, HV_REG_X0, fdt_addr))
+                            })
+                            .and_then(|()| {
+                                hv_check("set PC", hv_vcpu_set_reg(vcpu, HV_REG_PC, entry_addr))
+                            })
+                            .and_then(|()| {
+                                hv_check("set vtimer_offset", hv_vcpu_set_vtimer_offset(vcpu, 0))
+                            })
+                        }
+                    } else {
+                        Ok(())
                     }
-                } else {
-                    Ok(())
+                }
+                VcpuInitMode::Restored(saved) => {
+                    restore_hvf_vcpu(vcpu, &saved, initial_offset, gic)
                 }
             }
-            VcpuInitMode::Restored(saved) => restore_hvf_vcpu(vcpu, &saved, initial_offset, &gic),
-        };
+        });
 
         let loop_res = init_res.and_then(|()| {
+            if !coord.finish_stage(SetupStage::Run) {
+                return Ok(());
+            }
             let mut applied_offset = initial_offset;
             while !coord.shutdown_flag.load(Ordering::Acquire) {
                 // Wait while paused or powered off (PSCI secondary CPU waiting for CPU_ON).
@@ -971,7 +1147,7 @@ mod runtime {
                                 seen_epoch = st.capture_epoch;
                                 let powered = st.cpu_powered_on[usize::from(id)];
                                 drop(st);
-                                let cap = capture_hvf_vcpu(id, vcpu, powered, &gic);
+                                let cap = capture_hvf_vcpu(id, vcpu, powered, gic);
                                 let Ok(mut re_st) = coord.state.lock() else {
                                     break true;
                                 };
@@ -1178,9 +1354,18 @@ mod runtime {
                                             .and_then(|st| st.cpu_powered_on.get(target).copied())
                                             .map_or(PSCI_RET_INVALID_PARAMS, |on| u64::from(!on))
                                     }
-                                    PsciCall::SystemOff | PsciCall::SystemReset => {
+                                    PsciCall::SystemOff => {
                                         coord.signal_shutdown();
                                         break;
+                                    }
+                                    // The guest powers off to stop. It resets only on a
+                                    // kernel panic or an explicit reboot, which this VMM
+                                    // cannot perform, so do not report a clean exit.
+                                    PsciCall::SystemReset => {
+                                        coord.signal_shutdown();
+                                        return Err(VmmError::Hypervisor(
+                                            "guest requested a system reset (kernel panic or reboot); see the guest console log".into(),
+                                        ));
                                     }
                                     PsciCall::CpuSuspend => PSCI_RET_SUCCESS,
                                     PsciCall::Unknown(_) => PSCI_RET_NOT_SUPPORTED,
@@ -1294,6 +1479,72 @@ mod runtime {
         on_running(vm.handle());
         vm.run()?;
         Ok(false)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        #[test]
+        fn vcpu_affinity_is_unique_and_matches_the_psci_target() {
+            for id in 0..ARM64_MAX_VCPUS {
+                let mpidr = vcpu_mpidr(id);
+                // The FDT `reg` and PSCI CPU_ON both use Aff0 only.
+                assert_eq!(mpidr, u64::from(id));
+                // SGIs address at most 16 CPUs in one Aff0 cluster.
+                assert!(mpidr < 16);
+            }
+        }
+
+        #[test]
+        fn no_vcpu_passes_a_stage_before_all_vcpus_finished_the_previous_one() {
+            const VCPUS: u8 = 4;
+            let coord = HvfCoordinator::new(VCPUS, VmLifecycle::new_cold_boot(), 0);
+            let (created, loaded) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let gic_restored = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for id in 0..VCPUS {
+                    let (coord, created, loaded, gic_restored) =
+                        (&coord, &created, &loaded, &gic_restored);
+                    scope.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(u64::from(id) * 5));
+                        created.fetch_add(1, Ordering::SeqCst);
+                        assert!(coord.finish_stage(SetupStage::LoadRegisters));
+                        assert!(gic_restored.load(Ordering::SeqCst));
+                        loaded.fetch_add(1, Ordering::SeqCst);
+                        assert!(coord.finish_stage(SetupStage::Run));
+                        assert_eq!(loaded.load(Ordering::SeqCst), usize::from(VCPUS));
+                    });
+                }
+                assert!(coord.wait_stage_done(usize::from(VCPUS)));
+                assert_eq!(created.load(Ordering::SeqCst), usize::from(VCPUS));
+                assert_eq!(loaded.load(Ordering::SeqCst), 0);
+                gic_restored.store(true, Ordering::SeqCst);
+                coord.enter_stage(SetupStage::LoadRegisters);
+                assert!(coord.wait_stage_done(usize::from(VCPUS)));
+                coord.enter_stage(SetupStage::Run);
+            });
+        }
+
+        #[test]
+        fn a_failed_vcpu_releases_the_builder_and_its_peers() {
+            let coord = HvfCoordinator::new(2, VmLifecycle::new_cold_boot(), 0);
+            std::thread::scope(|scope| {
+                let peer = scope.spawn(|| coord.finish_stage(SetupStage::LoadRegisters));
+                scope.spawn(|| drop(ShutdownOnExit(&coord)));
+                assert!(!coord.wait_stage_done(2));
+                assert!(!peer.join().unwrap());
+            });
+        }
+
+        #[test]
+        fn snapshots_without_pointer_authentication_keys_are_refused() {
+            let mut saved: Vec<(u16, u64)> = SAVED_SYS_REGS.iter().map(|&reg| (reg, 0)).collect();
+            assert_eq!(missing_sys_reg(&saved), None);
+            saved.retain(|&(reg, _)| reg != 0xc108);
+            assert_eq!(missing_sys_reg(&saved), Some(0xc108));
+        }
     }
 }
 
