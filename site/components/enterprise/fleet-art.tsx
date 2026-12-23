@@ -127,7 +127,7 @@ export function FleetArt({ lang }: { lang: Lang }) {
         [124, 348],
         [556, 348],
       ].map(([x, y], i) => (
-        <g key={i}>
+        <g key={`${x}-${y}`}>
           {[-8, 8].map((offset) => (
             <path
               key={offset}

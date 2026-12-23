@@ -54,8 +54,11 @@ export function Ownership({ lang, product }: { lang: Lang; product: Alternative 
         )}
         <Trace d="M130 124H414" />
         {selected === 2 && <path d="M272 20V200" stroke="var(--k-muted)" strokeDasharray="4 5" />}
-        {[api, vm].map((owner, i) => (
-          <g key={i} transform={`translate(${i ? 414 : 130} 124)`}>
+        {[
+          { kind: "API", owner: api },
+          { kind: "VM", owner: vm },
+        ].map(({ kind, owner }, i) => (
+          <g key={kind} transform={`translate(${i ? 414 : 130} 124)`}>
             <g transform="scale(.76)">
               {i === 0 ? (
                 <>
@@ -69,18 +72,18 @@ export function Ownership({ lang, product }: { lang: Lang; product: Alternative 
               )}
             </g>
             <text y="77" textAnchor="middle" fontSize="15" fontFamily="var(--font-mono)" fill="var(--k-fg)">
-              {i ? "VM" : "API"} · {owner}
+              {kind} · {owner}
             </text>
           </g>
         ))}
       </svg>
-      <div className={s.tabs} role="group" aria-label={t(["Deployment model", "導入形態"])}>
+      <fieldset className={s.tabs} aria-label={t(["Deployment model", "導入形態"])}>
         {choices.map((label, i) => (
           <button type="button" key={label} aria-pressed={selected === i} onClick={() => setSelected(i)}>
             {label}
           </button>
         ))}
-      </div>
+      </fieldset>
       <figcaption aria-live="polite" className={s.caption}>
         {details[selected]}
       </figcaption>
@@ -93,13 +96,13 @@ export function Policy({ lang }: { lang: Lang }) {
   const [policy, setPolicy] = useState("allowlist");
   return (
     <div className={s.demo}>
-      <div className={s.tabs} role="group" aria-label={t(["Example policy", "ポリシーの例"])}>
+      <fieldset className={s.tabs} aria-label={t(["Example policy", "ポリシーの例"])}>
         {["blocked", "allowlist", "open"].map((p) => (
           <button key={p} type="button" aria-pressed={policy === p} onClick={() => setPolicy(p)}>
             {p}
           </button>
         ))}
-      </div>
+      </fieldset>
       <div aria-live="polite">
         {["api.github.com:443", "example.com:443", "169.254.169.254:80"].map((host, i) => {
           const allowed = i !== 2 && (policy === "open" || (policy === "allowlist" && i === 0));
@@ -152,7 +155,7 @@ export function Order({ lang }: { lang: Lang }) {
         </div>
         <div className={s.result}>
           <span>{t(["Observed result", "実行結果"])}</span>
-          <output id="result" tabIndex={0}>
+          <output id="result">
             {status}
           </output>
         </div>
