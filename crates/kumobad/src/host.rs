@@ -75,6 +75,7 @@ fn parse_labels(value: &str) -> Result<BTreeMap<String, String>, String> {
 
 pub fn hostname() -> String {
     let mut buffer = [0u8; 256];
+    // SAFETY: `buffer` is a valid writable byte array of length `buffer.len()`.
     let result = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
     if result != 0 {
         return String::new();
@@ -101,6 +102,7 @@ pub struct Platform {
 fn sysctl<T: Default>(name: &std::ffi::CStr) -> Option<T> {
     let mut value = T::default();
     let mut size = size_of::<T>();
+    // SAFETY: `name` is NUL-terminated and `value`/`size` point to valid writable locals of `size_of::<T>()` bytes (called only for `i32`).
     let result = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),

@@ -12,14 +12,18 @@ fn record(path: &str, frames: u32, fps: u32) -> Result<(), Box<dyn std::error::E
     let screen = &conn.setup().roots[number];
     let (width, height, root) = (screen.width_in_pixels, screen.height_in_pixels, screen.root);
     let size = usize::from(width) * usize::from(height) * 4;
+    // SAFETY: `c"kumoba-view-record"` is a valid NUL-terminated C string literal and `MFD_CLOEXEC` is a valid flag.
     let fd = unsafe { libc::memfd_create(c"kumoba-view-record".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: `fd >= 0` was just verified, so `fd` is a newly created file descriptor owned exclusively here.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `fd` is a valid, open, writable memfd resized to `size` bytes.
     if unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: `fd` is open and sized to `size` bytes; mapping at a kernel-chosen address (`null_mut`) is valid and `MAP_FAILED` is checked below.
     let map = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -33,6 +37,7 @@ fn record(path: &str, frames: u32, fps: u32) -> Result<(), Box<dyn std::error::E
     if map == libc::MAP_FAILED {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: `map` is a valid mapping of `size` bytes that remains mapped for this function, and the X server only writes to it synchronously during each `shm::get_image` reply before `pixels` is read.
     let pixels = unsafe { std::slice::from_raw_parts(map.cast::<u8>(), size) };
     let segment = conn.generate_id()?;
     shm::attach_fd(&conn, segment, fd, false)?.check()?;

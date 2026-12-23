@@ -774,6 +774,7 @@ fn destination(path: &std::path::Path) -> std::io::Result<Option<(u64, u64, u32)
 fn close_download(file: std::fs::File) -> std::io::Result<()> {
     use std::os::fd::IntoRawFd;
     // File::drop discards close errors. Transfer ownership and close exactly once.
+    // SAFETY: `into_raw_fd` transfers sole ownership of the open fd so `close` closes it once.
     if unsafe { libc::close(file.into_raw_fd()) } == -1 {
         return Err(std::io::Error::last_os_error());
     }
@@ -810,6 +811,7 @@ fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
         .mode(0o700)
         .create(dir)?;
     let metadata = std::fs::symlink_metadata(dir)?;
+    // SAFETY: `geteuid` takes no arguments and is always safe to call.
     let owner = unsafe { libc::geteuid() };
     if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
         return Err(std::io::Error::other(format!(

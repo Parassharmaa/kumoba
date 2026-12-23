@@ -126,6 +126,7 @@ extern "C" fn idle(_timer: *mut c_void, _context: *mut c_void) {}
 
 pub fn run_main_loop() -> ! {
     const FAR: f64 = 1.0e9;
+    // SAFETY: Creates a CoreFoundation timer with valid C callback `idle`, attaches it to the main run loop, and runs the loop on the main thread.
     unsafe {
         let timer = CFRunLoopTimerCreate(
             std::ptr::null(),
@@ -164,10 +165,12 @@ thread_local! {
 }
 
 fn desktop_session() -> bool {
+    // SAFETY: `CGSessionCopyCurrentDictionary` takes no arguments and returns an owned dictionary or null.
     let session = unsafe { CGSessionCopyCurrentDictionary() };
     if session.is_null() {
         return false;
     }
+    // SAFETY: `session` is a non-null CoreFoundation object owned by this function.
     unsafe { CFRelease(session) };
     true
 }
@@ -182,6 +185,7 @@ fn show(machine: &VZVirtualMachine, width: u16, height: u16, marker: MainThreadM
             NSSize::new(f64::from(width), f64::from(height)),
         );
         let bounds = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
+        // SAFETY: `marker` proves this runs on the main thread; `view` and `window` are initialized and retained in `DISPLAY`.
         unsafe {
             let view =
                 VZVirtualMachineView::initWithFrame(VZVirtualMachineView::alloc(marker), bounds);
@@ -204,6 +208,7 @@ fn show(machine: &VZVirtualMachine, width: u16, height: u16, marker: MainThreadM
 fn hide() {
     DISPLAY.with_borrow_mut(|display| {
         if let Some(display) = display.take() {
+            // SAFETY: Runs on the main thread (`on_main`); detaches `display.view` from its VM before closing the window.
             unsafe { display.view.setVirtualMachine(None) };
             display.window.setContentView(None);
             display.window.close();
@@ -215,9 +220,13 @@ unsafe fn objects(list: *mut AnyObject) -> Vec<*mut AnyObject> {
     if list.is_null() {
         return Vec::new();
     }
+    // SAFETY: Caller passes a valid `NSArray*` (checked non-null above).
     let count: usize = unsafe { msg_send![list, count] };
     (0..count)
-        .map(|index| unsafe { msg_send![list, objectAtIndex: index] })
+        .map(|index| {
+            // SAFETY: `list` is a valid `NSArray*` and `index < count`.
+            unsafe { msg_send![list, objectAtIndex: index] }
+        })
         .collect()
 }
 
@@ -225,25 +234,35 @@ unsafe fn layer_surface(layer: *mut AnyObject) -> Option<*mut c_void> {
     if layer.is_null() {
         return None;
     }
+    // SAFETY: Caller passes a valid `CALayer*` (checked non-null above).
     let contents: *mut AnyObject = unsafe { msg_send![layer, contents] };
+    // SAFETY: `contents` is a non-null CoreFoundation/Objective-C object returned by `-[CALayer contents]`.
     if !contents.is_null() && unsafe { CFGetTypeID(contents.cast()) == IOSurfaceGetTypeID() } {
         return Some(contents.cast());
     }
+    // SAFETY: `layer` is a valid non-null `CALayer*`.
     let children: *mut AnyObject = unsafe { msg_send![layer, sublayers] };
-    unsafe { objects(children) }
-        .into_iter()
-        .find_map(|child| unsafe { layer_surface(child) })
+    // SAFETY: `children` is either null or a valid `NSArray*` returned by `-[CALayer sublayers]`.
+    unsafe { objects(children) }.into_iter().find_map(|child| {
+        // SAFETY: `child` is an element of `sublayers`, so it is a valid `CALayer*`.
+        unsafe { layer_surface(child) }
+    })
 }
 
 unsafe fn view_surface(view: *mut AnyObject) -> Option<*mut c_void> {
+    // SAFETY: Caller passes a valid non-null `NSView*`.
     let layer: *mut AnyObject = unsafe { msg_send![view, layer] };
+    // SAFETY: `layer` is either null or a valid `CALayer*` returned by `-[NSView layer]`.
     if let Some(found) = unsafe { layer_surface(layer) } {
         return Some(found);
     }
+    // SAFETY: `view` is a valid non-null `NSView*`.
     let children: *mut AnyObject = unsafe { msg_send![view, subviews] };
-    unsafe { objects(children) }
-        .into_iter()
-        .find_map(|child| unsafe { view_surface(child) })
+    // SAFETY: `children` is either null or a valid `NSArray*` returned by `-[NSView subviews]`.
+    unsafe { objects(children) }.into_iter().find_map(|child| {
+        // SAFETY: `child` is an element of `subviews`, so it is a valid `NSView*`.
+        unsafe { view_surface(child) }
+    })
 }
 
 struct Surface(*mut c_void);
@@ -253,17 +272,21 @@ impl Surface {
         DISPLAY.with_borrow(|display| {
             let display = display.as_ref()?;
             let view: *const VZVirtualMachineView = &raw const *display.view;
+            // SAFETY: `display.view` is a live `VZVirtualMachineView` (`NSView` subclass) accessed on the main thread.
             let found = unsafe { view_surface(view.cast_mut().cast()) }?;
+            // SAFETY: `found` is a non-null `IOSurfaceRef` returned by `view_surface`; retaining balances `Drop`'s `CFRelease`.
             unsafe { CFRetain(found) };
             Some(Self(found))
         })
     }
 
     fn stamp(&self) -> (u32, u32) {
+        // SAFETY: `self.0` is a valid retained `IOSurfaceRef`.
         unsafe { (IOSurfaceGetID(self.0), IOSurfaceGetSeed(self.0)) }
     }
 
     fn size(&self) -> Option<(u16, u16)> {
+        // SAFETY: `self.0` is a valid retained `IOSurfaceRef`.
         let (width, height) = unsafe { (IOSurfaceGetWidth(self.0), IOSurfaceGetHeight(self.0)) };
         let side = |value: usize| {
             u16::try_from(value)
@@ -274,6 +297,7 @@ impl Surface {
     }
 
     fn copy(&self, target: *mut u8) {
+        // SAFETY: `self.0` is a valid retained `IOSurfaceRef` locked read-only here; `whole` verifies 4 bytes/pixel, `stride >= row`, and `alloc_size >= stride * height`, and `Memory::fill` only calls this when `target` is sized to `width * height * 4` bytes.
         unsafe {
             let (width, height) = (IOSurfaceGetWidth(self.0), IOSurfaceGetHeight(self.0));
             if IOSurfaceLock(self.0, READ_ONLY, std::ptr::null_mut()) != 0 {
@@ -303,6 +327,7 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid `IOSurfaceRef` retained in `Surface::current` and released once here.
         unsafe { CFRelease(self.0) };
     }
 }
@@ -312,19 +337,24 @@ struct CGImage {
     opaque: [u8; 0],
 }
 
+// SAFETY: `CGImage` is an opaque CoreGraphics struct whose Objective-C pointer encoding is `^{CGImage=}`.
 unsafe impl RefEncode for CGImage {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGImage", &[]));
 }
 
 unsafe fn framebuffer_view(view: *mut AnyObject, class: &AnyClass) -> Option<*mut AnyObject> {
+    // SAFETY: Caller passes a valid non-null `NSView*` and a valid `AnyClass`.
     let kind: bool = unsafe { msg_send![view, isKindOfClass: class] };
     if kind {
         return Some(view);
     }
+    // SAFETY: `view` is a valid non-null `NSView*`.
     let children: *mut AnyObject = unsafe { msg_send![view, subviews] };
-    unsafe { objects(children) }
-        .into_iter()
-        .find_map(|child| unsafe { framebuffer_view(child, class) })
+    // SAFETY: `children` is either null or a valid `NSArray*` returned by `-[NSView subviews]`.
+    unsafe { objects(children) }.into_iter().find_map(|child| {
+        // SAFETY: `child` is an element of `subviews`, so it is a valid `NSView*`.
+        unsafe { framebuffer_view(child, class) }
+    })
 }
 
 fn unpremultiply(rgba: &mut [u8]) {
@@ -342,73 +372,76 @@ fn unpremultiply(rgba: &mut [u8]) {
 
 fn pointer_shape() -> Option<Vec<u8>> {
     let class = AnyClass::get(c"_VZFramebufferView")?;
-    DISPLAY.with_borrow(|display| unsafe {
-        let display = display.as_ref()?;
-        let view: *const VZVirtualMachineView = &raw const *display.view;
-        let framebuffer = framebuffer_view(view.cast_mut().cast(), class)?;
-        let able: bool = msg_send![framebuffer, respondsToSelector: sel!(cursor)];
-        if !able {
-            return None;
-        }
-        let shape: *mut AnyObject = msg_send![framebuffer, cursor];
-        let cursors = AnyClass::get(c"NSCursor")?;
-        if shape.is_null() || !msg_send![shape, isKindOfClass: cursors] {
-            return None;
-        }
-        let image: *mut AnyObject = msg_send![shape, image];
-        if image.is_null() {
-            return None;
-        }
-        let extent: NSSize = msg_send![image, size];
-        let hot: NSPoint = msg_send![shape, hotSpot];
-        let whole = |value: f64| {
-            let rounded = value.round();
-            (1.0..=f64::from(MAX_CURSOR))
-                .contains(&rounded)
-                .then(|| rounded.to_int_unchecked::<u16>())
-        };
-        let (width, height) = (whole(extent.width)?, whole(extent.height)?);
-        let inside = |value: f64, limit: u16| {
-            if !value.is_finite() {
-                return 0;
+    DISPLAY.with_borrow(|display| {
+        // SAFETY: Runs on the main thread; every ObjC object is null/class/selector-checked before use, floats are bounds-checked before `to_int_unchecked`, and `CGColorSpace`/`CGBitmapContext` are null-checked and released.
+        unsafe {
+            let display = display.as_ref()?;
+            let view: *const VZVirtualMachineView = &raw const *display.view;
+            let framebuffer = framebuffer_view(view.cast_mut().cast(), class)?;
+            let able: bool = msg_send![framebuffer, respondsToSelector: sel!(cursor)];
+            if !able {
+                return None;
             }
-            let clamped = value.floor().clamp(0.0, f64::from(limit - 1));
-            clamped.to_int_unchecked::<u16>()
-        };
-        let (hot_x, hot_y) = (inside(hot.x, width), inside(hot.y, height));
-        let picture: *mut CGImage = msg_send![
-            image,
-            CGImageForProposedRect: std::ptr::null_mut::<NSRect>(),
-            context: std::ptr::null_mut::<AnyObject>(),
-            hints: std::ptr::null_mut::<AnyObject>()
-        ];
-        if picture.is_null() {
-            return None;
+            let shape: *mut AnyObject = msg_send![framebuffer, cursor];
+            let cursors = AnyClass::get(c"NSCursor")?;
+            if shape.is_null() || !msg_send![shape, isKindOfClass: cursors] {
+                return None;
+            }
+            let image: *mut AnyObject = msg_send![shape, image];
+            if image.is_null() {
+                return None;
+            }
+            let extent: NSSize = msg_send![image, size];
+            let hot: NSPoint = msg_send![shape, hotSpot];
+            let whole = |value: f64| {
+                let rounded = value.round();
+                (1.0..=f64::from(MAX_CURSOR))
+                    .contains(&rounded)
+                    .then(|| rounded.to_int_unchecked::<u16>())
+            };
+            let (width, height) = (whole(extent.width)?, whole(extent.height)?);
+            let inside = |value: f64, limit: u16| {
+                if !value.is_finite() {
+                    return 0;
+                }
+                let clamped = value.floor().clamp(0.0, f64::from(limit - 1));
+                clamped.to_int_unchecked::<u16>()
+            };
+            let (hot_x, hot_y) = (inside(hot.x, width), inside(hot.y, height));
+            let picture: *mut CGImage = msg_send![
+                image,
+                CGImageForProposedRect: std::ptr::null_mut::<NSRect>(),
+                context: std::ptr::null_mut::<AnyObject>(),
+                hints: std::ptr::null_mut::<AnyObject>()
+            ];
+            if picture.is_null() {
+                return None;
+            }
+            let (columns, rows) = (usize::from(width), usize::from(height));
+            let mut rgba = vec![0u8; columns * rows * 4];
+            let space = CGColorSpaceCreateDeviceRGB();
+            let context = CGBitmapContextCreate(
+                rgba.as_mut_ptr().cast(),
+                columns,
+                rows,
+                8,
+                columns * 4,
+                space,
+                PREMULTIPLIED_RGBA,
+            );
+            CGColorSpaceRelease(space);
+            if context.is_null() {
+                return None;
+            }
+            let area = NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(f64::from(width), f64::from(height)),
+            );
+            CGContextDrawImage(context, area, picture);
+            CGContextRelease(context);
+            unpremultiply(&mut rgba);
+            cursor(width, height, hot_x, hot_y, &rgba)
         }
-        let (columns, rows) = (usize::from(width), usize::from(height));
-        let mut rgba = vec![0u8; columns * rows * 4];
-        let space = CGColorSpaceCreateDeviceRGB();
-        let context = CGBitmapContextCreate(
-            rgba.as_mut_ptr().cast(),
-            columns,
-            rows,
-            8,
-            columns * 4,
-            space,
-            PREMULTIPLIED_RGBA,
-        );
-        CGColorSpaceRelease(space);
-        if context.is_null() {
-            return None;
-        }
-        let area = NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(f64::from(width), f64::from(height)),
-        );
-        CGContextDrawImage(context, area, picture);
-        CGContextRelease(context);
-        unpremultiply(&mut rgba);
-        cursor(width, height, hot_x, hot_y, &rgba)
     })
 }
 
@@ -441,7 +474,9 @@ struct Memory {
     height: u16,
 }
 
+// SAFETY: `Memory` owns its `mmap` region and `OwnedFd`, so transferring it between threads is sound.
 unsafe impl Send for Memory {}
+// SAFETY: `Memory::fill` is only invoked sequentially on the main thread while `greet` only reads `fd`/`width`/`height`.
 unsafe impl Sync for Memory {}
 
 static MEMORIES: AtomicU32 = AtomicU32::new(0);
@@ -454,6 +489,7 @@ impl Memory {
             std::process::id(),
             MEMORIES.fetch_add(1, Ordering::Relaxed)
         ))?;
+        // SAFETY: `name` is a valid NUL-terminated POSIX shared memory name.
         let raw = unsafe {
             libc::shm_open(
                 name.as_ptr(),
@@ -464,12 +500,16 @@ impl Memory {
         if raw < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: `raw` is a newly created, exclusively owned file descriptor (`>= 0`).
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: `name` is a valid NUL-terminated POSIX shared memory name.
         unsafe { libc::shm_unlink(name.as_ptr()) };
         let length = libc::off_t::try_from(bytes).map_err(std::io::Error::other)?;
+        // SAFETY: `fd` is a valid open shared-memory descriptor and `length` fits in `libc::off_t`.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), length) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: `fd` is a valid open shared-memory descriptor sized to `bytes`, mapped read/write with `MAP_SHARED`.
         let start = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -509,6 +549,7 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        // SAFETY: `self.start` was returned by `libc::mmap` with length `self.bytes` and is unmapped once on drop.
         unsafe { libc::munmap(self.start.cast(), self.bytes) };
     }
 }
@@ -520,11 +561,14 @@ fn greet(socket: &UnixStream, memory: &Memory) -> std::io::Result<()> {
         iov_len: message.len(),
     };
     let mut control = [0u64; 4];
+    // SAFETY: `libc::msghdr` is a plain C struct for which all-zero bytes are valid.
     let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
     header.msg_iov = &raw mut part;
     header.msg_iovlen = 1;
     header.msg_control = control.as_mut_ptr().cast();
+    // SAFETY: `CMSG_SPACE` is a pure size calculation for `FD_BYTES` (4 bytes).
     header.msg_controllen = unsafe { libc::CMSG_SPACE(FD_BYTES) } as _;
+    // SAFETY: `control` is 8-byte aligned and 32 bytes wide (larger than `CMSG_SPACE(4)`), `part` and `control` outlive `sendmsg`, and `socket` is a live Unix socket fd.
     unsafe {
         let entry = libc::CMSG_FIRSTHDR(&raw const header);
         (*entry).cmsg_level = libc::SOL_SOCKET;
@@ -541,12 +585,16 @@ fn greet(socket: &UnixStream, memory: &Memory) -> std::io::Result<()> {
 }
 
 unsafe fn device(machine: &VZVirtualMachine, list: Sel, send: Sel) -> Option<*mut AnyObject> {
+    // SAFETY: Caller runs this on `machine`'s serial dispatch queue.
     let responds: bool = unsafe { msg_send![machine, respondsToSelector: list] };
     if !responds {
         return None;
     }
+    // SAFETY: `respondsToSelector:` confirmed `machine` responds to `list` on its dispatch queue.
     let devices: *mut AnyObject = unsafe { msg_send![machine, performSelector: list] };
+    // SAFETY: `devices` is either null or an `NSArray*` returned by `machine`.
     unsafe { objects(devices) }.into_iter().find(|device| {
+        // SAFETY: `*device` is a valid Objective-C object from `devices`.
         let able: bool = unsafe { msg_send![*device, respondsToSelector: send] };
         able
     })
@@ -554,14 +602,16 @@ unsafe fn device(machine: &VZVirtualMachine, list: Sel, send: Sel) -> Option<*mu
 
 fn blank(name: &std::ffi::CStr, init: Sel) -> Option<Allocated<AnyObject>> {
     let class = AnyClass::get(name)?;
-    class
-        .instance_method(init)
-        .map(|_| unsafe { msg_send![class, alloc] })
+    class.instance_method(init).map(|_| {
+        // SAFETY: `class` is a valid Objective-C class looked up via `AnyClass::get`.
+        unsafe { msg_send![class, alloc] }
+    })
 }
 
 fn key(machine: &VZVirtualMachine, code: u16, down: bool) {
     let send = sel!(sendKeyEvents:);
     let init = sel!(initWithType:keyCode:);
+    // SAFETY: Runs on `machine`'s serial dispatch queue; selectors and class existence are verified before sending Objective-C messages.
     unsafe {
         let Some(keyboard) = device(machine, sel!(_keyboards), send) else {
             return;
@@ -582,6 +632,7 @@ fn key(machine: &VZVirtualMachine, code: u16, down: bool) {
 fn point(machine: &VZVirtualMachine, x: f64, y: f64, buttons: u8) {
     let send = sel!(sendPointerEvents:);
     let init = sel!(initWithLocation:pressedButtons:);
+    // SAFETY: Runs on `machine`'s serial dispatch queue; selectors and class existence are verified before sending Objective-C messages.
     unsafe {
         let Some(pointer) = device(machine, sel!(_pointingDevices), send) else {
             return;
@@ -609,6 +660,7 @@ struct CGEvent {
     opaque: [u8; 0],
 }
 
+// SAFETY: `CGEvent` is an opaque CoreGraphics struct whose Objective-C pointer encoding is `^{__CGEvent=}`.
 unsafe impl RefEncode for CGEvent {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
 }
@@ -616,6 +668,7 @@ unsafe impl RefEncode for CGEvent {
 fn wheel(machine: &VZVirtualMachine, dx: i32, dy: i32) {
     let send = sel!(sendScrollWheelEvents:);
     let init = sel!(initWithEvent:);
+    // SAFETY: Runs on `machine`'s serial dispatch queue; `turned` is null-checked and released after wrapping in `NSEvent`, and selectors/classes are verified before `msg_send!`.
     unsafe {
         let Some(pointer) = device(machine, sel!(_pointingDevices), send) else {
             return;
@@ -645,21 +698,27 @@ fn wheel(machine: &VZVirtualMachine, dx: i32, dy: i32) {
 
 fn side(value: f64) -> Option<u16> {
     let whole = value.fract() == 0.0 && (1.0..=f64::from(MAX_SIDE)).contains(&value);
-    whole.then(|| unsafe { value.to_int_unchecked() })
+    whole.then(|| {
+        // SAFETY: `whole` guarantees `value` is a finite integer in `1..=MAX_SIDE`, which fits in `u16`.
+        unsafe { value.to_int_unchecked() }
+    })
 }
 
 fn display_size(vm: &Vm) -> Option<(u16, u16)> {
-    vm.on_queue(|machine| unsafe {
-        if machine.state() != VZVirtualMachineState::Running {
-            return None;
+    vm.on_queue(|machine| {
+        // SAFETY: Runs on the VM's serial dispatch queue.
+        unsafe {
+            if machine.state() != VZVirtualMachineState::Running {
+                return None;
+            }
+            let display = machine
+                .graphicsDevices()
+                .firstObject()?
+                .displays()
+                .firstObject()?;
+            let size = display.sizeInPixels();
+            Some((side(size.width)?, side(size.height)?))
         }
-        let display = machine
-            .graphicsDevices()
-            .firstObject()?
-            .displays()
-            .firstObject()?;
-        let size = display.sizeInPixels();
-        Some((side(size.width)?, side(size.height)?))
     })
 }
 
@@ -921,7 +980,10 @@ pub fn before_pause(vm: &Vm) {
 }
 
 fn act(vm: &Arc<Vm>, viewer: &Arc<Viewer>, size: (f64, f64), kind: u8, payload: &[u8]) {
-    if !vm.on_queue(|machine| unsafe { machine.state() == VZVirtualMachineState::Running }) {
+    if !vm.on_queue(|machine| {
+        // SAFETY: Runs on the VM's serial dispatch queue.
+        unsafe { machine.state() == VZVirtualMachineState::Running }
+    }) {
         return;
     }
     match (kind, payload) {
@@ -1008,6 +1070,7 @@ fn send(vm: &Vm, work: impl FnOnce(&VZVirtualMachine) + Send + 'static) {
     let machine = Shared(vm.machine.0.clone());
     vm.queue.exec_async(move || {
         let machine = machine;
+        // SAFETY: Runs on the VM's serial dispatch queue.
         if unsafe { machine.0.state() } == VZVirtualMachineState::Running {
             autoreleasepool(|_| work(&machine.0));
         }
@@ -1043,6 +1106,7 @@ pub fn check(args: &[String]) -> Result<(), Failure> {
     let socket = option(args, "--socket").ok_or(usage)?;
     let store = format!("{socket}.efi");
     let _ = std::fs::remove_file(&store);
+    // SAFETY: All Virtualization.framework objects are allocated, configured with valid URLs/devices, and validated via `validateWithError()` before returning.
     let configuration = unsafe {
         let configuration = VZVirtualMachineConfiguration::new();
         configuration.setCPUCount(2);
@@ -1150,6 +1214,7 @@ mod tests {
     fn shared_memory_holds_a_whole_screen_and_starts_blank() {
         let memory = Memory::new(64, 32).unwrap();
         assert_eq!(memory.bytes, 64 * 32 * 4);
+        // SAFETY: `memory.start` is a valid readable `mmap` mapping of `memory.bytes` bytes owned by `memory` for this scope.
         let pixels = unsafe { std::slice::from_raw_parts(memory.start, memory.bytes) };
         assert!(pixels.iter().all(|byte| *byte == 0));
     }

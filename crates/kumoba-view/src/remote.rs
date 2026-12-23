@@ -33,12 +33,14 @@ fn receive(socket: &UnixStream, wait: bool, parser: &mut Parser) -> io::Result<O
         iov_base: data.as_mut_ptr().cast(),
         iov_len: data.len(),
     };
+    // SAFETY: `libc::msghdr` is a plain C struct for which all-zero is a valid initial state before populating its fields.
     let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
     header.msg_iov = &raw mut part;
     header.msg_iovlen = 1;
     header.msg_control = control.as_mut_ptr().cast();
     header.msg_controllen = size_of_val(&control) as _;
     let flags = if wait { 0 } else { libc::MSG_DONTWAIT };
+    // SAFETY: `socket` is an open Unix socket fd and `header` points to valid stack-allocated `part` and `control` buffers for the duration of the call.
     let count = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut header, flags) };
     if count < 0 {
         let error = io::Error::last_os_error();
@@ -60,13 +62,18 @@ fn receive(socket: &UnixStream, wait: bool, parser: &mut Parser) -> io::Result<O
     }
     parser.push(&data[..count as usize]);
     let mut passed = None;
+    // SAFETY: `header` was populated by a successful `recvmsg` call with the aligned `control` buffer still live.
     let mut entry = unsafe { libc::CMSG_FIRSTHDR(&raw const header) };
     while !entry.is_null() {
+        // SAFETY: `entry` is non-null and points to a valid `cmsghdr` inside `control` yielded by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
         let found = unsafe { &*entry };
         if found.cmsg_level == libc::SOL_SOCKET && found.cmsg_type == libc::SCM_RIGHTS {
+            // SAFETY: `SCM_RIGHTS` carries at least one `RawFd` in `CMSG_DATA(entry)`; `read_unaligned` handles arbitrary alignment.
             let fd = unsafe { libc::CMSG_DATA(entry).cast::<RawFd>().read_unaligned() };
+            // SAFETY: `fd` is a newly received file descriptor from `SCM_RIGHTS` transferred exclusively to this process.
             passed = Some(unsafe { OwnedFd::from_raw_fd(fd) });
         }
+        // SAFETY: `header` and `entry` remain valid pointers into the `control` buffer populated by `recvmsg`.
         entry = unsafe { libc::CMSG_NXTHDR(&raw const header, entry) };
     }
     Ok(passed)
@@ -80,7 +87,9 @@ struct Shared {
 impl Shared {
     fn map(fd: &OwnedFd, pixels: usize) -> io::Result<Self> {
         let bytes = pixels * 4;
+        // SAFETY: `libc::stat` is a plain C struct initialized by `fstat` on success.
         let mut status: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is an open file descriptor and `&raw mut status` points to valid writable storage for `libc::stat`.
         if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut status) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -89,6 +98,7 @@ impl Shared {
                 "the shared screen is smaller than it says",
             ));
         }
+        // SAFETY: `fd` is open and verified via `fstat` to have at least `bytes` bytes; mapping read-only at a kernel-chosen address (`null_mut`) is valid and `MAP_FAILED` is checked below.
         let start = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -109,12 +119,14 @@ impl Shared {
     }
 
     fn pixels(&self) -> &[u32] {
+        // SAFETY: `self.start` is a page-aligned (`u32`-aligned) mapping of `self.bytes` bytes (a multiple of 4) valid for `&self`, and the sandbox does not mutate it while `grab` reads it after `GRABBED`.
         unsafe { std::slice::from_raw_parts(self.start, self.bytes / 4) }
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        // SAFETY: `self.start` and `self.bytes` match the `mmap` call in `Shared::map` and are unmapped once on drop.
         unsafe { libc::munmap(self.start.cast_mut().cast(), self.bytes) };
     }
 }
@@ -174,6 +186,7 @@ pub struct Remote {
     shape: Option<Cursor>,
 }
 
+// SAFETY: `Remote` exclusively owns its process-wide `Shared` mmap (unmapped only on drop), and all other fields are `Send`.
 unsafe impl Send for Remote {}
 
 impl Remote {
@@ -381,6 +394,7 @@ impl Screen for Remote {
                 events: libc::POLLIN,
                 revents: 0,
             }];
+            // SAFETY: `probe` is a valid 1-element array of initialized `libc::pollfd` for the open `self.socket` fd.
             if unsafe { libc::poll(probe.as_mut_ptr(), 1, 0) } <= 0 {
                 let gathered = !self.pending.is_empty() && self.pending_at.elapsed() >= GATHER;
                 return Ok(self.dirty || gathered || Instant::now() >= self.look);
@@ -645,11 +659,14 @@ mod tests {
             iov_len: message.len(),
         };
         let mut control = [0u64; 4];
+        // SAFETY: `libc::msghdr` is a plain C struct for which all-zero is a valid initial state before populating its fields.
         let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
         header.msg_iov = &raw mut part;
         header.msg_iovlen = 1;
         header.msg_control = control.as_mut_ptr().cast();
+        // SAFETY: `CMSG_SPACE` is a pure size calculation for a 4-byte (`RawFd`) ancillary payload.
         header.msg_controllen = unsafe { libc::CMSG_SPACE(4) } as _;
+        // SAFETY: `control` (`[u64; 4]`, 32 bytes) is aligned and large enough for `CMSG_SPACE(4)` so `CMSG_FIRSTHDR` returns a valid `cmsghdr` pointer, `CMSG_DATA` holds `RawFd`, and `header` references live stack buffers for `sendmsg` on the open `socket`.
         unsafe {
             let entry = libc::CMSG_FIRSTHDR(&raw const header);
             (*entry).cmsg_level = libc::SOL_SOCKET;

@@ -1383,6 +1383,7 @@ mod tests {
             let _ = reloaded.send(());
         }));
         for _ in 0..2 {
+            // SAFETY: `SIGHUP` is handled by the tokio signal stream registered above.
             assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
             let reload = tokio::time::timeout(Duration::from_secs(5), reloads.recv()).await;
             assert_eq!(reload, Ok(Some(())));

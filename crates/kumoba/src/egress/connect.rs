@@ -231,11 +231,13 @@ pub(super) fn resolve(
         );
     }
     let host = CString::new(endpoint.host.as_str()).map_err(|_| invalid("invalid DNS hostname"))?;
+    // SAFETY: `libc::addrinfo` is a plain C struct for which all-zeroes is a valid representation.
     let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
     hints.ai_family = libc::AF_INET;
     hints.ai_socktype = libc::SOCK_STREAM;
     hints.ai_protocol = libc::IPPROTO_TCP;
     let mut addresses = std::ptr::null_mut();
+    // SAFETY: `host` is a valid NUL-terminated C string, `hints` is initialized, and `addresses` is writable.
     let code = unsafe {
         libc::getaddrinfo(
             host.as_ptr(),
@@ -250,6 +252,7 @@ pub(super) fn resolve(
     struct Addresses(*mut libc::addrinfo);
     impl Drop for Addresses {
         fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by a successful `getaddrinfo` call and is freed once on drop.
             unsafe { libc::freeaddrinfo(self.0) };
         }
     }
@@ -260,6 +263,7 @@ pub(super) fn resolve(
         if candidates.len() >= MAX_ADDRESSES {
             return Err(invalid("too many DNS addresses"));
         }
+        // SAFETY: `current` is a non-null node in the `getaddrinfo` list kept alive by `_addresses`.
         let entry = unsafe { &*current };
         if entry.ai_family != libc::AF_INET
             || entry.ai_addr.is_null()
@@ -267,6 +271,7 @@ pub(super) fn resolve(
         {
             return Err(invalid("unexpected DNS address family"));
         }
+        // SAFETY: `entry.ai_addr` is non-null, has family `AF_INET`, and is at least `size_of::<sockaddr_in>()` bytes.
         let address = unsafe { &*(entry.ai_addr.cast::<libc::sockaddr_in>()) };
         candidates.push(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
         current = entry.ai_next;
@@ -292,12 +297,14 @@ pub fn local_ipv4_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
 
 pub(crate) fn local_addresses() -> io::Result<BTreeSet<IpAddr>> {
     let mut interfaces = std::ptr::null_mut();
+    // SAFETY: `interfaces` is a valid writable pointer to receive the allocated `ifaddrs` list.
     if unsafe { libc::getifaddrs(&raw mut interfaces) } != 0 {
         return Err(io::Error::last_os_error());
     }
     struct Interfaces(*mut libc::ifaddrs);
     impl Drop for Interfaces {
         fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by a successful `getifaddrs` call and is freed once on drop.
             unsafe { libc::freeifaddrs(self.0) };
         }
     }
@@ -305,16 +312,20 @@ pub(crate) fn local_addresses() -> io::Result<BTreeSet<IpAddr>> {
     let mut result = BTreeSet::new();
     let mut current = interfaces;
     while !current.is_null() {
+        // SAFETY: `current` is a non-null node in the `getifaddrs` list kept alive by `_interfaces`.
         let interface = unsafe { &*current };
         if !interface.ifa_addr.is_null() {
+            // SAFETY: `interface.ifa_addr` was checked non-null and points to a valid `sockaddr` header.
             match unsafe { (*interface.ifa_addr).sa_family as i32 } {
                 libc::AF_INET => {
+                    // SAFETY: `sa_family == AF_INET` guarantees `ifa_addr` points to a valid `sockaddr_in`.
                     let address = unsafe { &*(interface.ifa_addr.cast::<libc::sockaddr_in>()) };
                     result.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(
                         address.sin_addr.s_addr,
                     ))));
                 }
                 libc::AF_INET6 => {
+                    // SAFETY: `sa_family == AF_INET6` guarantees `ifa_addr` points to a valid `sockaddr_in6`.
                     let address = unsafe { &*(interface.ifa_addr.cast::<libc::sockaddr_in6>()) };
                     result.insert(canonical_ip(IpAddr::V6(Ipv6Addr::from(
                         address.sin6_addr.s6_addr,

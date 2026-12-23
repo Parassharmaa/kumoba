@@ -148,6 +148,7 @@ fn host_init_prints_a_code_the_daemon_accepts_once() {
     assert_eq!(next_event("pair_refused")["level"], "warn");
 
     assert_eq!(
+        // SAFETY: `daemon.id()` is the PID of the running `kumobad` child process spawned in this test.
         unsafe { libc::kill(libc::pid_t::try_from(daemon.id()).unwrap(), libc::SIGTERM) },
         0
     );

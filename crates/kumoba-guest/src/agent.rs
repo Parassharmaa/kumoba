@@ -10,6 +10,7 @@ pub(crate) struct VsockAddress(libc::sockaddr_vm);
 
 impl VsockAddress {
     pub(crate) fn new(cid: u32, port: u32) -> Self {
+        // SAFETY: `libc::sockaddr_vm` is a C struct of integer fields for which all-zero bytes are valid.
         let mut address: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
         #[cfg(target_os = "macos")]
         {
@@ -324,9 +325,12 @@ fn new_identity(entropy: &str) -> io::Result<()> {
         .read(true)
         .write(true)
         .open("/dev/urandom")?;
+    // SAFETY: `random` is an open `/dev/urandom` fd and `info` holds a valid `rand_pool_info`
+    // header followed by `bytes.len()` bytes of entropy for `RNDADDENTROPY`.
     if unsafe { libc::ioctl(random.as_raw_fd(), ADD_ENTROPY, info.as_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `random` is an open `/dev/urandom` fd and `RNDRESEEDCRNG` takes no pointer argument.
     if unsafe { libc::ioctl(random.as_raw_fd(), RESEED) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -358,6 +362,8 @@ fn set_clock(unix_micros: u64) -> io::Result<()> {
             .try_into()
             .map_err(io::Error::other)?,
     };
+    // SAFETY: `&raw const time` points to an initialized `libc::timeval` and a null timezone
+    // pointer is permitted by `settimeofday`.
     if unsafe { libc::settimeofday(&raw const time, std::ptr::null()) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -474,6 +480,7 @@ mod tests {
         let (mut host, mut guest) = UnixStream::pair().unwrap();
         let pipe = dir.path().join("pipe");
         let c_path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated `CString` pointing inside the test tempdir.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
         let target = pipe.to_str().unwrap().to_string();
         let server =

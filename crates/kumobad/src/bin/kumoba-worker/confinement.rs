@@ -9,15 +9,18 @@ pub fn apply(config: &WorkerConfig) -> Result<(), Box<dyn std::error::Error>> {
     }
     let profile = CString::new(profile(config)?)?;
     let mut error = std::ptr::null_mut();
+    // SAFETY: `profile` is NUL-terminated and `error` is a valid out-pointer for `sandbox_init`.
     if unsafe { sandbox_init(profile.as_ptr(), 0, &raw mut error) } != 0 {
         let message = if error.is_null() {
             "sandbox_init failed".into()
         } else {
+            // SAFETY: `error` is non-null and points to a NUL-terminated string from `sandbox_init`.
             unsafe { CStr::from_ptr(error) }
                 .to_string_lossy()
                 .into_owned()
         };
         if !error.is_null() {
+            // SAFETY: `error` is a non-null buffer allocated by `sandbox_init` and freed once here.
             unsafe { sandbox_free_error(error) }
         };
         return Err(message.into());
@@ -29,6 +32,7 @@ pub fn apply(config: &WorkerConfig) -> Result<(), Box<dyn std::error::Error>> {
     // Each fs device is separately pinned and Landlocked by the patched
     // library. A process-wide union of path rules would mix the grants.
     kumoba::validate_host_mounts(&config.mounts)?;
+    // SAFETY: `geteuid` takes no arguments and is always safe to call.
     if config.mount_ids.len() != config.mounts.len() || unsafe { libc::geteuid() } == 0 {
         return Err("Linux host mounts need pinned folders and an unprivileged worker".into());
     }

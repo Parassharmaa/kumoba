@@ -1277,6 +1277,7 @@ mod server {
         fn op_statfs(&self, hdr: FuseInHeader) -> Vec<u8> {
             // SAFETY: Zero-initialized `statvfs` filled by `fstatvfs`.
             let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `self.root_fd` is a valid open directory fd and `st` is valid writable storage.
             if unsafe { libc::fstatvfs(self.root_fd.as_raw_fd(), &raw mut st) } < 0 {
                 return encode_reply(hdr.unique, io_errno(&std::io::Error::last_os_error()), &[]);
             }

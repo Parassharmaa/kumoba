@@ -95,6 +95,8 @@ impl Process {
                 _ = child.wait() => {},
                 _ = receive_stop => {
                     if matches!(child.try_wait(), Ok(None)) {
+                        // SAFETY: `group` is the live child's positive process group ID (spawned with
+                        // `process_group(0)` and not yet reaped), so signaling `-group` targets only its group.
                         unsafe { libc::kill(-group, libc::SIGKILL); }
                     }
                     let _ = child.wait().await;

@@ -7,6 +7,8 @@ use std::{
 use tokio::{io::unix::AsyncFd, net::UnixStream};
 
 fn listener() -> io::Result<AsyncFd<OwnedFd>> {
+    // SAFETY: Creating a non-blocking, close-on-exec `AF_VSOCK` stream socket has no pointer
+    // preconditions; errors are checked immediately below.
     let fd = unsafe {
         libc::socket(
             libc::AF_VSOCK,
@@ -17,13 +19,19 @@ fn listener() -> io::Result<AsyncFd<OwnedFd>> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` was checked to be `>= 0` and is uniquely owned by this function.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     let address = VsockAddress::new(libc::VMADDR_CID_ANY, AGENT_PORT);
+    // SAFETY: `fd` is owned by `owned` for the duration of this call, and `address.as_ptr()`
+    // points to an initialized `sockaddr_vm` of `address.size()` bytes.
     if unsafe { libc::bind(fd, address.as_ptr(), address.size()) } < 0
+        // SAFETY: `fd` is owned by `owned` and was just bound as a stream socket.
         || unsafe { libc::listen(fd, 32) } < 0
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `owned` is an `OwnedFd`, so its descriptor is valid and remains open and unchanged
+    // for the lifetime of the `AsyncFd`.
     Ok(unsafe { AsyncFd::register(owned) }?)
 }
 
@@ -31,6 +39,8 @@ async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<UnixStream> {
     loop {
         let mut ready = listener.readable().await?;
         let result = ready.try_io(|inner| {
+            // SAFETY: `inner` is an open listening vsock descriptor, and null peer-address
+            // pointers are permitted by `accept4`.
             let fd = unsafe {
                 libc::accept4(
                     inner.as_raw_fd(),
@@ -42,6 +52,8 @@ async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<UnixStream> {
             if fd < 0 {
                 Err(io::Error::last_os_error())
             } else {
+                // SAFETY: `fd` was checked to be `>= 0` and is a newly accepted, uniquely owned
+                // non-blocking stream socket descriptor.
                 Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) })
             }
         });
@@ -99,6 +111,7 @@ pub async fn run() -> io::Result<()> {
         .request(kumoba_protocol::desktop::DesktopRequest::Stop)
         .await?;
     scope.quiesce().await?;
+    // SAFETY: `libc::sync()` takes no arguments and is always safe to call to flush buffers.
     unsafe {
         libc::sync();
     }

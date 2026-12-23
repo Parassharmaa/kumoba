@@ -65,6 +65,8 @@ fn start(request: ShellRequest) -> io::Result<(AsyncFd<OwnedFd>, Child)> {
     };
     let mut size = window(request.rows, request.cols);
     let (mut master, mut slave) = (-1, -1);
+    // SAFETY: `master`, `slave`, and `size` are valid aligned pointers, and null name/termios
+    // pointers are permitted by `openpty`.
     if unsafe {
         libc::openpty(
             &raw mut master,
@@ -77,11 +79,14 @@ fn start(request: ShellRequest) -> io::Result<(AsyncFd<OwnedFd>, Child)> {
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `openpty` succeeded and initialized `master` with a newly opened, uniquely owned fd.
     let master = unsafe { OwnedFd::from_raw_fd(master) };
+    // SAFETY: `openpty` succeeded and initialized `slave` with a newly opened, uniquely owned fd.
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
     let mut command = tokio::process::Command::new(&program);
     command.env_clear().envs(exec.env);
     if let Some(user) = &user {
+        // SAFETY: `slave` is a valid open PTY descriptor owned by this function.
         if unsafe { libc::fchown(slave.as_raw_fd(), user.account.uid, user.account.gid) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -104,6 +109,9 @@ fn start(request: ShellRequest) -> io::Result<(AsyncFd<OwnedFd>, Child)> {
         .stderr(Stdio::from(slave))
         .kill_on_drop(true);
     let owner = user.as_ref().map(crate::files::Owner::of).transpose()?;
+    // SAFETY: The `pre_exec` closure only invokes `setsid`, `ioctl(TIOCSCTTY)`, and
+    // `owner.become_in_child` (credential syscalls on pre-allocated data), without touching
+    // parent locks or heap state.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
@@ -117,12 +125,16 @@ fn start(request: ShellRequest) -> io::Result<(AsyncFd<OwnedFd>, Child)> {
     }
     let child = command.spawn()?;
     drop(command);
+    // SAFETY: `master` is a valid open PTY descriptor and `F_GETFL` takes no extra arguments.
     let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
     if flags < 0
+        // SAFETY: `master` is a valid open PTY descriptor and `flags` was obtained from `F_GETFL`.
         || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `master` is an `OwnedFd`, so its descriptor is valid and remains open and unchanged
+    // for the lifetime of the `AsyncFd`.
     let master = unsafe { AsyncFd::register(master) }?;
     Ok((master, child))
 }
@@ -131,6 +143,8 @@ async fn read_chunk(master: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> io::Result<
     loop {
         let mut guard = master.readable().await?;
         let result = guard.try_io(|fd| {
+            // SAFETY: `fd` is an open PTY master descriptor and `buffer` has `buffer.len()`
+            // writable bytes.
             let read =
                 unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
             usize::try_from(read).map_err(|_| io::Error::last_os_error())
@@ -149,6 +163,8 @@ async fn write_all(master: &AsyncFd<OwnedFd>, mut data: &[u8]) -> io::Result<()>
     while !data.is_empty() {
         let mut guard = master.writable().await?;
         if let Ok(result) = guard.try_io(|fd| {
+            // SAFETY: `fd` is an open PTY master descriptor and `data` has `data.len()` readable
+            // bytes.
             let written = unsafe { libc::write(fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
             usize::try_from(written).map_err(|_| io::Error::last_os_error())
         }) {
@@ -175,11 +191,15 @@ async fn relay(
                 }
                 ShellInput::Resize { rows, cols } => {
                     let size = window(rows, cols);
+                    // SAFETY: `master` is an open PTY descriptor and `&raw const size` points to
+                    // an initialized `libc::winsize` for `TIOCSWINSZ`.
                     unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) };
                 }
                 ShellInput::Eof => write_all(master, b"\x04").await?,
             }
         }
+        // SAFETY: `group` is the child's positive session/process group ID (created via `setsid`
+        // in `pre_exec`), so signaling `-group` delivers `SIGHUP` to that group.
         unsafe { libc::kill(-group, libc::SIGHUP) };
         Ok::<(), io::Error>(())
     };
@@ -215,6 +235,8 @@ async fn relay(
         .await
     };
     let (input, output) = tokio::join!(input, output);
+    // SAFETY: `group` is the child's positive session/process group ID (created via `setsid` in
+    // `pre_exec`), so signaling `-group` ensures the shell group receives `SIGHUP` on exit.
     unsafe { libc::kill(-group, libc::SIGHUP) };
     output.and(input)
 }

@@ -308,6 +308,7 @@ async fn owner_death_releases_worker_and_disk() -> Result<(), Box<dyn std::error
     ));
     owner.kill().await?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    // SAFETY: `kill` with signal 0 only probes whether the worker PID is still alive.
     while unsafe { libc::kill(pids[0], 0) } == 0 {
         assert!(Instant::now() < deadline, "worker outlived its owner");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -357,6 +358,7 @@ async fn unexpected_worker_exit_releases_capacity() -> Result<(), Box<dyn std::e
         .map(str::parse::<i32>)
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(pids.len(), 1);
+    // SAFETY: `pids[0]` is the test's own spawned child worker process.
     assert_eq!(unsafe { libc::kill(pids[0], libc::SIGKILL) }, 0);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

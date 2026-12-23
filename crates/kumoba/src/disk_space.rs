@@ -18,7 +18,9 @@ pub struct DiskSpace {
 pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
     let path =
         std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
+    // SAFETY: `libc::statvfs` is a plain C struct for which all-zeroes is a valid representation.
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a valid NUL-terminated C string and `stats` is valid writable storage.
     if unsafe { libc::statvfs(path.as_ptr(), &raw mut stats) } != 0 {
         return Err(io::Error::last_os_error());
     }

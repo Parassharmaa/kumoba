@@ -276,6 +276,7 @@ async fn a_prepared_base_makes_the_first_create_free_of_copies() {
 
 #[tokio::test]
 async fn a_full_disk_does_not_stop_the_runtime_from_opening() {
+    // SAFETY: `geteuid` has no preconditions and is always safe to call.
     if unsafe { libc::geteuid() } == 0 {
         return;
     }

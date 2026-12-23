@@ -195,6 +195,7 @@ fn poll(
     let wait = timeout.map_or(-1, |value| {
         i32::try_from(value.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
     });
+    // SAFETY: `fds` is a valid 2-element array of initialized `libc::pollfd` structs (negative fds are ignored by `poll`).
     let result = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) };
     if result < 0 {
         let error = std::io::Error::last_os_error();
@@ -223,6 +224,7 @@ fn refuse(stream: &mut impl Link, error: &Failure) {
     if send(stream, &close_frame(CLOSE_REFUSED, &reason), deadline).is_err() {
         return;
     }
+    // SAFETY: `stream` is an open socket descriptor for the duration of this borrow, and `SHUT_WR` is a valid shutdown mode.
     unsafe { libc::shutdown(stream.as_raw_fd(), libc::SHUT_WR) };
     let mut scratch = [0u8; 512];
     loop {

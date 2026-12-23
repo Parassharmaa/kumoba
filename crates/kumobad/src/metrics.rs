@@ -402,7 +402,9 @@ pub struct Disk {
 pub fn disk(path: &Path) -> Option<Disk> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `libc::statvfs` is a plain C struct for which all-zero bytes are valid.
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `stats` is a valid writable `libc::statvfs` local.
     if unsafe { libc::statvfs(path.as_ptr(), &raw mut stats) } != 0 {
         return None;
     }

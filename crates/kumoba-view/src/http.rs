@@ -186,6 +186,7 @@ fn wait_writable(stream: &impl Link, left: Duration) -> io::Result<()> {
         revents: 0,
     };
     let wait = i32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    // SAFETY: `&raw mut socket` points to one initialized `libc::pollfd` whose fd remains open for the borrow of `stream`.
     if unsafe { libc::poll(&raw mut socket, 1, wait) } < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {

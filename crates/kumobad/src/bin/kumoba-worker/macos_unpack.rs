@@ -202,6 +202,7 @@ mod tests {
         std::fs::write(&target, &bytes).unwrap();
         let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(
+            // SAFETY: Both paths are valid NUL-terminated `CString`s inside the test tempdir.
             unsafe { libc::clonefile(path(&target).as_ptr(), path(&clone).as_ptr(), 0) },
             0
         );

@@ -12,12 +12,16 @@ impl RawMode {
         if !std::io::stdin().is_terminal() {
             return Self(None);
         }
+        // SAFETY: `libc::termios` is a plain C struct for which all-zero bytes are valid.
         let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: fd 0 (stdin) is open and `original` is a valid writable `libc::termios` local.
         if unsafe { libc::tcgetattr(0, &raw mut original) } != 0 {
             return Self(None);
         }
         let mut raw = original;
+        // SAFETY: `raw` is a valid initialized `libc::termios` local.
         unsafe { libc::cfmakeraw(&raw mut raw) };
+        // SAFETY: fd 0 (stdin) is open and `raw` is a valid initialized `libc::termios` local.
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw const raw) } != 0 {
             return Self(None);
         }
@@ -26,6 +30,7 @@ impl RawMode {
 
     fn restore(&mut self) {
         if let Some(original) = self.0.take() {
+            // SAFETY: fd 0 (stdin) is open and `original` is the saved `libc::termios` state.
             unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw const original) };
         }
     }
@@ -38,8 +43,10 @@ impl Drop for RawMode {
 }
 
 pub fn window_size() -> Option<(u16, u16)> {
+    // SAFETY: `libc::winsize` is a plain C struct for which all-zero bytes are valid.
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     for fd in [1, 0, 2] {
+        // SAFETY: `TIOCGWINSZ` writes a `libc::winsize` into `size`, a valid writable local.
         if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut size) } == 0 && size.ws_row > 0 {
             return Some((size.ws_row, size.ws_col));
         }

@@ -12,11 +12,15 @@ use std::{
 use tokio::{net::UnixStream, sync::mpsc};
 
 fn socket() -> io::Result<OwnedFd> {
+    // SAFETY: Creating an `AF_VSOCK` stream socket has no pointer preconditions; errors are
+    // checked immediately below.
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` was checked to be `>= 0` and is uniquely owned by this function.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `fd` is a valid open socket descriptor and `F_SETFD` takes an integer flag argument.
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -27,6 +31,7 @@ fn pump(from: OwnedFd, to: OwnedFd) {
     let mut reader = File::from(from);
     let mut writer = File::from(to);
     let _ = io::copy(&mut reader, &mut writer);
+    // SAFETY: `writer` owns a valid open descriptor for the duration of this call.
     unsafe { libc::shutdown(writer.as_raw_fd(), libc::SHUT_WR) };
 }
 
@@ -49,6 +54,8 @@ pub(crate) async fn connect_host(port: u32) -> io::Result<UnixStream> {
     let stream = tokio::task::spawn_blocking(move || {
         let fd = socket()?;
         let address = VsockAddress::new(libc::VMADDR_CID_HOST, port);
+        // SAFETY: `fd` is a valid open vsock descriptor, and `address.as_ptr()` points to an
+        // initialized `sockaddr_vm` of `address.size()` bytes.
         if unsafe { libc::connect(fd.as_raw_fd(), address.as_ptr(), address.size()) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -62,12 +69,17 @@ pub(crate) async fn connect_host(port: u32) -> io::Result<UnixStream> {
 fn listen(connections: &mpsc::Sender<StdUnixStream>) -> io::Result<()> {
     let listener = socket()?;
     let address = VsockAddress::new(libc::VMADDR_CID_ANY, AGENT_PORT);
+    // SAFETY: `listener` is a valid open vsock descriptor, and `address.as_ptr()` points to an
+    // initialized `sockaddr_vm` of `address.size()` bytes.
     if unsafe { libc::bind(listener.as_raw_fd(), address.as_ptr(), address.size()) } < 0
+        // SAFETY: `listener` is a valid open vsock descriptor that was just bound.
         || unsafe { libc::listen(listener.as_raw_fd(), 32) } < 0
     {
         return Err(io::Error::last_os_error());
     }
     loop {
+        // SAFETY: `listener` is an open listening vsock descriptor, and null peer-address pointers
+        // are permitted by `accept`.
         let fd = unsafe {
             libc::accept(
                 listener.as_raw_fd(),
@@ -82,7 +94,9 @@ fn listen(connections: &mpsc::Sender<StdUnixStream>) -> io::Result<()> {
             }
             return Err(error);
         }
+        // SAFETY: `fd` was checked to be `>= 0` and is a newly accepted, uniquely owned socket.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `fd` is a valid open socket descriptor and `F_SETFD` takes an integer flag.
         if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             continue;
         }
@@ -134,6 +148,7 @@ pub async fn run() -> io::Result<()> {
             }
         }
     };
+    // SAFETY: `libc::sync()` takes no arguments and is always safe to call to flush buffers.
     unsafe { libc::sync() };
     reply(&mut shutdown_stream, &Response::Ok).await?;
     tokio::process::Command::new("/sbin/shutdown")

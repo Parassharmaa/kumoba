@@ -206,9 +206,11 @@ fn publish(source: &Path, destination: &Path) -> Result<()> {
     let destination = CString::new(destination.as_os_str().as_bytes())
         .map_err(|_| Error::InvalidInput("NUL in snapshot path".into()))?;
     #[cfg(target_os = "macos")]
+    // SAFETY: `source` and `destination` are valid NUL-terminated C strings.
     let result =
         unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
     #[cfg(target_os = "linux")]
+    // SAFETY: `source` and `destination` are valid NUL-terminated C strings, and `AT_FDCWD` is valid.
     let result = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,

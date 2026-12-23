@@ -156,12 +156,14 @@ fn setup_loopback() -> io::Result<()> {
     // SAFETY: `fd` is a valid newly opened socket descriptor.
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
 
+    // SAFETY: `libc::ifreq` is a C union/struct of plain byte and integer fields where all-zero bytes are valid.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     ifr.ifr_name[0] = libc::c_char::try_from(b'l').map_err(io::Error::other)?;
     ifr.ifr_name[1] = libc::c_char::try_from(b'o').map_err(io::Error::other)?;
     let af_inet = libc::sa_family_t::try_from(libc::AF_INET).map_err(io::Error::other)?;
 
     // Assign 127.0.0.1
+    // SAFETY: `libc::sockaddr_in` is a C struct of integer fields where all-zero bytes are valid.
     let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     addr.sin_family = af_inet;
     addr.sin_addr = libc::in_addr {
@@ -193,6 +195,7 @@ fn setup_loopback() -> io::Result<()> {
     }
 
     // Assign 255.0.0.0 netmask
+    // SAFETY: `libc::sockaddr_in` is a C struct of integer fields where all-zero bytes are valid.
     let mut mask: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     mask.sin_family = af_inet;
     mask.sin_addr = libc::in_addr {
