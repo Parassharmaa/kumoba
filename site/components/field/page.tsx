@@ -208,9 +208,8 @@ export function FieldPage({ id, lang }: { id: Topic; lang: Lang }) {
     <div className={`${landing.page} ${s.page}`}>
       <section className={landing.hero}>
         <div className="min-w-0">
-          <Link href={path} className={landing.badge}>
-            <span aria-hidden className={landing.dot} />
-            {comparison ? t(["All comparisons", "比較一覧"]) : t(["Use cases", "活用例"])}
+          <Link href={path} className={`${landing.backLink} mb-3`}>
+            ← {comparison ? t(["All comparisons", "比較一覧"]) : t(["Use cases", "活用例"])}
           </Link>
           <h1 className={landing.title}>{t(pages[id].title)}</h1>
           <p className={landing.lead}>{t(pages[id].summary)}</p>

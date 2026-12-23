@@ -28,9 +28,26 @@ Host and guest talk over vsock with length-prefixed JSON frames. Each operation 
 
 ## Disks
 
-An image is a raw ext4 filesystem. kumobad first keeps one private, read-only copy of each version of an image in `runtime/bases/`. Where the state directory's filesystem can clone files (APFS, XFS, Btrfs), that copy is a clone, which uses no space of its own. On a filesystem that can't clone, such as ext4, it is a real copy of the used blocks, made once per image version. On a Mac, and on a Linux filesystem that can't clone, each sandbox gets a qcow2 layer over the shared copy: the guest reads the shared copy until it writes, and its writes go only to the layer. On XFS and Btrfs each sandbox's disk is a clone of the shared copy instead, which costs nothing until the guest writes. A Mac uses layers because on APFS the first write to a fresh clone of a large image, and freeing a clone that the guest wrote to, each take time in proportion to the image's size, about 0.2 s each for the `default` image, and the volume runs them one at a time, so sandboxes created or deleted together waited for each other. A new sandbox then takes milliseconds and uses about the space it writes, and deleting it frees its layer. The shared copy stays while its image is unchanged; once the image changes, or for a sandbox restored from a snapshot that was deleted since, the old copy is freed with the last sandbox that still uses it. `GET /v1/info` reports which of the two the host uses as `diskMode`, and kumobad makes the shared copy of every configured image in the background, unless that would leave less than `KUMOBAD_MIN_FREE_DISK_MIB` plus 2 GiB free, so it never takes the space creates and running sandboxes need. `KUMOBAD_DISK_MODE=copy` goes back to a full copy for every sandbox.
+An image is a raw ext4 filesystem. kumobad keeps one private, read-only shared base copy of each image version under `runtime/bases/`:
 
-kumoba writes each layer itself with all of its tables in place, so the VMM only ever fills in entries and never moves metadata. If a sandbox's VM was killed instead of stopped, kumoba checks and rebuilds the layer's cluster counts before it boots again, and refuses to boot a layer whose tables are not the ones it wrote. Snapshots stay raw images: snapshotting a sandbox with a layer writes its layer over a copy of the shared disk, and restoring a snapshot links its disk as the shared copy, without copying it. Sandboxes created by an earlier kumobad keep their full copies. A stopped sandbox keeps its disk.
+- On filesystems that support copy-on-write clones (APFS, XFS, Btrfs), the base copy is a zero-cost clone.
+- On filesystems without cloning (such as ext4), kumobad copies the allocated blocks once per image version.
+
+### Per-sandbox storage
+
+How each sandbox gets its disk depends on the host filesystem (`GET /v1/info` reports the active mode as `diskMode`):
+
+- **Copy-on-write layers (`layer`)**: Used on macOS and on Linux filesystems without reflinks. Each sandbox gets a qcow2 layer over the shared base copy, so reads come from the base and writes go only to the layer. Creating a sandbox takes milliseconds and uses only the bytes it writes. macOS uses layers rather than APFS clones because APFS serializes first-write and clone-free operations (~0.2 s each for the `default` image), which previously stalled concurrent creates and deletes.
+- **Clones (`reflink`)**: Used on XFS and Btrfs, where each sandbox disk is a direct clone of the shared base copy and costs nothing until the guest writes.
+- **Full copies (`copy`)**: Set `KUMOBAD_DISK_MODE=copy` to copy the entire image for every sandbox.
+
+kumobad prepares shared base copies in the background unless doing so would leave less than `KUMOBAD_MIN_FREE_DISK_MIB` plus 2 GiB free. Once an image changes, the old shared copy is freed automatically when the last sandbox using it is deleted.
+
+### Crash recovery and snapshots
+
+kumoba pre-writes all layer metadata tables itself so the VMM only fills in entries without relocating metadata. If a VM is killed ungracefully, kumoba validates and rebuilds cluster counts before the next boot and refuses to boot a layer with unexpected table layouts.
+
+Snapshots remain raw images: snapshotting a layered sandbox flattens its layer onto a copy of the base disk, and restoring a snapshot links its disk as a shared base without copying it. Stopped sandboxes keep their disks until deleted.
 
 ## Network
 

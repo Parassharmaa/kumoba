@@ -53,7 +53,10 @@ kumobadがループバック以外のアドレスで待ち受けるのはTLSの�
 
 ## `TLS with kumobad ... failed`や`closed the TLS connection`と表示される
 
-`invalid peer certificate: UnknownIssuer`(TypeScript SDKでは`unable to verify the first certificate`)は、クライアントがデーモンの証明書を信頼していないという意味です。署名したCAを`KUMOBA_CA_FILE`に指定します。証明書に含まれない名前やアドレスで接続したときも同じように失敗します。`CertificateRequired`や`UnknownCA`は、デーモンがクライアント証明書を求めているという意味です。`KUMOBAD_TLS_CLIENT_CA`のCAが署名した証明書と鍵を、`KUMOBA_CERT_FILE`と`KUMOBA_KEY_FILE`に指定します。kumobadは拒否したハンドシェイクを`tls_refused`として記録します。記録は10秒に1行までで、`suppressed`は前の行から記録しなかった拒否の数です。
+- **`invalid peer certificate: UnknownIssuer`**（TypeScript SDKでは`unable to verify the first certificate`）: クライアントがデーモンの証明書を信頼していないか、ホスト名・IPが証明書に含まれていません。署名したCAを`KUMOBA_CA_FILE`に指定してください。
+- **`CertificateRequired` / `UnknownCA`**: デーモンがクライアント証明書を要求しています。`KUMOBAD_TLS_CLIENT_CA`が署名した証明書と鍵を`KUMOBA_CERT_FILE`と`KUMOBA_KEY_FILE`に指定してください。
+
+kumobadは拒否したハンドシェイクを`tls_refused`として10秒に1行まで記録します（`suppressed`は省略した件数です）。
 
 ## `the sandbox started with its network blocked; stop it to turn the network on`と表示される
 
@@ -101,15 +104,37 @@ macOS サンドボックスで `kumoba desktop` を実行すると、`the live v
 
 ## サンドボックスの作成に数分かかる
 
-kumobad がイメージをコピーしています。`kumoba info` で `diskMode` と、イメージごとの `baseReady` を確認してください。`diskMode` が `layer` か `reflink` で `baseReady` が `false` のときは、イメージの現在の版の共有コピーがまだありません。kumobad は起動後とイメージが変わった後にバックグラウンドで作り、それより先に来た作成はその場で作ります。以降の作成はミリ秒で終わります。共有コピーがいつまでもできないときは、kumobad のログに理由が出ます。`neededMib`、`freeMib`、`minFreeMib` を含む `base_skipped` の行は、コピーすると空きが `minFreeMib`（`KUMOBAD_MIN_FREE_DISK_MIB` に、作成と動作中のサンドボックスのための 2 GiB を足した値）を下回ることを示すので、ディスクの空きを増やしてください（次の項目を参照）。`base_failed` の行にはエラーが入ります。`diskMode` が `copy` のときは、作成のたびにイメージ全体をコピーします。レイヤーを使うには `KUMOBAD_DISK_MODE=copy` を外してください。
+kumobadがイメージをコピーしています。`kumoba info`で`diskMode`と`baseReady`を確認してください。
+
+- **`diskMode`が`layer`または`reflink`で`baseReady: false`**: 共有ベースコピーの作成がまだ終わっていません（起動後やイメージ更新後にバックグラウンドで作成され、先に来た作成リクエストはその場で作成します）。作成完了後はミリ秒単位になります。
+- **共有ベースがいつまでも用意されない**: kumobadのログを確認してください。`base_skipped`は空き容量が`KUMOBAD_MIN_FREE_DISK_MIB` + 2 GiB未満であることを示します。`base_failed`にはエラー内容が出ます。
+- **`diskMode`が`copy`**: 作成のたびにイメージ全体をコピーします。レイヤーを使うには`KUMOBAD_DISK_MODE=copy`を外してください。
 
 ## `not enough free disk`（507 `disk_full`）になる
 
-作成、起動つきの作成、`kumoba run` のいずれかが、`KUMOBAD_STATE_DIR` の空き容量を `KUMOBAD_MIN_FREE_DISK_MIB` より少なくするか、イメージのコピーがそもそも入りきりません。kumobad は何もコピーする前に断るので、途中まで書かれたものは残りません。429 と違って時間がたっても解消しないため、TypeScript SDK は再試行できないエラーとして扱います。`kumoba capacity` の `disk.freeBytes` で空き容量を、`disk.stoppedSandboxBytes` で停止中のサンドボックスが使っている容量を確認できます。不要なサンドボックスを削除するか、`kumoba prune-stopped --older-than-ms 86400000 --dry-run` で 1 日以上前に止まったサンドボックスとその容量を確認し、`--dry-run` を外して削除してください。フリート経由では、507 がディスク不足のホストを `diskFullHosts` に示すので、`--host HOST_ID` を付けるとフリート経由でそのホストを prune できます（[ホストのディスクを空ける](/ja/guide/fleet#ホストのディスクを空ける)を参照）。Linux では、状態ディレクトリを reflink に対応したファイルシステム（Btrfs、または `reflink=1` で作った XFS）に置くと、コピーにほとんど容量を使いません。断る前に kumobad 自身に古い停止中サンドボックスを削除させるには、`KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS` を設定してください（[設定](/configuration#daemon-kumobad)を参照）。設定していて 507 になったときは、それらを削除しても空きが足りないと kumobad が判断したということです。削除したものは `GET /v1/events` の `"reason": "disk_pressure"` が付いた `deleted` イベントで確認できます。
+操作によって`KUMOBAD_STATE_DIR`の空き容量が`KUMOBAD_MIN_FREE_DISK_MIB`を下回るか、イメージのコピーが収まりません。kumobadは書き込み前に拒否し、TypeScript SDKは再試行不可エラーとして扱います。
+
+- `kumoba capacity`で`disk.freeBytes`と`disk.stoppedSandboxBytes`を確認します。
+- 古い停止中サンドボックスを削除します。
+
+  ```sh
+  kumoba prune-stopped --older-than-ms 86400000 --dry-run
+  kumoba prune-stopped --older-than-ms 86400000
+  ```
+
+- フリート経由では`diskFullHosts`に該当ホスト名が入るため、`--host HOST_ID`を付けて削除します（[ホストのディスクを空ける](/ja/guide/fleet#ホストのディスクを空ける)）。
+- Linuxでは状態ディレクトリをBtrfsまたはXFS（`reflink=1`）に置くとコピー容量をほぼ消費しません。
+- `KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS`（[設定](/configuration#daemon-kumobad)）を設定すると、拒否前に古い停止中サンドボックスを自動削除します。削除内容は`GET /v1/events`の`"reason": "disk_pressure"`で確認できます。
 
 ## `running sandbox capacity exhausted`（429 `capacity`）になる
 
-`KUMOBAD_MAX_RUNNING` 台のサンドボックスがすでに動いているか、起動中です。起動つきの作成、`kumoba run`、TypeScript SDK の `create()` は、ディスクをコピーする前にすぐ失敗するので、再試行のコストは小さくて済みます。応答には `Retry-After: 5` が付きます。サンドボックスを止めるか削除する、`KUMOBAD_MAX_RUNNING` を増やす（`auto` のときは `KUMOBAD_SANDBOX_MEMORY_MIB`、`KUMOBAD_SANDBOX_CPUS`、`KUMOBAD_RESERVED_MEMORY_MIB` のいずれかを減らす）、または `waitMs`（CLI では `--wait-ms`）で空きを待ってください。使用中の枠の数は `kumoba capacity` で確認できます。`KUMOBAD_ADMIT_BY_MEMORY=1` のときは、新しいサンドボックスの `memoryMib` がメモリ予算の残りに収まらない場合にも同じ 429 になります。使用中のメモリと予算は `kumoba capacity` の `memoryMibInUse` と `memoryMibBudget` で確認できます。メモリを減らして作成する、大きなサンドボックスを止める、または `KUMOBAD_RESERVED_MEMORY_MIB` を減らしてください。
+`KUMOBAD_MAX_RUNNING`の枠（または`KUMOBAD_ADMIT_BY_MEMORY=1`時のメモリ予算）がすべて使用中です。ディスクコピー前に拒否され、`Retry-After: 5`が返ります。
+
+`kumoba capacity`で枠数、`memoryMibInUse`、`memoryMibBudget`を確認し、次のいずれかを行います。
+
+- 不要なサンドボックスを停止または削除する。
+- `--wait-ms`（API/SDKでは`waitMs`）で空きを待つ。
+- `KUMOBAD_MAX_RUNNING`を増やす（`auto`やメモリ予算利用時は`KUMOBAD_SANDBOX_MEMORY_MIB`、`KUMOBAD_SANDBOX_CPUS`、`KUMOBAD_RESERVED_MEMORY_MIB`を下げる）。
 
 ## macOS サンドボックスの起動で `running sandbox capacity exhausted` になる
 

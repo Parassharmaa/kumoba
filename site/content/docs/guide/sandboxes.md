@@ -85,13 +85,13 @@ Pass the `nextCursor` it prints as `--cursor` to see only what happened since. A
 
 ## Pause, hibernate and fork
 
-Hibernation saves running processes, open files and `tmpfs` alongside the disk. A command, shell or file request can restore a manually hibernated guest too. Restoring it uses a running slot.
+Hibernation saves running processes, open files and `tmpfs` alongside the disk. A command, shell or file request can restore a manually hibernated guest, which consumes a running slot.
 
 | Guest and host | What you can do |
 | --- | --- |
 | Linux on x86_64 Linux with KVM | Pause, hibernate, fork and enable automatic hibernation. [Trusted fleets](/guide/fleet#fork-or-move-with-memory) can move or fork memory between compatible hosts. |
-| Linux on arm64 Linux with KVM or Apple silicon with Hypervisor.framework | Pause, hibernate and fork locally with the bundled libraries. Hibernation and fork require a kernel GICv3. On Apple silicon they require macOS 15 or later. |
-| [macOS on Apple silicon](/guide/macos#pause-and-hibernate) | Pause and resume. Hibernate on APFS if the VM supports saving, then restore on the same Mac. Forking would duplicate the Mac’s identity and is disabled. |
+| Linux on arm64 Linux with KVM or Apple silicon with Hypervisor.framework | Pause, hibernate and fork locally with the bundled libraries. Hibernation and fork require a kernel GICv3 (macOS 15 or later on Apple silicon). |
+| [macOS on Apple silicon](/guide/macos#pause-and-hibernate) | Pause and resume. Hibernate on APFS if the VM supports saving, then restore on the same Mac. Forking is disabled because it would duplicate the Mac's identity. |
 
 ```sh
 kumoba pause "$id"       # freeze the VM; its memory stays in RAM
@@ -101,33 +101,38 @@ kumoba resume "$id"      # restore it, every process where it was
 kumoba fork "$id" --count 3   # Linux only, three copies
 ```
 
-A paused sandbox keeps its running slot and RAM. A hibernated one frees both. For a Linux guest, allow about as much disk space as the guest has written to RAM. **`kumoba stop` discards saved memory.** [Save your work before upgrading](/guide/upgrade).
+- A paused sandbox keeps its running slot and RAM; a hibernated sandbox frees both.
+- For a Linux guest, reserve roughly as much free disk space as the guest has written to RAM.
+- **`kumoba stop` discards saved memory.** [Save your work before upgrading](/guide/upgrade).
+- Hibernation skips zero pages and batches adjacent writes. On a 2 GiB, 2-vCPU x86_64 KVM desktop with Chromium open, median timings are ~4.0 s to hibernate, ~232 ms to restore, and ~4.1 s to fork (results vary by storage and active memory).
 
-Kumoba skips zero pages and groups adjacent writes. In a 2 GiB, two-vCPU x86_64 KVM desktop test with Chromium open, median hibernation time fell from [8.41 seconds before batching](https://github.com/Parassharmaa/kumoba/actions/runs/50730087830/job/156541749828) to [3.98 seconds after batching](https://github.com/Parassharmaa/kumoba/actions/runs/50730137926/job/156541907077). Median restore time went from 272 to 232 ms and fork time from 7.37 to 4.06 seconds. Each build ran eight hibernations and restores and two forks. Your timings depend on storage and how much memory the guest has used.
+### Fork behavior and security
 
-A local fork of a Linux guest pauses the sandbox for a moment, then starts each copy with its own disk. Each child gets fresh entropy. If the original had a machine ID, the agent replaces it in each child. The child does not inherit secrets configured through kumobad.
+A local fork pauses the parent briefly and starts each child with its own disk, fresh entropy, and (when present) a replaced machine ID. Children do not inherit secrets configured through kumobad.
 
-The bundled ARM kernel has no VMGenID driver. On x86_64 Linux, each restore from hibernation and each fork changes the VM generation ID and signals the guest kernel to reseed its random number generator. Pausing and resuming keeps the same ID.
+On x86_64 Linux, every restore and fork rotates the VM generation ID so the guest kernel reseeds its RNG (the bundled ARM kernel has no VMGenID driver). Pausing and resuming keeps the same ID.
 
 > [!WARNING]
-> A fork copies everything already in process memory, including keys, TLS sessions and the state of random number and UUID generators. Processes can run before the kernel handles the signal. Fork before starting sensitive applications, or stop them before forking and restart them separately in each child. If you keep them running, arrange for them to reseed their generators, rotate keys that must be unique and establish new sessions before using them.
+> A fork copies everything already in process memory, including keys, TLS sessions, and RNG/UUID generator state, and processes can run before the kernel processes the VMGenID signal. Fork before starting sensitive applications, or stop them before forking and restart them per child.
 
-Only x86_64 Linux supports hibernation and fork with host folders. If you use the Rust API to mount host folders, each child shares those folders with the parent and siblings. **Writes to a writable folder affect the host and every copy.** Use read-only mounts for shared inputs and keep private output on the sandbox disk. Stop applications that rely on exclusive access before you fork.
+### Host folders and mounts
 
-On x86_64 Linux, use an unprivileged worker, Landlock ABI 3 or later and a filesystem that records creation times. Set `SandboxConfig.mounts` or call `set_mounts` while stopped. Choose separate canonical host directories outside the runtime store and targets below `/workspace`. The HTTP API does not accept host paths.
+Only x86_64 Linux supports hibernation and fork with host folders (requires an unprivileged worker, Landlock ABI 3+, and a filesystem with creation times). Configure `SandboxConfig.mounts` or call `set_mounts` while stopped using canonical host paths outside the runtime store and targets under `/workspace` (the HTTP API does not accept host paths).
 
-Keep the original folders and files in place. A restore reopens guest-held files by identity and preserves their offsets. It does not roll back host edits. If a file is missing, replaced or inaccessible, put the original back, check its permissions and retry the restore. To abandon the saved memory, stop the sandbox before changing mounts. Close deleted files before hibernating or forking. Nested mounts, hard-linked files, special files and extended attributes are unsupported.
+- **Shared writes.** Forked children share mounted host folders with the parent and siblings, so **writes to a writable folder affect the host and every copy**. Use read-only mounts for shared inputs and stop exclusive-access apps before forking.
+- **Restore requirements.** Keep mounted folders and files in place; restore reopens guest-held files by identity and preserves offsets without rolling back host edits. Close deleted files before hibernating or forking, and stop the sandbox before changing mounts if you want to discard saved memory. Nested mounts, hard-linked files, special files, and extended attributes are unsupported.
 
-A pause keeps connections open unless a peer times out. After a restore, or in a forked child, listening sockets survive but clients must reconnect. The parent keeps its connections. Check the outcome of interrupted commands and transfers before trying again. Close any live views before hibernating if you want the sandbox to stay asleep. A reconnect through a preview link can wake it. [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork) has the details.
+### Connections and export
 
-To keep running processes during a move, use a [fleet memory transfer](/guide/fleet#fork-or-move-with-memory). To move only the disk and settings, stop the sandbox, export it on the source and import it on the destination.
+- **Connections.** A pause keeps connections open unless a peer times out. After a restore or fork, listening sockets survive, but clients must reconnect (the parent keeps its connections). Close live views before hibernating because a preview reconnect can wake the guest. See [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork).
+- **Moving between hosts.** For live memory moves, use a [fleet memory transfer](/guide/fleet#fork-or-move-with-memory). To move only the disk and settings, stop the sandbox, export it, and import it on the destination:
 
 ```sh
 kumoba export "$id" -o sandbox.kumoba
 KUMOBA_URL=https://other-host:7788 kumoba import content=@sandbox.kumoba
 ```
 
-The archive holds the disk, labels and settings; the new sandbox arrives stopped with a new id. Under a [fleet](/guide/fleet#move-sandboxes-between-hosts), `kumobad fleet move` does both steps and deletes the original.
+The archive contains the disk, labels, and settings; the imported sandbox starts stopped with a new ID. Under a [fleet](/guide/fleet#move-sandboxes-between-hosts), `kumobad fleet move` handles export, import, and cleanup in one step.
 
 To delete every sandbox:
 

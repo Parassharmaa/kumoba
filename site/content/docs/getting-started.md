@@ -3,10 +3,7 @@ title: Getting started
 description: Install kumoba on an Apple silicon Mac or Linux with KVM, run code in a fresh VM sandbox, open its desktop in a browser and hand it to your coding agent.
 ---
 
-> [!WARNING]
-> **Alpha.** The API, CLI, SDK and image format may change between 0.x releases. Pin a version (`KUMOBA_VERSION=@version@`) for anything you depend on.
-
-This page installs kumoba, runs code in a fresh VM, keeps a sandbox to work in, opens its desktop in your browser, and hands kumoba to your coding agent.
+Install kumoba, run code in a fresh VM, open its desktop in your browser, and connect your coding agent.
 
 ## Before you begin
 
@@ -62,7 +59,13 @@ Run `kumoba` to list every command, and `kumoba <command> --help` for its option
 
 ## Hand it to your agent
 
-Install the agent skill with `npx skills add Parassharmaa/kumoba` so a coding agent such as Claude Code knows how to use kumoba, or have the agent run `kumoba skill` to read it. The agent can also use a sandbox's desktop through the CLI: it looks with `kumoba screenshot --settle` and `kumoba ui-tree`, and acts with `kumoba click`, `kumoba type` and `kumoba key`. [Use kumoba from your coding agent](/guide/coding-agents) and [Let an agent drive the desktop](/guide/desktop#let-an-agent-drive-the-desktop) have the details.
+Install the agent skill so Claude Code, Codex, or Cursor can use kumoba directly:
+
+```sh
+npx skills add Parassharmaa/kumoba
+```
+
+If your agent does not support skills, tell it to run `kumoba skill`. For desktop automation, the agent observes with `kumoba screenshot --settle` and `kumoba ui-tree`, and acts with `kumoba click`, `kumoba type`, and `kumoba key`. See [Use kumoba from your coding agent](/guide/coding-agents) and [Let an agent drive the desktop](/guide/desktop#let-an-agent-drive-the-desktop).
 
 ## Use it from code
 
@@ -79,8 +82,8 @@ Install the agent skill with `npx skills add Parassharmaa/kumoba` so a coding ag
 
 ## Next steps
 
-- [How kumoba works](/architecture), in brief
+- [How kumoba works](/architecture)
 - [Run code once](/guide/run-code) or [work in a sandbox](/guide/sandboxes)
 - [Open the desktop live view](/guide/desktop) and [let an agent drive it](/guide/desktop#let-an-agent-drive-the-desktop)
 - [Control network access](/guide/network) and [use a secret token](/guide/secrets)
-- [Install options](/install) and the [FAQ](/faq)
+- [Install options](/install) (including pinning a release with `KUMOBA_VERSION=@version@`) and the [FAQ](/faq)

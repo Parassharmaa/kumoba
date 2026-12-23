@@ -46,7 +46,7 @@ export function Calculator({ lang }: { lang: Lang }) {
   );
   const summary = ja
     ? `AWS構成について相談したいです。\n${host.type}・通常${base}環境、ピーク時${peak}環境（毎月${burst}時間）。\n用途と導入予定時期：`
-    : `I’d like to discuss an AWS deployment on ${host.type}.\n${base} baseline and ${peak} peak sandboxes for ${burst} peak hours per month.\nWorkload and timeline — `;
+    : `I’d like to discuss an AWS deployment on ${host.type}.\n${base} baseline and ${peak} peak sandboxes for ${burst} peak hours per month.\nWorkload and timeline: `;
   const items = [
     [ja ? "ホストの計算料金" : "EC2 compute", compute],
     [ja ? "ディスクとスループット" : "gp3 storage & throughput", storage],
@@ -163,7 +163,7 @@ export function Calculator({ lang }: { lang: Lang }) {
           <details className={s.rates}>
             <summary>
               {ja ? "単価を変更（米ドル）" : "Edit unit prices (USD)"}
-              {!ratesValid && (ja ? " — 要確認" : " — check prices")}
+              {!ratesValid && (ja ? "（要確認）" : " (check prices)")}
             </summary>
             {fields.map(([key, title, fallback]) => (
               <label key={key}>
@@ -219,7 +219,7 @@ export function Calculator({ lang }: { lang: Lang }) {
               : `Each host includes a 30 GiB root disk and a ${host.data} GiB data disk. Prices are illustrative. Enter your region’s rates for a closer estimate.`}
           </small>
           <div className={s.links}>
-            <a href={draft("Kumoba Enterprise — AWS " + host.type, summary)}>
+            <a href={draft("Kumoba Enterprise: AWS " + host.type, summary)}>
               {ja ? "この構成でメールを作成" : "Draft an email with this configuration"} ↗
             </a>
           </div>

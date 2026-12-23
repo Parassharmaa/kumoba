@@ -137,18 +137,16 @@ The `dashboard` tool returns links for the [whole daemon](/guide/desktop#watch-s
 
 | Tool | Returns |
 | --- | --- |
-| `exec`, `run` | JSON with `exitCode`, `stdout` and `stderr`, or `timedOut: true` instead of the exit code. A command that exits non-zero is a normal result: read `exitCode`. Past 48 KiB, each stream keeps its first and last 24 KiB around a note of how many bytes were cut |
-| `screenshot` | The screen as an image, and a JSON line with its `width`, `height`, `bytes`, `format` and `stateId`. `click` and the other desktop tools take points in those pixels. It is a PNG unless the agent passes `format: "jpeg"` (with `quality` from 1 to 100, 80 by default). A tool result carries up to 3 MiB, so when a PNG is larger, as a busy page on a desktop of 1920x1080 or more can be, the tool takes the screen again as a JPEG at quality 80, then 55, then 30, and the JSON line's `note` says so. The JPEG keeps the full size, so the points still match. A `format` the agent passes is kept as it is, a screen still over 3 MiB at quality 30 is an error, and a kumobad older than this release only refuses the large PNG |
-| `ui-tree` | The `stateId` followed by one line per element, as `push button "Send" at 812,440`, the same as the CLI prints |
-| `read-file` | The file as text, or JSON with `base64` and `bytes` when it is not UTF-8 text or holds control characters other than tabs and line breaks. Past 96 KiB, text keeps its first and last 48 KiB around a note, and base64 holds the first 48 KiB, so read the rest with `exec`, such as with `sed` or `tail` |
-| `write-file` | Takes `content` as UTF-8 text. For a binary file, write it base64-encoded and decode it with `exec`, as in `base64 -d` |
-| every other tool | The daemon's JSON reply. Past 96 KiB, it keeps its first and last 48 KiB around a note; ask for less with arguments such as `limit` |
+| `exec`, `run` | JSON with `exitCode`, `stdout`, and `stderr` (or `timedOut: true`). Non-zero exit codes are normal results. Streams over 48 KiB keep the first and last 24 KiB with an omitted-byte note. |
+| `screenshot` | Screen image plus a JSON line (`width`, `height`, `bytes`, `format`, `stateId`). PNG by default, or JPEG when `format: "jpeg"` (`quality` 1–100, default 80) is passed. Coordinates match the returned pixel dimensions. |
+| `ui-tree` | `stateId` followed by one line per element (`push button "Send" at 812,440`), matching CLI output. |
+| `read-file` | UTF-8 text, or JSON with `base64` and `bytes` for binary data. Text over 96 KiB keeps the first and last 48 KiB; base64 keeps the first 48 KiB (use `exec` with `sed` or `tail` for more). |
+| `write-file` | Accepts UTF-8 `content`. For binary files, write base64 and decode with `exec` (`base64 -d`). |
+| Other tools | The daemon's JSON reply, truncated past 96 KiB (first and last 48 KiB kept). Use arguments such as `limit` for smaller replies. |
 
-The npm MCP server now copies fragmented output into a fixed-size buffer. The size limits and omitted-byte counts stay the same.
+**Large screenshots.** Tool results are capped at 3 MiB. If a default PNG exceeds 3 MiB (for example, a dense 1920x1080 screen), the tool retries as JPEG at quality 80, 55, and 30 while preserving full dimensions and noting the fallback in the JSON line. Passing an explicit `format` disables fallback, and a screen still above 3 MiB at quality 30 returns an error.
 
-Tools that only read, such as `list`, `get` and `screenshot`, carry the `readOnlyHint` annotation. Every tool is listed except `shell`, which needs a terminal, `commands`, which the tool list replaces, and `export` and `import`, which move whole sandbox archives: in the [catalog](/http-api) they are the commands with output `terminal` or `"mcp": false`.
-
-The limits keep a result within what clients pass to a model: Claude Code, for one, warns past 10,000 tokens and caps tool output at 25,000 by default.
+**Output limits and annotations.** Limits keep responses within typical model budgets (Claude Code warns past 10,000 tokens and caps output at 25,000 by default). Read-only tools (`list`, `get`, `screenshot`) carry `readOnlyHint`. Every daemon command is exposed except `shell` (interactive terminal), `commands` (replaced by tool discovery), and `export`/`import` (whole-sandbox archives), which are marked `terminal` or `"mcp": false` in the [catalog](/http-api).
 
 A failed call returns the error the CLI would print, as a tool result the agent can read:
 

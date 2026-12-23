@@ -53,7 +53,10 @@ kumobad listens on addresses other than loopback only over TLS. Set `KUMOBAD_TLS
 
 ## `TLS with kumobad ... failed` or `closed the TLS connection`
 
-`invalid peer certificate: UnknownIssuer` (in the TypeScript SDK, `unable to verify the first certificate`) means the client does not trust the daemon's certificate: set `KUMOBA_CA_FILE` to the CA that signed it. A name or address missing from the certificate fails the same way. `CertificateRequired` or `UnknownCA` means the daemon requires a client certificate: set `KUMOBA_CERT_FILE` and `KUMOBA_KEY_FILE` to one its `KUMOBAD_TLS_CLIENT_CA` signed. kumobad logs refused handshakes as `tls_refused`, at most one line every 10 seconds; its `suppressed` field counts the refusals since the previous line that were not logged.
+- **`invalid peer certificate: UnknownIssuer`** (or `unable to verify the first certificate` in the TypeScript SDK): the client does not trust the daemon's certificate, or the hostname/IP is missing from the cert. Set `KUMOBA_CA_FILE` to the signing CA.
+- **`CertificateRequired` or `UnknownCA`**: the daemon requires a client certificate. Set `KUMOBA_CERT_FILE` and `KUMOBA_KEY_FILE` to a certificate signed by `KUMOBAD_TLS_CLIENT_CA`.
+
+kumobad logs refused handshakes as `tls_refused` (at most once every 10 seconds, with a `suppressed` count for omitted entries).
 
 ## The live view of a macOS sandbox doesn't open
 
@@ -101,15 +104,37 @@ The reader of `kumoba exec` or `kumoba run` output closed early, as in `kumoba e
 
 ## Creating a sandbox takes minutes
 
-kumobad is copying the image. `kumoba info` shows `diskMode` and, for each image, `baseReady`. With `diskMode` `layer` or `reflink` and `baseReady: false`, kumobad has no shared copy of the image's current version yet: it makes one in the background after it starts and after the image changes, and a create that comes first makes it instead. Later creates take milliseconds. If the copy never appears, the kumobad log says why: a `base_skipped` line with `neededMib`, `freeMib` and `minFreeMib` means the copy would leave less free disk than `minFreeMib` (`KUMOBAD_MIN_FREE_DISK_MIB` plus 2 GiB kept for creates and running sandboxes), so free some space (see the next section); a `base_failed` line carries the error. With `diskMode` `copy`, every create copies the whole image; remove `KUMOBAD_DISK_MODE=copy` to use layers.
+kumobad is copying the full image. Check `diskMode` and `baseReady` with `kumoba info`:
+
+- **`diskMode` is `layer` or `reflink` with `baseReady: false`**: kumobad has not finished preparing the shared base copy yet (it builds one in the background after startup or an image change, and an early create builds it synchronously). Later creates take milliseconds.
+- **Base copy never becomes ready**: check the kumobad log. `base_skipped` means free disk is below `KUMOBAD_MIN_FREE_DISK_MIB` + 2 GiB (free space and retry); `base_failed` prints the underlying error.
+- **`diskMode` is `copy`**: every create copies the full image. Remove `KUMOBAD_DISK_MODE=copy` to restore layered disks.
 
 ## `running sandbox capacity exhausted` (429 `capacity`)
 
-`KUMOBAD_MAX_RUNNING` sandboxes are already running or booting. A create that starts, `kumoba run` and the TypeScript SDK's `create()` refuse at once, before any disk is copied, so retrying costs little; the reply carries `Retry-After: 5`. Stop or delete a sandbox, raise `KUMOBAD_MAX_RUNNING` (with `auto`, lower `KUMOBAD_SANDBOX_MEMORY_MIB`, `KUMOBAD_SANDBOX_CPUS` or `KUMOBAD_RESERVED_MEMORY_MIB`), or pass `waitMs` (`--wait-ms` in the CLI) to wait for a free slot. `kumoba capacity` shows how many slots are in use. With `KUMOBAD_ADMIT_BY_MEMORY=1` the same 429 also means the new sandbox's `memoryMib` does not fit in what is left of the memory budget: `memoryMibInUse` and `memoryMibBudget` in `kumoba capacity` show how much is taken. Ask for less memory, stop a large sandbox, or lower `KUMOBAD_RESERVED_MEMORY_MIB`.
+All `KUMOBAD_MAX_RUNNING` slots (or the host memory budget under `KUMOBAD_ADMIT_BY_MEMORY=1`) are in use. kumobad rejects the request before copying any disk and returns `Retry-After: 5`.
+
+Run `kumoba capacity` to inspect slots, `memoryMibInUse`, and `memoryMibBudget`, then:
+
+- Stop or delete unused sandboxes.
+- Pass `--wait-ms` (`waitMs` in the API/SDK) to queue until a slot opens.
+- Raise `KUMOBAD_MAX_RUNNING` (or lower `KUMOBAD_SANDBOX_MEMORY_MIB`, `KUMOBAD_SANDBOX_CPUS`, or `KUMOBAD_RESERVED_MEMORY_MIB` when using `auto` or memory admission).
 
 ## `not enough free disk` (507 `disk_full`)
 
-A create, a create with `start` or `kumoba run` would have left less free disk in `KUMOBAD_STATE_DIR` than `KUMOBAD_MIN_FREE_DISK_MIB`, or its copy of the image would not fit at all. kumobad refused it before copying anything, so nothing was left behind. Unlike 429 it does not clear by itself, and the TypeScript SDK marks it not retryable. `kumoba capacity` shows `disk.freeBytes` and `disk.stoppedSandboxBytes`, what stopped sandboxes hold. Delete sandboxes you no longer need, or run `kumoba prune-stopped --older-than-ms 86400000 --dry-run` to see which stopped sandboxes are older than a day and how much they hold, then again without `--dry-run` to delete them. Through a fleet, the 507 names the hosts short of disk in `diskFullHosts`; add `--host HOST_ID` to prune one of them through the fleet, as in [Free disk on a host](/guide/fleet#free-disk-on-a-host). On Linux, a filesystem with reflinks (Btrfs, or XFS made with `reflink=1`) for the state directory makes each copy nearly free. To have kumobad delete old stopped sandboxes itself before it refuses, set `KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS` (see [Configuration](/configuration#daemon-kumobad)); with it set, a 507 means kumobad found those could not make room, and `deleted` events with `"reason": "disk_pressure"` in `GET /v1/events` show what it removed.
+The operation would leave less free space in `KUMOBAD_STATE_DIR` than `KUMOBAD_MIN_FREE_DISK_MIB`, or the image copy would not fit. kumobad refuses before writing anything, and the TypeScript SDK treats 507 as non-retryable.
+
+- Inspect `disk.freeBytes` and `disk.stoppedSandboxBytes` with `kumoba capacity`.
+- Delete old stopped sandboxes:
+
+  ```sh
+  kumoba prune-stopped --older-than-ms 86400000 --dry-run
+  kumoba prune-stopped --older-than-ms 86400000
+  ```
+
+- On a fleet, the 507 response names affected hosts in `diskFullHosts`; add `--host HOST_ID` to prune a specific host ([Free disk on a host](/guide/fleet#free-disk-on-a-host)).
+- On Linux, placing the state directory on Btrfs or XFS (`reflink=1`) makes disk copies nearly free.
+- Set `KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS` ([Configuration](/configuration#daemon-kumobad)) to let kumobad auto-prune old stopped sandboxes before returning 507; check `GET /v1/events` for `"reason": "disk_pressure"` to see what was removed.
 
 ## `running sandbox capacity exhausted` when starting a macOS sandbox
 

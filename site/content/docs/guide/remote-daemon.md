@@ -74,9 +74,17 @@ export KUMOBA_KEY_FILE=$HOME/.kumoba/client.key
 kumoba list
 ```
 
-The SDK takes `cert` and `key` the same way it takes `ca`. A client without a certificate, or with one another CA signed, is refused during the TLS handshake, before kumobad reads the request, and kumobad logs `tls_refused` (at most once every 10 seconds, with a count of the refusals it left out). The token is still required.
+The SDK accepts `cert` and `key` the same way as `ca`. Clients without a valid certificate fail during the TLS handshake before kumobad reads the request (`tls_refused` is logged at most once every 10 seconds with a suppressed count). The bearer token is still required.
 
-kumobad does not check certificate revocation lists. To revoke a client certificate, issue the clients you keep certificates from a new CA, write that CA into the `KUMOBAD_TLS_CLIENT_CA` file and send kumobad `SIGHUP`. The revoked client's new handshakes fail from then on, but connections it already has open stay open until they close, so restart kumobad to cut those as well. A revoked client still needs the token too; if the token may have leaked along with the certificate, rotate the token as below. Every request checks the token again, but a shell or live view opened with the old token keeps running until it closes or kumobad restarts, and preview and desktop links issued before the rotation keep working until they expire, at most an hour later.
+### Revoking a client certificate
+
+kumobad does not check CRLs. To revoke a client certificate:
+
+1. Issue new client certificates from a new CA for the clients you want to keep.
+2. Replace `KUMOBAD_TLS_CLIENT_CA` with the new CA and send `SIGHUP`.
+3. Restart kumobad if you also need to cut already-open TLS sessions immediately.
+
+If the bearer token may have leaked alongside the certificate, rotate the token as shown below. Every new API request checks the token immediately, while already-open shells, live views, and previously issued preview links remain valid until they close or expire (at most one hour) unless you restart kumobad.
 
 ## Rotate certificates and tokens
 
@@ -133,7 +141,11 @@ jq -n --arg token "$TOKEN" --rawfile csr fleet.csr \
     https://sandboxes.example.com:7788/v1/pair
 ```
 
-The reply holds `certificate`, `caCertificate`, the bearer `token`, `hostId`, `name` and `notAfterMs`. kumobad signs the certificate with its client CA for one year, for client authentication only, with `name` as its common name; from the CSR it takes only the public key. Use the certificate, `fleet.key` and the token as in [Require client certificates](#require-client-certificates). kumobad logs `paired` with the name. A wrong, used or expired token answers 403 and logs `pair_refused`. After 5 of those within a minute from one address (one /64 for IPv6), further wrong tokens from it answer 429 `rate_limited` with `Retry-After` until the minute has passed; a valid token always pairs. To withdraw a paired fleet's certificate, run `kumobad host init --force` and send `SIGHUP`; the fleets you keep then pair again. Until kumobad has loaded the new files, pairing answers 503 `unavailable` and leaves the code unused, so it never hands out a certificate the listener would refuse. `--force` writes the new files to `tls.new` beside `tls` and swaps the directories, so an interrupted run leaves the old files in place, and the next `host init` tidies up.
+The reply returns `certificate`, `caCertificate`, the bearer `token`, `hostId`, `name`, and `notAfterMs`.
+
+- **Issued certificate.** kumobad signs the CSR's public key with its client CA for one year (`clientAuth`, `CN=name`) and logs `paired`. Use the certificate, `fleet.key`, and token as shown in [Require client certificates](#require-client-certificates).
+- **Rate limiting.** Invalid, used, or expired tokens return `403` and log `pair_refused`. After 5 bad tokens in a minute from one address (or IPv6 `/64`), further invalid attempts return `429 rate_limited` with `Retry-After` while a valid token still pairs.
+- **Withdrawing access.** Run `kumobad host init --force` and send `SIGHUP`, then re-pair the fleets you keep. `--force` swaps the `tls` directory atomically; until kumobad reloads, pairing returns `503 unavailable` without consuming the code.
 
 ## Open previews and the live view
 
