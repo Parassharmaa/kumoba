@@ -382,14 +382,36 @@ async fn a_guest_reset_is_not_a_clean_exit() -> Result<(), Box<dyn std::error::E
     config.memory_mib = 512;
     let mut sandbox = runtime.create(config).await?;
     sandbox.start().await?;
-    // The guest is gone before it can answer.
-    assert!(sandbox.exec(shell("reboot -f; sleep 10")).await.is_err());
+    // Reset after the command returns. A command that loses its connection makes
+    // the host kill the worker, which would hide the worker's own exit.
+    read(
+        &mut sandbox,
+        "setsid sh -c 'sleep 0.3; reboot -f' </dev/null >/dev/null 2>&1 &",
+    )
+    .await?;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while sandbox.state()? == kumoba::State::Running && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let exit = sandbox.take_exit().expect("the worker did not exit");
-    assert!(!exit.clean(), "{exit:?}");
+    let code = exit
+        .status
+        .as_ref()
+        .ok()
+        .and_then(std::process::ExitStatus::code);
+    assert_eq!(code, Some(125), "{exit:?}");
+    // Other worker failures use the same code, so check the reported reason.
+    let log = std::fs::read_to_string(
+        state
+            .path()
+            .join("sandboxes")
+            .join(sandbox.id().to_string())
+            .join("worker.log"),
+    )?;
+    assert!(
+        log.contains("guest requested a system reset"),
+        "{exit:?}: {log}"
+    );
     sandbox.delete().await?;
     Ok(())
 }
