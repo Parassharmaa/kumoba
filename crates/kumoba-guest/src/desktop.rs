@@ -423,7 +423,8 @@ impl Session {
             self.command("/usr/local/bin/kumoba-browser")
         } else {
             let profile = self.directory.path().join("chromium");
-            let mut browser = self.command(chromium().unwrap());
+            let binary = chromium().ok_or_else(|| failed("chromium is not installed"))?;
+            let mut browser = self.command(binary);
             browser
                 .args([
                     "--no-sandbox",

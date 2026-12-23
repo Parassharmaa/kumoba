@@ -592,7 +592,7 @@ mod server {
 
             let resp = match hdr.opcode {
                 FUSE_INIT => self.op_init(hdr.unique, body),
-                FUSE_DESTROY => encode_reply(hdr.unique, 0, &[]),
+                FUSE_DESTROY | FUSE_FLUSH => encode_reply(hdr.unique, 0, &[]),
                 FUSE_LOOKUP => self.op_lookup(hdr, body),
                 FUSE_GETATTR => self.op_getattr(hdr),
                 FUSE_SETATTR => self.op_setattr(hdr, body),
@@ -600,7 +600,6 @@ mod server {
                 FUSE_CREATE => self.op_create(hdr, body),
                 FUSE_READ => self.op_read(hdr, body),
                 FUSE_WRITE => self.op_write(hdr, body),
-                FUSE_FLUSH => encode_reply(hdr.unique, 0, &[]),
                 FUSE_FSYNC | FUSE_FSYNCDIR => self.op_fsync(hdr, body),
                 FUSE_RELEASE | FUSE_RELEASEDIR => self.op_release(hdr, body),
                 FUSE_OPENDIR => self.op_opendir(hdr, body),

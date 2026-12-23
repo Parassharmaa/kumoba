@@ -91,7 +91,7 @@ fn serve(command: impl Fn(&str) -> Result<(), String>) -> ! {
                     break;
                 }
             }
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
             ended => {
                 eprintln!("owner pipe ended: {ended:?}");
                 break;

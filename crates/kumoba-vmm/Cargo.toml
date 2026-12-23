@@ -2,12 +2,14 @@
 name = "kumoba-vmm"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "In-tree Verus-verified Rust VMM for kumoba Linux sandboxes"
+readme = "README.md"
 
 [dependencies]
 acpi_tables = "0.2"

@@ -157,9 +157,10 @@ pub fn candidates(
         if macos(host) {
             host.free_slots().min(host.free_macos_slots())
         } else {
-            host.free_memory_mib().map_or(host.free_slots(), |memory| {
-                host.free_slots().min(memory.div_euclid(requested))
-            })
+            host.free_memory_mib().map_or_else(
+                || host.free_slots(),
+                |memory| host.free_slots().min(memory.div_euclid(requested)),
+            )
         }
     };
     let disk_room = |host: &Arc<Host>| host.free_disk_bytes().is_none_or(|free| free > 0);
@@ -304,7 +305,7 @@ pub async fn create(
     let image = body["image"].as_str().unwrap_or("default").to_string();
     let memory_mib = body["memoryMib"]
         .as_u64()
-        .unwrap_or(u64::from(crate::model::DEFAULT_MEMORY_MIB));
+        .unwrap_or_else(|| u64::from(crate::model::DEFAULT_MEMORY_MIB));
     let auto_hibernate = !run
         && body["autoHibernateMinutes"]
             .as_u64()

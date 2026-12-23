@@ -356,23 +356,29 @@ impl HttpConnectPolicy {
                 let shown: String = entry.chars().take(100).collect();
                 Error::InvalidInput(format!("allowlist entry {shown:?}: {}", reason(error)))
             })?;
-            let ports = port.map_or(vec![80, 443], |port| vec![port]);
             match rule {
                 Entry::Domain(domain) if port.is_none() => domains.push(domain),
                 Entry::Domain(domain) => {
-                    domain_endpoints.extend(ports.into_iter().map(|port| EgressEndpoint {
-                        host: domain.clone(),
-                        port,
-                    }));
+                    if let Some(port) = port {
+                        domain_endpoints.push(EgressEndpoint { host: domain, port });
+                    }
                 }
                 Entry::Name(host) => {
-                    endpoints.extend(ports.into_iter().map(|port| EgressEndpoint {
+                    let ports: &[u16] = match port {
+                        Some(ref port) => std::slice::from_ref(port),
+                        None => &[80, 443],
+                    };
+                    endpoints.extend(ports.iter().map(|&port| EgressEndpoint {
                         host: host.clone(),
                         port,
                     }));
                 }
                 Entry::Network(network) => {
-                    addresses.extend(ports.into_iter().map(|port| AddressRule { network, port }));
+                    let ports: &[u16] = match port {
+                        Some(ref port) => std::slice::from_ref(port),
+                        None => &[80, 443],
+                    };
+                    addresses.extend(ports.iter().map(|&port| AddressRule { network, port }));
                 }
             }
         }

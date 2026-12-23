@@ -115,18 +115,17 @@ async fn serve_guest(dir: PathBuf, bundle: PathBuf) {
                         clock: true,
                         upload: false,
                     },
-                    Request::SetClock { .. } => Response::Ok,
+                    Request::SetClock { .. } | Request::Write { .. } => Response::Ok,
+                    Request::Shutdown => {
+                        end(&dir, 0);
+                        Response::Ok
+                    }
                     Request::Read { path, .. }
                         if path == "/etc/ssl/certs/ca-certificates.crt" && !bundle.exists() =>
                     {
                         Response::Ok
                     }
-                    Request::Shutdown => {
-                        end(&dir, 0);
-                        Response::Ok
-                    }
                     Request::Read { .. } => Response::Data(String::new()),
-                    Request::Write { .. } => Response::Ok,
                     _ => Response::Error("not supported by the test guest".into()),
                 };
                 if send(&mut stream, &response).await.is_err() || stream.read_u8().await.is_err() {

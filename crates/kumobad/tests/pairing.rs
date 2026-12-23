@@ -49,8 +49,7 @@ fn post(socket: &Path, path: &str, body: &str) -> (u16, serde_json::Value) {
     let body = &reply[reply.find("\r\n\r\n").unwrap() + 4..];
     let body = body
         .find('{')
-        .map(|start| &body[start..=body.rfind('}').unwrap()])
-        .unwrap_or("null");
+        .map_or("null", |start| &body[start..=body.rfind('}').unwrap()]);
     (status, serde_json::from_str(body).unwrap())
 }
 

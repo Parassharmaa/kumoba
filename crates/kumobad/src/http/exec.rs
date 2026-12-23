@@ -79,7 +79,9 @@ pub(super) async fn shell(
                         Err(_) => break,
                     },
                     Ok(Some(kumoba::ShellOutput::Exit { code, signal })) => {
-                        let status = code.or(signal.map(|signal| 128 + signal)).unwrap_or(1);
+                        let status = code
+                            .or_else(|| signal.map(|signal| 128 + signal))
+                            .unwrap_or(1);
                         let _ = crate::terminal::write_frame(
                             &mut client_writer,
                             &crate::terminal::Frame::Exit(status),

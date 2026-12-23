@@ -236,10 +236,12 @@ impl Service {
                     .is_none_or(|exit| exit.at >= since)
                     .then_some(reason)
             });
-            let reason = intended.unwrap_or(if exit.as_ref().is_some_and(kumoba::VmExit::clean) {
-                StopReason::GuestExit
-            } else {
-                StopReason::Crash
+            let reason = intended.unwrap_or_else(|| {
+                if exit.as_ref().is_some_and(kumoba::VmExit::clean) {
+                    StopReason::GuestExit
+                } else {
+                    StopReason::Crash
+                }
             });
             let at = exit.map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
             self.record_stop(entry, at, reason);

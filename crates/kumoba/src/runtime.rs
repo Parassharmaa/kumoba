@@ -39,7 +39,7 @@ impl Inner {
         target: &Path,
         spare: u64,
     ) -> Result<u64> {
-        let directory = target.parent().unwrap_or(Path::new("/"));
+        let directory = target.parent().unwrap_or_else(|| Path::new("/"));
         let clones = self.clones();
         let claim = self.disk.claim_leaving(
             crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, clones)?,
@@ -227,7 +227,7 @@ impl Inner {
         target: &Path,
         clones: bool,
     ) -> Result<u64> {
-        let directory = target.parent().unwrap_or(Path::new("/"));
+        let directory = target.parent().unwrap_or_else(|| Path::new("/"));
         let estimated = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, clones)?;
         let full = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, false)?;
         copy(source, target, &mut || {
@@ -339,7 +339,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Importing<R> {
             std::fs::rename(staging.path(), &directory)?;
             let _ = staging.keep();
             drop(claim);
-            File::open(directory.parent().unwrap_or(Path::new("/")))?.sync_all()?;
+            File::open(directory.parent().unwrap_or_else(|| Path::new("/")))?.sync_all()?;
             let lock = locked(&directory.join("disk.lock"))?;
             Ok(Sandbox::new(inner, directory, manifest, lock))
         })

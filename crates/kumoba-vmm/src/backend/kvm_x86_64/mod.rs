@@ -177,7 +177,7 @@ mod runtime {
         pub fn device_ids(&self) -> Vec<u32> {
             self.devices
                 .iter()
-                .map(|(_, t)| t.lock().map(|d| d.device_id()).unwrap_or(0))
+                .map(|(_, t)| t.lock().map_or(0, |d| d.device_id()))
                 .collect()
         }
 
@@ -449,9 +449,10 @@ mod runtime {
                             len,
                         });
                     }
-                    Ok(KvmExit::Hlt | KvmExit::Shutdown) => return Ok(VcpuExit::Shutdown),
-                    Ok(KvmExit::SystemEvent(_, _)) => return Ok(VcpuExit::Shutdown),
-                    Ok(_) => continue,
+                    Ok(KvmExit::Hlt | KvmExit::Shutdown | KvmExit::SystemEvent(_, _)) => {
+                        return Ok(VcpuExit::Shutdown);
+                    }
+                    Ok(_) => {}
                     Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {
                         return Ok(VcpuExit::Interrupted);
                     }
@@ -1221,7 +1222,7 @@ mod runtime {
                 }
                 Ok(KvmExit::IoIn(port, data)) => {
                     if (COM1_BASE..=COM1_END).contains(&port) && data.len() == 1 {
-                        data[0] = serial.lock().map(|s| s.read(port - COM1_BASE)).unwrap_or(0);
+                        data[0] = serial.lock().map_or(0, |s| s.read(port - COM1_BASE));
                     } else if port == 0x70
                         || port == 0x71
                         || port == ACPI_SLEEP_CTRL_PORT
@@ -1253,7 +1254,7 @@ mod runtime {
                     break;
                 }
                 Ok(_) => {}
-                Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => continue,
+                Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {}
                 Err(e) => {
                     coord.signal_shutdown();
                     loop_err = Some(VmmError::Hypervisor(format!("KVM_RUN: {e}")));

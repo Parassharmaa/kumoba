@@ -64,9 +64,7 @@ fn home() -> Result<PathBuf, String> {
 }
 
 fn env_path_or(name: &str, default: impl FnOnce() -> PathBuf) -> PathBuf {
-    std::env::var_os(name)
-        .map(PathBuf::from)
-        .unwrap_or_else(default)
+    std::env::var_os(name).map_or_else(default, PathBuf::from)
 }
 
 fn parse_images(value: &str) -> Result<BTreeMap<String, PathBuf>, String> {

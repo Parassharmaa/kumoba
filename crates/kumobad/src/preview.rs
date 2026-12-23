@@ -68,7 +68,8 @@ impl PreviewKey {
         }
         let mut key = vec![0u8; 32];
         getrandom(&mut key)?;
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
         std::io::Write::write_all(&mut file, &key)?;
         std::fs::set_permissions(
             file.path(),

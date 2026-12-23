@@ -166,8 +166,7 @@ impl Inspection {
     pub(crate) fn covers(&self, endpoint: &EgressEndpoint) -> bool {
         self.secrets
             .request(endpoint)
-            .map(|secrets| secrets.authorizes_any())
-            .unwrap_or(true)
+            .map_or(true, |secrets| secrets.authorizes_any())
     }
 
     #[cfg(test)]
@@ -271,7 +270,7 @@ async fn process(
     let (mut parts, body) = request.into_parts();
     let body = body_bytes(body, REQUEST_LIMIT).await?;
     remove_hop_headers(&mut parts.headers)?;
-    for (name, value) in parts.headers.iter_mut() {
+    for (name, value) in &mut parts.headers {
         if ordinary_header(name) {
             let replaced = secrets
                 .substitute(value.as_bytes(), HEADER_LIMIT)

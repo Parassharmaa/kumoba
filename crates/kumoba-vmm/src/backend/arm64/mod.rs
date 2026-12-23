@@ -52,7 +52,7 @@ impl Arm64MmioBus {
     pub fn device_ids(&self) -> Vec<u32> {
         self.devices
             .iter()
-            .map(|(_, t)| t.lock().map(|d| d.device_id()).unwrap_or(0))
+            .map(|(_, t)| t.lock().map_or(0, |d| d.device_id()))
             .collect()
     }
 

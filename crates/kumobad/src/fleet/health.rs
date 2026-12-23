@@ -346,10 +346,10 @@ impl Host {
                 Ok(Ok((capacity, info))) => {
                     status.failures = 0;
                     status.last_error = None;
-                    status.version_refused = info["version"]
-                        .as_str()
-                        .map(|version| check_version(VERSION, version).err())
-                        .unwrap_or_else(|| Some("the host reports no version".into()));
+                    status.version_refused = info["version"].as_str().map_or_else(
+                        || Some("the host reports no version".into()),
+                        |version| check_version(VERSION, version).err(),
+                    );
                     status.identity_refused = match info["hostId"].as_str() {
                         Some(id) if id == self.record.host_id => None,
                         reported => Some(format!(
@@ -390,8 +390,8 @@ impl Host {
             "lastError": status
                 .identity_refused
                 .clone()
-                .or(status.version_refused.clone())
-                .or(status.last_error.clone())
+                .or_else(|| status.version_refused.clone())
+                .or_else(|| status.last_error.clone())
                 .or_else(|| self.upstream.as_ref().err().cloned()),
         })
     }
