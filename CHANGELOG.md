@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-23
+
 ### Before upgrading
 
 - On Apple silicon, Linux sandboxes hibernated with 0.24.0 or older cannot be resumed from memory. Those snapshots lack state the guest needs, so Kumoba refuses them before the guest runs and keeps the saved memory. Stop the sandbox to discard the saved memory, then start it to boot from its disk. Anything held only in memory is lost.
@@ -586,7 +588,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/Parassharmaa/kumoba/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/Parassharmaa/kumoba/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/Parassharmaa/kumoba/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/Parassharmaa/kumoba/compare/v0.21.0...v0.22.0
