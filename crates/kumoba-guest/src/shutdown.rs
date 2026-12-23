@@ -103,6 +103,8 @@ impl Scope {
     fn signal(&self, signal: i32) -> io::Result<()> {
         use std::os::fd::{AsRawFd, FromRawFd};
         for process in self.workloads()? {
+            // SAFETY: `SYS_pidfd_open` takes a PID and integer flags (`0`) with no pointer
+            // arguments; errors are checked immediately below.
             let fd = i32::try_from(unsafe { libc::syscall(libc::SYS_pidfd_open, process.pid, 0) })
                 .unwrap_or(-1);
             if fd < 0 {
@@ -112,6 +114,7 @@ impl Scope {
                 }
                 return Err(error);
             }
+            // SAFETY: `fd` was checked to be `>= 0` and is a newly opened, uniquely owned pidfd.
             let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
             let current = match std::fs::read_to_string(format!("/proc/{}/stat", process.pid)) {
                 Ok(stat) => parse(process.pid, &stat)?,
@@ -121,6 +124,8 @@ impl Scope {
             if current.start != process.start {
                 continue;
             }
+            // SAFETY: `fd` is a valid open pidfd verified to match `process.start`, and a null
+            // `siginfo_t` pointer with flags `0` is valid for `pidfd_send_signal`.
             if unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,

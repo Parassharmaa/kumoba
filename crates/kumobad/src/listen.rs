@@ -169,6 +169,7 @@ fn open_files() -> Option<libc::rlimit> {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: `limit` is a valid writable `libc::rlimit` local.
     (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0).then_some(limit)
 }
 
@@ -189,6 +190,7 @@ pub fn raise_open_file_limit() -> u64 {
             rlim_cur: target,
             rlim_max: limit.rlim_max,
         };
+        // SAFETY: `raised` is a valid initialized `libc::rlimit` local.
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const raised) } == 0 {
             return target;
         }

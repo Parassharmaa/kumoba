@@ -96,6 +96,7 @@ impl Locked {
             .mode(0o600)
             .open(&path)
             .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        // SAFETY: `file` is a valid open file descriptor for the duration of the `flock` call.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(format!(
                 "cannot lock {}: {}",

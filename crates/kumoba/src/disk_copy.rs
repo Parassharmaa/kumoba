@@ -41,6 +41,7 @@ fn clone_file(source: &Path, target: &Path) -> bool {
     let (Ok(input), Ok(output)) = (File::open(source), File::create(target)) else {
         return false;
     };
+    // SAFETY: `output` and `input` are valid open file descriptors; `FICLONE` takes an `int` source fd.
     unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) == 0 }
 }
 
@@ -50,6 +51,7 @@ fn clone_file(source: &Path, target: &Path) -> bool {
     let (Some(source), Some(target)) = (path(source), path(target)) else {
         return false;
     };
+    // SAFETY: `source` and `target` are valid NUL-terminated C strings.
     unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), 0) == 0 }
 }
 
@@ -99,6 +101,7 @@ mod linux {
     }
 
     fn seek(file: &File, offset: u64, whence: libc::c_int) -> io::Result<Option<u64>> {
+        // SAFETY: `file` is a valid open file descriptor and `whence` is a valid `lseek` directive.
         let position = unsafe { libc::lseek(file.as_raw_fd(), file_offset(offset)?, whence) };
         if let Ok(position) = u64::try_from(position) {
             return Ok(Some(position));
@@ -121,6 +124,7 @@ mod linux {
             while cursor < data_end {
                 let mut from = file_offset(cursor)?;
                 let mut to = from;
+                // SAFETY: `input` and `output` are valid open fds, and `from`/`to` point to valid mutable `off_t` values.
                 let copied = unsafe {
                     libc::copy_file_range(
                         input.as_raw_fd(),

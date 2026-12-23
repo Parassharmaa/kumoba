@@ -77,6 +77,7 @@ pub(crate) fn data_runs(file: &File, start: u64, end: u64) -> io::Result<Vec<(u6
     let seek = |offset: u64, whence: libc::c_int| -> io::Result<Option<u64>> {
         let at = libc::off_t::try_from(offset)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
+        // SAFETY: `file` is a valid open file descriptor and `at`/`whence` are valid `lseek` arguments.
         let position = unsafe { libc::lseek(file.as_raw_fd(), at, whence) };
         if let Ok(position) = u64::try_from(position) {
             return Ok(Some(position));

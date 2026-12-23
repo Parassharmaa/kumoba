@@ -305,6 +305,7 @@ impl WakePipe {
         }
         // SAFETY: `fds` are freshly created valid pipe descriptors.
         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `fds[1]` is a freshly created, uniquely owned write pipe descriptor.
         let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         set_nonblocking_cloexec(read_fd.as_raw_fd())?;
         set_nonblocking_cloexec(write_fd.as_raw_fd())?;
@@ -1613,6 +1614,7 @@ mod tests {
         let poll_engine = |eng: &VsockEngine| {
             let mut fds = eng.build_poll_fds(wake.read_fd.as_raw_fd());
             let nfds = libc::nfds_t::try_from(fds.len()).unwrap();
+            // SAFETY: `fds` points to `nfds` initialized `pollfd` entries for valid open descriptors.
             let count = unsafe { libc::poll(fds.as_mut_ptr(), nfds, 20) };
             (fds, count)
         };

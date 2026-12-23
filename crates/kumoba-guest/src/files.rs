@@ -57,9 +57,12 @@ pub(crate) fn resolve_user(name: &str) -> io::Result<User> {
 pub(crate) fn resolve_user(name: &str) -> io::Result<User> {
     use std::ffi::{CStr, CString};
     let wanted = CString::new(name).map_err(|_| invalid("unknown guest user"))?;
+    // SAFETY: `libc::passwd` is a C struct of scalar and pointer fields where all-zero bytes are valid.
     let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buffer = vec![0 as libc::c_char; 16 * 1024];
     let mut found = std::ptr::null_mut();
+    // SAFETY: `wanted` is a valid NUL-terminated `CString`, `entry` and `found` are valid writable
+    // pointers, and `buffer` has `buffer.len()` writable bytes.
     let status = unsafe {
         libc::getpwnam_r(
             wanted.as_ptr(),
@@ -73,6 +76,8 @@ pub(crate) fn resolve_user(name: &str) -> io::Result<User> {
         return Err(invalid("unknown guest user"));
     }
     let text = |value: *mut libc::c_char| {
+        // SAFETY: `getpwnam_r` succeeded and populated `entry`'s string fields with valid
+        // NUL-terminated C strings backed by `buffer`, which outlives this closure.
         unsafe { CStr::from_ptr(value) }
             .to_string_lossy()
             .into_owned()
@@ -131,6 +136,7 @@ impl Owner {
         #[cfg(target_os = "linux")]
         set_thread_groups(&self.groups)?;
         #[cfg(target_os = "macos")]
+        // SAFETY: `self.name` is a valid NUL-terminated `CString` used in the forked child before exec.
         if unsafe {
             libc::initgroups(
                 self.name.as_ptr(),
@@ -140,7 +146,9 @@ impl Owner {
         {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `setgid` takes only a numeric GID and runs in the forked child before exec.
         if unsafe { libc::setgid(self.account.gid) } != 0
+            // SAFETY: `setuid` takes only a numeric UID and runs in the forked child before exec.
             || unsafe { libc::setuid(self.account.uid) } != 0
         {
             return Err(io::Error::last_os_error());
@@ -158,6 +166,8 @@ fn group_list(name: &str, gid: libc::gid_t) -> io::Result<Vec<libc::gid_t>> {
     let mut groups: Vec<libc::gid_t> = vec![0; 32];
     loop {
         let mut count = libc::c_int::try_from(groups.len()).map_err(io::Error::other)?;
+        // SAFETY: `name` is a valid NUL-terminated `CString`, `groups` has writable capacity for
+        // `count` `gid_t` entries, and `&raw mut count` is a valid writable `c_int` pointer.
         let found =
             unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &raw mut count) };
         let count = usize::try_from(count).unwrap_or(0);
@@ -177,9 +187,11 @@ fn group_list(name: &str, gid: libc::gid_t) -> io::Result<Vec<libc::gid_t>> {
 
 #[cfg(target_os = "linux")]
 fn thread_groups() -> io::Result<Vec<libc::gid_t>> {
+    // SAFETY: Passing size `0` to `getgroups` queries the group count without dereferencing null.
     let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
     let mut groups: Vec<libc::gid_t> =
         vec![0; usize::try_from(count).map_err(|_| io::Error::last_os_error())?];
+    // SAFETY: `groups` was allocated with `count` writable `gid_t` elements.
     let count = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
     groups.truncate(usize::try_from(count).map_err(|_| io::Error::last_os_error())?);
     Ok(groups)
@@ -187,6 +199,8 @@ fn thread_groups() -> io::Result<Vec<libc::gid_t>> {
 
 #[cfg(target_os = "linux")]
 fn set_thread_groups(groups: &[libc::gid_t]) -> io::Result<()> {
+    // SAFETY: Direct `SYS_setgroups` updates only the calling thread's supplementary groups, and
+    // `groups.as_ptr()` points to `groups.len()` valid `gid_t` elements.
     if unsafe { libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -196,7 +210,9 @@ fn set_thread_groups(groups: &[libc::gid_t]) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn fs_ids() -> (libc::uid_t, libc::gid_t) {
     let unchanged = libc::uid_t::MAX;
+    // SAFETY: Passing `uid_t::MAX` (`-1`) queries the calling thread's current fsuid unchanged.
     let uid = unsafe { libc::setfsuid(unchanged) };
+    // SAFETY: Passing `gid_t::MAX` (`-1`) queries the calling thread's current fsgid unchanged.
     let gid = unsafe { libc::setfsgid(unchanged) };
     (uid.cast_unsigned(), gid.cast_unsigned())
 }
@@ -218,6 +234,8 @@ impl Assumed {
             groups: thread_groups()?,
         };
         set_thread_groups(&owner.groups)?;
+        // SAFETY: `setfsgid` and `setfsuid` take numeric IDs and update only the calling thread's
+        // filesystem credentials; `Assumed::drop` restores them.
         unsafe {
             libc::setfsgid(owner.account.gid);
             libc::setfsuid(owner.account.uid);
@@ -232,6 +250,8 @@ impl Assumed {
 #[cfg(target_os = "linux")]
 impl Drop for Assumed {
     fn drop(&mut self) {
+        // SAFETY: `setfsuid` and `setfsgid` take numeric IDs and restore the calling thread's
+        // saved filesystem credentials.
         unsafe {
             libc::setfsuid(self.uid);
             libc::setfsgid(self.gid);
@@ -252,10 +272,14 @@ struct Assumed;
 #[cfg(target_os = "macos")]
 impl Assumed {
     fn new(owner: &Owner) -> io::Result<Self> {
+        // SAFETY: `pthread_setugid_np` sets only the calling thread's per-thread UID/GID on macOS
+        // and has no pointer preconditions.
         if unsafe { pthread_setugid_np(owner.account.uid, owner.account.gid) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let assumed = Self;
+        // SAFETY: `owner.name` is a valid NUL-terminated `CString` for initializing supplementary
+        // groups on the calling thread.
         if unsafe {
             libc::initgroups(
                 owner.name.as_ptr(),
@@ -272,6 +296,8 @@ impl Assumed {
 #[cfg(target_os = "macos")]
 impl Drop for Assumed {
     fn drop(&mut self) {
+        // SAFETY: Passing `KAUTH_ID_NONE` resets the calling thread's per-thread identity override
+        // back to the process credentials.
         unsafe {
             pthread_setugid_np(KAUTH_ID_NONE, KAUTH_ID_NONE);
         }
@@ -413,7 +439,9 @@ struct Staged {
 pub(crate) fn umask() -> u32 {
     static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UMASK.get_or_init(|| {
+        // SAFETY: `umask()` is initialized once at agent startup via `OnceLock` and immediately restored.
         let current = unsafe { libc::umask(0o022) };
+        // SAFETY: Restores the process umask to the value just returned by `libc::umask`.
         unsafe { libc::umask(current) };
         current as u32
     })
@@ -680,6 +708,7 @@ mod tests {
     fn fifo(dir: &tempfile::TempDir) -> String {
         let path = dir.path().join("out.log");
         let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated `CString` inside the test tempdir.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
         path.to_str().unwrap().to_string()
     }
@@ -995,6 +1024,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_cannot_create_parents_in_a_directory_it_cannot_write() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("skipped: root bypasses file permissions");
             return;
@@ -1087,6 +1117,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_into_a_directory_it_cannot_list_writes_in_place() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("skipped: root bypasses file permissions");
             return;
@@ -1196,6 +1227,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_over_a_file_the_account_cannot_write_is_refused() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("skipped: root bypasses file permissions");
             return;
@@ -1212,6 +1244,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_into_a_read_only_directory_writes_a_writable_file_in_place() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("skipped: root bypasses file permissions");
             return;
@@ -1237,6 +1270,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn upload_by_root_keeps_the_owner_of_the_file_it_replaces() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1263,6 +1297,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn upload_by_an_account_that_cannot_keep_the_owner_writes_in_place() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -1285,6 +1320,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn upload_by_an_account_creates_files_it_owns() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -1304,6 +1340,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn upload_by_an_account_creates_parents_it_owns() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -1327,6 +1364,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn upload_by_an_account_cannot_create_parents_where_it_cannot_write() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1400,6 +1438,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn an_account_uses_its_supplementary_groups_for_file_operations() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let dir = tempfile::tempdir().unwrap();
         let shared = shared_by_group(dir.path());
@@ -1449,6 +1488,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     async fn an_account_outside_the_group_is_still_refused() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let dir = tempfile::tempdir().unwrap();
         let shared = shared_by_group(dir.path());
@@ -1486,9 +1526,12 @@ mod tests {
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     fn a_command_as_an_account_gets_every_group_past_32() {
         use std::os::unix::process::CommandExt;
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let groups: Vec<libc::gid_t> = (5000..5040).collect();
         let member = owner(4242, 5000, &groups);
+        // SAFETY: `member.become_in_child` only invokes credential-switching syscalls using
+        // pre-allocated data in the forked child before exec.
         let output = unsafe {
             std::process::Command::new("id")
                 .arg("-G")
@@ -1511,6 +1554,7 @@ mod tests {
     #[test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     fn an_account_switch_is_undone_after_success_failure_and_panic() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let before = credentials();
         let member = owner(4242, 4242, &[4242, 4646]);
@@ -1538,6 +1582,7 @@ mod tests {
     #[test]
     #[ignore = "needs root; scripts/ci-linux.sh runs it with sudo"]
     fn an_account_switch_leaves_other_threads_alone() {
+        // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
         assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
         let switched = std::sync::Arc::new(std::sync::Barrier::new(2));
         let observed = std::sync::Arc::new(std::sync::Barrier::new(2));

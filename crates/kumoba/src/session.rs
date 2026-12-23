@@ -639,6 +639,7 @@ impl Sandbox {
             "LD_LIBRARY_PATH",
             self.inner.config.firmware.parent().unwrap(),
         );
+        // SAFETY: `pre_exec` runs after `fork` before `exec` and only calls async-signal-safe `fcntl` on the inherited lock fd.
         unsafe {
             process.pre_exec(move || {
                 if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {

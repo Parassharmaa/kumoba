@@ -84,6 +84,7 @@ pub struct X11 {
 
 const MAX_CURSOR: u16 = 128;
 
+// SAFETY: `X11` exclusively owns its process-wide `mmap`ped framebuffer `map` (unmapped only on drop), and all other fields are `Send`.
 unsafe impl Send for X11 {}
 
 fn last_error() -> Failure {
@@ -129,14 +130,18 @@ impl X11 {
         extension(damage::query_version(&conn, 1, 1), "DAMAGE")?.reply()?;
         extension(xtest::get_version(&conn, 2, 2), "XTEST")?.reply()?;
         let size = usize::from(width) * usize::from(height) * 4;
+        // SAFETY: `c"kumoba-view"` is a valid NUL-terminated C string literal and `MFD_CLOEXEC` is a valid flag.
         let fd = unsafe { libc::memfd_create(c"kumoba-view".as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             return Err(last_error());
         }
+        // SAFETY: `fd >= 0` was just verified, so `fd` is a newly created file descriptor owned exclusively here.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `fd` is a valid, open, writable memfd resized to `size` bytes.
         if unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) } != 0 {
             return Err(last_error());
         }
+        // SAFETY: `fd` is open and sized to `size` bytes; mapping at a kernel-chosen address (`null_mut`) is valid and `MAP_FAILED` is checked below.
         let map = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -296,6 +301,7 @@ impl Screen for X11 {
     }
 
     fn pixels(&self) -> &[u32] {
+        // SAFETY: `self.map` is a page-aligned (`u32`-aligned) mapping of `width * height` `u32` pixels valid for `&self`, and the X server only writes to it synchronously during `grab`.
         unsafe {
             std::slice::from_raw_parts(self.map, usize::from(self.width) * usize::from(self.height))
         }
@@ -500,6 +506,7 @@ impl Screen for X11 {
             (area.y * width * 4) as u32,
         )?
         .reply()?;
+        // SAFETY: `area.y + area.height <= height` so `area.y * width..(area.y + area.height) * width` lies within the `width * height` `u32` mapping at `self.map`, `&mut self` guarantees exclusive Rust access, and `shm::get_image` has completed.
         let rows = unsafe {
             std::slice::from_raw_parts_mut(self.map.add(area.y * width), area.height * width)
         };
@@ -597,6 +604,7 @@ impl Drop for X11 {
         }
         let _ = self.conn.flush();
         let size = usize::from(self.width) * usize::from(self.height) * 4;
+        // SAFETY: `self.map` and `size` match the `mmap` call in `X11::open` and are unmapped once on drop.
         unsafe {
             libc::munmap(self.map.cast(), size);
         }

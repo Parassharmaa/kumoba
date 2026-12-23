@@ -10,6 +10,8 @@ async fn connect() -> io::Result<UnixStream> {
 
 #[cfg(target_os = "linux")]
 async fn connect() -> io::Result<UnixStream> {
+    // SAFETY: Creating a non-blocking, close-on-exec `AF_VSOCK` stream socket has no pointer
+    // preconditions; errors are checked immediately below.
     let fd = unsafe {
         libc::socket(
             libc::AF_VSOCK,
@@ -20,9 +22,12 @@ async fn connect() -> io::Result<UnixStream> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` was checked to be `>= 0` and is uniquely owned by this function.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let address =
         crate::agent::VsockAddress::new(libc::VMADDR_CID_HOST, kumoba_protocol::EGRESS_PORT);
+    // SAFETY: `fd` is a valid open vsock descriptor, and `address.as_ptr()` points to an
+    // initialized `sockaddr_vm` of `address.size()` bytes.
     let result = unsafe { libc::connect(fd.as_raw_fd(), address.as_ptr(), address.size()) };
     if result < 0 {
         let error = io::Error::last_os_error();
@@ -30,6 +35,7 @@ async fn connect() -> io::Result<UnixStream> {
             return Err(error);
         }
     }
+    // SAFETY: `fd.into_raw_fd()` transfers unique ownership of a valid non-blocking stream socket.
     let stream = UnixStream::from_std(unsafe {
         std::os::unix::net::UnixStream::from_raw_fd(fd.into_raw_fd())
     })?;

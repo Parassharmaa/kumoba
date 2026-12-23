@@ -249,10 +249,12 @@ fn numeric_host(host: &str) -> bool {
     let Ok(name) = CString::new(host) else {
         return true;
     };
+    // SAFETY: `libc::addrinfo` is a plain C struct for which all-zeroes is a valid representation.
     let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
     hints.ai_flags = libc::AI_NUMERICHOST;
     hints.ai_family = libc::AF_UNSPEC;
     let mut addresses = std::ptr::null_mut();
+    // SAFETY: `name` is a valid NUL-terminated C string, `hints` is initialized, and `addresses` is writable.
     let code = unsafe {
         libc::getaddrinfo(
             name.as_ptr(),
@@ -262,6 +264,7 @@ fn numeric_host(host: &str) -> bool {
         )
     };
     if code == 0 {
+        // SAFETY: `addresses` was returned by a successful `getaddrinfo` call and is freed once here.
         unsafe { libc::freeaddrinfo(addresses) };
     }
     code == 0

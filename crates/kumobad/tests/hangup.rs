@@ -89,6 +89,7 @@ fn a_hangup_reloads_the_tokens_and_leaves_kumobad_running() {
 
     write(&next, NEW, 0o600);
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // SAFETY: `pid` is the running `kumobad` child process spawned in this test.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
     let reloaded = next_event(&lines, &mut seen, "token_reloaded");
     assert_eq!(reloaded["ok"], true);
@@ -102,12 +103,14 @@ fn a_hangup_reloads_the_tokens_and_leaves_kumobad_running() {
     );
 
     write(&token, "short", 0o600);
+    // SAFETY: `pid` is the running `kumobad` child process spawned in this test.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
     let refused = next_event(&lines, &mut seen, "token_reloaded");
     assert_eq!(refused["ok"], false);
     assert_eq!(refused["level"], "error");
     assert!(refused["error"].as_str().unwrap().contains("32 bytes"));
 
+    // SAFETY: `pid` is the running `kumobad` child process spawned in this test.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     assert!(daemon.wait().unwrap().success());
     seen.extend(lines.iter().map(|line| parsed(&line)));

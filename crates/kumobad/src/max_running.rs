@@ -475,6 +475,7 @@ fn capped(available: u64, limit: Option<u64>) -> (r: u64)
 fn physical_memory() -> Result<u64, String> {
     let mut bytes = 0u64;
     let mut size = size_of::<u64>();
+    // SAFETY: The sysctl name is NUL-terminated and `bytes`/`size` point to valid writable locals of `size_of::<u64>()` bytes.
     let status = unsafe {
         libc::sysctlbyname(
             c"hw.memsize".as_ptr(),
@@ -496,7 +497,9 @@ fn physical_memory() -> Result<u64, String> {
 
 #[cfg(not(target_os = "macos"))]
 fn physical_memory() -> Result<u64, String> {
+    // SAFETY: `sysconf(_SC_PHYS_PAGES)` is a read-only POSIX query taking no pointers.
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query taking no pointers.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     match (u64::try_from(pages), u64::try_from(page_size)) {
         (Ok(pages), Ok(page_size)) if pages > 0 && page_size > 0 => {
@@ -518,14 +521,20 @@ pub fn host_memory() -> Result<HostMemory, String> {
 
 #[cfg(target_os = "linux")]
 fn available_cpus() -> Result<u64, String> {
+    // SAFETY: `libc::cpu_set_t` is a C bitmask struct for which all-zero bytes are valid.
     let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    // SAFETY: `set` points to valid writable `cpu_set_t` storage of `size_of::<libc::cpu_set_t>()` bytes.
     let status = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut set) };
     if status == 0
-        && let Ok(count) = u64::try_from(unsafe { libc::CPU_COUNT(&set) })
+        && let Ok(count) = u64::try_from(
+            // SAFETY: `set` was initialized by `sched_getaffinity` above and is valid to read.
+            unsafe { libc::CPU_COUNT(&set) },
+        )
         && count > 0
     {
         return Ok(count);
     }
+    // SAFETY: `sysconf(_SC_NPROCESSORS_ONLN)` is a read-only POSIX query taking no pointers.
     match u64::try_from(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }) {
         Ok(count) if count > 0 => Ok(count),
         _ => Err(format!(

@@ -691,6 +691,7 @@ mod tests {
 
         let fifo = dir.path().join("pipe");
         let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated path string inside the test tempdir.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         let writer = {
             let fifo = fifo.clone();

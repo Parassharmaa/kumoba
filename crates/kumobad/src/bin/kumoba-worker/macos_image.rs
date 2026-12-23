@@ -205,6 +205,7 @@ fn lock(directory: &Path) -> Result<File, Failure> {
         .truncate(false)
         .mode(0o600)
         .open(directory.join(".lock"))?;
+    // SAFETY: `file` is a valid open file descriptor for the duration of the `flock` call.
     if unsafe {
         libc::flock(
             std::os::fd::AsRawFd::as_raw_fd(&file),
@@ -229,9 +230,12 @@ fn restore_image(path: &Path) -> Result<Shared<Retained<VZMacOSRestoreImage>>, F
     let (sender, receiver) = mpsc::channel();
     let block = RcBlock::new(
         move |image: *mut VZMacOSRestoreImage, error: *mut NSError| {
-            let result = match (unsafe { Retained::retain(image) }, unsafe {
-                error.as_ref()
-            }) {
+            let result = match (
+                // SAFETY: Virtualization.framework passes a valid `VZMacOSRestoreImage*` or null to the completion handler.
+                unsafe { Retained::retain(image) },
+                // SAFETY: Virtualization.framework passes a valid `NSError*` or null for the duration of the callback.
+                unsafe { error.as_ref() },
+            ) {
                 (Some(image), None) => Ok(Shared(image)),
                 (_, Some(error)) => Err(ns_error(error).message),
                 (None, None) => Err("the restore image did not load".into()),
@@ -239,6 +243,7 @@ fn restore_image(path: &Path) -> Result<Shared<Retained<VZMacOSRestoreImage>>, F
             let _ = sender.send(result);
         },
     );
+    // SAFETY: `url(path)` is a valid file `NSURL` and `block` matches the completion handler signature.
     unsafe { VZMacOSRestoreImage::loadFileURL_completionHandler(&url(path), &block) };
     Ok(receiver.recv()??)
 }
@@ -247,17 +252,26 @@ fn latest() -> Result<String, Failure> {
     let (sender, receiver) = mpsc::channel();
     let block = RcBlock::new(
         move |image: *mut VZMacOSRestoreImage, error: *mut NSError| {
-            let result = match (unsafe { image.as_ref() }, unsafe { error.as_ref() }) {
-                (Some(image), None) => Ok(unsafe { image.URL() }
-                    .absoluteString()
-                    .map(|url| url.to_string())
-                    .unwrap_or_default()),
+            let result = match (
+                // SAFETY: Virtualization.framework passes a valid `VZMacOSRestoreImage*` or null for the duration of the callback.
+                unsafe { image.as_ref() },
+                // SAFETY: Virtualization.framework passes a valid `NSError*` or null for the duration of the callback.
+                unsafe { error.as_ref() },
+            ) {
+                (Some(image), None) => Ok(
+                    // SAFETY: `image` is a valid `VZMacOSRestoreImage` reference from the completion handler.
+                    unsafe { image.URL() }
+                        .absoluteString()
+                        .map(|url| url.to_string())
+                        .unwrap_or_default(),
+                ),
                 (_, Some(error)) => Err(ns_error(error).message),
                 (None, None) => Err("Apple's restore image catalog was empty".into()),
             };
             let _ = sender.send(result);
         },
     );
+    // SAFETY: `block` matches the Objective-C completion handler signature.
     unsafe { VZMacOSRestoreImage::fetchLatestSupportedWithCompletionHandler(&block) };
     Ok(receiver.recv()??)
 }
@@ -307,13 +321,18 @@ fn install(options: &Options, ipsw: &Path) -> Result<Build, Failure> {
     }
     say(&format!("loading {}", ipsw.display()));
     let image = restore_image(ipsw)?;
+    // SAFETY: `image.0` is a valid retained `VZMacOSRestoreImage`.
     let requirements = unsafe { image.0.mostFeaturefulSupportedConfiguration() }
         .ok_or("this Mac cannot run the macOS version in the restore image")?;
+    // SAFETY: `requirements` is a valid retained `VZMacOSConfigurationRequirements`.
     let model = unsafe { requirements.hardwareModel() };
+    // SAFETY: `model` is a valid retained `VZMacHardwareModel`.
     if !unsafe { model.isSupported() } {
         return Err("this Mac does not support the restore image's hardware model".into());
     }
+    // SAFETY: `requirements` is a valid retained `VZMacOSConfigurationRequirements`.
     let minimum_cpus = unsafe { requirements.minimumSupportedCPUCount() };
+    // SAFETY: `requirements` is a valid retained `VZMacOSConfigurationRequirements`.
     let minimum_memory = unsafe { requirements.minimumSupportedMemorySize() } >> 20;
     if usize::from(options.cpus) < minimum_cpus || u64::from(options.memory_mib) < minimum_memory {
         return Err(format!(
@@ -329,6 +348,7 @@ fn install(options: &Options, ipsw: &Path) -> Result<Build, Failure> {
         .mode(0o600)
         .open(&disk)?
         .set_len(options.disk_gib << 30)?;
+    // SAFETY: `url(...)` is a valid file `NSURL`, `model` is a valid `VZMacHardwareModel`, and option `1` is `AllowOverwrite`.
     unsafe {
         VZMacAuxiliaryStorage::initCreatingStorageAtURL_hardwareModel_options_error(
             VZMacAuxiliaryStorage::alloc(),
@@ -339,8 +359,14 @@ fn install(options: &Options, ipsw: &Path) -> Result<Build, Failure> {
         .map_err(|error| ns_error(&error))?;
     }
     let machine = Machine {
-        hardware_model: encode(&*unsafe { model.dataRepresentation() }),
-        machine_identifier: encode(&*unsafe { VZMacMachineIdentifier::new().dataRepresentation() }),
+        hardware_model: encode(
+            // SAFETY: `model` is a valid `VZMacHardwareModel` returning a retained `NSData`.
+            &*unsafe { model.dataRepresentation() },
+        ),
+        machine_identifier: encode(
+            // SAFETY: `VZMacMachineIdentifier::new()` creates a valid identifier returning a retained `NSData`.
+            &*unsafe { VZMacMachineIdentifier::new().dataRepresentation() },
+        ),
         cpus: options.cpus,
         memory_mib: options.memory_mib,
     };
@@ -353,13 +379,16 @@ fn install(options: &Options, ipsw: &Path) -> Result<Build, Failure> {
     let installer = vm.on_queue({
         let ipsw = url(ipsw);
         move |machine| {
-            Shared(unsafe {
-                VZMacOSInstaller::initWithVirtualMachine_restoreImageURL(
-                    VZMacOSInstaller::alloc(),
-                    machine,
-                    &ipsw,
-                )
-            })
+            Shared(
+                // SAFETY: Runs on the VM's serial dispatch queue with valid `VZVirtualMachine` and file `NSURL`.
+                unsafe {
+                    VZMacOSInstaller::initWithVirtualMachine_restoreImageURL(
+                        VZMacOSInstaller::alloc(),
+                        machine,
+                        &ipsw,
+                    )
+                },
+            )
         }
     });
     let (sender, receiver) = mpsc::channel();
@@ -367,11 +396,13 @@ fn install(options: &Options, ipsw: &Path) -> Result<Build, Failure> {
     vm.queue.exec_async(move || {
         let pending = pending;
         let block = RcBlock::new(move |error: *mut NSError| {
+            // SAFETY: Virtualization.framework passes a valid `NSError*` or null for the duration of the callback.
             let _ = sender.send(match unsafe { error.as_ref() } {
                 None => Ok(()),
                 Some(error) => Err(ns_error(error).message),
             });
         });
+        // SAFETY: Runs on the VM's serial dispatch queue with a valid installer and completion block.
         unsafe { pending.0.installWithCompletionHandler(&block) };
     });
     say("installing macOS; this takes about 15 minutes");
@@ -383,8 +414,10 @@ fn install(options: &Options, ipsw: &Path) -> Result<Build, Failure> {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let watched = Shared(installer.0.clone());
-                let done =
-                    vm.on_queue(move |_| unsafe { watched.0.progress().fractionCompleted() });
+                let done = vm.on_queue(move |_| {
+                    // SAFETY: Runs on the VM's serial dispatch queue; `watched.0` is a valid retained `VZMacOSInstaller`.
+                    unsafe { watched.0.progress().fractionCompleted() }
+                });
                 say(&format!("installing macOS: {:.0}%", done * 100.0));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -411,6 +444,7 @@ fn random_password() -> Result<String, Failure> {
 fn provisioning(password: &str) -> Result<Retained<VZMacOSVirtualMachineStartOptions>, Failure> {
     let class = AnyClass::get(c"VZMacGuestProvisioningOptions")
         .ok_or("guest provisioning needs macOS 27 or later on the host")?;
+    // SAFETY: `class` is the verified `VZMacGuestProvisioningOptions` ObjC class on macOS 27+; selectors, argument types, and the `error` out-pointer match its API.
     unsafe {
         let options: Retained<AnyObject> = msg_send![class, new];
         let _: () = msg_send![&*options, setFullName: &*NSString::from_str("Kumoba")];
@@ -619,7 +653,9 @@ fn provision(options: &Options, machine: &Machine) -> Result<(), Failure> {
     )?;
     std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700))?;
 
+    // SAFETY: `randomLocallyAdministeredAddress` takes no arguments and returns a valid `VZMACAddress`.
     let address = unsafe { VZMACAddress::randomLocallyAdministeredAddress() };
+    // SAFETY: `address` is a valid retained `VZMACAddress`.
     let mac = unsafe { address.string() }.to_string();
     let (events, stopped) = mpsc::channel();
     let disk = options.out.join("root.raw");
@@ -629,8 +665,11 @@ fn provision(options: &Options, machine: &Machine) -> Result<(), Failure> {
         None,
     );
     let start = Shared(provisioning(&password)?);
-    vm.call(move |machine, done| unsafe {
-        machine.startWithOptions_completionHandler(&start.0, done);
+    vm.call(move |machine, done| {
+        // SAFETY: Runs on the VM's serial dispatch queue with valid start options and completion block.
+        unsafe {
+            machine.startWithOptions_completionHandler(&start.0, done);
+        }
     })?;
     say(&format!(
         "first boot; waiting for the guest ({mac}) to finish setup"

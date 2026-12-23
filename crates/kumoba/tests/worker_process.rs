@@ -37,6 +37,7 @@ async fn a_worker_runs_in_its_own_process_group() {
     }
     booting.abort();
     let worker_group: i32 = pgid.trim().parse().unwrap();
+    // SAFETY: `getpgrp` has no preconditions and is always safe to call.
     let own_group = unsafe { libc::getpgrp() };
     assert_ne!(worker_group, own_group);
 }

@@ -128,6 +128,7 @@ pub fn parse_address(address: &str) -> Result<String, String> {
 
 pub fn hostname() -> Option<String> {
     let mut buffer = [0u8; 256];
+    // SAFETY: `buffer` is a valid writable byte array of length `buffer.len()`.
     if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
         return None;
     }

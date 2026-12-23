@@ -156,6 +156,7 @@ fn ensure_space(disk: &Path, needed: u64) -> io::Result<()> {
 
 fn seek(file: &File, offset: u64, whence: libc::c_int) -> io::Result<Option<u64>> {
     let offset = libc::off_t::try_from(offset).map_err(io::Error::other)?;
+    // SAFETY: `file` is a valid open file descriptor and `offset` fits in `libc::off_t`.
     let found = unsafe { libc::lseek(file.as_raw_fd(), offset, whence) };
     if found < 0 {
         let error = io::Error::last_os_error();
@@ -195,6 +196,7 @@ pub(crate) fn punch(file: &File, offset: u64, length: u64) -> io::Result<()> {
         fp_offset: libc::off_t::try_from(offset).map_err(io::Error::other)?,
         fp_length: libc::off_t::try_from(length).map_err(io::Error::other)?,
     };
+    // SAFETY: `file` is a valid open writable fd and `region` is a valid initialized `libc::fpunchhole_t`.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &region) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -225,6 +227,7 @@ mod tests {
                     contiguous: libc::off_t::try_from(stop - offset).unwrap(),
                     device_offset: libc::off_t::try_from(offset).unwrap(),
                 };
+                // SAFETY: `file` is a valid open fd and `query` matches macOS's `struct log2phys` layout.
                 let result =
                     unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &mut query) };
                 assert!(result >= 0, "{}", io::Error::last_os_error());
@@ -255,6 +258,7 @@ mod tests {
         let source = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         let target = std::ffi::CString::new(clone.as_os_str().as_bytes()).unwrap();
         assert_eq!(
+            // SAFETY: `source` and `target` are valid NUL-terminated `CString` paths in the test tempdir.
             unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), 0) },
             0,
             "{}",

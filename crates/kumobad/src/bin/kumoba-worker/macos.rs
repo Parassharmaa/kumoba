@@ -63,7 +63,9 @@ impl Machine {
 }
 
 pub struct Shared<T>(pub T);
+// SAFETY: `Shared<T>` transfers Objective-C/Virtualization objects whose access is serialized on their owning dispatch queue.
 unsafe impl<T> Send for Shared<T> {}
+// SAFETY: `Shared<T>` is never accessed concurrently across threads; callers run operations on the owning serial queue.
 unsafe impl<T> Sync for Shared<T> {}
 
 pub enum Event {
@@ -112,6 +114,7 @@ pub fn configuration(
     disk: &Path,
     network: Option<&VZMACAddress>,
 ) -> Result<Retained<VZVirtualMachineConfiguration>, Failure> {
+    // SAFETY: All Virtualization.framework objects are allocated, configured with valid `NSData`/`NSURL` values, and validated via `validateWithError()`.
     unsafe {
         let model = VZMacHardwareModel::initWithDataRepresentation(
             VZMacHardwareModel::alloc(),
@@ -209,8 +212,10 @@ define_class!(
     #[ivars = DelegateState]
     pub struct Delegate;
 
+    // SAFETY: `Delegate` subclasses `NSObject` and conforms to `NSObjectProtocol`.
     unsafe impl NSObjectProtocol for Delegate {}
 
+    // SAFETY: `Delegate` implements the `VZVirtualMachineDelegate` methods with matching Objective-C signatures.
     unsafe impl VZVirtualMachineDelegate for Delegate {
         #[unsafe(method(guestDidStopVirtualMachine:))]
         fn guest_did_stop(&self, _machine: &VZVirtualMachine) {
@@ -223,6 +228,7 @@ define_class!(
         }
     }
 
+    // SAFETY: `Delegate` implements `VZVirtioSocketListenerDelegate` with matching Objective-C signature.
     unsafe impl VZVirtioSocketListenerDelegate for Delegate {
         #[unsafe(method(listener:shouldAcceptNewConnection:fromSocketDevice:))]
         fn should_accept(
@@ -234,6 +240,7 @@ define_class!(
             let Some(egress) = self.ivars().egress.clone() else {
                 return Bool::NO;
             };
+            // SAFETY: `connection` is valid for the callback duration and `duplicate` clones its fd before returning.
             let Ok(guest) = duplicate(unsafe { connection.fileDescriptor() }) else {
                 return Bool::NO;
             };
@@ -253,6 +260,7 @@ impl Delegate {
             events: Mutex::new(events),
             egress,
         });
+        // SAFETY: `this` is freshly allocated with ivars set; calling `-[NSObject init]` completes initialization.
         unsafe { msg_send![super(this), init] }
     }
 
@@ -264,10 +272,12 @@ impl Delegate {
 }
 
 fn duplicate(fd: i32) -> std::io::Result<OwnedFd> {
+    // SAFETY: `fd` is a live socket descriptor provided by Virtualization.framework.
     let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if copy < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `copy` is a freshly duplicated, exclusively owned file descriptor (`>= 0`).
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
@@ -294,6 +304,7 @@ pub fn splice(left: OwnedFd, right: OwnedFd) {
         let mut reader = File::from(left);
         let mut writer = File::from(right);
         let _ = std::io::copy(&mut reader, &mut writer);
+        // SAFETY: `writer` is a live open socket fd owned by this thread.
         unsafe { libc::shutdown(writer.as_raw_fd(), libc::SHUT_WR) };
     }) else {
         return;
@@ -301,6 +312,7 @@ pub fn splice(left: OwnedFd, right: OwnedFd) {
     let mut reader = File::from(right_reader);
     let mut writer = File::from(left_writer);
     let _ = std::io::copy(&mut reader, &mut writer);
+    // SAFETY: `writer` is a live open socket fd owned by this thread.
     unsafe { libc::shutdown(writer.as_raw_fd(), libc::SHUT_WR) };
     let _ = forward.join();
 }
@@ -326,6 +338,7 @@ impl Vm {
         let on_queue = queue.clone();
         queue.exec_sync(move || {
             let configuration = configuration;
+            // SAFETY: Runs on `on_queue` with a validated `VZVirtualMachineConfiguration` and serial `DispatchQueue`.
             let machine = unsafe {
                 VZVirtualMachine::initWithConfiguration_queue(
                     VZVirtualMachine::alloc(),
@@ -335,14 +348,18 @@ impl Vm {
             };
             let listening = egress.is_some();
             let delegate = Delegate::new(events, egress);
+            // SAFETY: Runs on the VM's serial dispatch queue; `delegate` is retained by `Vm` for `machine`'s lifetime.
             unsafe { machine.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
-            let listener = listening.then(|| unsafe {
-                let listener = VZVirtioSocketListener::new();
-                listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-                if let Some(device) = socket_device(&machine) {
-                    device.setSocketListener_forPort(&listener, EGRESS_PORT);
+            let listener = listening.then(|| {
+                // SAFETY: Runs on the VM's serial dispatch queue; `delegate` and `listener` are retained by `Vm`.
+                unsafe {
+                    let listener = VZVirtioSocketListener::new();
+                    listener.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+                    if let Some(device) = socket_device(&machine) {
+                        device.setSocketListener_forPort(&listener, EGRESS_PORT);
+                    }
+                    listener
                 }
-                listener
             });
             let _ = sender.send(Shared((machine, delegate, listener)));
         });
@@ -367,6 +384,7 @@ impl Vm {
             let machine = machine;
             let operation = operation;
             let block = RcBlock::new(move |error: *mut NSError| {
+                // SAFETY: Virtualization.framework passes a valid `NSError*` or null for the duration of the callback.
                 let result = match unsafe { error.as_ref() } {
                     None => Ok(()),
                     Some(error) => Err(ns_error(error)),
@@ -400,27 +418,36 @@ impl Vm {
         let machine = Shared(self.machine.0.clone());
         self.queue.exec_async(move || {
             let machine = machine;
+            // SAFETY: Runs on the VM's serial dispatch queue.
             if unsafe { machine.0.state() } != State::Running {
                 let _ = sender.send(Err("the virtual machine is not running".into()));
                 return;
             }
+            // SAFETY: Runs on the VM's serial dispatch queue.
             let Some(device) = (unsafe { socket_device(&machine.0) }) else {
                 let _ = sender.send(Err("the virtual machine has no socket device".into()));
                 return;
             };
             let block = RcBlock::new(
                 move |connection: *mut VZVirtioSocketConnection, error: *mut NSError| {
-                    let result = match (unsafe { connection.as_ref() }, unsafe { error.as_ref() }) {
-                        (Some(connection), None) => {
-                            duplicate(unsafe { connection.fileDescriptor() })
-                                .map_err(|error| error.to_string())
-                        }
+                    let result = match (
+                        // SAFETY: Virtualization.framework passes a valid `VZVirtioSocketConnection*` or null for the duration of the callback.
+                        unsafe { connection.as_ref() },
+                        // SAFETY: Virtualization.framework passes a valid `NSError*` or null for the duration of the callback.
+                        unsafe { error.as_ref() },
+                    ) {
+                        (Some(connection), None) => duplicate(
+                            // SAFETY: `connection` is valid for the callback duration and `duplicate` clones its fd.
+                            unsafe { connection.fileDescriptor() },
+                        )
+                        .map_err(|error| error.to_string()),
                         (_, Some(error)) => Err(ns_error(error).message),
                         (None, None) => Err("no connection".into()),
                     };
                     let _ = sender.send(result);
                 },
             );
+            // SAFETY: Runs on the VM's serial dispatch queue with a valid socket device and completion block.
             unsafe { device.connectToPort_completionHandler(port, &block) };
         });
         match receiver.recv_timeout(CONNECT_TIMEOUT) {
@@ -435,69 +462,106 @@ impl Vm {
     }
 
     pub fn start(&self) -> Result<(), VmError> {
-        self.call(|machine, done| unsafe { machine.startWithCompletionHandler(done) })
+        self.call(|machine, done| {
+            // SAFETY: Runs on the VM's serial dispatch queue with a valid completion block.
+            unsafe { machine.startWithCompletionHandler(done) }
+        })
     }
 
     fn pause(&self) -> Result<(), Failure> {
-        if self.on_queue(|vm| unsafe { vm.state() == State::Paused }) {
+        if self.on_queue(|vm| {
+            // SAFETY: Runs on the VM's serial dispatch queue.
+            unsafe { vm.state() == State::Paused }
+        }) {
             return Ok(());
         }
-        if !self.on_queue(|vm| unsafe { vm.canPause() }) {
+        if !self.on_queue(|vm| {
+            // SAFETY: Runs on the VM's serial dispatch queue.
+            unsafe { vm.canPause() }
+        }) {
             return Err("the virtual machine cannot pause in its current state".into());
         }
         crate::macos_screen::before_pause(self);
-        self.call(|vm, done| unsafe { vm.pauseWithCompletionHandler(done) })?;
+        self.call(|vm, done| {
+            // SAFETY: Runs on the VM's serial dispatch queue with a valid completion block.
+            unsafe { vm.pauseWithCompletionHandler(done) }
+        })?;
         Ok(())
     }
 
     fn resume(&self) -> Result<(), VmError> {
-        if self.on_queue(|vm| unsafe { vm.state() == State::Running }) {
+        if self.on_queue(|vm| {
+            // SAFETY: Runs on the VM's serial dispatch queue.
+            unsafe { vm.state() == State::Running }
+        }) {
             return Ok(());
         }
-        if !self.on_queue(|vm| unsafe { vm.canResume() }) {
+        if !self.on_queue(|vm| {
+            // SAFETY: Runs on the VM's serial dispatch queue.
+            unsafe { vm.canResume() }
+        }) {
             return Err(VmError {
                 message: "the virtual machine cannot resume in its current state".into(),
                 limit: false,
             });
         }
-        self.call(|vm, done| unsafe { vm.resumeWithCompletionHandler(done) })
+        self.call(|vm, done| {
+            // SAFETY: Runs on the VM's serial dispatch queue with a valid completion block.
+            unsafe { vm.resumeWithCompletionHandler(done) }
+        })
     }
 
     fn restore(&self, path: PathBuf) -> Result<(), VmError> {
-        self.call(move |vm, done| unsafe {
-            vm.restoreMachineStateFromURL_completionHandler(&url(&path), done);
+        self.call(move |vm, done| {
+            // SAFETY: Runs on the VM's serial dispatch queue with a valid file `NSURL` and completion block.
+            unsafe {
+                vm.restoreMachineStateFromURL_completionHandler(&url(&path), done);
+            }
         })?;
         // Restore leaves the machine paused. Bind the host's egress listener
         // to the restored device before guest processes can reconnect.
         if let Some(listener) = self.listener.0.clone() {
-            self.on_queue(move |vm| unsafe {
-                let device = socket_device(vm).ok_or_else(|| VmError {
-                    message: "restored virtual machine has no socket device".into(),
-                    limit: false,
-                })?;
-                device.setSocketListener_forPort(&listener, EGRESS_PORT);
-                Ok::<(), VmError>(())
+            self.on_queue(move |vm| {
+                // SAFETY: Runs on the VM's serial dispatch queue; `listener` is retained by `Vm`.
+                unsafe {
+                    let device = socket_device(vm).ok_or_else(|| VmError {
+                        message: "restored virtual machine has no socket device".into(),
+                        limit: false,
+                    })?;
+                    device.setSocketListener_forPort(&listener, EGRESS_PORT);
+                    Ok::<(), VmError>(())
+                }
             })?;
         }
         self.resume()
     }
 
     fn save(&self, path: PathBuf) -> Result<(), Failure> {
-        if !self.on_queue(|vm| unsafe { vm.state() == State::Paused }) {
+        if !self.on_queue(|vm| {
+            // SAFETY: Runs on the VM's serial dispatch queue.
+            unsafe { vm.state() == State::Paused }
+        }) {
             return Err("pause the virtual machine before saving it".into());
         }
-        self.call(move |vm, done| unsafe {
-            vm.saveMachineStateToURL_completionHandler(&url(&path), done);
+        self.call(move |vm, done| {
+            // SAFETY: Runs on the VM's serial dispatch queue while paused, with a valid file `NSURL` and completion block.
+            unsafe {
+                vm.saveMachineStateToURL_completionHandler(&url(&path), done);
+            }
         })?;
         Ok(())
     }
 
     pub fn stop(&self) -> Result<(), VmError> {
-        self.call(|machine, done| unsafe { machine.stopWithCompletionHandler(done) })
+        self.call(|machine, done| {
+            // SAFETY: Runs on the VM's serial dispatch queue with a valid completion block.
+            unsafe { machine.stopWithCompletionHandler(done) }
+        })
     }
 }
 
 unsafe fn socket_device(machine: &VZVirtualMachine) -> Option<Retained<VZVirtioSocketDevice>> {
+    // SAFETY: Caller guarantees this runs on `machine`'s serial dispatch queue.
     let devices = unsafe { machine.socketDevices() };
     devices
         .firstObject()?
@@ -542,7 +606,10 @@ fn own_identifier(directory: &Path) -> Result<String, Failure> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let identifier = encode(&*unsafe { VZMacMachineIdentifier::new().dataRepresentation() });
+    let identifier = encode(
+        // SAFETY: `VZMacMachineIdentifier::new()` creates a fresh valid identifier returning a retained `NSData`.
+        &*unsafe { VZMacMachineIdentifier::new().dataRepresentation() },
+    );
     let temporary = directory.join(".identifier");
     std::fs::write(&temporary, &identifier)?;
     File::open(&temporary)?.sync_all()?;
@@ -633,6 +700,7 @@ pub fn run(config: &WorkerConfig, source: &Path) -> Result<(), Failure> {
     };
     let configuration = configuration(&machine, directory, &config.disk, None)?;
     // Failure here must not prevent a cold boot or an in-memory pause.
+    // SAFETY: `configuration` is a validated `VZVirtualMachineConfiguration` instance.
     let unsupported = unsafe { configuration.validateSaveRestoreSupportWithError() }
         .err()
         .map(|error| {

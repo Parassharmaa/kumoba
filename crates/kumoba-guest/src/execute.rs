@@ -34,6 +34,8 @@ struct ProcessGroup {
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if self.armed {
+            // SAFETY: `self.pid` is the positive process group ID of the child spawned with
+            // `process_group(0)` and not yet disarmed.
             unsafe { libc::kill(-self.pid, libc::SIGKILL) };
         }
     }
@@ -110,6 +112,8 @@ impl Forwarder {
 
 fn buffered(fd: RawFd) -> io::Result<usize> {
     let mut count: libc::c_int = 0;
+    // SAFETY: `fd` is an open pipe descriptor from the caller's live reader, and `&mut count` is a
+    // valid writable `c_int` pointer for `FIONREAD`.
     if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut count) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -257,6 +261,8 @@ pub(crate) async fn exec(stream: &mut UnixStream, request: ExecRequest) -> io::R
             .env("HOME", &user.home)
             .env("USER", &user.name)
             .env("LOGNAME", &user.name);
+        // SAFETY: `owner.become_in_child` only invokes credential-switching syscalls using
+        // pre-allocated data, without touching parent locks or heap state.
         unsafe {
             command.pre_exec(move || owner.become_in_child());
         }
@@ -358,6 +364,8 @@ pub(crate) async fn exec(stream: &mut UnixStream, request: ExecRequest) -> io::R
             Ok(())
         }
         outcome => {
+            // SAFETY: `group.pid` is the positive process group ID of the still-unreaped child
+            // spawned with `process_group(0)`.
             unsafe { libc::kill(-group.pid, libc::SIGKILL) };
             let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
             if outcome.is_none() && wire_idle {
