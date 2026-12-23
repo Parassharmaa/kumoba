@@ -231,7 +231,8 @@ async fn as_user(guest: &impl Guest, id: &str, user: Option<String>) -> ApiResul
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Guarded<T> {
-    /// Latest screenshot or ui-tree `stateId`. Observe again after input or a `stale_state` error.
+    #[allow(clippy::doc_markdown)]
+    /// Latest screenshot or ui-tree stateId. Observe again after input or a stale_state error.
     state_id: Option<String>,
     #[serde(flatten)]
     input: T,
