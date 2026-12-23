@@ -37,7 +37,7 @@ export function Ownership({ lang, product }: { lang: Lang; product: Alternative 
   ];
   return (
     <figure>
-      <svg className={s.graph} viewBox="0 0 544 230" role="img" aria-label={`API — ${api}, VM — ${vm}`}>
+      <svg className={s.graph} viewBox="0 0 544 230" role="img" aria-label={`API: ${api}, VM: ${vm}`}>
         <ArtworkDefs id="ownership" />
         <Grid id="ownership" />
         {selected === 3 && (

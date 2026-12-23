@@ -88,13 +88,18 @@ kumoba create --image default --start
 
 ## How the fleet places sandboxes
 
-A create with `"start": true` and `POST /v1/run` go to a host that:
+A `create` with `"start": true` or a `POST /v1/run` routes to a host that:
 
-- answered its last health checks, is not draining and runs a version the fleet takes;
-- serves the image;
-- carries every label in the request's `placement`, such as `"placement": {"zone": "a"}`.
+- passes health checks, is not draining, and runs a compatible version;
+- serves the requested image;
+- carries every label in `placement` (for example, `"placement": {"zone": "a"}`).
 
-Among those it takes the one with the most free running slots, trying hosts that report free disk above their `KUMOBAD_MIN_FREE_DISK_MIB` before those that do not, so a host that would have to prune is tried last. When that host answers 429 because it filled up meanwhile, or 507 `disk_full` because its disk is short, the fleet tries the next one at once; when every host it tried was short of disk it answers 507 `disk_full` at once, even with `waitMs`, and names those hosts in `diskFullHosts` (503 `host_unavailable` when some hosts did not answer). See [Free disk on a host](#free-disk-on-a-host). When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. For a macOS image the fleet skips hosts whose macOS slots are all taken and ranks the rest by their free macOS slots, from the image's `kind` in `/v1/info`. A host on the previous kumoba version reports no `kind`; the fleet ranks it by its running slots and lets its own 429 move the request on. Hosts with `KUMOBAD_ADMIT_BY_MEMORY=1` report a memory budget, and for a Linux image the fleet uses it: it skips hosts whose whole budget is smaller than the sandbox's `memoryMib` (4096 when the create names none), and ranks the rest by the smaller of their free slots and how many such sandboxes their free memory holds, so a host whose memory is taken is not tried first. A host whose budget is full answers 429 and one too small for the sandbox answers 422 `exceeds_host_memory`; either way the fleet moves on. When no host's budget can ever hold the sandbox, the fleet answers 422 `exceeds_host_memory` at once, even with `waitMs`.
+### Ranking and failover
+
+- **Slot and disk priority.** Eligible hosts are ranked by free running slots, prioritizing hosts with free disk above `KUMOBAD_MIN_FREE_DISK_MIB` so hosts that would need pruning are tried last. A `create` without `start` picks the host with the most free slots.
+- **macOS images.** For macOS images (`kind` in `/v1/info`), hosts with no free macOS slots are skipped and remaining hosts are ranked by free macOS slots.
+- **Memory admission.** For Linux images on hosts with `KUMOBAD_ADMIT_BY_MEMORY=1`, hosts whose total budget is smaller than `memoryMib` (default `4096`) are skipped, and the rest are ranked by `min(free slots, free memory / memoryMib)`. If no host can ever hold the sandbox, the fleet returns `422 exceeds_host_memory` immediately (even with `waitMs`).
+- **Retries and errors.** If the selected host answers `429` (full) or `507 disk_full`, the fleet immediately tries the next host. If every matching host is short of disk, it returns `507 disk_full` with `diskFullHosts` immediately (or `503 host_unavailable` if some hosts did not answer). If all hosts are at slot capacity, it returns `429 capacity` (`Retry-After: 5`), or retries every 250 ms until `waitMs` expires.
 
 ## Health, drain and versions
 
@@ -156,7 +161,7 @@ A host whose `/v1/info` reports a different `hostId` than the one it was added w
 
 ## Free disk on a host
 
-A create that every matching host refuses for disk answers 507 `disk_full` with `diskFullHosts`, the ids of those hosts. Prune their old stopped sandboxes through the fleet, then create again. A host with `KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS` set does this itself: it deletes its own old stopped sandboxes until the create fits, so it answers 507 only when those could not make room (see [Configuration](/configuration#daemon-kumobad)). With `KUMOBA_URL` pointing at the fleet:
+When every matching host rejects a create with `507 disk_full`, the response lists them in `diskFullHosts`. Prune old stopped sandboxes through the fleet (with `KUMOBA_URL` pointing at the fleet), or enable automatic pruning per host with `KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS` ([Configuration](/configuration#daemon-kumobad)):
 
 ```sh
 kumoba prune-stopped --older-than-ms 86400000 --host HOST_ID --dry-run   # list what would go
@@ -164,7 +169,9 @@ kumoba prune-stopped --older-than-ms 86400000 --host HOST_ID             # delet
 kumoba prune-stopped --older-than-ms 86400000                            # every host
 ```
 
-The fleet runs each host's own prune, so a host keeps the safety it has alone: it leaves running, booting and busy sandboxes and creates that have not answered yet, deletes only sandboxes stopped for at least `--older-than-ms`, and with `--dry-run` deletes nothing. The reply lists what went, with fleet ids, the bytes freed per host under `hosts`, and under `failedHosts` every host that did not prune and why. A host with `"mayHavePruned": true` got the request but its answer was lost, or took longer than 30 s when pruning every host, so some of its sandboxes may be gone; its `deleted` events in `GET /v1/events` show which, and pruning it alone with `--host` waits for its whole answer. The fleet answers 200 when any host pruned and 503 `host_unavailable` when none did. Running it again is safe. `kumoba.pruneStopped({ olderThanMs, host })` is the TypeScript form.
+- Each host applies its own safety rules: running, booting, and busy sandboxes are left untouched, only sandboxes stopped for at least `--older-than-ms` are deleted, and `--dry-run` changes nothing.
+- The response lists deleted fleet IDs, freed bytes per host under `hosts`, and any unreachable hosts under `failedHosts`.
+- If a host reports `"mayHavePruned": true` (lost reply or 30 s timeout during a fleet-wide prune), check its `deleted` events in `GET /v1/events` or re-run with `--host`. The operation is idempotent (`kumoba.pruneStopped({ olderThanMs, host })` in TypeScript).
 
 ## Metrics
 

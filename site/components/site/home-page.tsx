@@ -28,7 +28,7 @@ const projectLinks = [
     label: "Project",
     items: [
       { text: "GitHub", url: repoUrl },
-      { text: "Changelog", url: "/changelog" },
+      { text: `Changelog (${release})`, url: "/changelog" },
       { text: "Security", url: "/security" },
       { text: "Verification", url: "/verification" },
     ],
@@ -53,22 +53,6 @@ export function HomePage({ lang }: { lang: Lang }) {
       <JsonLd data={softwareData(lang)} />
       <section className={landing.hero}>
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <Link
-              href="/changelog"
-              className={landing.badge}
-            >
-              <span aria-hidden="true" className={landing.dot} />
-              {release} · {copy.badge}
-            </Link>
-            <Link
-              href={verificationUrl}
-              className={landing.badge}
-            >
-              <span aria-hidden="true" className={landing.dot} />
-              {copy.verificationBadge} →
-            </Link>
-          </div>
           <h1 className={landing.title}>{copy.heading}</h1>
           <p className={landing.lead}>{copy.tagline}</p>
           <div className="mt-7 max-w-xl">
@@ -81,12 +65,6 @@ export function HomePage({ lang }: { lang: Lang }) {
             <Link href={copy.secondary.url} className={landing.secondary}>
               {copy.secondary.text}
             </Link>
-            <a href={repoUrl} className="k-button inline-flex min-h-11 items-center gap-2 rounded-xl border bg-fd-background px-5 text-[15px] font-semibold">
-              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-                <path d="M12 2.5l2.9 6.1 6.6.8-4.9 4.6 1.3 6.5L12 17.3l-5.9 3.2 1.3-6.5L2.5 9.4l6.6-.8z" />
-              </svg>
-              {copy.star}
-            </a>
           </div>
         </div>
         <SceneFigure name="lattice" label={copy.heroAlt} className="k-hero-figure" pad={40} />
@@ -124,11 +102,9 @@ export function HomePage({ lang }: { lang: Lang }) {
               </Link>
             )}
             {section.scene === "boundary" && (
-              <div className="mt-5">
-                <Link href={verificationUrl} className={landing.secondary}>
-                  {copy.verificationCta} →
-                </Link>
-              </div>
+              <Link href={verificationUrl} className="mt-4 inline-block font-medium text-fd-primary hover:underline">
+                {copy.verificationLink} →
+              </Link>
             )}
             {section.scene === "anywhere" && (
               <Link href={localePath(lang, "/enterprise")} className="mt-4 inline-block font-medium text-fd-primary hover:underline">
@@ -195,7 +171,7 @@ export function HomePage({ lang }: { lang: Lang }) {
       <FieldLinks lang={lang} />
 
       <footer className="border-t py-10 text-center text-sm text-fd-muted-foreground">
-        <p>{copy.footer}</p>
+        <p>{release} · {copy.footer}</p>
         <p className="mt-1">kumoba contributors</p>
       </footer>
       <SceneMotion />

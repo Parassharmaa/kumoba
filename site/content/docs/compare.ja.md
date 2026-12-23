@@ -40,7 +40,7 @@ microsandboxは設計がもっとも近いツールです。独自のLinuxカー
 
 ## kumobaとDockerの違い
 
-Dockerのコンテナはホストのカーネルを共有します。これはDocker自身のドキュメントにも書かれています。kumobaのサンドボックスは独自のカーネルを持つVMで、サンドボックスごとの[ネットワークのルール(英語)](/guide/network)、ゲストから見えない[シークレット(英語)](/guide/secrets)、デスクトップがそろっています。信頼できるコードなら、多くの場合コンテナで足り、Dockerのほうが手軽です。DockerにはDocker Sandboxesもあります。コーディングエージェントをmacOS、Windows、Linux上のローカルのmicroVMで動かし、ネットワークポリシーと、ホストのプロキシが入れる認証情報を備えています。利用にはDockerへのサインインが必要です。
+Dockerのコンテナはホストのカーネルを共有します。これはDocker自身のドキュメントにも書かれています。kumobaのサンドボックスは独自のカーネルを持つVMで、サンドボックスごとの[ネットワークのルール](/ja/guide/network)、ゲストから見えない[シークレット](/ja/guide/secrets)、デスクトップがそろっています。信頼できるコードなら、多くの場合コンテナで足り、Dockerのほうが手軽です。DockerにはDocker Sandboxesもあります。コーディングエージェントをmacOS、Windows、Linux上のローカルのmicroVMで動かし、ネットワークポリシーと、ホストのプロキシが入れる認証情報を備えています。利用にはDockerへのサインインが必要です。
 
 ## kumobaとFirecrackerの違い
 

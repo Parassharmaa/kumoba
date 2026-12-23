@@ -95,10 +95,7 @@ export function EnterprisePage({ lang }: { lang: Lang }) {
     <div className={`${landing.page} ${s.page}`}>
       <section className={landing.hero}>
         <div className="min-w-0">
-          <a href="#support" className={landing.badge}>
-            <span aria-hidden="true" className={landing.dot} />
-            {ja ? "法人向けサポート" : "Enterprise support"}
-          </a>
+          <p className={s.eyebrow}>{ja ? "法人向けサポート" : "Enterprise support"}</p>
           <h1 className={landing.title}>
             {ja
               ? "自社環境で動かす、AIエージェントのためのVM。"

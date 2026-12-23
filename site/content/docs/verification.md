@@ -3,19 +3,15 @@ title: Formal verification
 description: "How kumoba uses Verus to mathematically prove VM isolation, virtio DMA bounds, host-folder confinement, snapshot safety, egress blocks and secret redaction on every commit."
 ---
 
-Unit tests check a handful of examples. Formal verification checks every possible input.
+kumoba uses [Verus](https://github.com/verus-lang/verus) to write mathematical specifications directly alongside the Rust code that guards the host-guest boundary. On every commit, the [`verus proofs`](https://github.com/Parassharmaa/kumoba/actions/workflows/ci.yml) CI job translates those functions and their specifications into logic and asks the Z3 SMT solver to prove that the implementation cannot violate them at compile time, with zero runtime overhead.
 
-kumoba uses [Verus](https://github.com/verus-lang/verus) to write mathematical specifications directly alongside the Rust code that guards the host–guest boundary. On every commit, the [`verus proofs`](https://github.com/Parassharmaa/kumoba/actions/workflows/ci.yml) CI job translates those functions and their specifications into logic and asks the Z3 SMT solver to prove that the implementation cannot violate them—at compile time, with zero runtime overhead.
+## Why verify the boundary
 
-## In plain terms
+When an AI agent runs untrusted code inside a sandbox, host safety depends on the small boundary layer between the VM and the host machine: memory maps, virtual device rings, shared-folder path checks, outbound network filters, and secret redaction. Verifying those invariants mathematically complements testing and code review:
 
-When an AI agent runs untrusted code inside a sandbox, the code you are most worried about is the small boundary layer that sits between the VM and your host machine: memory maps, virtual device rings, shared-folder path checks, outbound network filters and secret redaction.
-
-Instead of relying only on tests and code review for those rules, kumoba proves them:
-
-- **For coding-agent users**: host folders cannot be escaped via crafted paths or symlinks, secrets cannot leak out of streaming responses, and outbound traffic cannot slip into private networks or cloud metadata endpoints.
-- **For platform and infrastructure engineers**: kumoba's built-in Rust VMM (`kumoba-vmm`) carries its own machine-checked invariants for memory layout, virtqueues, vsock credits, block bounds and snapshots—with zero external `libkrun` C patches to maintain.
-- **For security reviewers and enterprise teams**: every proof is open source, checked automatically in CI on every pull request, and reproducible locally in under two minutes with one command.
+- **Coding-agent users**: host folders cannot be escaped via crafted paths or symlinks, secrets cannot leak out of streaming responses, and outbound traffic cannot reach private networks or cloud metadata endpoints.
+- **Platform and infrastructure engineers**: kumoba's built-in Rust VMM (`kumoba-vmm`) carries machine-checked invariants for memory layout, virtqueues, vsock credits, block bounds, and snapshots without external `libkrun` C patches to maintain.
+- **Security reviewers and enterprise teams**: every proof is open source, checked automatically in CI on every pull request, and reproducible locally in under two minutes.
 
 ## What is proved today
 

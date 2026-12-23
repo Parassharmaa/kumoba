@@ -26,10 +26,10 @@ export function Contact({ lang }: { lang: Lang }) {
     const text = [
       field("topic"),
       field("workload"),
-      field("company") && (ja ? "会社名　" : "Company — ") + field("company"),
-      (ja ? "返信先　" : "Reply to — ") + field("email"),
-      (ja ? "導入先　" : "Environment — ") + field("target"),
-      field("slots") && (ja ? "同時実行数　" : "Peak sandboxes — ") + field("slots"),
+      field("company") && (ja ? "会社名: " : "Company: ") + field("company"),
+      (ja ? "返信先: " : "Reply to: ") + field("email"),
+      (ja ? "導入先: " : "Environment: ") + field("target"),
+      field("slots") && (ja ? "同時実行数: " : "Peak sandboxes: ") + field("slots"),
     ]
       .filter(Boolean)
       .join("\n");
@@ -112,7 +112,7 @@ export function Contact({ lang }: { lang: Lang }) {
             {message}
           </pre>
           <div className={s.links}>
-            <a className={landing.primary} href={draft("Kumoba Enterprise — " + message.split("\n")[0], message)}>
+            <a className={landing.primary} href={draft("Kumoba Enterprise: " + message.split("\n")[0], message)}>
               {ja ? "メールを開く" : "Open email app"} ↗
             </a>
             <button

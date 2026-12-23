@@ -20,12 +20,12 @@ Each sandbox is a real VM that boots in under a second, and the default image co
 
 ## Why kumoba
 
-- **Your agent gets a computer.** Plain CLI commands take a screenshot, list the buttons on screen, click and type, so any coding agent with a shell can use a Linux desktop with Chromium. You watch every step live in your browser.
-- **Real VMs that start fast.** Each sandbox is a hardware-isolated VM with its own kernel, powered by Kumoba's built-in Rust VMM (`kumoba-vmm`) on Linux KVM and Apple silicon. It boots and runs its first command in under a second.
-- **Formally verified security boundaries.** Critical isolation code—guest memory layout, virtio DMA rings, host-folder confinement, snapshots, network blocks and streaming secret redaction—is mathematically proved with [Verus](https://kumoba.dev/verification) (828 proof obligations checked in CI on every commit, zero runtime overhead).
-- **Safe by default.** Egress allowlists, secrets that never enter the VM, and a log of every connection.
-- **Runs where you are.** One daemon on your laptop, your servers or your cloud, with no account and no hosted service. On an Apple silicon Mac, a sandbox can run macOS too.
-- **Built for agents.** Every CLI command has a JSON Schema and returns the guest's exit code, and a failed one prints the next command to run.
+- **A desktop your agent can drive.** Plain CLI commands take screenshots, read the UI tree, click, and type on a Linux desktop with Chromium while you watch live in your browser.
+- **Fast, isolated VMs.** Each sandbox runs on kumoba's built-in Rust VMM (`kumoba-vmm`) with its own kernel on Linux KVM or Apple silicon, booting and running its first command in under a second.
+- **Formally verified security boundaries.** Core isolation code (guest memory layout, virtio DMA rings, host-folder confinement, snapshots, network blocks, and streaming secret redaction) is proved in [Verus](https://kumoba.dev/verification) on every commit with zero runtime overhead.
+- **Strict network and secret controls.** Per-sandbox egress allowlists, host-held secrets that never enter guest memory, and a full connection log.
+- **Self-hosted anywhere.** Run one daemon on your laptop, servers, or cloud with no account required. On Apple silicon, sandboxes can run macOS too.
+- **Agent-friendly CLI and MCP.** Every command exposes a JSON Schema, returns the guest exit code, and prints a next-step hint on errors.
 
 ## Quick start
 
