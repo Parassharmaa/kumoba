@@ -29,6 +29,7 @@ export function SceneFigure({
       aria-label={label}
       data-scene={name}
       data-labels={JSON.stringify(labels)}
+      // biome-ignore lint/security/noDangerouslySetInnerHtml: static SVG built from XML-escaped scene primitives
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );

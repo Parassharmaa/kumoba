@@ -27,4 +27,5 @@ npm ci --no-fund --no-audit
 npm run lint
 npm run typecheck
 cd ../..
+./sdk/typescript/node_modules/.bin/biome lint --config-path site/biome.json --diagnostic-level=warn --error-on-warnings site/app site/components site/lib
 bash scripts/build-site.sh

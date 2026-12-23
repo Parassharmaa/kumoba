@@ -107,13 +107,13 @@ export function glowDefs(id: string): string {
   return `<radialGradient id="${id}-glow"><stop offset="0" style="stop-color:var(--k-glow);stop-opacity:0.35"/><stop offset="1" style="stop-color:var(--k-glow);stop-opacity:0"/></radialGradient>`;
 }
 
-function escape(value: string | number): string {
+function escapeXml(value: string | number): string {
   return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 }
 
 export function renderOp(op: Op): string {
   const attrs = Object.entries(op.attrs)
-    .map(([key, value]) => `${key}="${escape(value)}"`)
+    .map(([key, value]) => `${key}="${escapeXml(value)}"`)
     .join(" ");
-  return op.text === undefined ? `<${op.tag} ${attrs}/>` : `<${op.tag} ${attrs}>${escape(op.text)}</${op.tag}>`;
+  return op.text === undefined ? `<${op.tag} ${attrs}/>` : `<${op.tag} ${attrs}>${escapeXml(op.text)}</${op.tag}>`;
 }

@@ -79,7 +79,7 @@ export function Calculator({ lang }: { lang: Lang }) {
   }
   return (
     <>
-      <div className={s.presets} role="group" aria-label={ja ? "構成例" : "Example workloads"}>
+      <fieldset className={s.presets} aria-label={ja ? "構成例" : "Example workloads"}>
         {[
           { name: ja ? "小規模" : "Small team", host: 0, base: 3, peak: 3, extra: "17" },
           { name: ja ? "変動負荷" : "Burst traffic", host: 1, base: 7, peak: 14, extra: "17" },
@@ -107,7 +107,7 @@ export function Calculator({ lang }: { lang: Lang }) {
             {item.name} · {item.peak}
           </button>
         ))}
-      </div>
+      </fieldset>
       <div className={s.calc}>
         <div className={s.controls}>
           <label>

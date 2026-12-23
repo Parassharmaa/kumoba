@@ -1,0 +1,19 @@
+{
+  "$schema": "../sdk/typescript/node_modules/@biomejs/biome/configuration_schema.json",
+  "root": false,
+  "css": {
+    "parser": {
+      "cssModules": true,
+      "tailwindDirectives": true
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "style": {
+        "noDescendingSpecificity": "off"
+      }
+    }
+  }
+}

@@ -85,7 +85,9 @@ html {
 }
 
 html > body[data-scroll-locked] {
+  /* biome-ignore lint/complexity/noImportantStyles: overrides Radix inline scroll-lock padding */
   margin-right: 0 !important;
+  /* biome-ignore lint/complexity/noImportantStyles: overrides Radix inline scroll-lock variable */
   --removed-body-scroll-bar-size: 0px !important;
 }
 

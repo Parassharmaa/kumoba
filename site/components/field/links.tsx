@@ -7,9 +7,12 @@ export function FieldLinks({ lang, current }: { lang: Lang; current?: Topic }) {
   const t = translate(lang);
   return (
     <section id="explore" className={s.explore} aria-label={t(["Explore Kumoba", "Kumobaを知る"])}>
-      {([solutions, alternatives] as const).map((set, i) => (
-        <div key={i}>
-          <h2>{i === 0 ? t(["Use cases", "活用例"]) : t(["Comparisons", "製品比較"])}</h2>
+      {[
+        { key: "solutions", heading: t(["Use cases", "活用例"]), set: solutions },
+        { key: "alternatives", heading: t(["Comparisons", "製品比較"]), set: alternatives },
+      ].map(({ key, heading, set }) => (
+        <div key={key}>
+          <h2>{heading}</h2>
           {set
             .filter((id) => id !== current)
             .map((id) => (

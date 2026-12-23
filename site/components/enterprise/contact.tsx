@@ -102,7 +102,7 @@ export function Contact({ lang }: { lang: Lang }) {
         </button>
       </form>
       {message && (
-        <div className={s.draft} role="region" aria-label={ja ? "下書き" : "Draft"}>
+        <section className={s.draft} aria-label={ja ? "下書き" : "Draft"}>
           <p role="status">
             {ja
               ? "まだ送信されていません。メールアプリで送信してください。"
@@ -136,7 +136,7 @@ export function Contact({ lang }: { lang: Lang }) {
               {ja ? "選択した本文を手動でコピーしてください。" : "Copy the selected text manually."}
             </small>
           )}
-        </div>
+        </section>
       )}
       <p className={s.direct}>
         {ja ? "直接のお問い合わせ" : "Email us directly"}{" "}

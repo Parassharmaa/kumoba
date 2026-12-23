@@ -112,13 +112,13 @@ export function Architecture({ lang }: { lang: Lang }) {
       <Network route={route} ja={ja} />
       <figcaption>
         <h2>{ja ? "通信経路を確認する" : "Follow a connection"}</h2>
-        <div className={styles.tabs} role="group" aria-label={ja ? "通信経路" : "Connection type"}>
+        <fieldset className={styles.tabs} aria-label={ja ? "通信経路" : "Connection type"}>
           {labels.map((label, i) => (
-            <button key={i} type="button" aria-pressed={route === i} onClick={() => setRoute(i)}>
+            <button key={label} type="button" aria-pressed={route === i} onClick={() => setRoute(i)}>
               {label}
             </button>
           ))}
-        </div>
+        </fieldset>
         <p aria-live="polite">{paths[route][ja ? 2 : 1]}</p>
       </figcaption>
     </figure>
