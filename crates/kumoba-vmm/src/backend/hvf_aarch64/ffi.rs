@@ -33,6 +33,9 @@ pub const HV_REG_FPCR: hv_reg_t = 32;
 pub const HV_REG_FPSR: hv_reg_t = 33;
 pub const HV_REG_CPSR: hv_reg_t = 34;
 
+/// `MPIDR_EL1` encoding (`HV_SYS_REG_MPIDR_EL1` in `hv_vcpu_types.h`).
+pub const HV_SYS_REG_MPIDR_EL1: hv_sys_reg_t = 0xc005;
+
 /// Saved ARM64 system registers captured and restored across HVF snapshots.
 pub const SAVED_SYS_REGS: &[hv_sys_reg_t] = &[
     0x8012, // MDSCR_EL1
@@ -41,6 +44,18 @@ pub const SAVED_SYS_REGS: &[hv_sys_reg_t] = &[
     0xc100, // TTBR0_EL1
     0xc101, // TTBR1_EL1
     0xc102, // TCR_EL1
+    // Pointer-authentication keys. Return addresses saved in guest RAM are signed
+    // with these, so a guest restored without them faults on its next return.
+    0xc108, // APIAKEYLO_EL1
+    0xc109, // APIAKEYHI_EL1
+    0xc10a, // APIBKEYLO_EL1
+    0xc10b, // APIBKEYHI_EL1
+    0xc110, // APDAKEYLO_EL1
+    0xc111, // APDAKEYHI_EL1
+    0xc112, // APDBKEYLO_EL1
+    0xc113, // APDBKEYHI_EL1
+    0xc118, // APGAKEYLO_EL1
+    0xc119, // APGAKEYHI_EL1
     0xc200, // SPSR_EL1
     0xc201, // ELR_EL1
     0xc208, // SP_EL0
@@ -252,6 +267,8 @@ impl HvfGicApi {
         }
     }
 
+    /// Restores GIC state. All vCPUs must exist with their affinity, created in the
+    /// same order as in the saved VM, and none may have run.
     pub fn restore_state(&self, blob: &[u8]) -> Result<()> {
         // SAFETY: Passes validated snapshot GIC blob to `hv_gic_set_state`.
         unsafe {
@@ -294,5 +311,21 @@ pub fn hv_check(call: &str, rc: hv_return_t) -> Result<()> {
         Ok(())
     } else {
         Err(VmmError::Hypervisor(format!("{call} failed: {rc:#x}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_save_pointer_authentication_keys_but_derive_affinity() {
+        for key in (0xc108..=0xc10b)
+            .chain(0xc110..=0xc113)
+            .chain(0xc118..=0xc119)
+        {
+            assert!(SAVED_SYS_REGS.contains(&key), "key register {key:#x}");
+        }
+        assert!(!SAVED_SYS_REGS.contains(&HV_SYS_REG_MPIDR_EL1));
     }
 }
