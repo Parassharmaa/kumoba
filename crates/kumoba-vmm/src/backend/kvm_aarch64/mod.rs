@@ -25,6 +25,7 @@ mod runtime {
         },
         lifecycle::{VmLifecycle, VmPhase},
         snapshot::{
+            advise_guest_memory_dontdump,
             format::{ARCH_AARCH64_KVM, SNAPSHOT_FORMAT_VERSION, SnapshotManifest, VMM_ENGINE_ID},
             load_snapshot_dir, map_memory_image_private, write_snapshot_dir,
         },
@@ -564,10 +565,10 @@ mod runtime {
             })?;
             let size = usize::try_from(ram_layout.ram.size)
                 .map_err(|_| VmmError::InvalidConfig("ARM64 RAM size exceeds usize".into()))?;
-            let mem = Arc::new(
-                GuestMemoryMmap::from_ranges(&[(GuestAddress(ram_layout.ram.base), size)])
-                    .map_err(|e| VmmError::Hypervisor(format!("allocate ARM64 RAM: {e}")))?,
-            );
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(ram_layout.ram.base), size)])
+                .map_err(|e| VmmError::Hypervisor(format!("allocate ARM64 RAM: {e}")))?;
+            advise_guest_memory_dontdump(&mem);
+            let mem = Arc::new(mem);
             let kvm =
                 Kvm::new().map_err(|e| VmmError::Hypervisor(format!("open /dev/kvm: {e}")))?;
             let vm = Arc::new(
