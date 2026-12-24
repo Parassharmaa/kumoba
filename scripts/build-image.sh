@@ -39,6 +39,10 @@ if [[ -n "$from" ]]; then
 else
   cp -R "images/$name/." "$context/"
 fi
+{
+  printf '\n'
+  python3 -I scripts/dockerfile-stage-args.py "$context/Dockerfile"
+} >> "$context/Dockerfile"
 cp .local/bin/kumoba-guest .local/bin/kumoba-view "$context/"
 docker build --platform "$platform" -t kumoba-image:mkfs images/mkfs
 mkdir -p .local/images

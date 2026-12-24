@@ -17,6 +17,8 @@ mod execute;
 mod files;
 #[cfg(any(target_os = "linux", test))]
 mod hosts;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+mod image_env;
 #[cfg(target_os = "linux")]
 mod init;
 #[cfg(target_os = "linux")]
@@ -32,6 +34,9 @@ mod tunnel;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::io::Result<()> {
+    if image_env::maybe_run_cli()? {
+        return Ok(());
+    }
     init::maybe_bootstrap_pid1()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

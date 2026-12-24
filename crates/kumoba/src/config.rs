@@ -256,10 +256,7 @@ impl Command {
             program: program.into(),
             args: Vec::new(),
             cwd: "/workspace".into(),
-            env: BTreeMap::from([(
-                "PATH".into(),
-                "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
-            )]),
+            env: BTreeMap::new(),
             stdin: Vec::new(),
             timeout: Duration::from_secs(30),
             output_limit: 64 * 1024,

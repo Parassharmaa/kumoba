@@ -905,3 +905,104 @@ async fn layer_discard_reclaims_host_disk_space() -> Result<(), Box<dyn std::err
     sandbox.delete().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
+async fn image_env_applies_to_exec_and_shell_and_respects_precedence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine;
+
+    let state = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let runtime = Runtime::open(RuntimeConfig::for_host(
+        required("KUMOBA_TEST_WORKER"),
+        state.path(),
+    )?)
+    .await?;
+    let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
+    config.memory_mib = 512;
+    let mut sandbox = runtime.create(config).await?;
+    sandbox.start().await?;
+
+    // Install a tool outside standard PATH and configure /etc/kumoba/env.json
+    // including custom vars and reserved names that kumoba-guest must ignore.
+    let setup = sandbox
+        .exec(shell(
+            r#"mkdir -p /opt/custom-tool/bin /etc/kumoba && \
+printf '#!/bin/sh\necho "greet:$MY_IMAGE_VAR"\n' > /opt/custom-tool/bin/greet && \
+chmod 0755 /opt/custom-tool/bin/greet && \
+cat > /etc/kumoba/env.json <<'EOF'
+{
+  "PATH": "/opt/custom-tool/bin:/usr/local/bin:/usr/bin:/bin",
+  "MY_IMAGE_VAR": "from-image",
+  "OVERRIDE_ME": "image-val",
+  "HOME": "/image/home",
+  "HTTPS_PROXY": "http://spoofed.invalid:9999",
+  "KUMOBA_SPOOF": "bad"
+}
+EOF"#,
+        ))
+        .await?;
+    assert!(setup.success(), "{setup:?}");
+
+    // 1. Default exec picks up image PATH and custom env, while ignoring reserved vars.
+    let exec_default = sandbox
+        .exec(shell(
+            r#"printf '%s\n%s\n%s\n%s\n' "$(greet)" "$OVERRIDE_ME" "$HTTPS_PROXY" "${KUMOBA_SPOOF:-unset}""#,
+        ))
+        .await?;
+    assert!(exec_default.success(), "{exec_default:?}");
+    assert_eq!(
+        String::from_utf8(exec_default.stdout)?,
+        "greet:from-image\nimage-val\nhttp://127.0.0.1:3128\nunset\n"
+    );
+
+    // 2. Explicit request env overrides image env, and running as a user sets HOME/USER/LOGNAME.
+    let exec_override = sandbox
+        .exec(
+            shell(r#"printf '%s\n%s\n%s\n%s\n' "$OVERRIDE_ME" "$PATH" "$HOME" "$(id -un)""#)
+                .env("OVERRIDE_ME", "caller-val")
+                .env("PATH", "/usr/bin:/bin")
+                .user("kumoba"),
+        )
+        .await?;
+    assert!(exec_override.success(), "{exec_override:?}");
+    assert_eq!(
+        String::from_utf8(exec_override.stdout)?,
+        "caller-val\n/usr/bin:/bin\n/home/kumoba\nkumoba\n"
+    );
+
+    // 3. Login shell preserves image PATH across /etc/profile and cleans up KUMOBA_LOGIN_PATH.
+    let agent = sandbox.agent()?;
+    let (mut tx, mut rx) = agent.shell(Command::new("/bin/sh"), 24, 80, true).await?;
+    let script = "greet; printf 'RES:%s|%s|%s\\n' \"$PATH\" \"$OVERRIDE_ME\" \"${KUMOBA_LOGIN_PATH:-unset}\"; exit\n";
+    tx.send(&kumoba::ShellInput::Data(
+        base64::engine::general_purpose::STANDARD.encode(script),
+    ))
+    .await?;
+    let mut output = Vec::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(15), rx.next()).await?? {
+        match frame {
+            kumoba::ShellOutput::Data(b64) => {
+                output.extend_from_slice(&base64::engine::general_purpose::STANDARD.decode(b64)?);
+            }
+            kumoba::ShellOutput::Exit { code, .. } => {
+                assert_eq!(code, Some(0));
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("greet:from-image"),
+        "login shell did not find greet on image PATH: {text:?}"
+    );
+    assert!(
+        text.contains("RES:/opt/custom-tool/bin:/usr/local/bin:/usr/bin:/bin|image-val|unset"),
+        "login shell did not preserve image PATH or env: {text:?}"
+    );
+
+    sandbox.delete().await?;
+    Ok(())
+}
