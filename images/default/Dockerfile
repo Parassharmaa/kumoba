@@ -31,8 +31,10 @@ RUN case "$(dpkg --print-architecture)" in \
   && curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$node_arch.tar.xz" -o "$archive" \
   && printf '%s  %s\n' "$node_sha256" "$archive" | sha256sum -c - \
   && tar -xJf "$archive" -C /usr/local --strip-components=1 --no-same-owner \
-  && rm "$archive" /usr/local/CHANGELOG.md /usr/local/README.md \
+  && rm -rf "$archive" /usr/local/CHANGELOG.md /usr/local/README.md /usr/local/include/node /usr/local/share/man \
   && mv /usr/local/LICENSE /usr/local/share/doc/node/LICENSE \
+  && rm -rf /usr/share/man/* /usr/share/info/* /var/cache/apt/archives/* /var/cache/debconf/*-old \
+  && find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' ! -name 'C*' ! -name 'locale.alias' -exec rm -rf {} + \
   && if dpkg -s nodejs > /dev/null 2>&1; then echo "Debian's nodejs is installed" >&2; exit 1; fi \
   && node_reported=$(node --version) \
   && if [[ "$node_reported" != "v$NODE_VERSION" ]]; then echo "node --version is $node_reported, not v$NODE_VERSION" >&2; exit 1; fi \

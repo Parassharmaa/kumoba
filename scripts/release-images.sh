@@ -17,7 +17,7 @@ docker image prune -af >/dev/null 2>&1 || true
 for pair in "test=$test_image" "default=$default_image"; do
   name=${pair%%=*}
   out="$output_dir/kumoba-image-$name-$version-$image_arch.raw.zst"
-  zstd -T0 -12 -q -f "${pair#*=}" -o "$out"
+  zstd -T0 -15 --long=27 -q -f "${pair#*=}" -o "$out"
   printf '%s %s\n' "$(du -h "$out" | cut -f1)" "$out"
 done
 bash scripts/check-image-size.sh "$default_image" "$output_dir/kumoba-image-default-$version-$image_arch.raw.zst"
