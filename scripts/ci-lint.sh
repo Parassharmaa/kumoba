@@ -20,6 +20,7 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 cargo deny --log-level error check
 shellcheck -x -S warning scripts/*.sh
 bash scripts/release-test.sh
+python3 -I scripts/dockerfile-stage-args-test.py
 python3 -I images/default/kumoba-desktop-test.py
 actionlint
 cd sdk/typescript

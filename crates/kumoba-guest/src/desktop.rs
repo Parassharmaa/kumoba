@@ -146,11 +146,7 @@ impl Session {
         }
     }
     fn environment(&self) -> std::collections::BTreeMap<String, String> {
-        let mut env = std::collections::BTreeMap::from([
-            (
-                "PATH".into(),
-                "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
-            ),
+        let mut mandatory = std::collections::BTreeMap::from([
             ("DISPLAY".into(), DISPLAY.into()),
             (
                 "KUMOBA_BROWSER_HOME".into(),
@@ -171,10 +167,9 @@ impl Session {
                 "KUMOBA_EGRESS".into(),
                 std::env::var("KUMOBA_EGRESS").unwrap_or_else(|_| "0".into()),
             ),
-            ("LANG".into(), "C.UTF-8".into()),
         ]);
         if Path::new("/usr/bin/xfce4-session").is_file() {
-            env.extend([
+            mandatory.extend([
                 (
                     "DBUS_SESSION_BUS_ADDRESS".into(),
                     format!("unix:path={}/runtime/bus", self.directory.path().display()),
@@ -185,7 +180,8 @@ impl Session {
                 ("XDG_DATA_DIRS".into(), "/usr/local/share:/usr/share".into()),
             ]);
         }
-        env
+        let image_env = crate::image_env::load();
+        crate::image_env::merge_for_desktop(&image_env, mandatory)
     }
     fn command(&self, program: &str) -> Command {
         let mut command = Command::new(program);

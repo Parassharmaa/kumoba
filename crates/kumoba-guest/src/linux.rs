@@ -71,6 +71,7 @@ pub async fn run() -> io::Result<()> {
     let scope = crate::shutdown::Scope::capture()?;
     std::fs::create_dir_all("/workspace")?;
     ensure_hosts()?;
+    crate::image_env::ensure_profile_hook()?;
     crate::desktop::reset()?;
     let desktop = std::sync::Arc::new(tokio::sync::Mutex::new(crate::desktop::Desktop::default()));
     let listener = listener()?;

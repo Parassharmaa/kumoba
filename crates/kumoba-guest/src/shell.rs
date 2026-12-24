@@ -83,17 +83,23 @@ fn start(request: ShellRequest) -> io::Result<(AsyncFd<OwnedFd>, Child)> {
     let master = unsafe { OwnedFd::from_raw_fd(master) };
     // SAFETY: `openpty` succeeded and initialized `slave` with a newly opened, uniquely owned fd.
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let image_env = crate::image_env::load();
+    let user_identity = user.as_ref().map(|u| (u.name.as_str(), u.home.as_str()));
+    let merged_env = crate::image_env::merge_for_exec(&image_env, user_identity, &exec.env);
     let mut command = tokio::process::Command::new(&program);
-    command.env_clear().envs(exec.env);
+    command.env_clear().envs(&merged_env);
     if let Some(user) = &user {
         // SAFETY: `slave` is a valid open PTY descriptor owned by this function.
         if unsafe { libc::fchown(slave.as_raw_fd(), user.account.uid, user.account.gid) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        command
-            .env("HOME", &user.home)
-            .env("USER", &user.name)
-            .env("LOGNAME", &user.name);
+    }
+    #[cfg(target_os = "linux")]
+    if request.login
+        && std::path::Path::new(crate::image_env::PROFILE_ENV_PATH).is_file()
+        && let Some(path) = merged_env.get("PATH")
+    {
+        command.env(crate::image_env::LOGIN_PATH_VAR, path);
     }
     command
         .env("SHELL", &program)

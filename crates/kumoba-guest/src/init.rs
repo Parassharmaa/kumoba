@@ -16,8 +16,6 @@ use std::{
     path::Path,
 };
 
-const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-
 /// Must be called from `main()` while strictly single-threaded, before creating
 /// any Tokio runtime.
 ///
@@ -232,10 +230,14 @@ fn setup_loopback() -> io::Result<()> {
 }
 
 fn apply_boot_environment() {
+    let image_env = crate::image_env::load();
     if std::env::var_os("PATH").is_none_or(|v| v.is_empty()) {
+        let path = image_env
+            .get("PATH")
+            .map_or(crate::image_env::DEFAULT_PATH, String::as_str);
         // SAFETY: Called while PID 1 is strictly single-threaded before fork.
         unsafe {
-            std::env::set_var("PATH", DEFAULT_PATH);
+            std::env::set_var("PATH", path);
         }
     }
     if std::env::var_os("KUMOBA_EGRESS").is_none()

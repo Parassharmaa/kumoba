@@ -255,13 +255,14 @@ pub(crate) async fn exec(stream: &mut UnixStream, request: ExecRequest) -> io::R
             .await;
         }
     };
+    let image_env = crate::image_env::load();
+    let user_identity = user
+        .as_ref()
+        .map(|(u, _)| (u.name.as_str(), u.home.as_str()));
+    let merged_env = crate::image_env::merge_for_exec(&image_env, user_identity, &request.env);
     let mut command = tokio::process::Command::new(request.program);
-    command.env_clear();
-    if let Some((user, owner)) = user {
-        command
-            .env("HOME", &user.home)
-            .env("USER", &user.name)
-            .env("LOGNAME", &user.name);
+    command.env_clear().envs(merged_env);
+    if let Some((_, owner)) = user {
         // SAFETY: `owner.become_in_child` only invokes credential-switching syscalls using
         // pre-allocated data, without touching parent locks or heap state.
         unsafe {
@@ -270,7 +271,6 @@ pub(crate) async fn exec(stream: &mut UnixStream, request: ExecRequest) -> io::R
     }
     command
         .args(request.args)
-        .envs(request.env)
         .current_dir(request.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
