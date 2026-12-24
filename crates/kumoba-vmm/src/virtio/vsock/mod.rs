@@ -1581,19 +1581,28 @@ mod tests {
         peer.read_exact(&mut got).unwrap();
         assert_eq!(got, chunk);
 
-        let big = vec![b'b'; CREDIT_UPDATE_THRESHOLD as usize];
-        let mut big_hdr = hdr;
-        big_hdr.len = CREDIT_UPDATE_THRESHOLD;
-        eng.handle_tx_rw(key, big_hdr, &big);
+        // Send 4 KiB chunks (fits inside macOS's 8 KiB Unix socket buffer) and
+        // drain `peer` after each write so every packet advances `fwd_cnt`
+        // immediately. No credit update should fire until `CREDIT_UPDATE_THRESHOLD`
+        // bytes have been forwarded.
+        let step = 4096usize;
+        let mut step_hdr = hdr;
+        step_hdr.len = u32::try_from(step).unwrap();
+        let payload = vec![b'b'; step];
+        let mut step_got = vec![0u8; step];
+        let mut total = 1024u32;
+        while total < CREDIT_UPDATE_THRESHOLD {
+            eng.handle_tx_rw(key, step_hdr, &payload);
+            peer.read_exact(&mut step_got).unwrap();
+            assert_eq!(step_got, payload);
+            total += step_hdr.len;
+            if total < CREDIT_UPDATE_THRESHOLD {
+                assert_eq!(eng.pending_ctrl.len(), 0);
+            }
+        }
         assert_eq!(eng.pending_ctrl.len(), 1);
         assert_eq!(eng.pending_ctrl[0].0.op, OP_CREDIT_UPDATE);
-        assert_eq!(
-            eng.pending_ctrl[0].0.fwd_cnt,
-            1024 + CREDIT_UPDATE_THRESHOLD
-        );
-        let mut got_big = vec![0u8; CREDIT_UPDATE_THRESHOLD as usize];
-        peer.read_exact(&mut got_big).unwrap();
-        assert_eq!(got_big, big);
+        assert_eq!(eng.pending_ctrl[0].0.fwd_cnt, total);
     }
 
     fn assert_listener_accepts_after_pending_reset(eng: &mut VsockEngine) {
