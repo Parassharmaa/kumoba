@@ -950,32 +950,63 @@ impl Runtime {
         expected: Option<&transfer::Producer>,
         mount_ids: Vec<kumoba_protocol::MountIdentity>,
     ) -> Result<Vec<Sandbox>> {
-        let mut children = Vec::with_capacity(slots.len());
-        let result = async {
-            for _ in 0..slots.len() {
-                let inner = self.inner.clone();
-                let shape = config.clone();
-                let mount_ids = mount_ids.clone();
-                let source = source.to_owned();
-                let child = tokio::task::spawn_blocking(move || {
-                    inner.create_fork(
-                        shape,
-                        disk,
-                        &source,
-                        source.join(crate::session::MEMORY_DIR),
-                        mount_ids,
-                    )
-                })
-                .await??;
-                children.push(child);
+        let count = slots.len();
+        let mut created = Vec::with_capacity(count);
+        for _ in 0..count {
+            let inner = self.inner.clone();
+            let shape = config.clone();
+            let mount_ids = mount_ids.clone();
+            let source = source.to_owned();
+            let child = tokio::task::spawn_blocking(move || {
+                inner.create_fork(
+                    shape,
+                    disk,
+                    &source,
+                    source.join(crate::session::MEMORY_DIR),
+                    mount_ids,
+                )
+            })
+            .await
+            .map_err(|e| Error::Memory(e.to_string()))
+            .and_then(|res| res);
+            match child {
+                Ok(child) => created.push(child),
+                Err(error) => {
+                    for mut prior in created {
+                        let _ = prior.delete().await;
+                    }
+                    return Err(error);
+                }
             }
-            for (child, slot) in children.iter_mut().zip(slots) {
-                child.boot(slot, expected).await?;
-            }
-            Ok::<_, Error>(())
         }
-        .await;
-        if let Err(error) = result {
+
+        let expected = expected.cloned();
+        let mut boot_set = tokio::task::JoinSet::new();
+        for (mut child, slot) in created.into_iter().zip(slots) {
+            let expected = expected.clone();
+            boot_set.spawn(async move {
+                let outcome = child.boot(slot, expected.as_ref()).await;
+                (child, outcome)
+            });
+        }
+        let mut children = Vec::with_capacity(count);
+        let mut boot_error: Option<Error> = None;
+        while let Some(joined) = boot_set.join_next().await {
+            match joined {
+                Ok((child, Ok(()))) => children.push(child),
+                Ok((child, Err(error))) => {
+                    children.push(child);
+                    if boot_error.is_none() {
+                        boot_error = Some(error);
+                    }
+                }
+                Err(error) if boot_error.is_none() => {
+                    boot_error = Some(Error::Memory(error.to_string()));
+                }
+                _ => {}
+            }
+        }
+        if let Some(error) = boot_error {
             for mut child in children {
                 let _ = child.delete().await;
             }
@@ -997,7 +1028,7 @@ impl Runtime {
             .tempdir_in(&checkpoints)?;
         let memory = checkpoint.path().join(crate::session::MEMORY_DIR);
         let was_paused = parent.is_paused();
-        parent.checkpoint(&memory).await?;
+        parent.checkpoint_ephemeral(&memory).await?;
         let (disk, directory) = parent.disk_files();
         let inner = self.inner.clone();
         let target = checkpoint.path().to_path_buf();

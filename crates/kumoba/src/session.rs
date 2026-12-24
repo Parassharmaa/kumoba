@@ -637,12 +637,25 @@ impl Sandbox {
     }
 
     pub(crate) async fn checkpoint(&mut self, directory: &std::path::Path) -> Result<()> {
+        self.checkpoint_with_verb(directory, "snapshot").await
+    }
+
+    pub(crate) async fn checkpoint_ephemeral(&mut self, directory: &std::path::Path) -> Result<()> {
+        self.checkpoint_with_verb(directory, "snapshot-nosync")
+            .await
+    }
+
+    async fn checkpoint_with_verb(
+        &mut self,
+        directory: &std::path::Path,
+        verb: &str,
+    ) -> Result<()> {
         let command = directory
             .to_str()
             .filter(|path| !path.contains('\n'))
             .ok_or_else(|| Error::InvalidInput("unusable memory snapshot path".into()))?;
         // The synchronous VMM operation restores the previous run state on error.
-        if let Err(error) = self.control(&format!("snapshot {command}")).await {
+        if let Err(error) = self.control(&format!("{verb} {command}")).await {
             let _ = std::fs::remove_dir_all(directory);
             return Err(error);
         }

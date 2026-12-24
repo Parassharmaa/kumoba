@@ -103,6 +103,8 @@ pub enum ControlCommand {
     Pause,
     /// Resume a paused VM synchronously.
     Resume,
-    /// Capture a sparse RAM + device + vCPU snapshot into the given directory.
+    /// Capture a durable sparse RAM + device + vCPU snapshot into the given directory.
     Snapshot(PathBuf),
+    /// Capture an ephemeral sparse RAM + device + vCPU snapshot (for forks) without calling `fsync`.
+    SnapshotEphemeral(PathBuf),
 }

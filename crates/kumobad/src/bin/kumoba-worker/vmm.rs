@@ -19,6 +19,9 @@ fn parse_control_command(line: &str) -> Result<kumoba_vmm::ControlCommand, Strin
         Some(("snapshot", dir)) if !dir.is_empty() => {
             Ok(ControlCommand::Snapshot(PathBuf::from(dir)))
         }
+        Some(("snapshot-nosync", dir)) if !dir.is_empty() => {
+            Ok(ControlCommand::SnapshotEphemeral(PathBuf::from(dir)))
+        }
         _ => Err(format!("unknown command {line:?}")),
     }
 }
