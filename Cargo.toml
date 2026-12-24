@@ -12,6 +12,11 @@ homepage = "https://kumoba.dev"
 keywords = ["sandbox", "microvm", "ai-agents", "kvm", "computer-use"]
 categories = ["virtualization", "development-tools"]
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [workspace.dependencies]
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "time", "sync", "fs"] }
 serde = { version = "1", features = ["derive"] }

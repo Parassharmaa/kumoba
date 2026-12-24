@@ -28,7 +28,7 @@ mod runtime {
         },
         lifecycle::{VmLifecycle, VmPhase},
         snapshot::{
-            MmioTransportSnapshot, SerialSnapshot,
+            MmioTransportSnapshot, SerialSnapshot, advise_guest_memory_dontdump,
             format::{ARCH_X86_64, SNAPSHOT_FORMAT_VERSION, SnapshotManifest, VMM_ENGINE_ID},
             load_snapshot_dir, map_memory_image_private, write_snapshot_dir,
         },
@@ -858,9 +858,10 @@ mod runtime {
                     })?,
                 ));
             }
-            Ok(Arc::new(GuestMemoryMmap::from_ranges(&ranges).map_err(
-                |e| VmmError::Hypervisor(format!("allocate guest RAM: {e}")),
-            )?))
+            let mem = GuestMemoryMmap::from_ranges(&ranges)
+                .map_err(|e| VmmError::Hypervisor(format!("allocate guest RAM: {e}")))?;
+            advise_guest_memory_dontdump(&mem);
+            Ok(Arc::new(mem))
         }
 
         fn register_guest_memory(vm: &KvmX86Vm, mem: &GuestMemoryMmap) -> Result<()> {

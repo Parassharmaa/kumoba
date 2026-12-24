@@ -193,6 +193,11 @@ pub fn map_memory_image_private(mem: &GuestMemoryMmap, mem_file: &File) -> Resul
             if mapped != host.cast::<libc::c_void>() {
                 return Err(VmmError::Io(std::io::Error::last_os_error()));
             }
+            #[cfg(target_os = "linux")]
+            // SAFETY: `host..host + len_usize` is the valid guest RAM mapping just installed.
+            unsafe {
+                let _ = libc::madvise(host.cast::<libc::c_void>(), len_usize, libc::MADV_DONTDUMP);
+            }
         } else {
             // SAFETY: `host..host + len_usize` is valid writable memory owned by `mem`.
             let slice = unsafe { std::slice::from_raw_parts_mut(host, len_usize) };
@@ -201,4 +206,26 @@ pub fn map_memory_image_private(mem: &GuestMemoryMmap, mem_file: &File) -> Resul
         file_offset += len;
     }
     Ok(())
+}
+
+/// Advises the Linux kernel to exclude guest RAM mappings from host core dumps
+/// (`MADV_DONTDUMP`), preventing multi-GiB crash dumps and accidental guest
+/// memory disclosure if a worker process aborts.
+#[cfg(target_os = "linux")]
+pub fn advise_guest_memory_dontdump(mem: &GuestMemoryMmap) {
+    for region in mem.iter() {
+        if let Ok(len) = usize::try_from(region.len())
+            && len > 0
+        {
+            // SAFETY: `region.as_ptr()..region.as_ptr() + len` is a valid mmap-backed
+            // guest RAM region owned by `mem`.
+            unsafe {
+                let _ = libc::madvise(
+                    region.as_ptr().cast::<libc::c_void>(),
+                    len,
+                    libc::MADV_DONTDUMP,
+                );
+            }
+        }
+    }
 }
