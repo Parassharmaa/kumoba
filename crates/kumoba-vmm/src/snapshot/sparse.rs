@@ -60,6 +60,8 @@ pub open spec fn runs_cover_page(runs: Seq<PageRun>, p: int) -> bool {
 /// 3. Exactness: for every page `p`, `is_nonzero[p]` holds **if and only if** `p`
 ///    is covered by one of the returned runs (no dirty page is ever dropped, and
 ///    every zero page is skipped).
+#[must_use]
+#[allow(clippy::if_not_else)]
 pub fn coalesce_nonzero_runs(is_nonzero: &[bool]) -> (runs: Vec<PageRun>)
     ensures
         valid_runs_spec(runs@, is_nonzero@.len() as int),
@@ -163,6 +165,10 @@ fn is_zero_page(page: &[u8]) -> bool {
 /// 4 KiB pages and coalescing adjacent non-zero pages into runs up to 1 MiB.
 ///
 /// Syncs the complete image to disk before returning.
+///
+/// # Errors
+/// Returns [`VmmError::Io`] on file creation, write, or sync failure, or
+/// [`VmmError::InvalidConfig`] if a guest memory region length overflows `usize`.
 pub fn write_sparse_memory(mem: &GuestMemoryMmap, path: &Path) -> Result<u64> {
     let total_bytes: u64 = mem.iter().map(GuestMemoryRegion::len).sum();
     let file = OpenOptions::new()
@@ -204,6 +210,10 @@ pub fn write_sparse_memory(mem: &GuestMemoryMmap, path: &Path) -> Result<u64> {
 
 /// Validates that a saved `memory.img` file matches `expected_bytes` before
 /// private-mmap restore.
+///
+/// # Errors
+/// Returns [`VmmError::Io`] if opening or statting the file fails, or
+/// [`VmmError::InvalidConfig`] if the file size does not equal `expected_bytes`.
 pub fn open_memory_image_checked(path: &Path, expected_bytes: u64) -> Result<File> {
     let file = File::open(path)?;
     let actual = file.metadata()?.len();

@@ -102,7 +102,7 @@ impl HourlyLog {
             durability,
             checkpoints: Mutex::default(),
             #[cfg(test)]
-            bytes_read: Default::default(),
+            bytes_read: std::sync::atomic::AtomicU64::default(),
             writer: Mutex::new(Writer {
                 open: None,
                 newest: 0,
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(drained, ((ROWS + ROWS / PAGE - 1) * row.len()) as u64);
         for _ in 0..20 {
             let scan = page(cursor);
-            assert!(scan.items.is_empty());
+            assert_eq!(scan.items.len(), 0);
             assert_eq!(scan.last, cursor);
         }
         assert_eq!(log.bytes_read.load(Ordering::Relaxed), drained);

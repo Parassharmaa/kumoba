@@ -538,16 +538,70 @@ async fn reload_on_hangup(mut hangup: tokio::signal::unix::Signal, reload: impl 
     }
 }
 
-async fn run() -> Result<(), String> {
-    let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-        .map_err(|error| error.to_string())?;
-    let options = options()?;
-    let open_files = listen::raise_open_file_limit();
-    let pairs = options.network.tls.as_ref().is_some_and(|tls| tls.pairing);
-    let prepared = listen::prepare(options.network)?;
-    let tls = prepared.tls();
-    std::fs::create_dir_all(&options.state_dir).map_err(|error| error.to_string())?;
-    let image_names: Vec<String> = options.images.keys().cloned().collect();
+fn log_ready(
+    token_file: &Path,
+    token_file_next: Option<&Path>,
+    max_running: &max_running::MaxRunning,
+    memory_budget: Option<max_running::MemoryBudget>,
+    listening: &listen::Listening,
+    image_names: &[String],
+) {
+    let mut ready = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "socket": listening.socket,
+        "listen": listening.listen,
+        "previewListen": listening.preview_listen,
+        "previewUrl": listening.preview_url,
+        "tokenFile": token_file,
+        "tokenFileNext": token_file_next,
+        "images": image_names,
+        "maxRunning": max_running.value,
+        "maxRunningSource": max_running.source,
+    });
+    if let Some(budget) = memory_budget {
+        ready["memoryBudget"] = serde_json::json!(budget);
+    }
+    if let Some(mode) = listening.tls {
+        ready["tls"] = serde_json::json!(mode);
+    }
+    if listening.pairing {
+        ready["pairing"] = true.into();
+    }
+    stderr::event(Level::Info, "ready", ready);
+    if max_running::short_of_one_sandbox(&max_running.source) {
+        stderr::event(
+            Level::Warn,
+            "max_running_short_of_memory",
+            serde_json::json!({
+                "maxRunning": max_running.value,
+                "maxRunningSource": max_running.source,
+            }),
+        );
+    }
+    if max_running::short_of_cpus_for_one_sandbox(&max_running.source) {
+        stderr::event(
+            Level::Warn,
+            "max_running_short_of_cpus",
+            serde_json::json!({
+                "maxRunning": max_running.value,
+                "maxRunningSource": max_running.source,
+            }),
+        );
+    }
+}
+
+async fn open_runtime(
+    options: &Options,
+) -> Result<
+    (
+        Runtime,
+        kumoba::SecretStore,
+        tokio::sync::mpsc::Receiver<(kumoba::SandboxId, kumoba::AccessRecord)>,
+        tokio::sync::mpsc::UnboundedReceiver<kumoba::SandboxId>,
+        service::DroppedRecords,
+    ),
+    String,
+> {
     let mut runtime_config =
         RuntimeConfig::for_host(&options.worker, options.state_dir.join("runtime"))
             .map_err(|error| error.to_string())?;
@@ -574,6 +628,20 @@ async fn run() -> Result<(), String> {
     let runtime = Runtime::open(runtime_config)
         .await
         .map_err(|error| error.to_string())?;
+    Ok((runtime, store, access_rx, exit_rx, dropped))
+}
+
+async fn run() -> Result<(), String> {
+    let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|error| error.to_string())?;
+    let options = options()?;
+    let open_files = listen::raise_open_file_limit();
+    let pairs = options.network.tls.as_ref().is_some_and(|tls| tls.pairing);
+    std::fs::create_dir_all(&options.state_dir).map_err(|error| error.to_string())?;
+    let (runtime, store, access_rx, exit_rx, dropped) = open_runtime(&options).await?;
+    let prepared = listen::prepare(options.network)?;
+    let tls = prepared.tls();
+    let image_names: Vec<String> = options.images.keys().cloned().collect();
     let service = Service::open(
         runtime,
         store,
@@ -609,48 +677,14 @@ async fn run() -> Result<(), String> {
 
     let listening = prepared.bind().await?;
     service.set_public_url(listening.preview_url.clone());
-    let mut ready = serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "socket": listening.socket,
-        "listen": listening.listen,
-        "previewListen": listening.preview_listen,
-        "previewUrl": listening.preview_url,
-        "tokenFile": options.token_file,
-        "tokenFileNext": options.token_file_next,
-        "images": image_names,
-        "maxRunning": options.max_running.value,
-        "maxRunningSource": options.max_running.source,
-    });
-    if let Some(budget) = options.memory_budget {
-        ready["memoryBudget"] = serde_json::json!(budget);
-    }
-    if let Some(mode) = listening.tls {
-        ready["tls"] = serde_json::json!(mode);
-    }
-    if listening.pairing {
-        ready["pairing"] = true.into();
-    }
-    stderr::event(Level::Info, "ready", ready);
-    if max_running::short_of_one_sandbox(&options.max_running.source) {
-        stderr::event(
-            Level::Warn,
-            "max_running_short_of_memory",
-            serde_json::json!({
-                "maxRunning": options.max_running.value,
-                "maxRunningSource": options.max_running.source,
-            }),
-        );
-    }
-    if max_running::short_of_cpus_for_one_sandbox(&options.max_running.source) {
-        stderr::event(
-            Level::Warn,
-            "max_running_short_of_cpus",
-            serde_json::json!({
-                "maxRunning": options.max_running.value,
-                "maxRunningSource": options.max_running.source,
-            }),
-        );
-    }
+    log_ready(
+        &options.token_file,
+        options.token_file_next.as_deref(),
+        &options.max_running,
+        options.memory_budget,
+        &listening,
+        &image_names,
+    );
     let socket = listening.socket.clone();
 
     let reaper = service.clone();
@@ -1039,7 +1073,7 @@ mod tests {
         let mut text = error.to_string();
         let mut source = error.source();
         while let Some(cause) = source {
-            text.push_str(&format!(": {cause}"));
+            let _ = std::fmt::Write::write_fmt(&mut text, format_args!(": {cause}"));
             source = cause.source();
         }
         text
@@ -1442,7 +1476,7 @@ mod tests {
             match tokio::time::timeout(limit, stream.read(&mut buffer)).await {
                 Ok(Ok(0) | Err(_)) => return start.elapsed(),
                 Ok(Ok(_)) => {}
-                Err(_) => panic!("still open after {limit:?}"),
+                Err(elapsed) => panic!("still open after {limit:?}: {elapsed}"),
             }
         }
     }

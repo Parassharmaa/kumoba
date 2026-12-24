@@ -29,6 +29,7 @@ pub struct FileIdentity {
 
 impl FileIdentity {
     /// Converts a `kumoba_protocol::MountIdentity` into [`FileIdentity`].
+    #[must_use]
     pub fn from_mount_identity(id: &MountIdentity) -> Self {
         Self {
             dev: id.dev,
@@ -41,7 +42,10 @@ impl FileIdentity {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::*;
+    use super::{
+        AsRawFd, CStr, CString, FileIdentity, FromRawFd, MountIdentity, OwnedFd, Path, RawFd,
+        Result, VmmError,
+    };
     use std::os::unix::ffi::OsStrExt;
 
     #[repr(C)]
@@ -103,6 +107,9 @@ mod linux {
     }
 
     /// Queries full `statx` metadata (including `STATX_BTIME`) for `fd`.
+    ///
+    /// # Errors
+    /// Returns an OS I/O error if the `statx` syscall fails.
     pub fn statx_fd(fd: RawFd) -> std::io::Result<libc::statx> {
         // SAFETY: `libc::statx` is a plain C struct zero-initialized before syscall.
         let mut stx: libc::statx = unsafe { std::mem::zeroed() };
@@ -124,6 +131,9 @@ mod linux {
     }
 
     /// Extracts [`FileIdentity`] from an open file descriptor via `statx`.
+    ///
+    /// # Errors
+    /// Propagates any error from [`statx_fd`].
     pub fn file_identity(fd: RawFd) -> std::io::Result<FileIdentity> {
         let stx = statx_fd(fd)?;
         let dev = libc::makedev(stx.stx_dev_major, stx.stx_dev_minor);
@@ -146,6 +156,9 @@ mod linux {
 
     /// Opens `rel_path` strictly beneath `dir_fd` using `openat2` with
     /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`.
+    ///
+    /// # Errors
+    /// Returns an OS I/O error if `openat2` rejects or fails to open `rel_path`.
     pub fn openat2_beneath(
         dir_fd: RawFd,
         rel_path: &CStr,
@@ -178,6 +191,11 @@ mod linux {
 
     /// Opens the host mount root directory (refusing `euid == 0` and verifying
     /// exact `MountIdentity` via `statx`).
+    ///
+    /// # Errors
+    /// Returns [`VmmError::InvalidConfig`] if running as root, if `path`
+    /// contains NUL bytes, or if the pinned identity does not match; returns
+    /// [`VmmError::Io`] if opening or statting the directory fails.
     pub fn open_pinned_root(path: &Path, expected: &MountIdentity) -> Result<OwnedFd> {
         // SAFETY: `geteuid()` has no preconditions.
         if unsafe { libc::geteuid() } == 0 {
@@ -213,6 +231,10 @@ mod linux {
 
     /// Confines the **current thread** with Landlock ABI 3 so it may access ONLY
     /// `root_fd` (read-only rights if `read_only`, read-write rights otherwise).
+    ///
+    /// # Errors
+    /// Returns [`VmmError::Io`] if `prctl(PR_SET_NO_NEW_PRIVS)` fails, or
+    /// [`VmmError::Hypervisor`] if any Landlock syscall fails.
     pub fn restrict_thread_landlock_abi3(root_fd: RawFd, read_only: bool) -> Result<()> {
         // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` applies to the current thread.
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
@@ -286,7 +308,7 @@ pub use linux::{
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     #[test]
     fn openat2_beneath_blocks_symlink_and_parent_escape() {
@@ -307,7 +329,6 @@ mod tests {
             .unwrap()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap();
-        use std::os::unix::fs::MetadataExt;
         let id = MountIdentity {
             dev: meta.dev(),
             ino: meta.ino(),

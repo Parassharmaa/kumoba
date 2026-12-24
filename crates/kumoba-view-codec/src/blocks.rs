@@ -68,10 +68,10 @@ fn whole_blocks(length: usize) -> (r: usize)
     ensures
         r == blocks_across(length as int),
 {
-    if !length.is_multiple_of(BLOCK) {
-        length / BLOCK + 1
-    } else {
+    if length.is_multiple_of(BLOCK) {
         length / BLOCK
+    } else {
+        length / BLOCK + 1
     }
 }
 
@@ -91,6 +91,7 @@ pub(crate) fn cells(width: usize, height: usize) -> (r: usize)
     across * down
 }
 
+#[allow(clippy::single_match_else)]
 fn fits_block(at: Place, stride: usize, length: usize) -> (r: bool)
     ensures
         r == placed(at, stride as int, length as int),
@@ -449,6 +450,7 @@ fn rebuild(levels: &mut [[i32; 64]; 6], tables: &Tables, base: Option<&[[i32; 64
     join(levels)
 }
 
+#[allow(clippy::same_functions_in_if_condition)]
 fn get_plane(reader: &mut BitReader<'_>, plane: &mut [i32; 64]) -> Option<i32> {
     let dc = reader.signed()?;
     let mut next = 1usize;
@@ -816,17 +818,14 @@ fn load<L: Layout>(pixels: &[u32], stride: usize, at: Place) -> [u32; AREA] {
 fn spread(planes: &[[i32; 64]; 6], base: Option<&[[i32; 64]; 6]>) -> u32 {
     let mut total = 0u32;
     for (index, plane) in planes.iter().take(4).enumerate() {
-        match base {
-            Some(base) => {
-                for (value, old) in plane.iter().zip(&base[index]) {
-                    total += (value - old).unsigned_abs();
-                }
+        if let Some(base) = base {
+            for (value, old) in plane.iter().zip(&base[index]) {
+                total += (value - old).unsigned_abs();
             }
-            None => {
-                let mean = plane.iter().sum::<i32>() / 64;
-                for value in plane {
-                    total += (value - mean).unsigned_abs();
-                }
+        } else {
+            let mean = plane.iter().sum::<i32>() / 64;
+            for value in plane {
+                total += (value - mean).unsigned_abs();
             }
         }
     }

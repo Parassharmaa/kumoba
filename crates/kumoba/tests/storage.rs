@@ -63,7 +63,7 @@ async fn storage_recovery_and_integrity() -> Result<(), Box<dyn std::error::Erro
     drop(runtime);
     let runtime = Runtime::open(config(state.path())).await?;
     assert!(!trash.exists());
-    assert!(runtime.list().await?.is_empty());
+    assert_eq!(runtime.list().await?, Vec::new());
     assert!(runtime.get(id).await.is_err());
     Ok(())
 }

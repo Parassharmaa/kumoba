@@ -827,7 +827,7 @@ mod tests {
                 started.unwrap().size(),
                 (usize::from(size.0), usize::from(size.1))
             );
-            assert!(said.is_empty());
+            assert_eq!(said, [] as [u8; 0]);
         }
     }
 

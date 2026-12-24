@@ -1,4 +1,4 @@
-//! Minimal ARM PrimeCell PL011 UART (`0x0900_0000`) for early ARM64 kernel
+//! Minimal ARM `PrimeCell` PL011 UART (`0x0900_0000`) for early ARM64 kernel
 //! console output and snapshot/restore.
 
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,7 @@ impl Pl011Uart {
     }
 
     /// Captures current PL011 register state.
+    #[must_use]
     pub fn snapshot(&self) -> Pl011Snapshot {
         self.state
     }

@@ -19,13 +19,13 @@ fn parse(pid: i32, stat: &str) -> io::Result<Process> {
         .get(6)
         .and_then(|f| f.parse::<u64>().ok())
         .ok_or_else(|| io::Error::other("missing process flags"))?;
-    let start = fields
+    let start_time = fields
         .get(19)
         .and_then(|f| f.parse::<u64>().ok())
         .ok_or_else(|| io::Error::other("missing process start time"))?;
     Ok(Process {
         pid,
-        start,
+        start: start_time,
         live: !matches!(*state, "Z" | "X") && flags & PF_KTHREAD == 0,
     })
 }
@@ -178,7 +178,7 @@ mod tests {
     }
     #[test]
     fn identifies_live_userspace_without_trusting_process_names() {
-        let process = parse(42, &stat("a ) Z 0 ( b\n", "S", 4194304)).unwrap();
+        let process = parse(42, &stat("a ) Z 0 ( b\n", "S", 4_194_304)).unwrap();
         assert!(process.live);
         assert_eq!((process.pid, process.start), (42, 123));
         assert!(!parse(42, &stat("zombie", "Z", 0)).unwrap().live);

@@ -64,12 +64,15 @@ fn build_dsdt(mmio_slots: &[MmioSlot]) -> Result<Sdt> {
     // VM Generation ID device (`VMGENCTR`) at `X86_VMGENID_ADDR`.
     let vmgen_lo = u32::try_from(X86_VMGENID_ADDR)
         .map_err(|_| VmmError::InvalidConfig("VMGenID address exceeds u32".into()))?;
-    let vgen_hid = Name::new(Path::new("_HID"), &"VMGENCTR");
-    let vgen_cid = Name::new(Path::new("_CID"), &"VM_Gen_Counter");
+    let vgen_hardware_id = Name::new(Path::new("_HID"), &"VMGENCTR");
+    let vgen_compat_id = Name::new(Path::new("_CID"), &"VM_Gen_Counter");
     let vgen_addr_pkg = Package::new(vec![&vmgen_lo, &ZERO]);
     let vgen_addr = Name::new(Path::new("ADDR"), &vgen_addr_pkg);
-    Device::new(Path::new("VGEN"), vec![&vgen_hid, &vgen_cid, &vgen_addr])
-        .to_aml_bytes(&mut aml_body);
+    Device::new(
+        Path::new("VGEN"),
+        vec![&vgen_hardware_id, &vgen_compat_id, &vgen_addr],
+    )
+    .to_aml_bytes(&mut aml_body);
 
     // Hardware-reduced ACPI Generic Event Device (`ACPI0013`) on GSI 23.
     let ged_hid = Name::new(Path::new("_HID"), &"ACPI0013");
@@ -95,6 +98,11 @@ fn build_dsdt(mmio_slots: &[MmioSlot]) -> Result<Sdt> {
 
 /// Writes hardware-reduced ACPI tables (`RSDP`, `XSDT`, `FADT`, `MADT`, `DSDT`)
 /// into guest RAM starting at [`X86_RSDP_ADDR`] (`0x000e_0000`).
+///
+/// # Errors
+/// Returns [`VmmError::InvalidConfig`] if an MMIO slot exceeds 32-bit bounds or
+/// the generated tables overflow the reserved BIOS area, or
+/// [`VmmError::Hypervisor`] if writing to guest RAM fails.
 pub fn write_acpi_tables(mem: &GuestMemoryMmap, vcpus: u8, mmio_slots: &[MmioSlot]) -> Result<()> {
     let dsdt = build_dsdt(mmio_slots)?;
 
@@ -196,6 +204,11 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, vcpus: u8, mmio_slots: &[MmioSlo
 ///
 /// When `notify_restore` is true (on snapshot restore or live fork), pulses
 /// [`X86_VMGENID_GSI`] (GSI 23) so the guest ACPI GED triggers `Notify(VGEN, 0x80)`.
+///
+/// # Errors
+/// Returns [`VmmError::Io`] if reading `/dev/urandom` fails,
+/// [`VmmError::Hypervisor`] if writing to guest RAM fails, or propagates any
+/// error from `pulse_irq`.
 pub fn publish_vmgenid(
     mem: &GuestMemoryMmap,
     notify_restore: bool,

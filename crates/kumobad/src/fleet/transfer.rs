@@ -18,7 +18,7 @@ use hyper::{Request, Response, body::Incoming};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-const DEADLINE: Duration = Duration::from_secs(1800);
+const DEADLINE: Duration = Duration::from_mins(30);
 
 fn private(host: &Host, operation: &str) -> ApiResult<hyper::http::request::Builder> {
     let record = &host.record;
@@ -212,13 +212,8 @@ impl Plan<'_> {
         Ok(())
     }
 
-    pub async fn run(
-        &self,
-        target: Option<&str>,
-        assigned: &mut BTreeMap<String, u64>,
-    ) -> ApiResult<Value> {
+    fn sorted_candidates(&self, target: Option<&str>) -> ApiResult<Vec<Arc<Host>>> {
         let source_id = &self.source.record.host_id;
-        let image = self.summary["image"].as_str().ok_or_else(bad_reply)?;
         let mut candidates: Vec<_> = self
             .registry
             .hosts()
@@ -241,6 +236,16 @@ impl Plan<'_> {
                 std::cmp::Reverse(host.free_disk_bytes()),
             )
         });
+        Ok(candidates)
+    }
+
+    pub async fn run(
+        &self,
+        target: Option<&str>,
+        assigned: &mut BTreeMap<String, u64>,
+    ) -> ApiResult<Value> {
+        let image = self.summary["image"].as_str().ok_or_else(bad_reply)?;
+        let candidates = self.sorted_candidates(target)?;
         let source = probe(self.source, self.after, image).await?;
         let mut reasons = Vec::new();
         let mut status = 409;
@@ -319,64 +324,14 @@ impl Plan<'_> {
         })
     }
 
-    async fn deliver(
+    async fn confirm_and_commit(
         &self,
-        host: &Arc<Host>,
-        outgoing: Response<Incoming>,
+        host: &Host,
+        child: &Value,
         revision: String,
+        from: &str,
     ) -> ApiResult<Value> {
         let to = &host.record.host_id;
-        let from = route::join(&self.source.record.host_id, self.sandbox);
-        let request = private(host, "receive")?
-            .header("content-type", TYPE)
-            .header(
-                "content-length",
-                outgoing.headers()["content-length"].clone(),
-            )
-            .body(outgoing.into_body())
-            .unwrap();
-        let response = host
-            .upstream(self.after)?
-            .send_tracked(request)
-            .await
-            .map_err(|e| {
-                if e.reached {
-                    unknown(to, &e.error.to_string())
-                } else {
-                    e.error
-                }
-            })?;
-        let mut body = reply(response).await.map_err(|e| {
-            if e.status() == 502 {
-                unknown(to, &e.to_string())
-            } else {
-                e
-            }
-        })?;
-        let expected = self.fork.as_ref().map_or(1, |f| usize::from(f.count));
-        let children = body["sandboxes"]
-            .as_array_mut()
-            .filter(|list| list.len() == expected)
-            .ok_or_else(|| unknown(to, "incomplete acknowledgment"))?;
-        for child in children.iter_mut() {
-            if !child["id"]
-                .as_str()
-                .is_some_and(|id| id.parse::<kumoba::SandboxId>().is_ok())
-            {
-                return Err(unknown(to, "invalid sandbox id"));
-            }
-            route::tag(to, child, "id");
-            if self.fork.is_some() {
-                if child["state"] != "started" || child["forkedFrom"] != from {
-                    return Err(unknown(to, "child did not restore"));
-                }
-                host.note_placed();
-            }
-        }
-        if self.fork.is_some() {
-            return Ok(body);
-        }
-        let child = &children[0];
         let receipt = format!("memory:{from}@{revision}");
         if child["state"] != "stopped"
             || child["hibernated"] != true
@@ -431,6 +386,67 @@ impl Plan<'_> {
                 child["id"]
             ),
         ))
+    }
+
+    async fn deliver(
+        &self,
+        host: &Arc<Host>,
+        outgoing: Response<Incoming>,
+        revision: String,
+    ) -> ApiResult<Value> {
+        let to = &host.record.host_id;
+        let from = route::join(&self.source.record.host_id, self.sandbox);
+        let request = private(host, "receive")?
+            .header("content-type", TYPE)
+            .header(
+                "content-length",
+                outgoing.headers()["content-length"].clone(),
+            )
+            .body(outgoing.into_body())
+            .unwrap();
+        let response = host
+            .upstream(self.after)?
+            .send_tracked(request)
+            .await
+            .map_err(|e| {
+                if e.reached {
+                    unknown(to, &e.error.to_string())
+                } else {
+                    e.error
+                }
+            })?;
+        let mut body = reply(response).await.map_err(|e| {
+            if e.status() == 502 {
+                unknown(to, &e.to_string())
+            } else {
+                e
+            }
+        })?;
+        let expected = self.fork.as_ref().map_or(1, |f| usize::from(f.count));
+        let children = body["sandboxes"]
+            .as_array_mut()
+            .filter(|list| list.len() == expected)
+            .ok_or_else(|| unknown(to, "incomplete acknowledgment"))?;
+        for child in children.iter_mut() {
+            if child["id"]
+                .as_str()
+                .is_none_or(|id| id.parse::<kumoba::SandboxId>().is_err())
+            {
+                return Err(unknown(to, "invalid sandbox id"));
+            }
+            route::tag(to, child, "id");
+            if self.fork.is_some() {
+                if child["state"] != "started" || child["forkedFrom"] != from {
+                    return Err(unknown(to, "child did not restore"));
+                }
+                host.note_placed();
+            }
+        }
+        if self.fork.is_some() {
+            return Ok(body);
+        }
+        self.confirm_and_commit(host, &children[0], revision, &from)
+            .await
     }
 }
 

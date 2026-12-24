@@ -15,6 +15,7 @@ pub enum Access {
 }
 
 impl Access {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if requires &Self
     fn is_control(&self) -> bool {
         *self == Self::Control
     }
@@ -141,11 +142,13 @@ impl PreviewKey {
             mac.update(purpose.as_bytes());
             mac.update(b"\0");
             mac.update(sandbox_id.as_bytes());
-            mac.finalize()
-                .into_bytes()
+            let bytes = mac.finalize().into_bytes();
+            bytes
                 .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
+                .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+                    out
+                })
         };
         ViewTokens {
             control: derive("control"),

@@ -95,6 +95,12 @@ impl Profile {
         })
     }
 
+    /// Verifies that `other` matches this host transfer profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if architecture, CPU, firmware, protocol, or worker digest
+    /// differs.
     pub fn check(&self, other: &Self) -> Result<()> {
         for (ok, field) in [
             (self.arch == other.arch, "architecture"),
@@ -146,7 +152,8 @@ impl Origin {
         if self != &current {
             return Err(Error::Integrity);
         }
-        let manifest: Vmm = serde_json::from_reader(File::open(memory.join("manifest.json"))?)?;
+        let manifest: VmmManifest =
+            serde_json::from_reader(File::open(memory.join("manifest.json"))?)?;
         manifest.check(
             &self.profile,
             shape,
@@ -179,7 +186,7 @@ struct Device {
 }
 
 #[derive(Deserialize)]
-struct Vmm {
+struct VmmManifest {
     manifest_version: u32,
     vmm: String,
     arch_id: u32,
@@ -190,7 +197,7 @@ struct Vmm {
     memory_bytes: u64,
 }
 
-impl Vmm {
+impl VmmManifest {
     fn check(&self, profile: &Profile, shape: &SandboxConfig, length: u64) -> Result<()> {
         // The exact format, device list and layout are bound to the original
         // manifest digest and producer binary. kumoba-vmm checks them again
@@ -260,6 +267,11 @@ fn parts(header: &Header, disk_limit: u64, ram: u64) -> Vec<(&'static str, u64)>
 }
 
 impl Runtime {
+    /// Reads the transfer compatibility [`Profile`] for this runtime host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if host CPU info or runtime binary digests cannot be read.
     pub async fn transfer_profile(&self) -> Result<Profile> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || Profile::read(&inner.config)).await?
@@ -267,6 +279,11 @@ impl Runtime {
 
     /// Freeze once for a fork, then stream the private copy after resuming.
     /// For a move, hold the original disk read-only until the stream ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox has host mounts, is unsupported on this host, is not
+    /// in a valid state for transfer, or fails verification or encoding.
     pub async fn send_memory(
         &self,
         sandbox: &mut Sandbox,
@@ -383,7 +400,7 @@ fn encode(
             data_bytes: extents.iter().map(|e| e.length).sum(),
             vcpus: shape.vcpus,
             memory_mib: shape.memory_mib,
-            host: Default::default(),
+            host: serde_json::Map::default(),
         };
         length += archive::length(&info, &extents);
         plan.push((
@@ -422,6 +439,12 @@ pub struct Incoming<R> {
     header: Header,
 }
 impl<R: AsyncRead + Unpin> Incoming<R> {
+    /// Reads and parses the bounded transfer header from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the magic header is invalid, the header exceeds the size limit,
+    /// deserialization fails, or reading fails.
     pub async fn read(mut reader: R) -> Result<Self> {
         let mut magic = [0; MAGIC.len()];
         reader.read_exact(&mut magic).await?;
@@ -447,6 +470,11 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
     }
 
     /// Only for a trusted fleet. Never pass public archive uploads here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if host compatibility checks fail, capacity is unavailable, the stream
+    /// is invalid or truncated, or validation/boot fails.
     pub async fn receive(
         self,
         runtime: &Runtime,
@@ -488,6 +516,42 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
         Ok(copies)
     }
 
+    async fn receive_parts(
+        &mut self,
+        staging: &Path,
+        claim: &crate::DiskClaim,
+        config: &SandboxConfig,
+        disk_limit: u64,
+    ) -> Result<()> {
+        let ram = u64::from(config.memory_mib) << 20;
+        for (name, max) in parts(&self.header, disk_limit.min(archive::MAX_DISK_BYTES), ram) {
+            let part = archive::Reading::part(&mut self.reader).await?;
+            let info = &part.info;
+            if info.disk_bytes == 0
+                || info.disk_bytes > max
+                || info.data_bytes > info.disk_bytes
+                || info.vcpus != config.vcpus
+                || info.memory_mib != config.memory_mib
+                || info.guest_protocol != kumoba_protocol::VERSION
+                || info.architecture != std::env::consts::ARCH
+            {
+                return Err(invalid("file size or VM shape"));
+            }
+            claim.grow(info.data_bytes)?;
+            let path = staging.join(name);
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            part.copy_part(&path).await?;
+        }
+        if self.reader.read(&mut [0]).await? != 0 {
+            return Err(invalid("trailing bytes"));
+        }
+        Ok(())
+    }
+
     async fn install(
         mut self,
         runtime: &Runtime,
@@ -523,32 +587,8 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
         fs::create_dir(&memory)?;
         let claim = runtime.claim_disk(0)?;
         claim.writing_into(staging.path());
-        let ram = u64::from(config.memory_mib) << 20;
-        for (name, max) in parts(&self.header, disk_limit.min(archive::MAX_DISK_BYTES), ram) {
-            let part = archive::Reading::part(&mut self.reader).await?;
-            let info = &part.info;
-            if info.disk_bytes == 0
-                || info.disk_bytes > max
-                || info.data_bytes > info.disk_bytes
-                || info.vcpus != config.vcpus
-                || info.memory_mib != config.memory_mib
-                || info.guest_protocol != kumoba_protocol::VERSION
-                || info.architecture != std::env::consts::ARCH
-            {
-                return Err(invalid("file size or VM shape"));
-            }
-            claim.grow(info.data_bytes)?;
-            let path = staging.path().join(name);
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?;
-            part.copy_part(&path).await?;
-        }
-        if self.reader.read(&mut [0]).await? != 0 {
-            return Err(invalid("trailing bytes"));
-        }
+        self.receive_parts(staging.path(), &claim, &config, disk_limit)
+            .await?;
         let header = self.header;
         let prepared = inner.clone();
         let shape = config.clone();

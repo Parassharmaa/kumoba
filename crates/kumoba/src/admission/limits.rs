@@ -74,7 +74,7 @@ impl Short {
         self.count || self.memory || (self.macos && need.macos)
     }
 
-    pub(crate) fn add(&mut self, other: Short)
+    pub(crate) fn add(&mut self, other: Self)
         ensures
             final(self).count == (old(self).count || other.count),
             final(self).memory == (old(self).memory || other.memory),
@@ -336,15 +336,12 @@ pub(crate) fn grant(limits: Limits, usage: Usage, needs: &[Need]) -> (r: (Usage,
         proof {
             passed_over_hits(limits, usage, needs@, before, index as nat, need);
         }
-        let more = match admit(limits, current, blocked, need) {
-            Some(after) => {
-                current = after;
-                true
-            },
-            None => {
-                blocked.add(short(limits, current, need));
-                false
-            },
+        let more = if let Some(after) = admit(limits, current, blocked, need) {
+            current = after;
+            true
+        } else {
+            blocked.add(short(limits, current, need));
+            false
         };
         granted.push(more);
         proof {

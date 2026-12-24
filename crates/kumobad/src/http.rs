@@ -56,6 +56,7 @@ pub(crate) fn full(bytes: impl Into<Bytes>) -> Body {
         .boxed()
 }
 
+#[allow(clippy::needless_pass_by_value)] // ergonomic builder for newly-constructed json!() values
 pub(crate) fn json_response(status: u16, value: Value) -> Response<Body> {
     Response::builder()
         .status(status)
@@ -71,6 +72,7 @@ pub(crate) fn unauthorized_body() -> Value {
     json!({"error": "unauthorized", "message": "the bearer token is missing or does not match this daemon's token"})
 }
 
+#[allow(clippy::needless_pass_by_value)] // passed as function pointer to Result::unwrap_or_else
 pub(crate) fn error_response(error: ApiError) -> Response<Body> {
     let mut body = json!({"error": error.code(), "message": error.to_string()});
     if let Some(reason) = error.reason() {
@@ -375,13 +377,216 @@ async fn route(request: Request<Incoming>, service: Arc<Service>) -> ApiResult<R
     dispatch(request, service, resolved).await
 }
 
-async fn dispatch(
-    mut request: Request<Incoming>,
+async fn handle_prune_stopped(
+    request: &Request<Incoming>,
     service: Arc<Service>,
-    resolved: crate::catalog::Resolved,
 ) -> ApiResult<Response<Body>> {
-    let id = resolved.id.unwrap_or_default();
-    match resolved.operation {
+    let params = query(request);
+    let (older_than_ms, dry_run) = prune_params(&params)?;
+    if let Some(host) = optional_param(&params, "host")
+        && host != service.host_id()
+    {
+        return Err(ApiError::bad_request(format!(
+            "this is host {}, not {host}",
+            service.host_id()
+        )));
+    }
+    let pruned = tokio::spawn(async move { service.prune_stopped(older_than_ms, dry_run).await })
+        .await
+        .map_err(|error| ApiError::Status(500, format!("the prune failed: {error}")))??;
+    Ok(json_response(
+        200,
+        serde_json::to_value(pruned).expect("pruned serializes"),
+    ))
+}
+
+async fn handle_access_log(
+    request: &Request<Incoming>,
+    service: &Service,
+) -> ApiResult<Response<Body>> {
+    let params = query(request);
+    let now = crate::service::now_ms();
+    let number = |name: &str, default: u64| -> ApiResult<u64> {
+        optional_param(&params, name).map_or(Ok(default), |value| {
+            value
+                .parse()
+                .map_err(|_| ApiError::Status(400, format!("invalid {name}")))
+        })
+    };
+    let since_ms = number("sinceMs", now.saturating_sub(2 * 3_600_000))?;
+    let until_ms = number("untilMs", now)?;
+    let limit = usize::try_from(number("limit", 10_000)?).unwrap_or(usize::MAX);
+    let cursor = optional_param(&params, "cursor")
+        .map(|value| crate::access_log::Cursor::parse(&value).ok_or_else(ApiError::invalid_cursor))
+        .transpose()?;
+    let page = service
+        .access_entries(since_ms, until_ms, limit, cursor)
+        .await?;
+    Ok(json_response(
+        200,
+        json!({
+            "entries": page.entries,
+            "truncated": page.truncated,
+            "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
+        }),
+    ))
+}
+
+async fn handle_events(
+    request: &Request<Incoming>,
+    service: &Service,
+) -> ApiResult<Response<Body>> {
+    let params = query(request);
+    let limit = optional_param(&params, "limit")
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .map_err(|_| ApiError::bad_request("invalid limit"))
+        })
+        .transpose()?
+        .unwrap_or(crate::events::DEFAULT_PAGE);
+    let cursor = optional_param(&params, "cursor")
+        .map(|value| crate::events::EventCursor::parse(&value).ok_or_else(ApiError::invalid_cursor))
+        .transpose()?;
+    let page = service.events_page(cursor, limit).await?;
+    Ok(json_response(
+        200,
+        json!({
+            "events": page.events,
+            "truncated": page.truncated,
+            "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
+            "reset": page.reset,
+            "gap": page.gap,
+        }),
+    ))
+}
+
+async fn handle_create(
+    request: Request<Incoming>,
+    service: Arc<Service>,
+) -> ApiResult<Response<Body>> {
+    let body: CreateRequest = read_json(request.into_body()).await?;
+    if body.start {
+        return exec::launch(service, body, false, |_, summary| async move {
+            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+        })
+        .await;
+    }
+    if body.wait_ms > 0 {
+        return Err(ApiError::bad_request("waitMs needs start"));
+    }
+    let (reply, response) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        if let Err(Ok(summary)) = reply.send(service.create(body, false).await) {
+            exec::discard(&service, &summary.meta.id, false).await;
+        }
+    });
+    let summary = response
+        .await
+        .map_err(|error| ApiError::Io(std::io::Error::other(error)))??;
+    Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+}
+
+async fn handle_list(request: &Request<Incoming>, service: &Service) -> ApiResult<Response<Body>> {
+    let params = query(request);
+    let limit = optional_param(&params, "limit")
+        .map(|value| {
+            value.parse::<usize>().map_err(|_| {
+                ApiError::bad_request(format!(
+                    "invalid limit {value:?}: expected a whole number of 0 or more"
+                ))
+            })
+        })
+        .transpose()?
+        .unwrap_or(1000);
+    let filter = crate::model::label_filter(
+        params
+            .iter()
+            .filter(|(key, _)| key == "label")
+            .map(|(_, value)| value.as_str()),
+    )
+    .map_err(ApiError::bad_request)?;
+    let idle = match optional_param(&params, "idle").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "invalid idle {other:?}: expected true or false"
+            )));
+        }
+    };
+    let idle_for_ms = millis_param(&params, "idleForMs")?;
+    if idle_for_ms.is_some() && !idle {
+        return Err(ApiError::bad_request("idleForMs needs idle=true"));
+    }
+    let idle_ms = idle.then(|| idle_for_ms.unwrap_or(0));
+    let (sandboxes, truncated) = service.list(&filter, idle_ms, limit).await?;
+    Ok(json_response(
+        200,
+        json!({"sandboxes": sandboxes, "truncated": truncated}),
+    ))
+}
+
+async fn handle_delete(
+    request: &Request<Incoming>,
+    service: Arc<Service>,
+    id: String,
+) -> ApiResult<Response<Body>> {
+    let params = query(request);
+    let revision = optional_param(&params, "ifRevision");
+    let unchanged = optional_param(&params, "ifStoppedAtMs")
+        .map(|value| {
+            value.parse::<u64>().map_err(|_| {
+                ApiError::bad_request("invalid ifStoppedAtMs: expected a whole number")
+            })
+        })
+        .transpose()?;
+    if revision.is_some() && unchanged.is_none() {
+        return Err(ApiError::bad_request("ifRevision requires ifStoppedAtMs"));
+    }
+    detached(service, move |service| async move {
+        match unchanged {
+            Some(stopped_at_ms) => {
+                service
+                    .delete_unchanged(&id, stopped_at_ms, revision.as_deref())
+                    .await
+            }
+            None => service.delete(&id).await,
+        }
+    })
+    .await?;
+    Ok(json_response(200, json!({"deleted": true})))
+}
+
+async fn handle_expose(
+    request: Request<Incoming>,
+    service: &Service,
+    id: String,
+) -> ApiResult<Response<Body>> {
+    let body: crate::model::PreviewRequest = read_json(request.into_body()).await?;
+    service.entry(&id).await?.touch();
+    let exp_ms = crate::service::now_ms() + u64::from(body.ttl_seconds.clamp(1, 3600)) * 1000;
+    let token = service.preview_key.sign(&crate::preview::PreviewClaims {
+        sandbox_id: id,
+        port: body.port,
+        exp_ms,
+        host_view: false,
+        view: false,
+        access: crate::preview::Access::Control,
+    });
+    let path = format!("/v1/preview/{token}/");
+    Ok(json_response(
+        200,
+        json!({"url": service.public_link(&path), "path": path, "expiresAtMs": exp_ms}),
+    ))
+}
+
+async fn dispatch_daemon(
+    request: Request<Incoming>,
+    service: Arc<Service>,
+    operation: Operation,
+) -> ApiResult<Response<Body>> {
+    match operation {
         Operation::Commands => Ok(json_response(200, crate::catalog::catalog())),
         Operation::Images => Ok(json_response(200, json!({"images": service.image_names()}))),
         Operation::Capacity => {
@@ -395,29 +600,7 @@ async fn dispatch(
             }
             Ok(json_response(200, value))
         }
-        Operation::PruneStopped => {
-            let params = query(&request);
-            let (older_than_ms, dry_run) = prune_params(&params)?;
-            if let Some(host) = optional_param(&params, "host")
-                && host != service.host_id()
-            {
-                return Err(ApiError::bad_request(format!(
-                    "this is host {}, not {host}",
-                    service.host_id()
-                )));
-            }
-            let pruning = service.clone();
-            let pruned =
-                tokio::spawn(async move { pruning.prune_stopped(older_than_ms, dry_run).await })
-                    .await
-                    .map_err(|error| {
-                        ApiError::Status(500, format!("the prune failed: {error}"))
-                    })??;
-            Ok(json_response(
-                200,
-                serde_json::to_value(pruned).expect("pruned serializes"),
-            ))
-        }
+        Operation::PruneStopped => handle_prune_stopped(&request, service).await,
         Operation::Drain => {
             let strict = match optional_param(&query(&request), "strict").as_deref() {
                 None | Some("false" | "0") => false,
@@ -446,124 +629,45 @@ async fn dispatch(
                 serde_json::to_value(info).expect("info serializes"),
             ))
         }
-        Operation::AccessLog => {
-            let params = query(&request);
-            let now = crate::service::now_ms();
-            let number = |name: &str, default: u64| -> ApiResult<u64> {
-                optional_param(&params, name).map_or(Ok(default), |value| {
-                    value
-                        .parse()
-                        .map_err(|_| ApiError::Status(400, format!("invalid {name}")))
-                })
-            };
-            let since_ms = number("sinceMs", now.saturating_sub(2 * 3_600_000))?;
-            let until_ms = number("untilMs", now)?;
-            let limit = usize::try_from(number("limit", 10_000)?).unwrap_or(usize::MAX);
-            let cursor = optional_param(&params, "cursor")
-                .map(|value| {
-                    crate::access_log::Cursor::parse(&value).ok_or_else(ApiError::invalid_cursor)
-                })
-                .transpose()?;
-            let page = service
-                .access_entries(since_ms, until_ms, limit, cursor)
-                .await?;
-            Ok(json_response(
-                200,
-                json!({
-                    "entries": page.entries,
-                    "truncated": page.truncated,
-                    "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
-                }),
-            ))
+        Operation::AccessLog => handle_access_log(&request, &service).await,
+        Operation::Events => handle_events(&request, &service).await,
+        Operation::Create => handle_create(request, service).await,
+        Operation::List => handle_list(&request, &service).await,
+        Operation::DeleteSecrets => {
+            let body: DeleteSecretsRequest = read_json(request.into_body()).await?;
+            let deleted = service.delete_secrets(&body.names).await?;
+            Ok(json_response(200, json!({"deletedNames": deleted})))
         }
-        Operation::Events => {
-            let params = query(&request);
-            let limit = optional_param(&params, "limit")
-                .map(|value| {
-                    value
-                        .parse::<usize>()
-                        .map_err(|_| ApiError::bad_request("invalid limit"))
-                })
-                .transpose()?
-                .unwrap_or(crate::events::DEFAULT_PAGE);
-            let cursor = optional_param(&params, "cursor")
-                .map(|value| {
-                    crate::events::EventCursor::parse(&value).ok_or_else(ApiError::invalid_cursor)
-                })
-                .transpose()?;
-            let page = service.events_page(cursor, limit).await?;
-            Ok(json_response(
-                200,
-                json!({
-                    "events": page.events,
-                    "truncated": page.truncated,
-                    "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
-                    "reset": page.reset,
-                    "gap": page.gap,
-                }),
-            ))
+        Operation::Dashboard => Ok(dashboard::mint(
+            &service,
+            &read_json(request.into_body()).await?,
+        )),
+        Operation::Run => {
+            let body: RunRequest = read_json(request.into_body()).await?;
+            exec::run(service, body).await
         }
-        Operation::Create => {
-            let body: CreateRequest = read_json(request.into_body()).await?;
-            if body.start {
-                return exec::launch(service, body, false, |_, summary| async move {
-                    Ok(json_response(200, serde_json::to_value(summary).unwrap()))
-                })
-                .await;
-            }
-            if body.wait_ms > 0 {
-                return Err(ApiError::bad_request("waitMs needs start"));
-            }
-            let (reply, response) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                if let Err(Ok(summary)) = reply.send(service.create(body, false).await) {
-                    exec::discard(&service, &summary.meta.id, false).await;
+        Operation::Import => {
+            let moved_from = optional_param(&query(&request), "movedFrom");
+            let (reader, draining) = files::body_reader(request.into_body());
+            match service.import(reader, moved_from).await {
+                Ok(summary) => Ok(json_response(200, serde_json::to_value(summary).unwrap())),
+                Err(error) => {
+                    let _ = tokio::time::timeout(files::UPLOAD_IDLE, draining).await;
+                    Ok(closing(error_response(error)))
                 }
-            });
-            let summary = response
-                .await
-                .map_err(|error| ApiError::Io(std::io::Error::other(error)))??;
-            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
-        }
-        Operation::List => {
-            let params = query(&request);
-            let limit = optional_param(&params, "limit")
-                .map(|value| {
-                    value.parse::<usize>().map_err(|_| {
-                        ApiError::bad_request(format!(
-                            "invalid limit {value:?}: expected a whole number of 0 or more"
-                        ))
-                    })
-                })
-                .transpose()?
-                .unwrap_or(1000);
-            let filter = crate::model::label_filter(
-                params
-                    .iter()
-                    .filter(|(key, _)| key == "label")
-                    .map(|(_, value)| value.as_str()),
-            )
-            .map_err(ApiError::bad_request)?;
-            let idle = match optional_param(&params, "idle").as_deref() {
-                None | Some("false") => false,
-                Some("true") => true,
-                Some(other) => {
-                    return Err(ApiError::bad_request(format!(
-                        "invalid idle {other:?}: expected true or false"
-                    )));
-                }
-            };
-            let idle_for_ms = millis_param(&params, "idleForMs")?;
-            if idle_for_ms.is_some() && !idle {
-                return Err(ApiError::bad_request("idleForMs needs idle=true"));
             }
-            let idle_ms = idle.then(|| idle_for_ms.unwrap_or(0));
-            let (sandboxes, truncated) = service.list(&filter, idle_ms, limit).await?;
-            Ok(json_response(
-                200,
-                json!({"sandboxes": sandboxes, "truncated": truncated}),
-            ))
         }
+        _ => unreachable!("non-daemon operation routed to dispatch_daemon"),
+    }
+}
+
+async fn dispatch_lifecycle(
+    request: Request<Incoming>,
+    service: Arc<Service>,
+    operation: Operation,
+    id: String,
+) -> ApiResult<Response<Body>> {
+    match operation {
         Operation::Get => {
             let entry = service.entry(&id).await?;
             Ok(json_response(
@@ -578,32 +682,7 @@ async fn dispatch(
                 serde_json::to_value(service.update(&id, body).await?).unwrap(),
             ))
         }
-        Operation::Delete => {
-            let params = query(&request);
-            let revision = optional_param(&params, "ifRevision");
-            let unchanged = optional_param(&params, "ifStoppedAtMs")
-                .map(|value| {
-                    value.parse::<u64>().map_err(|_| {
-                        ApiError::bad_request("invalid ifStoppedAtMs: expected a whole number")
-                    })
-                })
-                .transpose()?;
-            if revision.is_some() && unchanged.is_none() {
-                return Err(ApiError::bad_request("ifRevision requires ifStoppedAtMs"));
-            }
-            detached(service, move |service| async move {
-                match unchanged {
-                    Some(stopped_at_ms) => {
-                        service
-                            .delete_unchanged(&id, stopped_at_ms, revision.as_deref())
-                            .await
-                    }
-                    None => service.delete(&id).await,
-                }
-            })
-            .await?;
-            Ok(json_response(200, json!({"deleted": true})))
-        }
+        Operation::Delete => handle_delete(&request, service, id).await,
         Operation::Start => {
             let summary = detached(
                 service,
@@ -658,35 +737,23 @@ async fn dispatch(
             .await?;
             Ok(json_response(200, json!({"sandboxes": sandboxes})))
         }
+        _ => unreachable!("non-lifecycle operation routed to dispatch_lifecycle"),
+    }
+}
+
+async fn dispatch_sandbox(
+    mut request: Request<Incoming>,
+    service: Arc<Service>,
+    resolved: crate::catalog::Resolved,
+    id: String,
+) -> ApiResult<Response<Body>> {
+    match resolved.operation {
         Operation::SetSecrets => {
             let body: SecretsRequest = read_json(request.into_body()).await?;
             let mounted = service.put_secrets(&id, body.secrets).await?;
             Ok(json_response(200, json!({"mountedEnvVars": mounted})))
         }
-        Operation::DeleteSecrets => {
-            let body: DeleteSecretsRequest = read_json(request.into_body()).await?;
-            let deleted = service.delete_secrets(&body.names).await?;
-            Ok(json_response(200, json!({"deletedNames": deleted})))
-        }
-        Operation::Expose => {
-            let body: crate::model::PreviewRequest = read_json(request.into_body()).await?;
-            service.entry(&id).await?.touch();
-            let exp_ms =
-                crate::service::now_ms() + u64::from(body.ttl_seconds.clamp(1, 3600)) * 1000;
-            let token = service.preview_key.sign(&crate::preview::PreviewClaims {
-                sandbox_id: id,
-                port: body.port,
-                exp_ms,
-                host_view: false,
-                view: false,
-                access: crate::preview::Access::Control,
-            });
-            let path = format!("/v1/preview/{token}/");
-            Ok(json_response(
-                200,
-                json!({"url": service.public_link(&path), "path": path, "expiresAtMs": exp_ms}),
-            ))
-        }
+        Operation::Expose => handle_expose(request, &service, id).await,
         operation @ (Operation::BrowserTabs
         | Operation::BrowserOpen
         | Operation::BrowserActivate
@@ -697,10 +764,6 @@ async fn dispatch(
         | Operation::BrowserType) => {
             crate::browser::handle(&service, &id, operation, resolved.tab_id, request).await
         }
-        Operation::Dashboard => Ok(dashboard::mint(
-            &service,
-            read_json(request.into_body()).await?,
-        )),
         Operation::Desktop => {
             let body: crate::model::DesktopRequest = read_json(request.into_body()).await?;
             desktop::desktop(&service, id, body).await
@@ -718,10 +781,6 @@ async fn dispatch(
         Operation::Exec => {
             let body: ExecRequest = read_json(request.into_body()).await?;
             exec::exec(service, &id, body, false).await
-        }
-        Operation::Run => {
-            let body: RunRequest = read_json(request.into_body()).await?;
-            exec::run(service, body).await
         }
         Operation::Shell => {
             let upgrading = request
@@ -751,17 +810,6 @@ async fn dispatch(
             files::upload(service, &id, &path, user.as_deref(), request.into_body()).await
         }
         Operation::Export => files::export(service, &id).await,
-        Operation::Import => {
-            let moved_from = optional_param(&query(&request), "movedFrom");
-            let (reader, draining) = files::body_reader(request.into_body());
-            match service.import(reader, moved_from).await {
-                Ok(summary) => Ok(json_response(200, serde_json::to_value(summary).unwrap())),
-                Err(error) => {
-                    let _ = tokio::time::timeout(files::UPLOAD_IDLE, draining).await;
-                    Ok(closing(error_response(error)))
-                }
-            }
-        }
         Operation::ListFiles => {
             let params = query(&request);
             let (_operation, agent, _) = service.running_agent(&id, None, false).await?;
@@ -770,6 +818,49 @@ async fn dispatch(
                 .list(&required_param(&params, "path")?, user.as_deref())
                 .await?;
             Ok(json_response(200, json!({"entries": entries})))
+        }
+        _ => unreachable!("non-sandbox operation routed to dispatch_sandbox"),
+    }
+}
+
+async fn dispatch(
+    request: Request<Incoming>,
+    service: Arc<Service>,
+    resolved: crate::catalog::Resolved,
+) -> ApiResult<Response<Body>> {
+    match resolved.operation {
+        Operation::Commands
+        | Operation::Images
+        | Operation::Capacity
+        | Operation::PruneStopped
+        | Operation::Drain
+        | Operation::Undrain
+        | Operation::Info
+        | Operation::AccessLog
+        | Operation::Events
+        | Operation::Create
+        | Operation::List
+        | Operation::DeleteSecrets
+        | Operation::Dashboard
+        | Operation::Run
+        | Operation::Import => {
+            Box::pin(dispatch_daemon(request, service, resolved.operation)).await
+        }
+        Operation::Get
+        | Operation::Update
+        | Operation::Delete
+        | Operation::Start
+        | Operation::Stop
+        | Operation::Pause
+        | Operation::Resume
+        | Operation::Hibernate
+        | Operation::Fork => {
+            let id = resolved.id.unwrap_or_default();
+            Box::pin(dispatch_lifecycle(request, service, resolved.operation, id)).await
+        }
+        _ => {
+            let id = resolved.id.clone().unwrap_or_default();
+            Box::pin(dispatch_sandbox(request, service, resolved, id)).await
         }
     }
 }

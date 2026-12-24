@@ -39,7 +39,7 @@ pub struct ManifestHeader {
     pub memory_mib: u32,
     /// Number of attached MMIO devices.
     pub device_count: u32,
-    /// Whether ACPI VMGenID is enabled for this guest.
+    /// Whether ACPI `VMGenID` is enabled for this guest.
     pub has_vmgenid: bool,
     /// Actual byte size of `memory.img` on disk.
     pub memory_file_bytes: u64,
@@ -58,7 +58,7 @@ pub enum CompatibilityError {
     MemorySizeMismatch,
     /// Attached device count differs from destination VM configuration.
     DeviceLayoutMismatch,
-    /// VMGenID capability differs from destination VM configuration.
+    /// `VMGenID` capability differs from destination VM configuration.
     VmGenIdMismatch,
     /// Saved `memory.img` is truncated or oversized relative to `memory_mib * 1 MiB`.
     MemoryImageSizeMismatch,
@@ -82,6 +82,11 @@ pub open spec fn manifest_compatible_spec(saved: ManifestHeader, expected: Manif
 /// Formally verified to return `Ok(())` **if and only if** `manifest_compatible_spec`
 /// holds (rejecting old format versions, cross-architecture snapshots, vCPU/RAM/device
 /// mismatches, and truncated RAM images before any state decoding).
+///
+/// # Errors
+/// Returns a [`CompatibilityError`] describing the first field that differs
+/// between `saved` and `expected`.
+#[allow(clippy::cast_lossless)]
 pub fn validate_manifest_compatibility(
     saved: ManifestHeader,
     expected: ManifestHeader,
@@ -133,7 +138,7 @@ pub struct SnapshotManifest {
     pub memory_mib: u32,
     /// Ordered list of Virtio device IDs attached to the MMIO bus.
     pub device_ids: Vec<u32>,
-    /// Whether ACPI VMGenID is enabled.
+    /// Whether ACPI `VMGenID` is enabled.
     pub has_vmgenid: bool,
     /// Total RAM size in bytes recorded at capture time.
     pub memory_bytes: u64,
@@ -142,6 +147,7 @@ pub struct SnapshotManifest {
 impl SnapshotManifest {
     /// Converts this JSON manifest and the actual `memory.img` file length into
     /// a Verus-verifiable [`ManifestHeader`].
+    #[must_use]
     pub fn to_header(&self, actual_memory_file_bytes: u64) -> Option<ManifestHeader> {
         let device_count = u32::try_from(self.device_ids.len()).ok()?;
         Some(ManifestHeader {
@@ -157,6 +163,10 @@ impl SnapshotManifest {
 
     /// Validates both the Verus-verified header and exact device-ID ordering and
     /// VMM engine tag.
+    ///
+    /// # Errors
+    /// Returns a descriptive error string if the VMM engine, header fields,
+    /// memory file length, or device-ID layout do not match `expected`.
     pub fn validate_against(
         &self,
         expected: &Self,

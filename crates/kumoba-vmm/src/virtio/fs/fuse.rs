@@ -65,6 +65,7 @@ pub struct FuseInHeader {
 
 impl FuseInHeader {
     /// Parses a 40-byte `fuse_in_header`.
+    #[must_use]
     pub fn parse(buf: &[u8]) -> Option<Self> {
         if buf.len() < FUSE_IN_HEADER_LEN {
             return None;
@@ -121,6 +122,7 @@ pub struct FuseAttr {
 impl FuseAttr {
     /// Constructs a [`FuseAttr`] from Linux `libc::statx`.
     #[cfg(target_os = "linux")]
+    #[must_use]
     pub fn from_statx(stx: &libc::statx) -> Self {
         Self {
             ino: stx.stx_ino,
@@ -164,6 +166,7 @@ impl FuseAttr {
 }
 
 /// Builds a complete FUSE response message (16-byte `fuse_out_header` + `body`).
+#[must_use]
 pub fn encode_reply(unique: u64, errno: i32, body: &[u8]) -> Vec<u8> {
     let total_len = u32::try_from(FUSE_OUT_HEADER_LEN + body.len()).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(FUSE_OUT_HEADER_LEN + body.len());
@@ -203,6 +206,7 @@ pub fn encode_open_out(fh: u64, open_flags: u32, out: &mut Vec<u8>) {
 }
 
 /// Encodes `fuse_init_out` (64 bytes).
+#[must_use]
 pub fn encode_init_out(flags: u32, max_readahead: u32, max_write: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
@@ -233,22 +237,26 @@ pub fn encode_dirent(ino: u64, off: u64, typ: u32, name: &[u8], out: &mut Vec<u8
 }
 
 /// Returns the 8-byte-aligned serialized byte length of a `fuse_dirent`.
+#[must_use]
 pub fn dirent_aligned_len(name_len: usize) -> usize {
     (FUSE_DIRENT_HDR_LEN + name_len).div_ceil(8) * 8
 }
 
 /// Returns the 8-byte-aligned serialized byte length of a `fuse_direntplus`.
+#[must_use]
 pub fn direntplus_aligned_len(name_len: usize) -> usize {
     FUSE_ENTRY_OUT_LEN + dirent_aligned_len(name_len)
 }
 
 /// Reads a little-endian `u32` at byte offset `off`.
+#[must_use]
 pub fn read_u32(buf: &[u8], off: usize) -> Option<u32> {
     let slice = buf.get(off..off + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 /// Reads a little-endian `u64` at byte offset `off`.
+#[must_use]
 pub fn read_u64(buf: &[u8], off: usize) -> Option<u64> {
     let slice = buf.get(off..off + 8)?;
     Some(u64::from_le_bytes([
@@ -257,6 +265,7 @@ pub fn read_u64(buf: &[u8], off: usize) -> Option<u64> {
 }
 
 /// Extracts the first NUL-terminated byte slice from `buf`, returning `(name, rest)`.
+#[must_use]
 pub fn split_cstr(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     let nul = buf.iter().position(|&b| b == 0)?;
     Some((&buf[..nul], &buf[nul + 1..]))

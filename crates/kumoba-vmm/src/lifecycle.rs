@@ -73,6 +73,7 @@ impl VmLifecycle {
     }
 
     /// Creates a lifecycle for a cold boot (starts in `Configuring`).
+    #[must_use]
     pub fn new_cold_boot() -> (lc: Self)
         ensures
             lc.phase_spec() == VmPhase::Configuring,
@@ -85,6 +86,7 @@ impl VmLifecycle {
     }
 
     /// Creates a lifecycle for a snapshot restore (starts parked in `RestoringBarrier`).
+    #[must_use]
     pub fn new_restore() -> (lc: Self)
         ensures
             lc.phase_spec() == VmPhase::RestoringBarrier,
@@ -97,6 +99,7 @@ impl VmLifecycle {
     }
 
     /// Returns the current lifecycle phase.
+    #[must_use]
     pub fn phase(&self) -> (p: VmPhase)
         ensures
             p == self.phase_spec(),
@@ -105,6 +108,7 @@ impl VmLifecycle {
     }
 
     /// Returns whether vCPUs are permitted to execute.
+    #[must_use]
     pub fn vcpus_may_run(&self) -> (ok: bool)
         ensures
             ok == vcpus_may_run_spec(self.phase_spec()),

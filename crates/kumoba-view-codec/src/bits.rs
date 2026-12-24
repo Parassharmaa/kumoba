@@ -495,6 +495,7 @@ proof fn code_reads_back(start: Seq<bool>, zeros: nat, after: Seq<bool>, rest: u
     }
 }
 
+#[allow(clippy::cast_lossless, clippy::suboptimal_flops)]
 fn mapped(value: i32) -> (r: u32)
     ensures
         r == mapped_spec(value),
@@ -568,6 +569,7 @@ impl BitWriter {
     }
 
     #[inline]
+    #[allow(clippy::similar_names)]
     fn push(&mut self, value: u32, count: u32)
         requires
             count <= 32,
@@ -789,6 +791,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
+    #[allow(clippy::similar_names)]
     pub(crate) fn get(&mut self, count: u32) -> (r: Option<u32>)
         ensures
             count > 32 || old(self).remaining().len() < count ==> r is None,
@@ -868,6 +871,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
+    #[allow(clippy::cast_lossless)]
     pub(crate) fn unsigned(&mut self) -> (r: Option<u32>)
         ensures
             forall|v: u32, rest: Seq<bool>|

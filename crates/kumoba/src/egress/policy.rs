@@ -35,6 +35,11 @@ impl EgressEndpoint {
     pub(crate) fn port(&self) -> u16 {
         self.port
     }
+    /// Constructs a validated DNS hostname and nonzero port egress endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `port` is zero or `host` is not a valid ASCII DNS hostname.
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self> {
         let host = host.into();
         let host = host.strip_suffix('.').unwrap_or(&host).to_ascii_lowercase();
@@ -337,10 +342,21 @@ fn capped<T: Ord>(items: impl IntoIterator<Item = T>, what: &str) -> Result<Vec<
 }
 
 impl HttpConnectPolicy {
+    /// Constructs a policy permitting only the specified endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if the policy is empty or exceeds the entry cap.
     pub fn new(endpoints: impl IntoIterator<Item = EgressEndpoint>) -> Result<Self> {
         Self::with_domains(endpoints, Vec::new())
     }
 
+    /// Constructs a policy permitting the specified endpoints and subdomains.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if any domain is invalid, the policy is empty, or entries
+    /// exceed the entry cap.
     pub fn with_domains(
         endpoints: impl IntoIterator<Item = EgressEndpoint>,
         domains: impl IntoIterator<Item = String>,
@@ -348,6 +364,12 @@ impl HttpConnectPolicy {
         Self::build(endpoints, domains, Vec::new(), Vec::new())
     }
 
+    /// Parses a list of allowlist entries (hosts, subdomains, IP/CIDR rules, and optional ports).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if any entry is malformed, the list is empty, or entries
+    /// exceed the entry cap.
     pub fn allowlist<S: AsRef<str>>(entries: impl IntoIterator<Item = S>) -> Result<Self> {
         let mut endpoints = Vec::new();
         let mut domains = Vec::new();
@@ -421,6 +443,7 @@ impl HttpConnectPolicy {
         })
     }
 
+    #[must_use]
     pub fn public_web() -> Self {
         Self {
             endpoints: Vec::new(),
@@ -437,7 +460,8 @@ impl HttpConnectPolicy {
         &self.endpoints
     }
 
-    pub fn allows_any_of(&self, scope: &HttpConnectPolicy) -> bool {
+    #[must_use]
+    pub fn allows_any_of(&self, scope: &Self) -> bool {
         scope
             .endpoints()
             .iter()
@@ -591,6 +615,11 @@ pub struct UpstreamProxy {
 }
 
 impl UpstreamProxy {
+    /// Parses an `http://` upstream proxy URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if the URL scheme, host, or port is invalid.
     pub fn parse(url: &str) -> Result<Self> {
         let rest = url
             .strip_prefix("http://")
@@ -628,6 +657,7 @@ impl UpstreamProxy {
 
     /// Host-name CONNECT is refused for host targets because the proxy could
     /// resolve a different address from the one checked locally.
+    #[must_use]
     #[deprecated(note = "hostname CONNECT is unsafe; use the default checked-address mode")]
     pub fn connect_by_name(mut self, by_name: bool) -> Self {
         self.by_name = by_name;
@@ -653,6 +683,11 @@ pub(super) fn host_matches(pattern: &str, host: &str) -> bool {
 }
 
 impl EgressConfig {
+    /// Parses egress private-allow rules, an optional upstream proxy URL, and no-proxy hosts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if any private-allow rule or upstream proxy URL is invalid.
     pub fn parse(
         private_allow: &str,
         upstream_proxy: Option<&str>,

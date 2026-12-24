@@ -155,13 +155,13 @@ async fn rejects_modified_foreign_and_unsafe_images_before_publication()
         runtime.restore_image(&image).await,
         Err(Error::Integrity)
     ));
-    assert!(runtime.list().await?.is_empty());
+    assert_eq!(runtime.list().await?, Vec::new());
     assert_eq!(directory_entries(&sandbox_directory), before);
     std::fs::remove_file(&disk)?;
     symlink("/dev/zero", &disk)?;
     assert!(SnapshotImage::open(image.path()).is_err());
     assert!(runtime.restore_image(&image).await.is_err());
-    assert!(runtime.list().await?.is_empty());
+    assert_eq!(runtime.list().await?, Vec::new());
     Ok(())
 }
 

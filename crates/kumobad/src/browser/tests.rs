@@ -22,7 +22,7 @@ async fn mock(action: Action, request: &str, body: &str) -> ApiResult<Value> {
         drop(server);
     };
     let client = std::cell::RefCell::new(Some(client));
-    let (_, result) = tokio::join!(
+    let ((), result) = tokio::join!(
         serve,
         run(action, || std::future::ready(Ok(client
             .borrow_mut()
@@ -131,7 +131,7 @@ async fn rpc(action: Action, replies: Vec<(&str, Value)>) -> ApiResult<Value> {
             ws.send(Message::text(response.to_string())).await.unwrap();
         }
     };
-    let (_, result) = tokio::join!(
+    let ((), result) = tokio::join!(
         serve,
         run(action, || async { Ok(TcpStream::connect(addr).await?) })
     );
@@ -237,7 +237,7 @@ async fn oversized_or_closed_websocket_fails() {
             let mut page = cdp::Page::connect(client, "a").await.unwrap();
             page.evaluate(json!({"snapshot":true})).await
         };
-        let (_, result) = tokio::join!(serve, inspect);
+        let ((), result) = tokio::join!(serve, inspect);
         assert_eq!(result.unwrap_err().status(), 502);
     }
 }

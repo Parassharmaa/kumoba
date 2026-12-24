@@ -29,14 +29,17 @@ impl BootFailure {
         }
     }
 
+    #[must_use]
     pub fn reason(&self) -> &str {
         &self.reason
     }
 
+    #[must_use]
     pub fn log_tail(&self) -> &[String] {
         &self.log_tail
     }
 
+    #[must_use]
     pub fn log(&self) -> Option<&Path> {
         self.log.as_deref()
     }
@@ -143,18 +146,21 @@ fn printable(line: &str) -> String {
 mod tests {
     use super::*;
 
-    fn exit(raw: i32) -> Result<ExitStatus, String> {
-        Ok(ExitStatus::from_raw(raw))
+    fn exit(raw: i32) -> ExitStatus {
+        ExitStatus::from_raw(raw)
     }
 
     #[test]
     fn exit_statuses_read_as_a_code_or_a_signal() {
         assert_eq!(
-            describe_exit(&exit(125 << 8)),
+            describe_exit(&Ok(exit(125 << 8))),
             "worker exited with exit code 125"
         );
-        assert_eq!(describe_exit(&exit(0)), "worker exited with exit code 0");
-        assert_eq!(describe_exit(&exit(9)), "worker was killed by signal 9");
+        assert_eq!(
+            describe_exit(&Ok(exit(0))),
+            "worker exited with exit code 0"
+        );
+        assert_eq!(describe_exit(&Ok(exit(9))), "worker was killed by signal 9");
         assert_eq!(
             describe_exit(&Err("no child process".into())),
             "worker ended with an unknown status: no child process"
@@ -163,7 +169,12 @@ mod tests {
 
     #[test]
     fn the_tail_keeps_the_last_non_empty_lines() {
-        let log: String = (1..=30).map(|n| format!("line {n}\n\n")).collect();
+        use std::fmt::Write as _;
+
+        let mut log = String::new();
+        for n in 1..=30 {
+            let _ = writeln!(log, "line {n}\n");
+        }
         let tail = tail_lines(log.as_bytes(), false);
         assert_eq!(tail.len(), TAIL_LINES);
         assert_eq!(tail.first().unwrap(), "line 11");
@@ -205,7 +216,7 @@ mod tests {
         std::fs::write(&target, "not the worker's\n").unwrap();
         let path = dir.path().join("worker.log");
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        assert!(read_tail(&path).is_empty());
+        assert_eq!(read_tail(&path), Vec::<String>::new());
     }
 
     #[test]
@@ -232,7 +243,10 @@ mod tests {
     #[test]
     fn a_missing_log_gives_an_empty_tail() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read_tail(&dir.path().join("worker.log")).is_empty());
+        assert_eq!(
+            read_tail(&dir.path().join("worker.log")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -240,7 +254,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker.log");
         std::fs::write(&path, "kumoba-worker: start failed\n").unwrap();
-        let mut failure = BootFailure::worker_exited(&exit(125 << 8), path.clone());
+        let mut failure = BootFailure::worker_exited(&Ok(exit(125 << 8)), path.clone());
         failure.forget_removed_log();
         assert_eq!(
             failure.to_string(),

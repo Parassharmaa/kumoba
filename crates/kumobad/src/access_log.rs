@@ -8,11 +8,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const RETENTION: Duration = Duration::from_secs(72 * 3600);
+pub const RETENTION: Duration = Duration::from_hours(72);
 pub const MAX_QUERY: usize = 50_000;
 pub const MAX_PER_SANDBOX_HOUR: u64 = 10_000;
 pub const DROPPED_MARKER_INTERVAL: u64 = 1_000;
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if requires &T
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }

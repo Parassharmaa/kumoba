@@ -126,11 +126,28 @@ enum WorkerMsg {
 
 #[cfg(target_os = "linux")]
 mod server {
-    use super::*;
-    use confine::{
-        file_identity, open_pinned_root, openat2_beneath, restrict_thread_landlock_abi3, statx_fd,
+    use super::{
+        CString, FATTR_ATIME, FATTR_ATIME_NOW, FATTR_FH, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW,
+        FATTR_SIZE, FUSE_ACCESS, FUSE_ATOMIC_O_TRUNC, FUSE_BATCH_FORGET, FUSE_CREATE, FUSE_DESTROY,
+        FUSE_DO_READDIRPLUS, FUSE_FALLOCATE, FUSE_FLUSH, FUSE_FORGET, FUSE_FSYNC, FUSE_FSYNCDIR,
+        FUSE_GETATTR, FUSE_GETXATTR, FUSE_IN_HEADER_LEN, FUSE_INIT, FUSE_LISTXATTR, FUSE_LOOKUP,
+        FUSE_LSEEK, FUSE_MAX_PAGES, FUSE_MKDIR, FUSE_OPEN, FUSE_OPENDIR, FUSE_READ, FUSE_READDIR,
+        FUSE_READDIRPLUS, FUSE_READDIRPLUS_AUTO, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_RENAME,
+        FUSE_RENAME2, FUSE_RMDIR, FUSE_ROOT_ID, FUSE_SETATTR, FUSE_STATFS, FUSE_UNLINK, FUSE_WRITE,
+        FileIdentity, FuseAttr, FuseInHeader, HashMap, InodeRefCount, JoinHandle, LINUX_O_ACCMODE,
+        LINUX_O_APPEND, LINUX_O_CREAT, LINUX_O_EXCL, LINUX_O_NONBLOCK, LINUX_O_RDWR, LINUX_O_TRUNC,
+        LINUX_O_WRONLY, MAX_READ_BYTES, MAX_WRITE_BYTES, MountIdentity, Path, PathBuf, Result,
+        SavedHandle, SavedInode, VirtioFsSnapshot, VmmError, WorkerMsg, batch_forget_entries,
+        confine::{
+            file_identity, open_pinned_root, openat2_beneath, restrict_thread_landlock_abi3,
+            statx_fd,
+        },
+        dirent_aligned_len, direntplus_aligned_len, encode_attr_out, encode_dirent,
+        encode_entry_out, encode_init_out, encode_open_out, encode_reply, is_safe_relative_path,
+        is_safe_single_component, mpsc, opcode_permitted, open_flags_permitted, read_u32, read_u64,
+        sanitize_restore_open_flags, split_cstr,
     };
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
     struct InodeEntry {
         rel_path: String,
@@ -237,7 +254,7 @@ mod server {
                             return;
                         }
                     };
-                    server.run_loop(rx);
+                    server.run_loop(&rx);
                 })
                 .map_err(VmmError::Io)?;
 
@@ -301,7 +318,7 @@ mod server {
             Ok(())
         }
 
-        fn run_loop(mut self, rx: mpsc::Receiver<WorkerMsg>) {
+        fn run_loop(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
             while let Ok(msg) = rx.recv() {
                 match msg {
                     WorkerMsg::FuseRequest { req, reply } => {
@@ -437,6 +454,68 @@ mod server {
             })
         }
 
+        fn reopen_saved_handles(
+            &self,
+            snap: &VirtioFsSnapshot,
+            new_inodes: &HashMap<u64, InodeEntry>,
+        ) -> Result<HashMap<u64, HandleEntry>> {
+            let mut new_handles = HashMap::with_capacity(snap.handles.len());
+            for saved in &snap.handles {
+                let inode = new_inodes.get(&saved.nodeid).ok_or_else(|| {
+                    VmmError::InvalidConfig(format!(
+                        "virtio-fs snapshot handle {} references missing inode {}",
+                        saved.fh, saved.nodeid
+                    ))
+                })?;
+                let fd = if saved.is_dir {
+                    self.open_dir_fd(&inode.rel_path).map_err(|e| {
+                        VmmError::InvalidConfig(format!(
+                            "virtio-fs {} cannot reopen dir handle {:?}: {e}",
+                            self.tag, inode.rel_path
+                        ))
+                    })?
+                } else {
+                    let clean_flags = sanitize_restore_open_flags(saved.open_flags, self.read_only)
+                        .ok_or_else(|| {
+                            VmmError::InvalidConfig(format!(
+                                "virtio-fs {} rejected unsafe saved open flags {:#x}",
+                                self.tag, saved.open_flags
+                            ))
+                        })?;
+                    let cpath = CString::new(inode.rel_path.as_str()).map_err(|_| {
+                        VmmError::InvalidConfig("saved inode path contains NUL".into())
+                    })?;
+                    let host_flags = linux_flags_to_libc(clean_flags, false);
+                    openat2_beneath(self.root_fd.as_raw_fd(), &cpath, host_flags, 0).map_err(
+                        |e| {
+                            VmmError::InvalidConfig(format!(
+                                "virtio-fs {} cannot reopen file handle {:?}: {e}",
+                                self.tag, inode.rel_path
+                            ))
+                        },
+                    )?
+                };
+                // Re-verify the opened handle matches the pinned inode identity (TOCTOU check).
+                let handle_id = file_identity(fd.as_raw_fd())?;
+                if handle_id != inode.identity {
+                    return Err(VmmError::InvalidConfig(format!(
+                        "virtio-fs {} handle identity changed while reopening {:?}",
+                        self.tag, inode.rel_path
+                    )));
+                }
+                new_handles.insert(
+                    saved.fh,
+                    HandleEntry {
+                        fd,
+                        nodeid: saved.nodeid,
+                        open_flags: saved.open_flags,
+                        is_dir: saved.is_dir,
+                    },
+                );
+            }
+            Ok(new_handles)
+        }
+
         fn restore_snapshot(&mut self, snap: &VirtioFsSnapshot) -> Result<()> {
             if snap.tag != self.tag || snap.read_only != self.read_only {
                 return Err(VmmError::InvalidConfig(format!(
@@ -500,60 +579,7 @@ mod server {
                 ));
             }
 
-            let mut new_handles = HashMap::with_capacity(snap.handles.len());
-            for saved in &snap.handles {
-                let inode = new_inodes.get(&saved.nodeid).ok_or_else(|| {
-                    VmmError::InvalidConfig(format!(
-                        "virtio-fs snapshot handle {} references missing inode {}",
-                        saved.fh, saved.nodeid
-                    ))
-                })?;
-                let fd = if saved.is_dir {
-                    self.open_dir_fd(&inode.rel_path).map_err(|e| {
-                        VmmError::InvalidConfig(format!(
-                            "virtio-fs {} cannot reopen dir handle {:?}: {e}",
-                            self.tag, inode.rel_path
-                        ))
-                    })?
-                } else {
-                    let clean_flags = sanitize_restore_open_flags(saved.open_flags, self.read_only)
-                        .ok_or_else(|| {
-                            VmmError::InvalidConfig(format!(
-                                "virtio-fs {} rejected unsafe saved open flags {:#x}",
-                                self.tag, saved.open_flags
-                            ))
-                        })?;
-                    let cpath = CString::new(inode.rel_path.as_str()).map_err(|_| {
-                        VmmError::InvalidConfig("saved inode path contains NUL".into())
-                    })?;
-                    let host_flags = linux_flags_to_libc(clean_flags, false);
-                    openat2_beneath(self.root_fd.as_raw_fd(), &cpath, host_flags, 0).map_err(
-                        |e| {
-                            VmmError::InvalidConfig(format!(
-                                "virtio-fs {} cannot reopen file handle {:?}: {e}",
-                                self.tag, inode.rel_path
-                            ))
-                        },
-                    )?
-                };
-                // Re-verify the opened handle matches the pinned inode identity (TOCTOU check).
-                let handle_id = file_identity(fd.as_raw_fd())?;
-                if handle_id != inode.identity {
-                    return Err(VmmError::InvalidConfig(format!(
-                        "virtio-fs {} handle identity changed while reopening {:?}",
-                        self.tag, inode.rel_path
-                    )));
-                }
-                new_handles.insert(
-                    saved.fh,
-                    HandleEntry {
-                        fd,
-                        nodeid: saved.nodeid,
-                        open_flags: saved.open_flags,
-                        is_dir: saved.is_dir,
-                    },
-                );
-            }
+            let new_handles = self.reopen_saved_handles(snap, &new_inodes)?;
 
             self.inodes = new_inodes;
             self.path_to_nodeid = new_path_map;
@@ -591,7 +617,7 @@ mod server {
             }
 
             let resp = match hdr.opcode {
-                FUSE_INIT => self.op_init(hdr.unique, body),
+                FUSE_INIT => Self::op_init(hdr.unique, body),
                 FUSE_DESTROY | FUSE_FLUSH => encode_reply(hdr.unique, 0, &[]),
                 FUSE_LOOKUP => self.op_lookup(hdr, body),
                 FUSE_GETATTR => self.op_getattr(hdr),
@@ -633,7 +659,7 @@ mod server {
             }
         }
 
-        fn op_init(&self, unique: u64, body: &[u8]) -> Vec<u8> {
+        fn op_init(unique: u64, body: &[u8]) -> Vec<u8> {
             let in_flags = read_u32(body, 12).unwrap_or(0);
             let max_readahead = read_u32(body, 8).unwrap_or(128 * 1024).min(128 * 1024);
             let supported =
@@ -689,6 +715,45 @@ mod server {
             encode_reply(hdr.unique, 0, &out)
         }
 
+        fn open_setattr_fd(
+            &self,
+            inode: &InodeEntry,
+            valid: u32,
+            fh: u64,
+        ) -> std::result::Result<(RawFd, Option<OwnedFd>), i32> {
+            if (valid & FATTR_FH) != 0
+                && let Some(h) = self.handles.get(&fh)
+            {
+                return Ok((h.fd.as_raw_fd(), None));
+            }
+            if inode.rel_path.is_empty() {
+                return Ok((self.root_fd.as_raw_fd(), None));
+            }
+            let Ok(cpath) = CString::new(inode.rel_path.as_str()) else {
+                return Err(-libc::EINVAL);
+            };
+            let want_write = (valid & FATTR_SIZE) != 0;
+            let flags = if inode.is_dir {
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW
+            } else if want_write {
+                libc::O_RDWR | libc::O_NOFOLLOW
+            } else {
+                libc::O_RDONLY | libc::O_NOFOLLOW
+            };
+            match openat2_beneath(
+                self.root_fd.as_raw_fd(),
+                &cpath,
+                u64::try_from(flags).unwrap_or(0),
+                0,
+            ) {
+                Ok(fd) => {
+                    let raw = fd.as_raw_fd();
+                    Ok((raw, Some(fd)))
+                }
+                Err(e) => Err(io_errno(&e)),
+            }
+        }
+
         fn op_setattr(&self, hdr: FuseInHeader, body: &[u8]) -> Vec<u8> {
             let Some(valid) = read_u32(body, 0) else {
                 return encode_reply(hdr.unique, -libc::EINVAL, &[]);
@@ -705,38 +770,9 @@ mod server {
                 return encode_reply(hdr.unique, -libc::ENOENT, &[]);
             };
 
-            let mut temp_fd: Option<OwnedFd> = None;
-            let op_fd: RawFd = if (valid & FATTR_FH) != 0
-                && let Some(h) = self.handles.get(&fh)
-            {
-                h.fd.as_raw_fd()
-            } else if !inode.rel_path.is_empty() {
-                let Ok(cpath) = CString::new(inode.rel_path.as_str()) else {
-                    return encode_reply(hdr.unique, -libc::EINVAL, &[]);
-                };
-                let want_write = (valid & FATTR_SIZE) != 0;
-                let flags = if inode.is_dir {
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW
-                } else if want_write {
-                    libc::O_RDWR | libc::O_NOFOLLOW
-                } else {
-                    libc::O_RDONLY | libc::O_NOFOLLOW
-                };
-                match openat2_beneath(
-                    self.root_fd.as_raw_fd(),
-                    &cpath,
-                    u64::try_from(flags).unwrap_or(0),
-                    0,
-                ) {
-                    Ok(fd) => {
-                        let raw = fd.as_raw_fd();
-                        temp_fd = Some(fd);
-                        raw
-                    }
-                    Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
-                }
-            } else {
-                self.root_fd.as_raw_fd()
+            let (op_fd, temp_fd) = match self.open_setattr_fd(inode, valid, fh) {
+                Ok(v) => v,
+                Err(errno) => return encode_reply(hdr.unique, errno, &[]),
             };
 
             if (valid & FATTR_SIZE) != 0 {
@@ -1022,7 +1058,6 @@ mod server {
             unsafe {
                 let _ = libc::lseek(dup.as_raw_fd(), 0, libc::SEEK_SET);
             }
-            use std::os::fd::IntoRawFd;
             let raw = dup.into_raw_fd();
             // SAFETY: `raw` is an owned directory fd; `fdopendir` takes ownership on success.
             let dir = unsafe { libc::fdopendir(raw) };
@@ -1260,7 +1295,7 @@ mod server {
             for (&nid, entry) in &mut self.inodes {
                 if entry.rel_path == old_rel {
                     updated.push((entry.rel_path.clone(), new_rel.clone(), nid));
-                    entry.rel_path = new_rel.clone();
+                    entry.rel_path.clone_from(&new_rel);
                 } else if let Some(suffix) = entry.rel_path.strip_prefix(&old_prefix) {
                     let next = format!("{new_rel}/{suffix}");
                     updated.push((entry.rel_path.clone(), next.clone(), nid));
@@ -1382,6 +1417,12 @@ impl Drop for VirtioFs {
 impl VirtioFs {
     /// Opens, pins, and Landlock-confines a host folder share on its own
     /// dedicated worker thread.
+    ///
+    /// # Errors
+    /// Returns [`VmmError::InvalidConfig`] if `tag` is invalid or the pinned
+    /// mount identity does not match, [`VmmError::Io`] if thread creation or
+    /// host directory opening fails, or [`VmmError::Hypervisor`] if Landlock
+    /// confinement fails.
     #[cfg(target_os = "linux")]
     pub fn open_confined(
         tag: String,
@@ -1471,6 +1512,8 @@ impl VirtioDevice for VirtioFs {
     }
 
     fn process_queue(&mut self, queue_index: usize) -> Result<()> {
+        type ChainDescs = (u16, Vec<(GuestAddress, u32, bool)>);
+
         if self.paused {
             return Ok(());
         }
@@ -1484,7 +1527,6 @@ impl VirtioDevice for VirtioFs {
         let queue_size = queue.size();
         let mut used_any = false;
 
-        type ChainDescs = (u16, Vec<(GuestAddress, u32, bool)>);
         let mut chains: Vec<ChainDescs> = Vec::new();
         while let Some(chain) = queue.pop_descriptor_chain(mem.as_ref()) {
             let head = chain.head_index();
@@ -1670,6 +1712,37 @@ mod tests {
         }
     }
 
+    fn assert_batch_forget_lookups(fs: &VirtioFs, nodeid: u64) {
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_LOOKUP, 11, FUSE_ROOT_ID, b"hello.txt\0"))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+
+        // A malformed batch is ignored; a complete batch decrements lookups.
+        let mut forget_body = Vec::new();
+        forget_body.extend_from_slice(&2u32.to_le_bytes());
+        forget_body.extend_from_slice(&0u32.to_le_bytes());
+        forget_body.extend_from_slice(&nodeid.to_le_bytes());
+        forget_body.extend_from_slice(&1u64.to_le_bytes());
+        assert!(
+            fs.dispatch_fuse(make_req(FUSE_BATCH_FORGET, 8, 0, &forget_body))
+                .is_none()
+        );
+        assert_eq!(inode_lookups(fs, nodeid), 2);
+        forget_body[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            fs.dispatch_fuse(make_req(FUSE_BATCH_FORGET, 9, 0, &forget_body))
+                .is_none()
+        );
+        assert_eq!(inode_lookups(fs, nodeid), 2);
+        forget_body[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            fs.dispatch_fuse(make_req(FUSE_BATCH_FORGET, 10, 0, &forget_body))
+                .is_none()
+        );
+        assert_eq!(inode_lookups(fs, nodeid), 1);
+    }
+
     #[test]
     fn virtio_fs_config_and_fuse_round_trip_with_snapshot_restore() {
         let unique = format!(
@@ -1747,34 +1820,7 @@ mod tests {
         assert_eq!(parse_errno(&resp), 0);
         let fh = read_u64(&resp, 16).unwrap();
 
-        let resp = fs
-            .dispatch_fuse(make_req(FUSE_LOOKUP, 11, FUSE_ROOT_ID, b"hello.txt\0"))
-            .unwrap();
-        assert_eq!(parse_errno(&resp), 0);
-
-        // A malformed batch is ignored; a complete batch decrements lookups.
-        let mut forget_body = Vec::new();
-        forget_body.extend_from_slice(&2u32.to_le_bytes());
-        forget_body.extend_from_slice(&0u32.to_le_bytes());
-        forget_body.extend_from_slice(&nodeid.to_le_bytes());
-        forget_body.extend_from_slice(&1u64.to_le_bytes());
-        assert!(
-            fs.dispatch_fuse(make_req(FUSE_BATCH_FORGET, 8, 0, &forget_body))
-                .is_none()
-        );
-        assert_eq!(inode_lookups(&fs, nodeid), 2);
-        forget_body[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(
-            fs.dispatch_fuse(make_req(FUSE_BATCH_FORGET, 9, 0, &forget_body))
-                .is_none()
-        );
-        assert_eq!(inode_lookups(&fs, nodeid), 2);
-        forget_body[..4].copy_from_slice(&1u32.to_le_bytes());
-        assert!(
-            fs.dispatch_fuse(make_req(FUSE_BATCH_FORGET, 10, 0, &forget_body))
-                .is_none()
-        );
-        assert_eq!(inode_lookups(&fs, nodeid), 1);
+        assert_batch_forget_lookups(&fs, nodeid);
 
         // Snapshot, restore into a fresh VirtioFs instance, and read using restored fh.
         let snap = fs.snapshot_device_state().unwrap();

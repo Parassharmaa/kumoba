@@ -57,11 +57,11 @@ mod tests {
     fn a_moved_window_gives_its_displacement_once() {
         let mut hints = Hints::default();
         hints.window(7, 100, 100);
-        assert!(hints.take().is_empty());
+        assert_eq!(hints.take(), []);
         hints.window(7, 110, 96);
         hints.window(7, 130, 90);
         assert_eq!(hints.take(), vec![(30, -10)]);
-        assert!(hints.take().is_empty());
+        assert_eq!(hints.take(), []);
     }
 
     #[test]
@@ -71,14 +71,14 @@ mod tests {
         hints.take();
         hints.window(7, 140, 100);
         hints.window(7, 100, 100);
-        assert!(hints.take().is_empty());
+        assert_eq!(hints.take(), []);
     }
 
     #[test]
     fn the_pointer_displacement_is_a_candidate_too() {
         let mut hints = Hints::default();
         hints.pointer(10, 10);
-        assert!(hints.take().is_empty());
+        assert_eq!(hints.take(), []);
         hints.pointer(25, 4);
         hints.window(3, 0, 0);
         hints.window(3, 15, -6);

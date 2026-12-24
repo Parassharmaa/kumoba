@@ -93,6 +93,7 @@ async fn write_counted<W: AsyncWrite + Unpin>(
     }
     Ok(())
 }
+#[allow(clippy::needless_pass_by_value)]
 fn unknown(error: std::io::Error) -> Error {
     Error::OutcomeUnknown(error.to_string())
 }

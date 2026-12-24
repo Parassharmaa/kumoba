@@ -61,7 +61,7 @@ pub const X86_MMIO_DEVICE_STRIDE: u64 = 0x1000;
 /// First allocatable IOAPIC GSI for `virtio-mmio` devices on `x86_64`.
 pub const X86_DEVICE_GSI_BASE: u32 = 5;
 
-/// Last allocatable IOAPIC GSI for `virtio-mmio` devices (GSI 23 is reserved for VMGenID GED).
+/// Last allocatable IOAPIC GSI for `virtio-mmio` devices (GSI 23 is reserved for `VMGenID` GED).
 pub const X86_DEVICE_GSI_MAX: u32 = 22;
 
 /// IOAPIC GSI reserved for the ACPI Generic Event Device (`ACPI0013`) notifying `VMGENCTR`.
@@ -158,6 +158,8 @@ pub open spec fn valid_x86_ram_layout(memory_mib: u32, layout: X86RamLayout) -> 
 /// Formally verified to split RAM cleanly around the 32-bit MMIO hole
 /// `[0xd000_0000, 0x1_0000_0000)` with 4 KiB alignment, exact total byte count,
 /// and no `u64` overflow.
+#[must_use]
+#[allow(clippy::cast_lossless)]
 pub fn plan_x86_64_ram(memory_mib: u32) -> (res: Option<X86RamLayout>)
     ensures
         match res {
@@ -213,6 +215,7 @@ pub open spec fn range_in_ram_spec(layout: X86RamLayout, addr: u64, len: u64) ->
 }
 
 /// Runtime check matching `range_in_ram_spec`.
+#[must_use]
 pub fn range_in_ram(layout: X86RamLayout, addr: u64, len: u64) -> (ok: bool)
     requires
         layout.low.base as int + layout.low.size as int <= u64::MAX as int,
@@ -271,6 +274,7 @@ impl X86MmioAllocator {
     }
 
     /// Creates an empty allocator starting at slot 0 / GSI 5.
+    #[must_use]
     pub fn new() -> (alloc: Self)
         ensures
             alloc.allocated_spec() == 0,
@@ -279,6 +283,7 @@ impl X86MmioAllocator {
     }
 
     /// Number of slots allocated so far.
+    #[must_use]
     pub fn allocated(&self) -> (count: u32)
         ensures
             count == self.allocated_spec(),
@@ -288,6 +293,7 @@ impl X86MmioAllocator {
 
     /// Allocates the next MMIO slot and GSI, or returns `None` when all
     /// `X86_MAX_MMIO_DEVICES` lines are in use.
+    #[allow(clippy::cast_lossless)]
     pub fn alloc(&mut self) -> (slot: Option<MmioSlot>)
         requires
             old(self).allocated_spec() <= X86_MAX_MMIO_DEVICES,
@@ -366,13 +372,13 @@ pub proof fn lemma_vmgenid_reserved_and_disjoint_from_rsdp()
 {
 }
 
-/// ARM64 GICv3 Distributor base GPA (64 KiB window).
+/// ARM64 `GICv3` Distributor base GPA (64 KiB window).
 pub const ARM64_GICD_BASE: u64 = 0x0800_0000;
-/// ARM64 GICv3 Distributor size (64 KiB).
+/// ARM64 `GICv3` Distributor size (64 KiB).
 pub const ARM64_GICD_SIZE: u64 = 0x0001_0000;
-/// ARM64 GICv3 Redistributor base GPA (128 KiB per vCPU, up to 16 vCPUs = 2 MiB).
+/// ARM64 `GICv3` Redistributor base GPA (128 KiB per vCPU, up to 16 vCPUs = 2 MiB).
 pub const ARM64_GICR_BASE: u64 = 0x080a_0000;
-/// ARM64 GICv3 Redistributor stride per vCPU (128 KiB).
+/// ARM64 `GICv3` Redistributor stride per vCPU (128 KiB).
 pub const ARM64_GICR_STRIDE: u64 = 0x0002_0000;
 /// Maximum vCPUs supported by the ARM64 redistributor window.
 pub const ARM64_MAX_VCPUS: u8 = 16;
@@ -392,7 +398,7 @@ pub const ARM64_MMIO_DEVICE_STRIDE: u64 = 0x1000;
 pub const ARM64_DEVICE_SPI_BASE: u32 = 16;
 /// Maximum number of `virtio-mmio` slots on ARM64 (SPIs `16..=47`).
 pub const ARM64_MAX_MMIO_DEVICES: u32 = 32;
-/// Total GICv3 IRQ lines configured for ARM64 (`32` private + `64` SPIs = `96`).
+/// Total `GICv3` IRQ lines configured for ARM64 (`32` private + `64` SPIs = `96`).
 pub const ARM64_GIC_NR_IRQS: u32 = 96;
 /// Base GPA of ARM64 guest RAM (2 GiB — matches `libkrunfw` ARM64 `load_addr`).
 pub const ARM64_RAM_BASE: u64 = 0x8000_0000;
@@ -413,6 +419,7 @@ pub struct Arm64RamLayout {
 impl Arm64RamLayout {
     /// Converts this ARM64 RAM layout into the generic [`X86RamLayout`] shape
     /// accepted by [`range_in_ram`] and `MmioTransport`.
+    #[must_use]
     pub fn as_ram_layout(self) -> (out: X86RamLayout)
         ensures
             out.total_bytes == self.total_bytes,
@@ -444,8 +451,10 @@ pub open spec fn valid_arm64_ram_layout(memory_mib: u32, layout: Arm64RamLayout)
 /// Computes the ARM64 guest RAM and FDT layout for `memory_mib`.
 ///
 /// Formally verified to keep guest RAM starting at `0x8000_0000` (disjoint from
-/// all GICv3 / PL011 / PL031 / virtio-mmio windows below 2 GiB) and place the
+/// all `GICv3` / PL011 / PL031 / virtio-mmio windows below 2 GiB) and place the
 /// 2 MiB FDT window inside the top of RAM without overflow.
+#[must_use]
+#[allow(clippy::cast_lossless)]
 pub fn plan_aarch64_ram(memory_mib: u32) -> (res: Option<Arm64RamLayout>)
     ensures
         match res {
@@ -497,6 +506,7 @@ impl Arm64MmioAllocator {
     }
 
     /// Creates a fresh ARM64 MMIO allocator starting at slot `0` (SPI `16`).
+    #[must_use]
     pub fn new() -> (a: Self)
         ensures
             a.next_index_spec() == 0,
@@ -505,6 +515,7 @@ impl Arm64MmioAllocator {
     }
 
     /// Allocates the next ARM64 `virtio-mmio` slot, or `None` if all 32 slots are used.
+    #[allow(clippy::cast_lossless)]
     pub fn alloc(&mut self) -> (res: Option<MmioSlot>)
         ensures
             match res {

@@ -38,10 +38,19 @@ pub fn load_or_create_host_id(state_dir: &Path) -> Result<String, String> {
     }
     let mut random = [0u8; HOST_ID_LENGTH / 2];
     crate::preview::getrandom(&mut random).map_err(|error| error.to_string())?;
-    let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let id = hex(&random);
     write_durably(&path, format!("{id}\n").as_bytes())
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(id)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+            out
+        })
 }
 
 pub fn host_labels(value: Option<std::ffi::OsString>) -> Result<BTreeMap<String, String>, String> {
@@ -193,11 +202,7 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
         }
         hash.update(&buffer[..count]);
     }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex(&hash.finalize()))
 }
 
 pub fn image_digest(image: &Path) -> std::io::Result<String> {
@@ -207,15 +212,13 @@ pub fn image_digest(image: &Path) -> std::io::Result<String> {
     }
     let mut manifest = String::new();
     for name in kumoba::MACHINE_FILES {
-        manifest.push_str(&format!("{name} {}\n", sha256_file(&image.join(name))?));
+        let _ = std::fmt::Write::write_fmt(
+            &mut manifest,
+            format_args!("{name} {}\n", sha256_file(&image.join(name))?),
+        );
     }
     let hash = sha2::Sha256::digest(manifest.as_bytes());
-    Ok(format!(
-        "sha256:{}",
-        hash.iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    ))
+    Ok(format!("sha256:{}", hex(&hash)))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -352,9 +355,9 @@ pub enum ImageKind {
 impl ImageKind {
     pub fn of(image: &Path) -> Self {
         if image.is_dir() {
-            ImageKind::Macos
+            Self::Macos
         } else {
-            ImageKind::Linux
+            Self::Linux
         }
     }
 }
@@ -378,6 +381,7 @@ pub struct Limits {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_field_names)]
 pub struct Disk {
     pub free_bytes: u64,
     pub total_bytes: u64,
@@ -508,11 +512,11 @@ mod tests {
         let image = dir.path().join("default.raw");
         std::fs::write(&image, b"disk").unwrap();
         let expected = "sha256:1044dec7206e8d7c9fbb4ae8f766668406d2567fc7fc1a160a9d4700fcf8f8e9";
-        let (hasher, hashes) = counting(std::time::Duration::ZERO);
+        let (hasher, count) = counting(std::time::Duration::ZERO);
         let digests = ImageDigests::open_with(dir.path(), hasher);
         assert_eq!(settled(&digests, &image), expected);
         assert_eq!(settled(&digests, &image), expected);
-        assert_eq!(hashes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(digests);
         let cache = dir.path().join(DIGEST_CACHE_FILE);
         for _ in 0..500 {
@@ -538,7 +542,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("default.raw");
         std::fs::write(&image, [0u8; 4096]).unwrap();
-        let (hasher, hashes) = counting(std::time::Duration::from_millis(100));
+        let (hasher, count) = counting(std::time::Duration::from_millis(100));
         let digests = ImageDigests::open_with(dir.path(), hasher);
         let changing = std::time::Instant::now();
         for change in 1..=20u8 {
@@ -550,14 +554,14 @@ mod tests {
         }
         let window = changing.elapsed();
         assert_eq!(settled(&digests, &image), image_digest(&image).unwrap());
-        let before_idle = hashes.load(Ordering::SeqCst);
+        let before_idle = count.load(Ordering::SeqCst);
         let bound = usize::try_from(window.as_millis() / 100).unwrap() + 2;
         assert!(
             before_idle <= bound,
             "{before_idle} hashes for 60 polls over {window:?}; at most one per hash time plus the last"
         );
         std::thread::sleep(std::time::Duration::from_millis(500));
-        assert_eq!(hashes.load(Ordering::SeqCst), before_idle);
+        assert_eq!(count.load(Ordering::SeqCst), before_idle);
     }
 
     #[test]

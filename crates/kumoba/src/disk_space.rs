@@ -15,6 +15,11 @@ pub struct DiskSpace {
     pub total_bytes: u64,
 }
 
+/// Queries free and total filesystem space for the filesystem containing `path`.
+///
+/// # Errors
+///
+/// Returns an I/O error if `path` contains an interior NUL byte or `statvfs` fails.
 pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
     let path =
         std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
@@ -79,6 +84,12 @@ pub struct DiskClaim {
 }
 
 impl DiskClaim {
+    /// Reserves additional disk space under this claim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DiskFull`] if the additional bytes would breach the free-space floor,
+    /// or [`Error::Io`] if querying filesystem space fails.
     pub fn grow(&self, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Ok(());
@@ -100,7 +111,9 @@ impl DiskClaim {
 
 impl std::fmt::Debug for DiskClaim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DiskClaim").field("id", &self.id).finish()
+        f.debug_struct("DiskClaim")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -137,13 +150,13 @@ impl DiskGuard {
     }
 
     fn check(&self, pending: &HashMap<u64, Pending>, bytes: u64, spare: u64) -> Result<()> {
-        let space = match self.space() {
-            Ok(space) => space,
+        let stats = match self.space() {
+            Ok(stats) => stats,
             Err(_) if self.min_free_bytes == 0 => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         let still_to_write: Vec<u64> = pending.values().map(Pending::remaining).collect();
-        let free_bytes = room::unclaimed(space.free_bytes, &still_to_write);
+        let free_bytes = room::unclaimed(stats.free_bytes, &still_to_write);
         let min_free_bytes = self.min_free_bytes.saturating_add(spare);
         if free_bytes < bytes.saturating_add(min_free_bytes) {
             return Err(Error::DiskFull {
@@ -185,6 +198,7 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    #[allow(clippy::unnecessary_wraps)]
     fn ten_gib_free(_: &Path) -> io::Result<DiskSpace> {
         Ok(DiskSpace {
             free_bytes: 10 * GIB,
@@ -243,6 +257,7 @@ mod tests {
         assert!(guard.claim(1).is_err());
     }
 
+    #[allow(clippy::unnecessary_wraps)]
     fn boundless(_: &Path) -> io::Result<DiskSpace> {
         Ok(DiskSpace {
             free_bytes: u64::MAX,

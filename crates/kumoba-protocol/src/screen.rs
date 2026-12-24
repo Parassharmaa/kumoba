@@ -26,6 +26,7 @@ pub const MAX_CURSOR: u16 = 128;
 pub const MAX_MESSAGE: usize = 1 << 20;
 const HEAD: usize = 5;
 
+#[must_use]
 pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     let payload = &payload[..payload.len().min(MAX_MESSAGE)];
     let length = u32::try_from(payload.len()).unwrap_or(u32::MAX);
@@ -36,6 +37,7 @@ pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     message
 }
 
+#[must_use]
 pub fn text(value: &[u8]) -> &[u8] {
     if value.len() <= MAX_TEXT {
         return value;
@@ -47,6 +49,7 @@ pub fn text(value: &[u8]) -> &[u8] {
     &value[..end]
 }
 
+#[must_use]
 pub fn cursor(width: u16, height: u16, hot_x: u16, hot_y: u16, rgba: &[u8]) -> Option<Vec<u8>> {
     let pixels = usize::from(width) * usize::from(height) * 4;
     let fits = (1..=MAX_CURSOR).contains(&width) && (1..=MAX_CURSOR).contains(&height);
@@ -61,11 +64,13 @@ pub fn cursor(width: u16, height: u16, hot_x: u16, hot_y: u16, rgba: &[u8]) -> O
     Some(frame(CURSOR, &payload))
 }
 
+#[must_use]
 pub fn size(width: u16, height: u16) -> [u8; 4] {
     let (width, height) = (width.to_le_bytes(), height.to_le_bytes());
     [width[0], width[1], height[0], height[1]]
 }
 
+#[must_use]
 pub fn pair(payload: &[u8]) -> Option<(u16, u16)> {
     let bytes = payload.get(..4)?;
     Some((
@@ -84,6 +89,12 @@ impl Parser {
         self.buffer.extend_from_slice(bytes);
     }
 
+    /// Takes the next complete message from the buffer, if available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidData`] if a message declares a payload
+    /// larger than [`MAX_MESSAGE`].
     pub fn take(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
         let Some(head) = self.buffer.get(..HEAD) else {
             return Ok(None);

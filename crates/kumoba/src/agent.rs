@@ -31,12 +31,22 @@ pub struct ShellSender(tokio::net::unix::OwnedWriteHalf);
 pub struct ShellReceiver(tokio::net::unix::OwnedReadHalf);
 
 impl ShellSender {
+    /// Sends a shell input frame to the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if writing the frame fails.
     pub async fn send(&mut self, input: &ShellInput) -> Result<()> {
         send(&mut self.0, input).await.map_err(Error::Io)
     }
 }
 
 impl ShellReceiver {
+    /// Receives the next shell output frame from the guest, or `None` on clean EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if reading the stream fails with an error other than EOF.
     pub async fn next(&mut self) -> Result<Option<ShellOutput>> {
         match receive::<_, ShellOutput>(&mut self.0).await {
             Ok(output) => Ok(Some(output)),
@@ -105,6 +115,12 @@ impl Mode {
 }
 
 impl Upload {
+    /// Writes the next chunk of data to the upload stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a prior upload step failed, the chunk exceeds the protocol limit,
+    /// or the guest rejects or drops the write.
     pub async fn write(&mut self, data: &[u8]) -> Result<()> {
         let mut mode = self.0.take().ok_or_else(failed_upload)?;
         mode.write(data).await?;
@@ -112,6 +128,11 @@ impl Upload {
         Ok(())
     }
 
+    /// Commits the uploaded file in the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a prior upload step failed or committing in the guest fails.
     pub async fn commit(self) -> Result<()> {
         self.0.ok_or_else(failed_upload)?.commit().await
     }
@@ -199,6 +220,12 @@ impl Agent {
         }
     }
 
+    /// Executes a command in the guest and streams its stdout and stderr to the provided writers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if connecting to the agent fails, the worker exits, or the guest protocol
+    /// fails.
     pub async fn exec_streamed<O, E>(
         &self,
         command: Command,
@@ -234,6 +261,12 @@ impl Agent {
         })
     }
 
+    /// Starts an interactive PTY shell session inside the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if connecting to the agent fails, the guest rejects the shell request,
+    /// or the reply deadline expires.
     pub async fn shell(
         &self,
         command: Command,
@@ -267,6 +300,11 @@ impl Agent {
         }
     }
 
+    /// Reads up to `len` bytes from `path` in the guest starting at `offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the guest RPC fails or returns an invalid payload.
     pub async fn read_at(
         &self,
         path: &str,
@@ -293,6 +331,11 @@ impl Agent {
         }
     }
 
+    /// Writes a single chunk of bytes at `offset` to `path` in the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `data` exceeds the chunk limit or the guest RPC fails.
     pub async fn write_at(
         &self,
         path: &str,
@@ -319,6 +362,11 @@ impl Agent {
         }
     }
 
+    /// Opens a streaming file upload to `path` inside the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening the agent connection or starting the staged upload fails.
     pub async fn upload(&self, path: &str, user: Option<&str>) -> Result<Upload> {
         if !self.staged_uploads {
             return Ok(Upload(Some(Mode::InPlace {
@@ -344,6 +392,11 @@ impl Agent {
         })))
     }
 
+    /// Uploads and commits `data` to `path` inside the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if starting, writing, or committing the upload fails.
     pub async fn write_all(&self, path: &str, data: &[u8], user: Option<&str>) -> Result<()> {
         let mut upload = self.upload(path, user).await?;
         for chunk in data.chunks(MAX_DATA) {
@@ -352,6 +405,11 @@ impl Agent {
         upload.commit().await
     }
 
+    /// Reads an entire file from `path` in the guest up to `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exceeds `max_bytes` or any guest read RPC fails.
     pub async fn read_all(
         &self,
         path: &str,
@@ -376,6 +434,11 @@ impl Agent {
         }
     }
 
+    /// Opens a tunneled connection to a TCP port listening inside the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `port` is zero, connecting times out, or the guest refuses the tunnel.
     pub async fn connect(&self, port: u16) -> Result<UnixStream> {
         if port == 0 {
             return Err(Error::InvalidInput("invalid guest port".into()));
@@ -397,6 +460,11 @@ impl Agent {
         })
     }
 
+    /// Lists directory entries at `path` inside the guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the guest RPC fails or returns an unexpected response.
     pub async fn list(&self, path: &str, user: Option<&str>) -> Result<Vec<Entry>> {
         match self
             .call(Request::List {

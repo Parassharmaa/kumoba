@@ -52,6 +52,7 @@ impl Default for Config {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_wraps)]
 fn local() -> io::Result<http::Source> {
     Ok(http::Source::X11)
 }
@@ -64,6 +65,12 @@ fn local() -> io::Result<http::Source> {
     ))
 }
 
+/// Starts the live view HTTP/WebSocket server using the given configuration.
+///
+/// # Errors
+///
+/// Returns an error if the display source is unavailable on this platform or if
+/// binding or serving the listener fails.
 pub fn serve(config: &Config) -> io::Result<()> {
     if config.owned {
         std::thread::spawn(|| {

@@ -37,6 +37,7 @@ pub(crate) struct Finder {
 }
 
 impl Finder {
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn find(
         &mut self,
         reference: &[u32],

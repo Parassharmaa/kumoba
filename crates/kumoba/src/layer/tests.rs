@@ -204,7 +204,7 @@ fn repair_changes_nothing_after_a_clean_close() {
         repair(&fixture.layer, &fixture.base).unwrap(),
         Repair::default()
     );
-    assert!(std::fs::read(&fixture.layer).unwrap() == before);
+    assert_eq!(std::fs::read(&fixture.layer).unwrap(), before);
 }
 
 #[test]
@@ -418,12 +418,13 @@ fn torture_child() {
     println!("flushed");
     let mut discards = 0u64;
     let mut write = 0u64;
+    let block = vec![0x22u8; 65536];
     loop {
         let offset = torture_offset(round, write);
         if write.is_multiple_of(5) {
             disk.write(&[0x33u8; 4096][..], offset + 8192).unwrap();
         } else {
-            disk.write(&[0x22u8; 65536][..], offset).unwrap();
+            disk.write(&block[..], offset).unwrap();
         }
         if write >= 2 && write.is_multiple_of(3) {
             disk.discard_to_any(torture_offset(round, write - 2), CLUSTER)

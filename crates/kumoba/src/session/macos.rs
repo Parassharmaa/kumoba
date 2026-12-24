@@ -163,14 +163,11 @@ impl Sandbox {
             vm.egress.hibernating();
             vm.tainted = true;
             vm.owner.take(); // EOF asks the worker to stop the paused VZ machine.
-            match tokio::time::timeout(Duration::from_secs(10), vm.wait()).await {
-                Ok(status) => {
-                    status?;
-                }
-                Err(_) => {
-                    vm.request_kill();
-                    vm.wait().await?;
-                }
+            if let Ok(status) = tokio::time::timeout(Duration::from_secs(10), vm.wait()).await {
+                status?;
+            } else {
+                vm.request_kill();
+                vm.wait().await?;
             }
         }
         self.end_run();

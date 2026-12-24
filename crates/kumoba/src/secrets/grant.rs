@@ -107,6 +107,7 @@ impl Grants {
         &&& tables_fit(placeholders(self.records@), self.borders@)
     }
 
+    #[allow(clippy::use_self)]
     pub(crate) fn new(bound: &[Arc<StoredSecret>], endpoint: &EgressEndpoint) -> (r: Option<Self>)
         ensures
             r matches Some(grants) ==> grants.records@ == authorized(bound@, *endpoint),

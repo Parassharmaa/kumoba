@@ -59,6 +59,7 @@ pub struct VmExit {
 }
 
 impl VmExit {
+    #[must_use]
     pub fn clean(&self) -> bool {
         matches!(&self.status, Ok(status) if status.success())
     }
@@ -146,8 +147,8 @@ pub enum Network {
 impl Network {
     pub(crate) fn policy(&self) -> Option<crate::egress::HttpConnectPolicy> {
         match self {
-            Network::Disabled => None,
-            Network::HttpConnect(policy) => Some(policy.clone()),
+            Self::Disabled => None,
+            Self::HttpConnect(policy) => Some(policy.clone()),
         }
     }
 }
@@ -213,6 +214,12 @@ impl std::str::FromStr for SandboxId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestPath(String);
 impl GuestPath {
+    /// Validates and constructs an absolute guest path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if the path is not absolute, exceeds 4096 bytes,
+    /// contains NUL bytes, or includes `..` path components.
     pub fn new(path: impl Into<String>) -> Result<Self> {
         let path = path.into();
         if !path.starts_with('/')
@@ -226,6 +233,7 @@ impl GuestPath {
         }
         Ok(Self(path))
     }
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -258,38 +266,47 @@ impl Command {
             user: None,
         }
     }
+    #[must_use]
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());
         self
     }
+    #[must_use]
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.args.extend(args.into_iter().map(Into::into));
         self
     }
+    #[must_use]
     pub fn cwd(mut self, path: GuestPath) -> Self {
         self.cwd = path.0;
         self
     }
+    #[must_use]
     pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(name.into(), value.into());
         self
     }
+    #[must_use]
     pub fn stdin(mut self, data: impl Into<Vec<u8>>) -> Self {
         self.stdin = data.into();
         self
     }
+    #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
+    #[must_use]
     pub fn output_limit(mut self, bytes: usize) -> Self {
         self.output_limit = bytes;
         self
     }
+    #[must_use]
     pub fn user(mut self, name: impl Into<String>) -> Self {
         self.user = Some(name.into());
         self
     }
+    #[must_use]
     pub fn timeout_duration(&self) -> Duration {
         self.timeout
     }
@@ -366,6 +383,7 @@ pub struct ExecOutput {
     pub truncated: bool,
 }
 impl ExecOutput {
+    #[must_use]
     pub fn success(&self) -> bool {
         self.termination == Termination::Exited(0)
     }
@@ -412,6 +430,7 @@ pub struct ExecSummary {
     pub truncated: bool,
 }
 impl ExecSummary {
+    #[must_use]
     pub fn success(&self) -> bool {
         self.termination == Termination::Exited(0)
     }

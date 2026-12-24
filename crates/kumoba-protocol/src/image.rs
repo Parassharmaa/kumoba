@@ -5,6 +5,7 @@ pub enum ImageFormat {
 }
 
 impl ImageFormat {
+    #[must_use]
     pub fn mime(self) -> &'static str {
         match self {
             Self::Png => "image/png",
@@ -12,6 +13,7 @@ impl ImageFormat {
         }
     }
 
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Png => "png",
@@ -19,6 +21,7 @@ impl ImageFormat {
         }
     }
 
+    #[must_use]
     pub fn extension(self) -> &'static str {
         match self {
             Self::Png => "png",
@@ -27,6 +30,7 @@ impl ImageFormat {
     }
 }
 
+#[must_use]
 pub fn image_size(bytes: &[u8]) -> Option<(ImageFormat, u32, u32)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {

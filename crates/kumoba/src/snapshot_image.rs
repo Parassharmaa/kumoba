@@ -31,6 +31,12 @@ pub struct SnapshotImage {
 }
 
 impl SnapshotImage {
+    /// Opens and validates a portable snapshot image directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory or manifest cannot be read, metadata is invalid, or
+    /// the disk file size does not match the manifest.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = std::fs::canonicalize(directory)?;
         let info: SnapshotImageInfo =
@@ -42,10 +48,12 @@ impl SnapshotImage {
         Ok(Self { directory, info })
     }
 
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.directory
     }
 
+    #[must_use]
     pub fn info(&self) -> &SnapshotImageInfo {
         &self.info
     }
@@ -84,6 +92,12 @@ impl SnapshotImageInfo {
 }
 
 impl Snapshot {
+    /// Exports this snapshot into a portable [`SnapshotImage`] directory at `destination`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the destination already exists, the snapshot manifest or disk fails
+    /// integrity checks, or copying the disk fails.
     pub async fn export(&self, destination: impl AsRef<Path>) -> Result<SnapshotImage> {
         self.export_with_copy(destination, crate::disk_copy::copy_disk)
             .await
@@ -147,6 +161,12 @@ impl Snapshot {
 }
 
 impl Runtime {
+    /// Creates a new sandbox restored from a portable [`SnapshotImage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the image architecture does not match the host, the disk file
+    /// fails integrity verification, or sandbox creation fails.
     pub async fn restore_image(&self, image: &SnapshotImage) -> Result<Sandbox> {
         self.restore_image_with_copy(image, crate::disk_copy::copy_disk)
             .await

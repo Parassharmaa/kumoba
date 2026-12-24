@@ -1,4 +1,4 @@
-//! Linux ARM64 (`aarch64`) KVM backend with GICv3, FDT, PL011/PL031,
+//! Linux ARM64 (`aarch64`) KVM backend with `GICv3`, FDT, PL011/PL031,
 //! parked-vCPU pause/snapshot/restore barrier, and multi-vCPU execution loop.
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -60,8 +60,11 @@ mod runtime {
     };
 
     // ARM64 core register KVM_SET_ONE_REG IDs (`user_pt_regs` u32 word offsets).
+    #[allow(clippy::cast_lossless)]
     const REG_X0: u64 = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM_CORE as u64);
+    #[allow(clippy::cast_lossless)]
     const REG_PC: u64 = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM_CORE as u64) | 0x40;
+    #[allow(clippy::cast_lossless)]
     const REG_PSTATE: u64 = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM_CORE as u64) | 0x42;
     /// EL1h with DAIF masked (`D | A | I | F | EL1h = 0x3c5`).
     const PSR_EL1H_DAIF: u64 = 0x3c5;
@@ -75,7 +78,7 @@ mod runtime {
         Commit,
     }
 
-    /// KVM ARM64 GICv3 SPI interrupt controller.
+    /// KVM ARM64 `GICv3` SPI interrupt controller.
     pub struct KvmArm64IrqController {
         vm: Arc<VmFd>,
     }
@@ -133,7 +136,7 @@ mod runtime {
             }
         }
 
-        fn kick_others(&self, tids: &[libc::pthread_t], skip_self: bool) {
+        fn kick_others(tids: &[libc::pthread_t], skip_self: bool) {
             // SAFETY: `pthread_self()` is always safe on the current thread.
             let me = unsafe { libc::pthread_self() };
             for &tid in tids {
@@ -155,7 +158,7 @@ mod runtime {
                 let tids = st.tids.clone();
                 self.cv.notify_all();
                 drop(st);
-                self.kick_others(&tids, true);
+                Self::kick_others(&tids, true);
             }
         }
     }
@@ -173,6 +176,10 @@ mod runtime {
 
     impl Arm64KvmHandle {
         /// Executes a synchronous [`ControlCommand`].
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the requested pause, resume, or snapshot operation fails.
         pub fn handle_command(&self, cmd: ControlCommand) -> Result<()> {
             match cmd {
                 ControlCommand::Pause => self.pause(),
@@ -182,6 +189,11 @@ mod runtime {
         }
 
         /// Synchronously pauses all ARM64 vCPUs and quiesces devices.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM is in an incompatible lifecycle phase, stops
+        /// while pausing, or device quiesce fails.
         pub fn pause(&self) -> Result<()> {
             {
                 let mut st = self
@@ -204,7 +216,7 @@ mod runtime {
                 while st.paused_count < self.coord.vcpu_count && !st.shutdown {
                     let tids = st.tids.clone();
                     drop(st);
-                    self.coord.kick_others(&tids, false);
+                    Arm64VcpuCoordinator::kick_others(&tids, false);
                     st =
                         self.coord.state.lock().map_err(|_| {
                             VmmError::Hypervisor("coordinator mutex poisoned".into())
@@ -253,6 +265,10 @@ mod runtime {
         }
 
         /// Synchronously resumes all devices and parked ARM64 vCPUs.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM is not paused or device resume fails.
         pub fn resume(&self) -> Result<()> {
             {
                 let st = self
@@ -294,6 +310,11 @@ mod runtime {
         }
 
         /// Captures a complete sparse ARM64 KVM snapshot into `dir`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if pausing the VM, capturing vCPU/VGIC/device state,
+        /// or writing the snapshot files fails.
         pub fn snapshot(&self, dir: &Path) -> Result<()> {
             let already_paused = {
                 let st = self
@@ -572,6 +593,11 @@ mod runtime {
         }
 
         /// Builds a cold-boot Linux ARM64 KVM microVM.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM configuration is invalid, `/dev/kvm` or `VGICv3`
+        /// initialization fails, or loading the kernel/FDT/vCPUs fails.
         pub fn build(
             memory_mib: u32,
             vcpu_count: u8,
@@ -630,6 +656,11 @@ mod runtime {
         }
 
         /// Loads and validates an ARM64 KVM snapshot behind `VmPhase::RestoringBarrier`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the snapshot is missing, invalid, or incompatible,
+        /// or if restoring guest RAM, `VGICv3`, vCPU, or device state fails.
         pub fn build_restore(
             snapshot_dir: &Path,
             memory_mib: u32,
@@ -691,6 +722,11 @@ mod runtime {
         }
 
         /// Transitions a parked restored VM into `CheckOnlyValidated`.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM is not in the restoring barrier phase or the
+        /// coordinator mutex is poisoned.
         pub fn complete_check_restore(&mut self) -> Result<()> {
             let mut st = self
                 .coord
@@ -707,6 +743,11 @@ mod runtime {
         }
 
         /// Commits a parked restored ARM64 VM and activates restored virtio queues.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM is not in the restoring barrier phase or
+        /// activating restored device queues fails.
         pub fn commit_restore(&mut self) -> Result<()> {
             {
                 let mut st = self
@@ -725,6 +766,7 @@ mod runtime {
         }
 
         /// Returns a thread-safe synchronous control handle.
+        #[must_use]
         pub fn handle(&self) -> Arm64KvmHandle {
             Arm64KvmHandle {
                 gic: Arc::clone(&self.gic),
@@ -737,6 +779,11 @@ mod runtime {
         }
 
         /// Runs all ARM64 vCPUs until clean guest shutdown or reset.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the VM lifecycle forbids execution, spawning vCPU
+        /// threads fails, or a vCPU exits with an unrecoverable error.
         pub fn run(mut self) -> Result<()> {
             {
                 let st = self
@@ -768,7 +815,7 @@ mod runtime {
                             st.tids.push(tid);
                             coord.cv.notify_all();
                         }
-                        run_vcpu_loop(id, vcpu, bus, coord)
+                        run_vcpu_loop(id, vcpu, &bus, &coord)
                     })
                     .map_err(VmmError::Io)?;
                 handles.push(handle);
@@ -815,7 +862,12 @@ mod runtime {
         let mut seen_epoch = st.capture_epoch;
         coord.cv.notify_all();
         while st.pause_requested && !st.shutdown {
-            if st.capture_epoch != seen_epoch {
+            if st.capture_epoch == seen_epoch {
+                let Ok(next_st) = coord.cv.wait(st) else {
+                    return true;
+                };
+                st = next_st;
+            } else {
                 seen_epoch = st.capture_epoch;
                 drop(st);
                 let captured = capture_vcpu_state(id, vcpu);
@@ -825,11 +877,6 @@ mod runtime {
                 re_st.captured_vcpus.push(captured);
                 coord.cv.notify_all();
                 st = re_st;
-            } else {
-                let Ok(next_st) = coord.cv.wait(st) else {
-                    return true;
-                };
-                st = next_st;
             }
         }
         st.paused_count = st.paused_count.saturating_sub(1);
@@ -840,13 +887,13 @@ mod runtime {
     fn run_vcpu_loop(
         id: u8,
         mut vcpu: VcpuFd,
-        bus: Arc<Arm64MmioBus>,
-        coord: Arc<Arm64VcpuCoordinator>,
+        bus: &Arm64MmioBus,
+        coord: &Arm64VcpuCoordinator,
     ) -> Result<()> {
         let mut loop_err = None;
         while !coord.shutdown_flag.load(Ordering::Acquire) {
             if coord.pause_flag.load(Ordering::Acquire) {
-                if park_vcpu_while_paused(id, &vcpu, &coord) {
+                if park_vcpu_while_paused(id, &vcpu, coord) {
                     break;
                 }
                 continue;
@@ -910,6 +957,11 @@ mod runtime {
 
     /// Boots or restores a Linux ARM64 sandbox VM with restore-barrier and
     /// synchronous control callbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if configuring devices, building/restoring the VM,
+    /// `on_restore_ready`, or executing the vCPU loop fails.
     pub fn run_aarch64_controlled<FReady, FControl>(
         config: &VmmConfig,
         on_restore_ready: FReady,

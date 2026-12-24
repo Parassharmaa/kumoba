@@ -93,7 +93,7 @@ mod tests {
         task: tokio::task::JoinHandle<io::Result<()>>,
         since: Instant,
     ) -> Duration {
-        tokio::time::timeout(Duration::from_secs(24 * 3600), task)
+        tokio::time::timeout(Duration::from_hours(24), task)
             .await
             .expect("tunnel never ended")
             .unwrap()
@@ -121,7 +121,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn quiet_open_tunnel_lasts_until_the_idle_limit() {
         let (mut host, mut server, task) = start();
-        tokio::time::sleep(TEST.idle - Duration::from_secs(1)).await;
+        tokio::time::sleep(TEST.idle.checked_sub(Duration::from_secs(1)).unwrap()).await;
         host.write_all(b"ping").await.unwrap();
         let mut buffer = [0u8; 4];
         server.read_exact(&mut buffer).await.unwrap();
@@ -136,7 +136,12 @@ mod tests {
         let (mut host, mut server, task) = start();
         tokio::time::sleep(TEST.after_close * 5).await;
         host.shutdown().await.unwrap();
-        tokio::time::sleep(TEST.after_close - Duration::from_secs(1)).await;
+        tokio::time::sleep(
+            TEST.after_close
+                .checked_sub(Duration::from_secs(1))
+                .unwrap(),
+        )
+        .await;
         server.write_all(b"goodbye").await.unwrap();
         server.shutdown().await.unwrap();
         let mut answer = Vec::new();
@@ -152,7 +157,12 @@ mod tests {
         host.shutdown().await.unwrap();
         let sending = tokio::spawn(async move {
             for _ in 0..10 {
-                tokio::time::sleep(TEST.after_close - Duration::from_secs(1)).await;
+                tokio::time::sleep(
+                    TEST.after_close
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap(),
+                )
+                .await;
                 server.write_all(b"chunk").await.unwrap();
             }
             server.shutdown().await.unwrap();

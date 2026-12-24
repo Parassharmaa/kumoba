@@ -557,6 +557,7 @@ impl Listening {
             .map(|tcp| tcp.as_ref().and_then(|tcp| tcp.listener.local_addr().ok()))
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn serve<H: Handler>(self, handler: Arc<H>, limits: Limits) -> Serving {
         let mut tasks = Vec::new();
         if let Some(listener) = self.unix {

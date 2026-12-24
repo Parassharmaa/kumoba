@@ -697,7 +697,7 @@ async fn a_failed_boot_quotes_the_worker_log_and_names_it_only_while_it_exists()
         );
         assert!(!message.contains("worker.log"), "{message}");
     }
-    assert!(sandbox_dirs(&daemon).is_empty());
+    assert_eq!(sandbox_dirs(&daemon), Vec::<String>::new());
 
     let (_, _, created) = reply(
         &mut sender,
@@ -1439,7 +1439,7 @@ async fn a_create_under_disk_pressure_keeps_sandboxes_stopped_too_recently_or_wi
             "{older_than_ms:?}: {body}"
         );
         assert_eq!(sandbox_dirs(&daemon), before, "{older_than_ms:?}");
-        assert!(disk_pressure_deletes(&service).await.is_empty());
+        assert_eq!(disk_pressure_deletes(&service).await, Vec::<String>::new());
     }
 }
 
@@ -1737,7 +1737,7 @@ async fn a_create_under_disk_pressure_that_lost_its_client_keeps_its_deletes_and
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(disk_pressure_deletes(&service).await, [old]);
-    assert!(sandbox_dirs(&daemon).is_empty());
+    assert_eq!(sandbox_dirs(&daemon), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -1931,7 +1931,7 @@ async fn a_prune_finishes_after_its_client_hangs_up() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(sandbox_dirs(&daemon).is_empty());
+    assert_eq!(sandbox_dirs(&daemon), Vec::<String>::new());
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
@@ -2009,8 +2009,8 @@ async fn a_client_that_leaves_while_waiting_leaves_the_queue_and_nothing_behind(
         .expect("the freed slot went to a client that had left");
     drop(next);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(runtime.list().await.unwrap().is_empty());
-    assert!(sandbox_dirs(&daemon).is_empty());
+    assert_eq!(runtime.list().await.unwrap(), Vec::new());
+    assert_eq!(sandbox_dirs(&daemon), Vec::<String>::new());
     assert_eq!(runtime.capacity().running, 0);
 }
 
@@ -2065,6 +2065,58 @@ async fn a_create_with_start_stays_ephemeral_until_its_reply_is_delivered() {
     assert_eq!(runtime.list().await.unwrap().len(), 1);
 }
 
+async fn assert_event_feed_errors(
+    sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+) {
+    for path in [
+        "/v1/events?cursor=junk",
+        "/v1/events?limit=-1",
+        "/v1/events?since=1",
+    ] {
+        let (status, _, body) = reply(sender, json_request("GET", path, "")).await;
+        assert_eq!(status, 400, "{path}: {body}");
+    }
+    let (_, _, body) = reply(sender, json_request("GET", "/v1/events?cursor=junk", "")).await;
+    assert_eq!(
+        (body["error"].as_str(), body["reason"].as_str()),
+        (Some("invalid_request"), Some("invalid_cursor"))
+    );
+    let (status, _, body) = reply(
+        sender,
+        json_request("POST", "/v1/sandboxes", r#"{"image":"nope"}"#),
+    )
+    .await;
+    assert_eq!(
+        (status, body["reason"].as_str()),
+        (400, Some("unknown_image")),
+        "{body}"
+    );
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.contains("nope") && message.contains("default"),
+        "{message}"
+    );
+    let (status, _, body) =
+        reply(sender, json_request("GET", "/v1/sandboxes/missing-one", "")).await;
+    assert_eq!(
+        (status, body["reason"].as_str(), body["message"].as_str()),
+        (
+            404,
+            Some("sandbox_not_found"),
+            Some("sandbox missing-one not found")
+        )
+    );
+    let anonymous = Request::get("/v1/events")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, _, body) = reply(sender, anonymous).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (401, Some("unauthorized"))
+    );
+    assert!(body["message"].is_string(), "{body}");
+}
+
 #[tokio::test]
 async fn the_event_feed_resumes_from_its_cursor_and_keeps_it_when_caught_up() {
     let daemon = crate::testing::Daemon::new();
@@ -2087,7 +2139,7 @@ async fn the_event_feed_resumes_from_its_cursor_and_keeps_it_when_caught_up() {
     let page = |cursor: Option<&str>| {
         let mut path = "/v1/events?limit=2".to_string();
         if let Some(cursor) = cursor {
-            path.push_str(&format!("&cursor={cursor}"));
+            let _ = std::fmt::Write::write_fmt(&mut path, format_args!("&cursor={cursor}"));
         }
         json_request("GET", &path, "")
     };
@@ -2127,60 +2179,7 @@ async fn the_event_feed_resumes_from_its_cursor_and_keeps_it_when_caught_up() {
     assert_eq!(after["events"][0]["type"], "deleted");
     assert_eq!(after["events"][0]["sandboxId"], ids[1].as_str());
 
-    for path in [
-        "/v1/events?cursor=junk",
-        "/v1/events?limit=-1",
-        "/v1/events?since=1",
-    ] {
-        let (status, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
-        assert_eq!(status, 400, "{path}: {body}");
-    }
-    let (_, _, body) = reply(
-        &mut sender,
-        json_request("GET", "/v1/events?cursor=junk", ""),
-    )
-    .await;
-    assert_eq!(
-        (body["error"].as_str(), body["reason"].as_str()),
-        (Some("invalid_request"), Some("invalid_cursor"))
-    );
-    let (status, _, body) = reply(
-        &mut sender,
-        json_request("POST", "/v1/sandboxes", r#"{"image":"nope"}"#),
-    )
-    .await;
-    assert_eq!(
-        (status, body["reason"].as_str()),
-        (400, Some("unknown_image")),
-        "{body}"
-    );
-    let message = body["message"].as_str().unwrap();
-    assert!(
-        message.contains("nope") && message.contains("default"),
-        "{message}"
-    );
-    let (status, _, body) = reply(
-        &mut sender,
-        json_request("GET", "/v1/sandboxes/missing-one", ""),
-    )
-    .await;
-    assert_eq!(
-        (status, body["reason"].as_str(), body["message"].as_str()),
-        (
-            404,
-            Some("sandbox_not_found"),
-            Some("sandbox missing-one not found")
-        )
-    );
-    let anonymous = Request::get("/v1/events")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let (status, _, body) = reply(&mut sender, anonymous).await;
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (401, Some("unauthorized"))
-    );
-    assert!(body["message"].is_string(), "{body}");
+    assert_event_feed_errors(&mut sender).await;
 }
 
 #[tokio::test]
@@ -2308,6 +2307,21 @@ async fn the_create_defaults_and_maximums_info_reports_are_the_ones_enforced() {
     }
 }
 
+async fn assert_drain_state(
+    sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    draining: bool,
+    strict: bool,
+) {
+    for path in ["/v1/capacity", "/v1/info"] {
+        let (_, _, body) = reply(sender, json_request("GET", path, "")).await;
+        assert_eq!(
+            (&body["draining"], &body["drainStrict"]),
+            (&draining.into(), &strict.into()),
+            "{path}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_draining_host_refuses_new_sandboxes_with_its_own_code() {
     let daemon = crate::testing::Daemon::new();
@@ -2348,14 +2362,7 @@ async fn a_draining_host_refuses_new_sandboxes_with_its_own_code() {
         assert_eq!(retry, None);
         assert_eq!(sandbox_dirs(&daemon), before, "{path} {body} made a disk");
     }
-    for path in ["/v1/capacity", "/v1/info"] {
-        let (_, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
-        assert_eq!(
-            (&body["draining"], &body["drainStrict"]),
-            (&true.into(), &false.into()),
-            "{path}"
-        );
-    }
+    assert_drain_state(&mut sender, true, false).await;
     let exec = format!("/v1/sandboxes/{id}/exec");
     let (status, _, body) = reply(
         &mut sender,
@@ -2393,20 +2400,13 @@ async fn a_draining_host_refuses_new_sandboxes_with_its_own_code() {
     );
     let (_, _, body) = reply(&mut sender, json_request("GET", &other, "")).await;
     assert_eq!(body["state"], "stopped");
-    for path in ["/v1/capacity", "/v1/info"] {
-        let (_, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
-        assert_eq!(body["drainStrict"], true, "{path}");
-    }
+    assert_drain_state(&mut sender, true, true).await;
     let (_, _, body) = reply(&mut sender, json_request("POST", "/v1/drain", "")).await;
     assert_eq!(
         body["strict"], false,
         "a drain without strict is a plain one"
     );
-    let (_, _, body) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
-    assert_eq!(
-        (&body["draining"], &body["drainStrict"]),
-        (&true.into(), &false.into())
-    );
+    assert_drain_state(&mut sender, true, false).await;
 
     let (status, _, body) = reply(&mut sender, json_request("DELETE", "/v1/drain", "")).await;
     assert_eq!(
@@ -2453,7 +2453,7 @@ async fn a_drain_answers_creates_already_waiting_for_a_slot() {
         .expect("the waiting create is answered once the drain begins")
         .unwrap();
     assert_eq!((status, body["error"].as_str()), (409, Some("draining")));
-    assert!(sandbox_dirs(&daemon).is_empty());
+    assert_eq!(sandbox_dirs(&daemon), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -3178,8 +3178,8 @@ async fn a_create_with_start_that_fails_to_boot_leaves_no_sandbox() {
     )
     .await;
     assert_eq!(status, 500, "{body}");
-    assert!(runtime.list().await.unwrap().is_empty());
-    assert!(sandbox_dirs(&daemon).is_empty());
+    assert_eq!(runtime.list().await.unwrap(), Vec::new());
+    assert_eq!(sandbox_dirs(&daemon), Vec::<String>::new());
     assert_eq!(runtime.capacity().running, 0);
 }
 
@@ -3417,7 +3417,7 @@ fn the_view_token_replaces_whatever_token_the_browser_sent() {
 async fn link_body(link: super::DesktopLink<'_>) -> (serde_json::Value, Arc<super::Service>) {
     let daemon = crate::testing::Daemon::new();
     let service = daemon.service(daemon.runtime().await).await;
-    let response = super::desktop_link(&service, "s1", link);
+    let response = super::desktop_link(&service, "s1", &link);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (serde_json::from_slice(&bytes).unwrap(), service)
 }
@@ -4505,7 +4505,7 @@ async fn dashboard_links_are_scoped_signed_and_expiring() {
         token.split_once('.').unwrap().1
     );
     for invalid in [
-        "".to_string(),
+        String::new(),
         forged,
         key.sign_dashboard(Access::Watch, now),
         key.sign(&claim(6090, false, true, Access::Control)),

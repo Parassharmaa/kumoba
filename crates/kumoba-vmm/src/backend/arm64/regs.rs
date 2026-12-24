@@ -1,5 +1,5 @@
 //! Verus-verified ARM64 register sizing, register-list uniqueness validation,
-//! KVM VGICv3 MPIDR affinity packing, and virtual-timer continuity arithmetic.
+//! KVM `VGICv3` MPIDR affinity packing, and virtual-timer continuity arithmetic.
 
 use vstd::prelude::*;
 
@@ -26,6 +26,7 @@ pub open spec fn kvm_reg_byte_size_spec(reg_id: u64) -> int {
 ///
 /// Formally verified to never overflow shift width and return `Some(size)`
 /// in `1..=256` whenever the encoded shift is `<= 8` (`256` bytes).
+#[must_use]
 pub fn arm64_reg_byte_size(reg_id: u64) -> (res: Option<usize>)
     ensures
         match res {
@@ -64,6 +65,7 @@ pub open spec fn seq_contains_u64(ids: Seq<u64>, target: u64) -> bool {
 ///
 /// Formally verified to return `true` **if and only if** `ids` is strictly
 /// increasing and contains `required_cnt_id`.
+#[must_use]
 pub fn validate_sorted_unique_reg_ids(ids: &[u64], required_cnt_id: u64) -> (ok: bool)
     ensures
         ok <==> (strictly_increasing_spec(ids@) && seq_contains_u64(ids@, required_cnt_id)),
@@ -114,6 +116,7 @@ pub fn validate_sorted_unique_reg_ids(ids: &[u64], required_cnt_id: u64) -> (ok:
 ///
 /// Formally verified to satisfy exact modular continuity:
 /// `host_now.wrapping_sub(offset) == captured_guest_cntvct`.
+#[must_use]
 pub fn compute_restore_vtimer_offset(host_now: u64, captured_guest_cntvct: u64) -> (offset: u64)
     ensures
         host_now.wrapping_sub(offset) == captured_guest_cntvct,
@@ -130,6 +133,7 @@ pub fn compute_restore_vtimer_offset(host_now: u64, captured_guest_cntvct: u64) 
 
 /// Computes the guest virtual counter `CNTVCT_EL0` at host counter `host_now`
 /// given `vtimer_offset` (`host_now - vtimer_offset mod 2^64`).
+#[must_use]
 pub fn guest_cntvct_at(host_now: u64, vtimer_offset: u64) -> (guest_cnt: u64)
     ensures
         guest_cnt == host_now.wrapping_sub(vtimer_offset),
@@ -137,11 +141,12 @@ pub fn guest_cntvct_at(host_now: u64, vtimer_offset: u64) -> (guest_cnt: u64)
     host_now.wrapping_sub(vtimer_offset)
 }
 
-/// Packs an ARM64 `MPIDR_EL1` affinity value into the KVM VGICv3 `attr`
+/// Packs an ARM64 `MPIDR_EL1` affinity value into the KVM `VGICv3` `attr`
 /// upper-bits format (`KVM_DEV_ARM_VGIC_V3_MPIDR_SHIFT = 32`).
 ///
 /// Formally verified to leave the low 32 register-offset bits completely zero
 /// so bitwise-OR with any GIC redistributor/ICC register offset cannot collide.
+#[must_use]
 pub fn pack_vgic_mpidr_affinity(mpidr: u64) -> (packed: u64)
     ensures
         (packed & 0xffff_ffffu64) == 0u64,

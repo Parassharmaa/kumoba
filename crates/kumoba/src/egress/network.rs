@@ -165,6 +165,7 @@ pub(crate) proof fn an_ipv4_mapped_range_covers_what_it_names_in_ipv6(network: u
     }
 }
 
+#[allow(clippy::cast_lossless)]
 fn bits(address: Address) -> (r: (u128, u32))
     ensures
         r.0 == value(address),
@@ -225,6 +226,7 @@ fn first_bits(bits: u128, host: u32) -> (r: u128)
     }
 }
 
+#[allow(clippy::cast_lossless)]
 pub(crate) fn masked(address: Address, prefix: u8) -> (r: Result<(Address, Address, u8), u32>)
     ensures
         ({
@@ -291,6 +293,7 @@ pub(crate) fn exact(address: Address, prefix: u8) -> (r: Result<(Address, u8), M
     }
 }
 
+#[allow(clippy::cast_lossless)]
 pub(crate) fn contains(network: Address, prefix: u8, ip: Address) -> (r: bool)
     ensures
         r == covers_spec(network, prefix as nat, ip),

@@ -121,7 +121,7 @@ fn an_unchanged_screen_sends_nothing() {
     );
     let stats = encoder.encode(&frame, FULL, &[], Budget::UNLIMITED, &mut out);
     assert!(!stats.changed);
-    assert!(out.is_empty());
+    assert_eq!(out, [] as [u8; 0]);
 }
 
 #[test]
@@ -203,8 +203,10 @@ fn busy_regions_go_lossy_under_a_budget_and_end_exact() {
 
 fn texture(x: f64, y: f64) -> u32 {
     let wave = |a: f64, b: f64, phase: f64| {
-        (128.0 + 90.0 * ((x * a + y * b + phase).sin() + (x * b * 0.7 - y * a * 1.3).cos()) / 2.0)
-            as u32
+        (128.0
+            + 90.0
+                * ((y.mul_add(b, x * a) + phase).sin() + (y * a).mul_add(-1.3, x * b * 0.7).cos())
+                / 2.0) as u32
     };
     wave(0.21, 0.13, 0.0) << 16 | wave(0.17, 0.29, 1.0) << 8 | wave(0.33, 0.11, 2.0)
 }
@@ -214,11 +216,13 @@ fn drifting(width: usize, height: usize, step: f64, random: &mut Random) -> Vec<
         .map(|frame| {
             let mut pixels = vec![0x00ff_ffff; width * height];
             for y in 4..height - 4 {
+                let fy = f64::from(u32::try_from(y).unwrap());
                 for x in 4..width - 4 {
+                    let fx = f64::from(u32::try_from(x).unwrap());
                     let grain = (random.next() & 0x0003_0303) ^ 0x0001_0101;
                     let shifted = texture(
-                        x as f64 - step * f64::from(frame),
-                        y as f64 - step * f64::from(frame) / 2.0,
+                        step.mul_add(-f64::from(frame), fx),
+                        (step / 2.0).mul_add(-f64::from(frame), fy),
                     );
                     pixels[y * width + x] = shifted ^ grain;
                 }
@@ -351,7 +355,7 @@ fn damaged_frames_are_refused_without_a_crash() {
                 match round % 3 {
                     0 => bytes.truncate(random.below(bytes.len())),
                     1 => {
-                        for _ in 0..1 + random.below(4) {
+                        for _ in 0..=random.below(4) {
                             let at = random.below(bytes.len());
                             bytes[at] = random.next() as u8;
                         }
@@ -402,7 +406,7 @@ fn damaged_frames_are_refused_without_panicking() {
     let mut decoder = Decoder::new(width, height).unwrap();
     for round in 0..3000 {
         let mut data = frames[round % frames.len()].clone();
-        for _ in 0..1 + random.below(4) {
+        for _ in 0..=random.below(4) {
             if data.is_empty() {
                 break;
             }

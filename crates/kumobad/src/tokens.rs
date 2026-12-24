@@ -36,7 +36,12 @@ fn create(path: &Path) -> Result<(), String> {
         &mut random,
     )
     .map_err(|error| error.to_string())?;
-    let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let token = random
+        .iter()
+        .fold(String::with_capacity(random.len() * 2), |mut out, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+            out
+        });
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -188,7 +193,7 @@ mod tests {
             tokens.readable_by_others(),
             vec![(current, 0o604), (next, 0o640)]
         );
-        assert!(Tokens::fixed(b"token").readable_by_others().is_empty());
+        assert_eq!(Tokens::fixed(b"token").readable_by_others(), Vec::new());
     }
 
     const OLD: &str = "0123456789abcdef0123456789abcdef";

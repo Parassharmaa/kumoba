@@ -23,6 +23,12 @@ pub struct SecretId(uuid::Uuid);
 pub struct SecretValue(Zeroizing<String>);
 
 impl SecretValue {
+    /// Validates and wraps a secret value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if the value length is outside `8..=4096`, contains
+    /// non-visible ASCII bytes, or contains the reserved placeholder prefix.
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = Zeroizing::new(value.into());
         if !(MIN_SECRET_BYTES..=4096).contains(&value.len())
@@ -113,6 +119,12 @@ pub enum SecretChange {
 }
 
 impl SecretStore {
+    /// Validates environment variable names for secret bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if more than 32 bindings are supplied or any name is
+    /// syntactically invalid or reserved.
     pub fn check_env_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<()> {
         const RESERVED: &[&str] = &[
             "PATH",
@@ -143,10 +155,17 @@ impl SecretStore {
 }
 
 impl SecretStore {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Creates and stores a new secret with the given `name`, `value`, and endpoint `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `scope` is public-web, `name` is invalid or duplicate, store
+    /// capacity is exceeded, or the store lock is poisoned.
     pub fn create(
         &self,
         name: impl Into<String>,
@@ -191,6 +210,11 @@ impl SecretStore {
         Ok(metadata)
     }
 
+    /// Returns metadata for the secret with `id`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn get(&self, id: SecretId) -> Result<Option<SecretMetadata>> {
         Ok(self
             .records
@@ -200,6 +224,11 @@ impl SecretStore {
             .map(|record| record.metadata.clone()))
     }
 
+    /// Lists metadata for all stored secrets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn list(&self) -> Result<Vec<SecretMetadata>> {
         Ok(self
             .records
@@ -210,6 +239,12 @@ impl SecretStore {
             .collect())
     }
 
+    /// Rotates the value of an existing secret, incrementing its revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the secret does not exist, store capacity or revision limit is
+    /// exceeded, or the store lock is poisoned.
     pub fn rotate(&self, id: SecretId, value: SecretValue) -> Result<SecretMetadata> {
         let mut records = self.records.write().map_err(|_| poisoned())?;
         let current = records
@@ -240,6 +275,12 @@ impl SecretStore {
         Ok(metadata)
     }
 
+    /// Updates the allowed endpoint scope of an existing secret, incrementing its revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `scope` is public-web, the secret does not exist, the revision limit
+    /// is reached, or the store lock is poisoned.
     pub fn update_scope(&self, id: SecretId, scope: HttpConnectPolicy) -> Result<SecretMetadata> {
         if scope.is_public_web() {
             return Err(invalid("secret scopes require exact endpoints"));
@@ -265,6 +306,11 @@ impl SecretStore {
         Ok(metadata)
     }
 
+    /// Captures a redacted [`SecretBackup`] handle for `id`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn backup(&self, id: SecretId) -> Result<Option<SecretBackup>> {
         Ok(self
             .records
@@ -275,6 +321,11 @@ impl SecretStore {
             .map(SecretBackup))
     }
 
+    /// Restores a previously captured [`SecretBackup`] if the secret still exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn restore(&self, backup: SecretBackup) -> Result<bool> {
         let mut records = self.records.write().map_err(|_| poisoned())?;
         Ok(match records.get_mut(&backup.0.metadata.id) {
@@ -286,6 +337,12 @@ impl SecretStore {
         })
     }
 
+    /// Atomically applies a batch of secret creations and replacements.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any change is invalid, targets a missing or duplicate secret,
+    /// exceeds store capacity, or the store lock is poisoned.
     pub fn apply(&self, changes: Vec<SecretChange>) -> Result<Vec<SecretId>> {
         let mut records = self.records.write().map_err(|_| poisoned())?;
         let mut bytes: usize = records.values().map(|record| record.value.0.len()).sum();
@@ -361,6 +418,11 @@ impl SecretStore {
         Ok(ids)
     }
 
+    /// Removes the secret with `id`, returning whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn delete(&self, id: SecretId) -> Result<bool> {
         Ok(self
             .records
@@ -370,6 +432,13 @@ impl SecretStore {
             .is_some())
     }
 
+    /// Validates that all bound secrets exist, have valid environment names, and have at least
+    /// one destination permitted by `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any binding name is invalid, any secret is missing or unreachable
+    /// under `policy`, or the store lock is poisoned.
     pub fn validate_bindings(
         &self,
         bindings: &BTreeMap<String, SecretId>,
@@ -390,6 +459,11 @@ impl SecretStore {
         Ok(())
     }
 
+    /// Returns the subset of `ids` that are missing or have no endpoint allowed by `network`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn unreachable(
         &self,
         ids: impl IntoIterator<Item = SecretId>,
@@ -1068,8 +1142,8 @@ mod tests {
             stream.push(b"data: ordinary token\n\n", 8192).unwrap(),
             b"data: ordinary token\n\n"
         );
-        assert!(stream.push(b"abcdefghijkl", 8192).unwrap().is_empty());
-        assert!(stream.push(b"mnop", 1).unwrap().is_empty()); // longer value remains possible
+        assert_eq!(stream.push(b"abcdefghijkl", 8192).unwrap(), b"");
+        assert_eq!(stream.push(b"mnop", 1).unwrap(), b""); // longer value remains possible
         assert!(stream.finish(1).is_err());
     }
 

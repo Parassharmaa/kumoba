@@ -127,10 +127,12 @@ pub struct UpdateRequest {
     #[schemars(
         description = "Delete this many minutes after stopping. Pass null to clear the timer or omit to keep it"
     )]
+    #[allow(clippy::option_option)] // PATCH tri-state: omitted vs explicit null vs value
     pub auto_delete_minutes: Option<Option<u32>>,
 }
 
 // Serde supplies None for an omitted PATCH field. A present null clears the timer.
+#[allow(clippy::option_option)]
 fn delete_timer<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<u32>>, D::Error> {
@@ -206,6 +208,7 @@ pub struct Archived {
     pub stopped_at_ms: Option<u64>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if requires &T
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }

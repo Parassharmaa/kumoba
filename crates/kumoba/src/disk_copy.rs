@@ -82,7 +82,7 @@ fn full_copy(source: &Path, target: &Path) -> io::Result<u64> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::*;
+    use super::{File, Path, io};
     use std::os::unix::io::AsRawFd;
 
     pub fn copy_disk(source: &Path, target: &Path) -> io::Result<u64> {
@@ -165,7 +165,7 @@ mod tests {
         std::fs::write(&image, vec![1u8; 4 << 20]).unwrap();
         let sparse = dir.path().join("sparse.raw");
         File::create(&sparse).unwrap().set_len(1 << 30).unwrap();
-        let both = [image.clone(), sparse.clone()];
+        let both = [image, sparse];
         let full = bytes_needed(&both, dir.path(), false).unwrap();
         if cfg!(target_os = "linux") {
             assert!((4 << 20..8 << 20).contains(&full), "{full}");

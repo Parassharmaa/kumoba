@@ -31,19 +31,19 @@ pub enum Refusal {
 impl Refusal {
     fn error(self) -> ApiError {
         match self {
-            Refusal::NoHost => ApiError::Coded {
+            Self::NoHost => ApiError::Coded {
                 status: 503,
                 code: "host_unavailable",
                 message: "no host in this fleet is available".into(),
             },
-            Refusal::ImageUnavailable(image) => ApiError::Coded {
+            Self::ImageUnavailable(image) => ApiError::Coded {
                 status: 503,
                 code: "host_unavailable",
                 message: format!(
                     "every host in this fleet that serves image {image} is unavailable"
                 ),
             },
-            Refusal::NoImage(image, available) => {
+            Self::NoImage(image, available) => {
                 let available = if available.is_empty() {
                     "none".to_string()
                 } else {
@@ -57,22 +57,22 @@ impl Refusal {
                     ),
                 }
             }
-            Refusal::NoMatch(labels) => ApiError::Reasoned {
+            Self::NoMatch(labels) => ApiError::Reasoned {
                 status: 409,
                 reason: "no_matching_host",
                 message: format!(
                     "no available host serving the image matches placement {labels:?}"
                 ),
             },
-            Refusal::NoHibernationHost => ApiError::Reasoned {
+            Self::NoHibernationHost => ApiError::Reasoned {
                 status: 409,
                 reason: "no_matching_host",
                 message: "autoHibernateMinutes needs an x86_64 Linux host matching the image and placement".into(),
             },
-            Refusal::AllDraining => ApiError::draining(
+            Self::AllDraining => ApiError::draining(
                 "every host in this fleet that could take the sandbox is draining",
             ),
-            Refusal::ExceedsHostMemory(memory_mib) => exceeds_host_memory(memory_mib),
+            Self::ExceedsHostMemory(memory_mib) => exceeds_host_memory(memory_mib),
         }
     }
 }
@@ -283,6 +283,7 @@ async fn try_host(
     Ok(Tried::Placed(rewritten.unwrap_or_else(may_exist)))
 }
 
+#[allow(clippy::needless_pass_by_value)] // passed as function pointer to Result::unwrap_or_else
 fn may_exist(error: ApiError) -> Response<Body> {
     crate::http::json_response(
         503,

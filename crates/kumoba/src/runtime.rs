@@ -46,7 +46,7 @@ impl Inner {
             spare,
         )?;
         claim.writing_into(directory);
-        self.copy_into(&claim, copy, source, target, clones)
+        Self::copy_into(&claim, copy, source, target, clones)
     }
 
     fn copy_disk_files(&self, disk: Disk, from: &Path, to: &Path) -> Result<()> {
@@ -220,7 +220,6 @@ impl Inner {
     }
 
     pub(crate) fn copy_into(
-        &self,
         claim: &crate::DiskClaim,
         copy: crate::disk_copy::CopyHook,
         source: &Path,
@@ -295,6 +294,12 @@ impl<R: tokio::io::AsyncRead + Unpin> Importing<R> {
         &self.reading.info
     }
 
+    /// Completes importing the archive into a new [`Sandbox`] configured with `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation fails, disk space or admission checks fail, reading the
+    /// archive stream fails, or persisting the sandbox fails.
     pub async fn finish(self, mut config: SandboxConfig) -> Result<Sandbox> {
         let Self { inner, reading } = self;
         config.vcpus = reading.info.vcpus;
@@ -352,6 +357,7 @@ pub struct Snapshot {
     pub(crate) directory: PathBuf,
 }
 impl Snapshot {
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.directory
     }
@@ -419,15 +425,15 @@ pub(crate) enum Disk {
 impl Disk {
     pub(crate) fn manifest_version(self) -> u32 {
         match self {
-            Disk::Raw => 2,
-            Disk::Layer => 3,
+            Self::Raw => 2,
+            Self::Layer => 3,
         }
     }
 
     pub(crate) fn worker(self, directory: &Path) -> (PathBuf, kumoba_protocol::DiskFormat) {
         match self {
-            Disk::Raw => (directory.join("root.raw"), kumoba_protocol::DiskFormat::Raw),
-            Disk::Layer => (
+            Self::Raw => (directory.join("root.raw"), kumoba_protocol::DiskFormat::Raw),
+            Self::Layer => (
                 directory.join(crate::layer::LAYER_FILE),
                 kumoba_protocol::DiskFormat::Qcow2 {
                     backing: directory.join(crate::layer::BASE_FILE),
@@ -463,6 +469,13 @@ pub(crate) struct SnapshotManifest {
 }
 
 impl Runtime {
+    /// Opens or initializes a [`Runtime`] backed by `config.state_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid, required paths cannot be canonicalized,
+    /// the state directory lock is held by another process, or filesystem setup fails.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn open(mut config: RuntimeConfig) -> Result<Self> {
         if !(1..=MAX_RUNNING_LIMIT).contains(&config.max_running)
             || config.boot_timeout.is_zero()
@@ -548,10 +561,22 @@ impl Runtime {
         })
     }
 
+    /// Creates a new stopped [`Sandbox`] from `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation fails, disk space is insufficient, or copying/preparing
+    /// the sandbox disk fails.
     pub async fn create(&self, config: SandboxConfig) -> Result<Sandbox> {
         self.create_verified(config, None).await
     }
 
+    /// Reserves a running slot for a sandbox with `config`, waiting up to `wait`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `config` is invalid or capacity does not become available before `wait`
+    /// elapses.
     pub async fn reserve(&self, config: &SandboxConfig, wait: Duration) -> Result<Reservation> {
         config.validate()?;
         self.inner.validate_secrets(config)?;
@@ -571,22 +596,40 @@ impl Runtime {
         Ok(Reservation { slot })
     }
 
+    /// Measures available and total disk space for this runtime's state directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the configured disk probe fails.
     pub fn disk_space(&self) -> std::io::Result<crate::DiskSpace> {
         self.inner.disk.space()
     }
 
+    #[must_use]
     pub fn min_free_disk_bytes(&self) -> u64 {
         self.inner.disk.min_free_bytes()
     }
 
+    /// Reserves `bytes` against this runtime's disk-space guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DiskFull`] if the claim would breach the free-space floor, or
+    /// [`Error::Io`] if querying disk space fails.
     pub fn claim_disk(&self, bytes: u64) -> Result<crate::DiskClaim> {
         self.inner.disk.claim(bytes)
     }
 
+    #[must_use]
     pub fn disk_mode(&self) -> DiskMode {
         self.inner.disk_mode
     }
 
+    /// Begins reading a sandbox disk archive from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the archive header is invalid or reading from `reader` fails.
     pub async fn read_archive<R: tokio::io::AsyncRead + Unpin>(
         &self,
         reader: R,
@@ -597,16 +640,28 @@ impl Runtime {
         })
     }
 
+    /// Removes stale cached base images from this runtime's base store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if scanning or removing files in the base directory fails.
     pub fn collect_bases(&self) -> Result<()> {
         self.inner.bases.collect()
     }
 
+    #[must_use]
     pub fn base_ready(&self, image: &Path) -> Option<bool> {
         let source = std::fs::canonicalize(image).ok()?;
         (self.inner.uses_bases() && !is_machine(&source) && source.is_file())
             .then(|| self.inner.pinned(&source) || self.inner.bases.ready(&source))
     }
 
+    /// Pre-warms the shared base image cache for `image`, keeping `spare_bytes` free on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `image` cannot be canonicalized, disk space is insufficient, or
+    /// copying into the base store fails.
     pub async fn prepare_base(&self, image: &Path, spare_bytes: u64) -> Result<()> {
         let inner = self.inner.clone();
         let image = image.to_path_buf();
@@ -643,6 +698,7 @@ impl Runtime {
         })?
     }
 
+    #[must_use]
     pub fn capacity(&self) -> Capacity {
         let usage = self.inner.admission.usage();
         Capacity {
@@ -709,7 +765,7 @@ impl Runtime {
                     .claim(crate::disk_copy::bytes_needed(&sources, &parent, clones)?)?;
                 claim.writing_into(staging.path());
                 for name in MACHINE_FILES {
-                    inner.copy_into(
+                    Inner::copy_into(
                         &claim,
                         copy,
                         &source.join(name),
@@ -749,6 +805,13 @@ impl Runtime {
         .await?
     }
 
+    /// Opens an existing [`Sandbox`] by [`SandboxId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox does not exist, its lock is held, its manifest is
+    /// incompatible or invalid, or recovery fails.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn get(&self, id: SandboxId) -> Result<Sandbox> {
         let directory = self
             .inner
@@ -796,6 +859,12 @@ impl Runtime {
         Ok(sandbox)
     }
 
+    /// Lists all [`SandboxId`]s currently stored in this runtime's state directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the sandboxes directory fails.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn list(&self) -> Result<Vec<SandboxId>> {
         let mut ids = Vec::new();
         for entry in std::fs::read_dir(self.inner.config.state_dir.join("sandboxes"))? {
@@ -810,6 +879,12 @@ impl Runtime {
         Ok(ids)
     }
 
+    /// Creates a new [`Sandbox`] restored from a local [`Snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or verifying the snapshot manifest fails, the architecture
+    /// mismatches, or creating the sandbox fails.
     pub async fn restore(&self, snapshot: &Snapshot) -> Result<Sandbox> {
         let directory = snapshot.directory.clone();
         let (config, digest) = tokio::task::spawn_blocking(move || {
@@ -837,6 +912,12 @@ impl Runtime {
         self.create_verified(config, Some(digest)).await
     }
 
+    /// Forks a running `parent` sandbox into `count` running child sandboxes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `count` is out of range, the parent is not running or unsupported,
+    /// checkpointing fails, or booting any child fails.
     pub async fn fork(&self, parent: &mut Sandbox, count: usize) -> Result<Vec<Sandbox>> {
         if count == 0 || count > MAX_FORKS {
             return Err(Error::InvalidInput(format!(
@@ -934,6 +1015,12 @@ impl Runtime {
         Ok(checkpoint)
     }
 
+    /// Opens an existing [`Snapshot`] located within this runtime's snapshots directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` cannot be canonicalized or does not belong to this runtime's
+    /// snapshot store.
     pub fn open_snapshot(&self, path: impl AsRef<Path>) -> Result<Snapshot> {
         let directory = std::fs::canonicalize(path)?;
         if directory.parent() != Some(self.inner.config.state_dir.join("snapshots").as_path())
@@ -950,6 +1037,12 @@ impl Runtime {
         Ok(Snapshot { directory })
     }
 
+    /// Deletes a [`Snapshot`] belonging to this runtime store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot path is outside this runtime store or removing it fails.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn delete_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         let name = snapshot
             .directory
@@ -957,19 +1050,19 @@ impl Runtime {
             .and_then(|s| s.to_str())
             .filter(|s| uuid::Uuid::parse_str(s).is_ok())
             .ok_or_else(|| Error::InvalidInput("invalid snapshot path".into()))?;
-        if snapshot.directory.parent()
-            != Some(self.inner.config.state_dir.join("snapshots").as_path())
-        {
+        let snapshots_dir = self.inner.config.state_dir.join("snapshots");
+        if snapshot.directory.parent() != Some(snapshots_dir.as_path()) {
             return Err(Error::InvalidInput(
                 "snapshot must belong to this runtime store".into(),
             ));
         }
-        let trash = self.inner.config.state_dir.join("trash").join(name);
+        let trash_dir = self.inner.config.state_dir.join("trash");
+        let trash = trash_dir.join(name);
         match self.open_snapshot(&snapshot.directory) {
             Ok(snapshot) => {
                 std::fs::rename(&snapshot.directory, &trash)?;
-                File::open(snapshot.directory.parent().unwrap())?.sync_all()?;
-                File::open(trash.parent().unwrap())?.sync_all()?;
+                File::open(&snapshots_dir)?.sync_all()?;
+                File::open(&trash_dir)?.sync_all()?;
                 remove_trash(&trash)
             }
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => remove_trash(&trash),
@@ -979,7 +1072,7 @@ impl Runtime {
 }
 
 pub(crate) fn snapshot(
-    inner: Arc<Inner>,
+    inner: &Inner,
     directory: &Path,
     disk: Disk,
     config: SandboxConfig,
@@ -1011,7 +1104,7 @@ pub(crate) fn snapshot(
             )?;
             claim.writing_into(temp.path());
             crate::layer::flatten(&layer, &base, &target, |from, to| {
-                inner.copy_into(&claim, crate::disk_copy::copy_disk, from, to, clones)
+                Inner::copy_into(&claim, crate::disk_copy::copy_disk, from, to, clones)
             })?;
         }
     }
@@ -1095,9 +1188,11 @@ fn locked(path: &Path) -> Result<File> {
     Ok(file)
 }
 pub(crate) fn hash_file(path: &Path) -> Result<String> {
+    use std::fmt::Write as _;
+
     let mut source = File::open(path)?;
     let mut hash = Sha256::new();
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; 65536];
     loop {
         let n = source.read(&mut buf)?;
         if n == 0 {
@@ -1105,11 +1200,11 @@ pub(crate) fn hash_file(path: &Path) -> Result<String> {
         }
         hash.update(&buf[..n]);
     }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    let mut digest = String::with_capacity(64);
+    for byte in hash.finalize() {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    Ok(digest)
 }
 
 pub(crate) fn remove_trash(path: &Path) -> Result<()> {
@@ -1159,7 +1254,7 @@ mod tests {
             .restore_forks(&root, Disk::Raw, config, vec![None, None], None, Vec::new())
             .await;
         assert!(matches!(result, Err(Error::DiskFull { .. })));
-        assert!(runtime.list().await.unwrap().is_empty());
+        assert_eq!(runtime.list().await.unwrap(), Vec::new());
         assert_eq!(std::fs::read(&disk).unwrap(), b"original");
     }
 

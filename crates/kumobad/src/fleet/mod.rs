@@ -618,6 +618,43 @@ async fn copy_to(
     }
 }
 
+async fn verify_disk_copy(
+    destination: &health::Host,
+    to_id: &str,
+    key: &str,
+    summary: &Value,
+    to: &str,
+    from: &str,
+    host_id: &str,
+) -> Result<Value, String> {
+    if to_id.parse::<kumoba::SandboxId>().is_err() {
+        return Err("invalid destination sandbox id".into());
+    }
+    let (status, copy) = destination
+        .upstream(MOVE_UNHEALTHY_AFTER)
+        .map_err(|e| e.to_string())?
+        .json(
+            hyper::Method::GET,
+            &format!("/v1/sandboxes/{to_id}"),
+            None,
+            upstream::READ_TIMEOUT,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if status != 200
+        || copy["id"] != to_id
+        || copy["state"] != "stopped"
+        || copy["hibernated"] == true
+        || copy["movedFrom"] != key
+        || !same_disk_settings(summary, &copy)
+    {
+        return Err(format!(
+            "the disk copy {to} did not match its receipt; {from} stays on {host_id}"
+        ));
+    }
+    Ok(copy)
+}
+
 async fn relocate(
     registry: &Registry,
     host_id: &str,
@@ -713,31 +750,7 @@ async fn relocate(
         .iter()
         .find(|host| host.record.host_id == to_host)
         .ok_or_else(|| format!("the copy for {from} is on an unexpected host"))?;
-    if to_id.parse::<kumoba::SandboxId>().is_err() {
-        return Err("invalid destination sandbox id".into());
-    }
-    let (status, copy) = destination
-        .upstream(MOVE_UNHEALTHY_AFTER)
-        .map_err(|e| e.to_string())?
-        .json(
-            hyper::Method::GET,
-            &format!("/v1/sandboxes/{to_id}"),
-            None,
-            upstream::READ_TIMEOUT,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    if status != 200
-        || copy["id"] != to_id
-        || copy["state"] != "stopped"
-        || copy["hibernated"] == true
-        || copy["movedFrom"] != key
-        || !same_disk_settings(&summary, &copy)
-    {
-        return Err(format!(
-            "the disk copy {to} did not match its receipt; {from} stays on {host_id}"
-        ));
-    }
+    let copy = verify_disk_copy(destination, &to_id, &key, &summary, &to, &from, host_id).await?;
     *assigned.entry(to_host.clone()).or_default() += sent.max(1);
     settle(&source, sandbox_id, marker, &revision, destination, &copy).await
 }
@@ -1046,35 +1059,32 @@ async fn reach(
     options: &AddOptions,
     repairing: Option<&hosts::HostRecord>,
 ) -> Result<Reached, String> {
-    let (url, preview_url, credentials, paired) = match &options.code {
-        Some(code) => {
-            let code = pairing::decode(code)?;
-            let (url, preview_url) = endpoints(options, &code, repairing);
-            check_before_pairing(
-                store,
-                &code,
-                &url,
-                preview_url.as_deref(),
-                repairing.map(|record| record.host_id.as_str()),
-            )?;
-            let paired = pairing::pair(&code, &url, options.name.as_deref()).await?;
-            (url, preview_url, paired.credentials.clone(), Some(paired))
-        }
-        None => {
-            let read = |path: &Option<PathBuf>| path.as_deref().map(read_text).transpose();
-            let credentials = Credentials {
-                token: read(&options.token_file)?
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string(),
-                ca_pem: read(&options.ca)?,
-                fingerprint: options.fingerprint.clone(),
-                cert_pem: read(&options.cert)?,
-                key_pem: read(&options.key)?,
-            };
-            let url = options.url.clone().unwrap_or_default();
-            (url, options.preview_url.clone(), credentials, None)
-        }
+    let (url, preview_url, credentials, paired) = if let Some(code) = &options.code {
+        let code = pairing::decode(code)?;
+        let (url, preview_url) = endpoints(options, &code, repairing);
+        check_before_pairing(
+            store,
+            &code,
+            &url,
+            preview_url.as_deref(),
+            repairing.map(|record| record.host_id.as_str()),
+        )?;
+        let paired = pairing::pair(&code, &url, options.name.as_deref()).await?;
+        (url, preview_url, paired.credentials.clone(), Some(paired))
+    } else {
+        let read = |path: &Option<PathBuf>| path.as_deref().map(read_text).transpose();
+        let credentials = Credentials {
+            token: read(&options.token_file)?
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            ca_pem: read(&options.ca)?,
+            fingerprint: options.fingerprint.clone(),
+            cert_pem: read(&options.cert)?,
+            key_pem: read(&options.key)?,
+        };
+        let url = options.url.clone().unwrap_or_default();
+        (url, options.preview_url.clone(), credentials, None)
     };
     let mut reached = Reached {
         host_id: String::new(),
@@ -1239,10 +1249,11 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
         crate::reload(tls.as_deref(), &tokens);
     }));
     let listening = prepared.bind().await?;
-    *fleet
+    fleet
         .public_url
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = listening.preview_url.clone();
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone_from(&listening.preview_url);
     let mut ready = json!({
         "version": health::VERSION,
         "socket": listening.socket,

@@ -69,6 +69,9 @@ pub enum VcpuExit {
 /// Interrupt injection interface exposed to virtio and legacy devices.
 pub trait IrqController: Send + Sync {
     /// Asserts or pulses an interrupt line / GSI to the guest.
+    ///
+    /// # Errors
+    /// Returns an error if the hypervisor fails to inject the interrupt.
     fn trigger_irq(&self, irq: u32) -> Result<()>;
 }
 
@@ -78,12 +81,21 @@ pub trait VcpuBackend: Send {
     fn id(&self) -> u8;
 
     /// Runs the vCPU until the next guest exit or host interruption.
+    ///
+    /// # Errors
+    /// Returns an error if the hypervisor reports a fatal vCPU run failure.
     fn run(&mut self) -> Result<VcpuExit>;
 
     /// Completes a pending MMIO read by supplying little-endian response bytes.
+    ///
+    /// # Errors
+    /// Returns an error if no MMIO read is pending or `data` has an invalid length.
     fn complete_mmio_read(&mut self, data: &[u8]) -> Result<()>;
 
     /// Completes a pending I/O port read by supplying little-endian response bytes.
+    ///
+    /// # Errors
+    /// Returns an error if no I/O port read is pending or `data` has an invalid length.
     fn complete_io_in(&mut self, data: &[u8]) -> Result<()>;
 }
 
@@ -100,9 +112,15 @@ pub trait VmBackend: Send + Sync {
     /// # Safety
     /// The caller must guarantee that `region.host_addr..region.host_addr + region.size`
     /// refers to a valid, page-aligned allocation that outlives this VM.
+    ///
+    /// # Errors
+    /// Returns an error if the hypervisor rejects the memory region mapping.
     unsafe fn register_memory(&self, region: GuestMemoryRegion) -> Result<()>;
 
     /// Creates vCPU `id` (`0..vcpu_count`).
+    ///
+    /// # Errors
+    /// Returns an error if the hypervisor fails to allocate or initialize the vCPU.
     fn create_vcpu(&self, id: u8) -> Result<Self::Vcpu>;
 
     /// Returns a handle for injecting interrupts into this VM.
@@ -115,5 +133,8 @@ pub trait Hypervisor: Send + Sync {
     type Vm: VmBackend;
 
     /// Opens or initializes a new VM instance.
+    ///
+    /// # Errors
+    /// Returns an error if the hypervisor cannot create or configure the VM.
     fn create_vm(&self, vcpus: u8) -> Result<Self::Vm>;
 }

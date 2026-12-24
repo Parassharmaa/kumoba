@@ -242,6 +242,7 @@ impl Session {
         }
         browser_cleanup
     }
+    #[allow(clippy::too_many_lines)]
     async fn start(width: u16, height: u16, startup_timeout_ms: u64) -> io::Result<Self> {
         if !kumoba_protocol::desktop::valid_startup_timeout_ms(startup_timeout_ms) {
             return Err(failed("desktop startup timeout must be 1..180 seconds"));

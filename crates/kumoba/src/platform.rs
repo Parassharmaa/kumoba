@@ -8,6 +8,11 @@ pub enum HostPlatform {
     LinuxX86_64,
 }
 impl HostPlatform {
+    /// Detects the current host platform.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if the current OS/architecture is unsupported.
     pub fn current() -> Result<Self> {
         match (std::env::consts::OS,std::env::consts::ARCH) {
             ("macos","aarch64") => Ok(Self::MacOsArm64),
@@ -16,12 +21,14 @@ impl HostPlatform {
             _ => Err(Error::InvalidInput("supported hosts are macOS/ARM64 and Linux/ARM64 or x86_64; Windows requires the experimental WSL2 Linux route".into())),
         }
     }
+    #[must_use]
     pub fn image_arch(self) -> &'static str {
         match self {
             Self::MacOsArm64 | Self::LinuxArm64 => "arm64",
             Self::LinuxX86_64 => "x86_64",
         }
     }
+    #[must_use]
     pub fn guest_target(self) -> &'static str {
         match self {
             Self::MacOsArm64 | Self::LinuxArm64 => "aarch64-unknown-linux-musl",
@@ -82,6 +89,12 @@ fn beside_executable(mut candidates: Vec<PathBuf>, names: &[&str]) -> Vec<PathBu
     candidates
 }
 impl RuntimeConfig {
+    /// Builds a [`RuntimeConfig`] for the current host platform by locating the kernel firmware.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if the host platform is unsupported or the firmware payload
+    /// cannot be found.
     pub fn for_host(worker: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Result<Self> {
         let platform = HostPlatform::current()?;
         let firmware = match platform {

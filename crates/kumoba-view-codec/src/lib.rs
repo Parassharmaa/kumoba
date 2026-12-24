@@ -29,6 +29,7 @@ pub const BAND: usize = 64;
 pub const MAX_WIDTH: usize = 4096;
 pub const MAX_HEIGHT: usize = 4096;
 
+#[must_use]
 #[allow(clippy::manual_range_contains)]
 pub fn fits(width: usize, height: usize) -> (r: bool)
     ensures
@@ -91,6 +92,7 @@ impl Move {
     }
 }
 
+#[allow(clippy::similar_names)]
 pub(crate) fn readable_moves(moves: &[Move], width: usize, height: usize) -> (r: bool)
     ensures
         r ==> 1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT && moves@.len() <= MAX_MOVES && area(moves@) <= width * height && forall|i: int|
@@ -184,7 +186,8 @@ impl Rect {
         self.width == 0 || self.height == 0
     }
 
-    pub fn union(self, other: Rect) -> (r: Rect)
+    #[must_use]
+    pub fn union(self, other: Self) -> (r: Self)
         ensures
             self.empty() ==> r == other,
             !self.empty() && other.empty() ==> r == self,
@@ -209,7 +212,7 @@ impl Rect {
         let y = self.y.min(other.y);
         let right = self.x.saturating_add(self.width).max(other.x.saturating_add(other.width));
         let bottom = self.y.saturating_add(self.height).max(other.y.saturating_add(other.height));
-        Rect { x, y, width: right - x, height: bottom - y }
+        Self { x, y, width: right - x, height: bottom - y }
     }
 }
 
@@ -451,7 +454,7 @@ mod tests {
         assert!(readable_moves(&[step], 64, 64));
         assert!(!readable_moves(&[Move { dy: 17, ..step }], 64, 64));
         assert!(!readable_moves(&[Move { width: 65, ..step }], 64, 64));
-        assert!(!readable_moves(&[step; MAX_MOVES + 1], 4096, 4096));
+        assert!(!readable_moves(&vec![step; MAX_MOVES + 1], 4096, 4096));
         assert!(!readable_moves(&[step; 9], 64, 64));
         assert!(!readable_moves(&[step], MAX_WIDTH + 1, 64));
     }

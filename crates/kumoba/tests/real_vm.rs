@@ -20,6 +20,7 @@ fn required(name: &str) -> PathBuf {
 
 #[tokio::test]
 #[ignore = "requires host worker, libkrun and matching Linux image; run scripts/test-local.sh"]
+#[allow(clippy::too_many_lines)]
 async fn real_vm_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     let state = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -259,7 +260,7 @@ async fn real_vm_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     reopened.delete().await?;
     restored.delete().await?;
     excess.delete().await?;
-    assert!(runtime.list().await?.is_empty());
+    assert_eq!(runtime.list().await?, Vec::new());
     assert!(runtime.open_snapshot(state.join("snapshots")).is_err());
     runtime.delete_snapshot(&snapshot).await?;
     runtime.delete_snapshot(&snapshot).await?;

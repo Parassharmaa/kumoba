@@ -113,12 +113,12 @@ fn read_request(
     idle: Duration,
     whole: Duration,
 ) -> io::Result<Option<Request>> {
-    let mut heard = Instant::now();
-    let whole = heard + whole;
+    let mut last_read = Instant::now();
+    let whole = last_read + whole;
     let mut head = Vec::new();
     let mut chunk = [0u8; 2048];
     while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-        let left = (heard + idle)
+        let left = (last_read + idle)
             .min(whole)
             .saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -141,7 +141,7 @@ fn read_request(
             return Ok(None);
         }
         head.extend_from_slice(&chunk[..count]);
-        heard = Instant::now();
+        last_read = Instant::now();
     }
     let text = String::from_utf8_lossy(&head);
     let mut lines = text.split("\r\n");
@@ -348,7 +348,11 @@ fn save_token(token: &str, port: u16) -> io::Result<PathBuf> {
 pub fn new_token() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = std::fmt::Write::write_fmt(&mut token, format_args!("{byte:02x}"));
+    }
+    Ok(token)
 }
 
 #[derive(Default)]
@@ -424,6 +428,7 @@ struct Shared {
     waits: Waits,
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle(
     mut stream: impl Link,
     waiting: Slot,

@@ -234,7 +234,7 @@ mod tests {
         let keys = Keymap::new(8, 3, &symbols, &[]);
         assert_eq!(keys.spare(), &[16, 15]);
         let few = Keymap::new(8, 3, &symbols[..3 * 6], &[]);
-        assert!(few.spare().is_empty());
+        assert_eq!(few.spare(), [] as [u8; 0]);
     }
 
     fn typed(keys: &mut Keymap, text: &[u32]) -> Vec<u32> {

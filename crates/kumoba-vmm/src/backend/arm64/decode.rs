@@ -7,9 +7,9 @@ verus! {
 
 /// ARM64 `ESR_EL2` Exception Class: Trapped WFI or WFE instruction execution.
 pub const EC_WFX: u8 = 0x01;
-/// ARM64 `ESR_EL2` Exception Class: HVC instruction execution in AArch64 state.
+/// ARM64 `ESR_EL2` Exception Class: HVC instruction execution in `AArch64` state.
 pub const EC_HVC64: u8 = 0x16;
-/// ARM64 `ESR_EL2` Exception Class: Trapped MSR, MRS, or System instruction in AArch64.
+/// ARM64 `ESR_EL2` Exception Class: Trapped MSR, MRS, or System instruction in `AArch64`.
 pub const EC_SYSREG: u8 = 0x18;
 /// ARM64 `ESR_EL2` Exception Class: Data Abort from a lower Exception level.
 pub const EC_DATA_ABORT_LOWER: u8 = 0x24;
@@ -58,6 +58,7 @@ pub open spec fn valid_mmio_size_spec(sz: u8) -> bool {
 }
 
 /// Extracts the 6-bit Exception Class (`EC`, bits `31:26`) from `ESR_EL2`.
+#[must_use]
 pub fn decode_esr_ec(esr: u64) -> (ec: u8)
     ensures
         ec < 64,
@@ -76,6 +77,7 @@ pub fn decode_esr_ec(esr: u64) -> (ec: u8)
 ///
 /// Formally verified to return `Some(info)` only when `EC == 0x24` and `ISV == 1`,
 /// with `info.access_size` strictly in `{1, 2, 4, 8}` and `info.srt <= 31`.
+#[must_use]
 pub fn decode_data_abort_isv(esr: u64) -> (res: Option<DataAbortInfo>)
     ensures
         match res {
@@ -128,6 +130,8 @@ pub fn decode_data_abort_isv(esr: u64) -> (res: Option<DataAbortInfo>)
 /// Formally verified to guarantee:
 /// - When `!sixty_four_bit` (32-bit `Wt` target), the upper 32 bits are always 0.
 /// - When `!sign_extend`, all bits above `access_size * 8` are always 0.
+#[must_use]
+#[allow(clippy::if_not_else)]
 pub fn finalize_mmio_read(
     raw: u64,
     access_size: u8,
@@ -228,6 +232,7 @@ pub fn finalize_mmio_read(
 }
 
 /// Classifies an ARM64 PSCI 0.2/1.0 HVC function ID passed in `X0`.
+#[must_use]
 pub fn decode_psci_function(x0: u64) -> (call: PsciCall) {
     let fn_id: u32 = (x0 & 0xffff_ffffu64) as u32;
     match fn_id {
