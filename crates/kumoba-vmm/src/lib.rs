@@ -107,4 +107,6 @@ pub enum ControlCommand {
     Snapshot(PathBuf),
     /// Capture an ephemeral sparse RAM + device + vCPU snapshot (for forks) without calling `fsync`.
     SnapshotEphemeral(PathBuf),
+    /// Adjust the `virtio-balloon` inflation target to the given size in MiB (`0` deflates completely).
+    Balloon(u32),
 }

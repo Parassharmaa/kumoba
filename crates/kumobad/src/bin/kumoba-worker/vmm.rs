@@ -22,6 +22,10 @@ fn parse_control_command(line: &str) -> Result<kumoba_vmm::ControlCommand, Strin
         Some(("snapshot-nosync", dir)) if !dir.is_empty() => {
             Ok(ControlCommand::SnapshotEphemeral(PathBuf::from(dir)))
         }
+        Some(("balloon", mib)) => mib
+            .parse::<u32>()
+            .map(ControlCommand::Balloon)
+            .map_err(|_| format!("invalid balloon target {mib:?}")),
         _ => Err(format!("unknown command {line:?}")),
     }
 }

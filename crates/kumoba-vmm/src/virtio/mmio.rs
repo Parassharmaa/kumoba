@@ -295,6 +295,25 @@ pub mod state {
             self.interrupt_status &= !bits;
         }
 
+        /// Advances `config_generation` (wrapping) and sets `IRQ_CONFIG_CHANGE`
+        /// when the guest driver is active (`STATUS_DRIVER_OK`).
+        pub fn notify_config_change(&mut self)
+            requires
+                valid_mmio_state(*old(self)),
+            ensures
+                valid_mmio_state(*final(self)),
+                final(self).config_generation == old(self).config_generation.wrapping_add(1),
+                ((old(self).status & STATUS_DRIVER_OK) != 0)
+                    ==> final(self).interrupt_status == (old(self).interrupt_status | IRQ_CONFIG_CHANGE),
+                ((old(self).status & STATUS_DRIVER_OK) == 0)
+                    ==> final(self).interrupt_status == old(self).interrupt_status,
+        {
+            self.config_generation = self.config_generation.wrapping_add(1);
+            if (self.status & STATUS_DRIVER_OK) != 0 {
+                self.interrupt_status |= IRQ_CONFIG_CHANGE;
+            }
+        }
+
         /// Reconstructs an `MmioRegisterState` from untrusted snapshot registers,
         /// rejecting any state that violates `valid_mmio_state` or mismatches
         /// `expected_device_id` / `expected_device_features` / `expected_num_queues`.
@@ -490,6 +509,17 @@ pub trait VirtioDevice: Send {
     fn on_post_restore(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// Updates the desired memory balloon target in 4 KiB pages (no-op for
+    /// non-balloon devices). Returns `Ok(true)` if the device configuration
+    /// changed and the transport should bump `config_generation` and raise
+    /// `IRQ_CONFIG_CHANGE`.
+    ///
+    /// # Errors
+    /// Returns an error if the device cannot apply the target update.
+    fn set_balloon_pages(&mut self, _num_pages: u32) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -600,6 +630,26 @@ impl MmioTransport {
     /// Propagates any error returned by [`VirtioDevice::resume`].
     pub fn resume(&mut self) -> Result<()> {
         self.device.resume()
+    }
+
+    /// Updates the memory balloon target (in 4 KiB pages) if this transport
+    /// wraps a `virtio-balloon` device, advancing `config_generation` and
+    /// raising `IRQ_CONFIG_CHANGE` when the driver is active.
+    ///
+    /// # Errors
+    /// Propagates any error returned by the device or [`IrqController`].
+    pub fn set_balloon_pages(&mut self, num_pages: u32) -> Result<bool> {
+        if !self.device.set_balloon_pages(num_pages)? {
+            return Ok(false);
+        }
+        self.regs.notify_config_change();
+        if (self.regs.status & state::STATUS_DRIVER_OK) != 0 {
+            if let Ok(mut status) = self.interrupt_status.lock() {
+                *status |= state::IRQ_CONFIG_CHANGE;
+            }
+            self.irq.trigger_irq(self.gsi)?;
+        }
+        Ok(true)
     }
 
     /// Captures a complete serializable snapshot of this MMIO transport and device.
@@ -1060,5 +1110,59 @@ mod tests {
             transport.read(offset, &mut buf);
             assert_eq!(u32::from_le_bytes(buf), u32::MAX);
         }
+    }
+
+    #[test]
+    fn balloon_target_update_bumps_config_generation_and_signals_irq_when_active() {
+        use super::*;
+        use crate::{layout::plan_x86_64_ram, virtio::balloon::VirtioBalloon};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use vm_memory::GuestAddress;
+
+        struct CountingIrq(AtomicU32);
+        impl IrqController for CountingIrq {
+            fn trigger_irq(&self, _irq: u32) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let irq = Arc::new(CountingIrq(AtomicU32::new(0)));
+        let mem =
+            Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024 * 1024)]).unwrap());
+        let mut transport = MmioTransport::new(
+            Box::new(VirtioBalloon::new()),
+            mem,
+            plan_x86_64_ram(64).unwrap(),
+            irq.clone(),
+            7,
+        );
+
+        // Before DRIVER_OK: config_generation bumps, config space updates, no IRQ yet.
+        assert!(transport.set_balloon_pages(256).unwrap());
+        let mut buf = [0u8; 4];
+        transport.read(0x0fc, &mut buf);
+        assert_eq!(u32::from_le_bytes(buf), 1);
+        transport.read(0x100, &mut buf);
+        assert_eq!(u32::from_le_bytes(buf), 256);
+        assert_eq!(irq.0.load(Ordering::SeqCst), 0);
+
+        // Activate driver (FEATURES_OK | DRIVER_OK).
+        transport.write(
+            0x070,
+            &(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK)
+                .to_le_bytes(),
+        );
+        // Same target is a no-op.
+        assert!(!transport.set_balloon_pages(256).unwrap());
+        assert_eq!(irq.0.load(Ordering::SeqCst), 0);
+
+        // Changing target while active bumps generation and raises IRQ_CONFIG_CHANGE.
+        assert!(transport.set_balloon_pages(512).unwrap());
+        transport.read(0x0fc, &mut buf);
+        assert_eq!(u32::from_le_bytes(buf), 2);
+        transport.read(0x060, &mut buf);
+        assert_ne!(u32::from_le_bytes(buf) & IRQ_CONFIG_CHANGE, 0);
+        assert_eq!(irq.0.load(Ordering::SeqCst), 1);
     }
 }
