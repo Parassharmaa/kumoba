@@ -4,6 +4,11 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Sandboxes running in layer mode now reclaim host disk space when files are deleted inside the guest: the root ext4 filesystem mounts with `discard` enabled, and `virtio-blk` punches holes in freed `root.qcow2` host clusters after durably flushing and syncing qcow2 metadata (on both Linux and macOS), while preserving backing-image blocks and crash safety.
+- Guest images built with `scripts/build-image.sh` (from a Dockerfile or via `--from`) now capture the final stage's `ENV` settings — including `PATH` — into `/etc/kumoba/env.json` without leaking build-only `ARG` values, and `kumoba-guest` applies them across `exec`, interactive and login shells, and desktop sessions while keeping per-command overrides and Kumoba-reserved proxy/CA/`KUMOBA_*` variables authoritative.
+
 ## [0.26.0] - 2026-12-24
 
 ### Changed
