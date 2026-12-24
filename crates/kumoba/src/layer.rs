@@ -199,8 +199,25 @@ fn read_full_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize
     Ok(done)
 }
 
-fn write_refcounts(file: &File, layout: &Layout, counts: &[u16]) -> io::Result<()> {
-    for (block, entries) in (0u64..).zip(counts.chunks(index(REFBLOCK_ENTRIES)?)) {
+fn write_refcounts_if_changed(
+    file: &File,
+    layout: &Layout,
+    existing: Option<&[u16]>,
+    counts: &[u16],
+) -> io::Result<()> {
+    let chunk_len = index(REFBLOCK_ENTRIES)?;
+    for (block, entries) in (0u64..).zip(counts.chunks(chunk_len)) {
+        if let Some(prev) = existing {
+            let start = usize::try_from(block)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(chunk_len);
+            let prev_chunk = prev.get(start..start + entries.len());
+            if prev_chunk == Some(entries) {
+                continue;
+            }
+        } else if entries.iter().all(|&count| count == 0) {
+            continue;
+        }
         let bytes: Vec<u8> = entries
             .iter()
             .flat_map(|count| count.to_be_bytes())
@@ -229,7 +246,7 @@ pub(crate) fn create(path: &Path, size: u64) -> io::Result<()> {
     file.write_all_at(&layout.l1_bytes(), layout.l1() * CLUSTER)?;
     let mut counts = vec![0u16; index(layout.covered_clusters())?];
     counts[..index(layout.metadata_clusters())?].fill(1);
-    write_refcounts(&file, &layout, &counts)?;
+    write_refcounts_if_changed(&file, &layout, None, &counts)?;
     file.sync_all()
 }
 
@@ -249,15 +266,16 @@ pub(crate) fn repair(path: &Path, base: &Path) -> io::Result<Repair> {
     let layout = Layout::read(&file)?;
     check_base(&layout, base)?;
     let (counts, live) = layout.mapper(&file)?.refcounts();
+    let existing = layout.refcounts(&file)?;
     let mut repair = Repair::default();
-    for (found, wanted) in layout.refcounts(&file)?.iter().zip(&counts) {
+    for (found, wanted) in existing.iter().zip(&counts) {
         match (*found, *wanted) {
             (0, 1) => repair.missing += 1,
             (found, 0) if found != 0 => repair.leaked += 1,
             _ => {}
         }
     }
-    write_refcounts(&file, &layout, &counts)?;
+    write_refcounts_if_changed(&file, &layout, Some(&existing), &counts)?;
     file.set_len(live)?;
     file.sync_all()?;
     Ok(repair)

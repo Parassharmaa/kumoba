@@ -497,3 +497,25 @@ fn killed_writers_never_corrupt_a_repaired_layer() {
         assert_eq!(read(&disk, 120 * MIB, 4096), vec![0u8; 4096]);
     }
 }
+
+#[test]
+fn a_new_16gib_layer_keeps_empty_refblocks_sparse() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = fixture(16 * 1024 * MIB);
+    assert_eq!(
+        repair(&fixture.layer, &fixture.base).unwrap(),
+        Repair::default()
+    );
+    let disk = open(&fixture.layer, true);
+    assert_eq!(read(&disk, 0, 4096), pattern(0, 4096));
+    drop(disk);
+    if cfg!(target_os = "linux") {
+        let allocated_bytes = std::fs::metadata(&fixture.layer).unwrap().blocks() * 512;
+        // Previously wrote all 17 refcount blocks (~1.1 MiB); only refblock 0 + header/reftable/l1 are non-zero.
+        assert!(
+            allocated_bytes <= 256 * 1024,
+            "fresh 16 GiB layer allocated {allocated_bytes} bytes"
+        );
+    }
+}

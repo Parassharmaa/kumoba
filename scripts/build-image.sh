@@ -49,6 +49,6 @@ truncate -s "${DISK_SIZE:-16G}" ".local/images/$name.raw.next"
 # mkfs.ext4 -d reads the tar through libarchive, which needs a UTF-8 locale for non-ASCII file names.
 docker buildx build --platform "$platform" --provenance=false --sbom=false ${build_args[@]+"${build_args[@]}"} --output type=tar,dest=- "$context" \
   | docker run --rm -i --platform "$platform" -e LC_ALL=C.UTF-8 -v "$PWD/.local/images:/out" kumoba-image:mkfs \
-    mkfs.ext4 -q -F -b 4096 -E root_owner=0:0 -d - "/out/$name.raw.next"
+    mkfs.ext4 -q -F -b 4096 -m 0 -i 32768 -J size=16 -E root_owner=0:0 -d - "/out/$name.raw.next"
 mv ".local/images/$name.raw.next" ".local/images/$name.raw"
 printf '%s\n' "$PWD/.local/images/$name.raw"
