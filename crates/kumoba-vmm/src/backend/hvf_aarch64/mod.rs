@@ -42,7 +42,7 @@ mod runtime {
         snapshot::{
             MmioTransportSnapshot,
             format::{ARCH_AARCH64_HVF, SNAPSHOT_FORMAT_VERSION, SnapshotManifest, VMM_ENGINE_ID},
-            load_snapshot_dir, map_memory_image_private, write_snapshot_dir,
+            load_snapshot_dir, map_memory_image_private, write_snapshot_dir_with_options,
         },
         virtio::{
             balloon::VirtioBalloon,
@@ -291,6 +291,7 @@ mod runtime {
                 ControlCommand::Pause => self.pause(),
                 ControlCommand::Resume => self.resume(),
                 ControlCommand::Snapshot(dir) => self.snapshot(&dir),
+                ControlCommand::SnapshotEphemeral(dir) => self.snapshot_with_sync(&dir, false),
             }
         }
 
@@ -430,6 +431,10 @@ mod runtime {
         /// Returns an error if pausing the VM, capturing vCPU/GIC/device state,
         /// or writing the snapshot files fails.
         pub fn snapshot(&self, dir: &Path) -> Result<()> {
+            self.snapshot_with_sync(dir, true)
+        }
+
+        fn snapshot_with_sync(&self, dir: &Path, sync: bool) -> Result<()> {
             let already_paused = {
                 let st = self
                     .coord
@@ -441,7 +446,7 @@ mod runtime {
             if !already_paused {
                 self.pause()?;
             }
-            match self.capture_while_paused(dir, already_paused) {
+            match self.capture_while_paused(dir, already_paused, sync) {
                 Ok(()) => {
                     let mut st = self
                         .coord
@@ -475,7 +480,7 @@ mod runtime {
             }
         }
 
-        fn capture_while_paused(&self, dir: &Path, already_paused: bool) -> Result<()> {
+        fn capture_while_paused(&self, dir: &Path, already_paused: bool, sync: bool) -> Result<()> {
             let (vcpus, guest_cntvct) = {
                 let mut st = self
                     .coord
@@ -534,7 +539,7 @@ mod runtime {
                 has_vmgenid: false,
                 memory_bytes: u64::from(self.memory_mib) * MIB,
             };
-            write_snapshot_dir(dir, &manifest, &vmstate, &self.mem)
+            write_snapshot_dir_with_options(dir, &manifest, &vmstate, &self.mem, None, sync)
         }
     }
 

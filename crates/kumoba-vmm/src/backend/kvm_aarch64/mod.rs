@@ -26,7 +26,7 @@ mod runtime {
         lifecycle::{VmLifecycle, VmPhase},
         snapshot::{
             format::{ARCH_AARCH64_KVM, SNAPSHOT_FORMAT_VERSION, SnapshotManifest, VMM_ENGINE_ID},
-            load_snapshot_dir, map_memory_image_private, write_snapshot_dir,
+            load_snapshot_dir, map_memory_image_private, write_snapshot_dir_with_options,
         },
         virtio::{
             balloon::VirtioBalloon,
@@ -168,6 +168,7 @@ mod runtime {
     pub struct Arm64KvmHandle {
         gic: Arc<DeviceFd>,
         mem: Arc<GuestMemoryMmap>,
+        backing_memory: Option<Arc<std::fs::File>>,
         memory_mib: u32,
         vcpu_count: u8,
         bus: Arc<Arm64MmioBus>,
@@ -185,6 +186,7 @@ mod runtime {
                 ControlCommand::Pause => self.pause(),
                 ControlCommand::Resume => self.resume(),
                 ControlCommand::Snapshot(dir) => self.snapshot(&dir),
+                ControlCommand::SnapshotEphemeral(dir) => self.snapshot_with_sync(&dir, false),
             }
         }
 
@@ -316,6 +318,10 @@ mod runtime {
         /// Returns an error if pausing the VM, capturing vCPU/VGIC/device state,
         /// or writing the snapshot files fails.
         pub fn snapshot(&self, dir: &Path) -> Result<()> {
+            self.snapshot_with_sync(dir, true)
+        }
+
+        fn snapshot_with_sync(&self, dir: &Path, sync: bool) -> Result<()> {
             let already_paused = {
                 let st = self
                     .coord
@@ -327,7 +333,7 @@ mod runtime {
             if !already_paused {
                 self.pause()?;
             }
-            match self.capture_while_paused(dir, already_paused) {
+            match self.capture_while_paused(dir, already_paused, sync) {
                 Ok(()) => {
                     let mut st =
                         self.coord.state.lock().map_err(|_| {
@@ -360,7 +366,7 @@ mod runtime {
             }
         }
 
-        fn capture_while_paused(&self, dir: &Path, already_paused: bool) -> Result<()> {
+        fn capture_while_paused(&self, dir: &Path, already_paused: bool, sync: bool) -> Result<()> {
             let vcpus =
                 {
                     let mut st =
@@ -429,7 +435,14 @@ mod runtime {
                 has_vmgenid: false,
                 memory_bytes: u64::from(self.memory_mib) * MIB,
             };
-            write_snapshot_dir(dir, &manifest, &vmstate, &self.mem)
+            write_snapshot_dir_with_options(
+                dir,
+                &manifest,
+                &vmstate,
+                &self.mem,
+                self.backing_memory.as_deref(),
+                sync,
+            )
         }
     }
 
@@ -438,6 +451,7 @@ mod runtime {
         vm: Arc<VmFd>,
         gic: Arc<DeviceFd>,
         mem: Arc<GuestMemoryMmap>,
+        backing_memory: Option<Arc<std::fs::File>>,
         memory_mib: u32,
         vcpu_count: u8,
         bus: Arc<Arm64MmioBus>,
@@ -647,6 +661,7 @@ mod runtime {
                 vm,
                 gic,
                 mem,
+                backing_memory: None,
                 memory_mib,
                 vcpu_count,
                 bus: Arc::new(bus),
@@ -713,6 +728,7 @@ mod runtime {
                 vm,
                 gic,
                 mem,
+                backing_memory: Some(Arc::new(mem_file)),
                 memory_mib,
                 vcpu_count,
                 bus: Arc::new(bus),
@@ -771,6 +787,7 @@ mod runtime {
             Arm64KvmHandle {
                 gic: Arc::clone(&self.gic),
                 mem: Arc::clone(&self.mem),
+                backing_memory: self.backing_memory.as_ref().map(Arc::clone),
                 memory_mib: self.memory_mib,
                 vcpu_count: self.vcpu_count,
                 bus: Arc::clone(&self.bus),

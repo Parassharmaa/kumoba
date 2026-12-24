@@ -30,7 +30,7 @@ mod runtime {
         snapshot::{
             MmioTransportSnapshot, SerialSnapshot,
             format::{ARCH_X86_64, SNAPSHOT_FORMAT_VERSION, SnapshotManifest, VMM_ENGINE_ID},
-            load_snapshot_dir, map_memory_image_private, write_snapshot_dir,
+            load_snapshot_dir, map_memory_image_private, write_snapshot_dir_with_options,
         },
         virtio::{
             balloon::VirtioBalloon,
@@ -571,6 +571,7 @@ mod runtime {
     pub struct X86VmHandle {
         vm: Arc<KvmX86Vm>,
         mem: Arc<GuestMemoryMmap>,
+        backing_memory: Option<Arc<std::fs::File>>,
         memory_mib: u32,
         bus: Arc<MmioBus>,
         serial: Arc<Mutex<SerialCom1>>,
@@ -588,6 +589,7 @@ mod runtime {
                 ControlCommand::Pause => self.pause(),
                 ControlCommand::Resume => self.resume(),
                 ControlCommand::Snapshot(dir) => self.snapshot(&dir),
+                ControlCommand::SnapshotEphemeral(dir) => self.snapshot_with_sync(&dir, false),
             }
         }
 
@@ -722,6 +724,10 @@ mod runtime {
         /// Returns an error if pausing the VM, capturing vCPU/device state, or
         /// writing snapshot files to `dir` fails.
         pub fn snapshot(&self, dir: &Path) -> Result<()> {
+            self.snapshot_with_sync(dir, true)
+        }
+
+        fn snapshot_with_sync(&self, dir: &Path, sync: bool) -> Result<()> {
             let already_paused = {
                 let st = self
                     .coord
@@ -734,7 +740,7 @@ mod runtime {
                 self.pause()?;
             }
 
-            let capture_res = self.capture_while_paused(dir, already_paused);
+            let capture_res = self.capture_while_paused(dir, already_paused, sync);
             match capture_res {
                 Ok(()) => {
                     let mut st =
@@ -770,7 +776,7 @@ mod runtime {
             }
         }
 
-        fn capture_while_paused(&self, dir: &Path, already_paused: bool) -> Result<()> {
+        fn capture_while_paused(&self, dir: &Path, already_paused: bool, sync: bool) -> Result<()> {
             let vcpu_states =
                 {
                     let mut st =
@@ -827,7 +833,14 @@ mod runtime {
                 has_vmgenid: true,
                 memory_bytes: u64::from(self.memory_mib) * MIB,
             };
-            write_snapshot_dir(dir, &manifest, &vmstate, &self.mem)
+            write_snapshot_dir_with_options(
+                dir,
+                &manifest,
+                &vmstate,
+                &self.mem,
+                self.backing_memory.as_deref(),
+                sync,
+            )
         }
     }
 
@@ -835,6 +848,7 @@ mod runtime {
     pub struct X86MicroVm {
         vm: Arc<KvmX86Vm>,
         mem: Arc<GuestMemoryMmap>,
+        backing_memory: Option<Arc<std::fs::File>>,
         memory_mib: u32,
         ram_layout: X86RamLayout,
         bus: Arc<MmioBus>,
@@ -980,6 +994,7 @@ mod runtime {
             Ok(Self {
                 vm,
                 mem,
+                backing_memory: None,
                 memory_mib,
                 ram_layout,
                 bus: Arc::new(bus),
@@ -1067,6 +1082,7 @@ mod runtime {
             Ok(Self {
                 vm,
                 mem,
+                backing_memory: Some(Arc::new(mem_file)),
                 memory_mib,
                 ram_layout,
                 bus: Arc::new(bus),
@@ -1130,6 +1146,7 @@ mod runtime {
             X86VmHandle {
                 vm: Arc::clone(&self.vm),
                 mem: Arc::clone(&self.mem),
+                backing_memory: self.backing_memory.as_ref().map(Arc::clone),
                 memory_mib: self.memory_mib,
                 bus: Arc::clone(&self.bus),
                 serial: Arc::clone(&self.serial),

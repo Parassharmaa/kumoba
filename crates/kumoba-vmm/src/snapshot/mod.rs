@@ -6,7 +6,7 @@ pub mod sparse;
 use crate::{Result, VmmError};
 use format::{MANIFEST_NAME, MEMORY_NAME, SnapshotManifest, VMSTATE_NAME};
 use serde::{Deserialize, Serialize};
-use sparse::{open_memory_image_checked, write_sparse_memory};
+use sparse::{open_memory_image_checked, write_sparse_memory_with_options};
 use std::{
     fs::{self, File},
     os::unix::fs::FileExt,
@@ -86,9 +86,15 @@ pub struct SerialSnapshot {
 /// # Errors
 /// Returns [`VmmError::Io`] if creating, writing, or syncing the file fails.
 pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_maybe_synced(path, bytes, true)
+}
+
+fn write_maybe_synced(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let file = File::create(path)?;
     file.write_all_at(bytes, 0)?;
-    file.sync_all()?;
+    if sync {
+        file.sync_all()?;
+    }
     Ok(())
 }
 
@@ -104,8 +110,28 @@ pub fn write_snapshot_dir<S: Serialize>(
     vmstate: &S,
     mem: &GuestMemoryMmap,
 ) -> Result<()> {
+    write_snapshot_dir_with_options(dir, manifest, vmstate, mem, None, true)
+}
+
+/// Writes a complete snapshot (`memory.img`, `vmstate.json`, `manifest.json`) into
+/// `dir`, using `backing` (when present for a restored `MAP_PRIVATE` VM) to skip
+/// faulting untouched pages and optionally skipping `sync_all()` for ephemeral
+/// checkpoints.
+///
+/// # Errors
+/// Returns [`VmmError::Io`] on filesystem or sync failures, or
+/// [`VmmError::InvalidConfig`] if memory size validation or JSON serialization fails.
+pub fn write_snapshot_dir_with_options<S: Serialize>(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    vmstate: &S,
+    mem: &GuestMemoryMmap,
+    backing: Option<&File>,
+    sync: bool,
+) -> Result<()> {
     fs::create_dir_all(dir)?;
-    let written_bytes = write_sparse_memory(mem, &dir.join(MEMORY_NAME))?;
+    let written_bytes =
+        write_sparse_memory_with_options(mem, &dir.join(MEMORY_NAME), backing, sync)?;
     if written_bytes != manifest.memory_bytes {
         return Err(VmmError::InvalidConfig(format!(
             "sparse memory size {written_bytes} != manifest memory_bytes {}",
@@ -114,11 +140,13 @@ pub fn write_snapshot_dir<S: Serialize>(
     }
     let vmstate_bytes = serde_json::to_vec(vmstate)
         .map_err(|e| VmmError::InvalidConfig(format!("serialize vmstate: {e}")))?;
-    write_synced(&dir.join(VMSTATE_NAME), &vmstate_bytes)?;
+    write_maybe_synced(&dir.join(VMSTATE_NAME), &vmstate_bytes, sync)?;
     let manifest_bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|e| VmmError::InvalidConfig(format!("serialize manifest: {e}")))?;
-    write_synced(&dir.join(MANIFEST_NAME), &manifest_bytes)?;
-    File::open(dir)?.sync_all()?;
+    write_maybe_synced(&dir.join(MANIFEST_NAME), &manifest_bytes, sync)?;
+    if sync {
+        File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 

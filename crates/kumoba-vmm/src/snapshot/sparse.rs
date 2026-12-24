@@ -170,6 +170,23 @@ fn is_zero_page(page: &[u8]) -> bool {
 /// Returns [`VmmError::Io`] on file creation, write, or sync failure, or
 /// [`VmmError::InvalidConfig`] if a guest memory region length overflows `usize`.
 pub fn write_sparse_memory(mem: &GuestMemoryMmap, path: &Path) -> Result<u64> {
+    write_sparse_memory_with_options(mem, path, None, true)
+}
+
+/// Writes guest RAM from `mem` to `path` as a sparse file, optionally using
+/// `backing` (the `MAP_PRIVATE` snapshot backing file for a restored VM) to
+/// avoid faulting untouched pages via Linux `/proc/self/pagemap` and
+/// `SEEK_DATA`, and optionally skipping `sync_all()` for ephemeral checkpoints.
+///
+/// # Errors
+/// Returns [`VmmError::Io`] on file creation, read, write, or sync failure, or
+/// [`VmmError::InvalidConfig`] if a guest memory region length overflows `usize`.
+pub fn write_sparse_memory_with_options(
+    mem: &GuestMemoryMmap,
+    path: &Path,
+    backing: Option<&File>,
+    sync: bool,
+) -> Result<u64> {
     let total_bytes: u64 = mem.iter().map(GuestMemoryRegion::len).sum();
     let file = OpenOptions::new()
         .create(true)
@@ -177,6 +194,9 @@ pub fn write_sparse_memory(mem: &GuestMemoryMmap, path: &Path) -> Result<u64> {
         .truncate(true)
         .open(path)?;
     file.set_len(total_bytes)?;
+
+    #[cfg(target_os = "linux")]
+    let mut pagemap = open_linux_pagemap();
 
     let mut file_offset: u64 = 0;
 
@@ -189,23 +209,208 @@ pub fn write_sparse_memory(mem: &GuestMemoryMmap, path: &Path) -> Result<u64> {
         // before `write_sparse_memory` is invoked, and `region.as_ptr()` points to
         // `region_usize` valid bytes of mapped guest memory for the lifetime of `mem`.
         let region_bytes = unsafe { std::slice::from_raw_parts(region.as_ptr(), region_usize) };
-        let mut is_nonzero = vec![false; page_count];
-        for (idx, flag) in is_nonzero.iter_mut().enumerate() {
-            let start = idx * SPARSE_PAGE_SIZE;
-            *flag = !is_zero_page(&region_bytes[start..start + SPARSE_PAGE_SIZE]);
-        }
-        let runs = coalesce_nonzero_runs(&is_nonzero);
-        for run in runs {
-            let start = run.start_page * SPARSE_PAGE_SIZE;
-            let end = start + run.page_count * SPARSE_PAGE_SIZE;
-            let off = file_offset + (start as u64);
-            file.write_all_at(&region_bytes[start..end], off)?;
+
+        #[cfg(target_os = "linux")]
+        let used_fast_path = if let Some(pm) = pagemap.as_mut() {
+            write_region_linux_pagemap(
+                pm,
+                region_bytes,
+                page_count,
+                file_offset,
+                region_len,
+                backing,
+                &file,
+            )?
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let used_fast_path = {
+            let _ = backing;
+            false
+        };
+
+        if !used_fast_path {
+            let mut is_nonzero = vec![false; page_count];
+            for (idx, flag) in is_nonzero.iter_mut().enumerate() {
+                let start = idx * SPARSE_PAGE_SIZE;
+                *flag = !is_zero_page(&region_bytes[start..start + SPARSE_PAGE_SIZE]);
+            }
+            let runs = coalesce_nonzero_runs(&is_nonzero);
+            for run in runs {
+                let start = run.start_page * SPARSE_PAGE_SIZE;
+                let end = start + run.page_count * SPARSE_PAGE_SIZE;
+                let off = file_offset + (start as u64);
+                file.write_all_at(&region_bytes[start..end], off)?;
+            }
         }
         file_offset += region_len;
     }
 
-    file.sync_all()?;
+    if sync {
+        file.sync_all()?;
+    }
     Ok(total_bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn open_linux_pagemap() -> Option<File> {
+    // SAFETY: `_SC_PAGESIZE` is a standard POSIX sysconf query.
+    let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if usize::try_from(host_page).ok() != Some(SPARSE_PAGE_SIZE) {
+        return None;
+    }
+    File::open("/proc/self/pagemap").ok()
+}
+
+#[cfg(target_os = "linux")]
+fn backing_data_extents(backing: &File, base_offset: u64, len: u64) -> Vec<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+
+    let end = base_offset.saturating_add(len);
+    let mut extents = Vec::new();
+    let mut cursor = base_offset;
+    let fd = backing.as_raw_fd();
+
+    while cursor < end {
+        let Ok(off_t) = libc::off_t::try_from(cursor) else {
+            return vec![(base_offset, end)];
+        };
+        // SAFETY: `fd` is a valid open file descriptor; `SEEK_DATA` queries the next data extent.
+        let data_start = unsafe { libc::lseek(fd, off_t, libc::SEEK_DATA) };
+        if data_start < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            return vec![(base_offset, end)];
+        }
+        let Ok(data_start_u64) = u64::try_from(data_start) else {
+            return vec![(base_offset, end)];
+        };
+        if data_start_u64 >= end {
+            break;
+        }
+        let Ok(hole_off) = libc::off_t::try_from(data_start_u64) else {
+            return vec![(base_offset, end)];
+        };
+        // SAFETY: `fd` is a valid open file descriptor; `SEEK_HOLE` finds the end of the extent.
+        let data_end = unsafe { libc::lseek(fd, hole_off, libc::SEEK_HOLE) };
+        let data_end_u64 = if data_end < 0 {
+            end
+        } else {
+            u64::try_from(data_end).unwrap_or(end).min(end)
+        };
+        if data_end_u64 > data_start_u64 {
+            extents.push((data_start_u64, data_end_u64));
+        }
+        cursor = data_end_u64.max(cursor.saturating_add(1));
+    }
+    extents
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+fn write_region_linux_pagemap(
+    pagemap: &mut File,
+    region_bytes: &[u8],
+    page_count: usize,
+    file_offset: u64,
+    region_len: u64,
+    backing: Option<&File>,
+    out_file: &File,
+) -> Result<bool> {
+    const PAGEMAP_PRESENT_OR_SWAPPED: u64 = (1u64 << 63) | (1u64 << 62);
+    const BATCH_PAGES: usize = 32_768; // 256 KiB buffer -> 128 MiB guest RAM per read
+
+    let base_addr = region_bytes.as_ptr() as usize;
+    if !base_addr.is_multiple_of(SPARSE_PAGE_SIZE) {
+        return Ok(false);
+    }
+    let Some(base_vpn) = (base_addr as u64).checked_div(SPARSE_PAGE_SIZE as u64) else {
+        return Ok(false);
+    };
+
+    let backing_extents = backing.map(|f| backing_data_extents(f, file_offset, region_len));
+    let mut extent_idx: usize = 0;
+
+    let mut is_ram_nonzero = vec![false; page_count];
+    let mut from_backing = if backing.is_some() {
+        vec![false; page_count]
+    } else {
+        Vec::new()
+    };
+    let mut pm_buf = vec![0u8; BATCH_PAGES * 8];
+
+    let mut page_idx = 0usize;
+    while page_idx < page_count {
+        let count = (page_count - page_idx).min(BATCH_PAGES);
+        let byte_len = count * 8;
+        let Some(pm_offset) = base_vpn
+            .checked_add(page_idx as u64)
+            .and_then(|vpn| vpn.checked_mul(8))
+        else {
+            return Ok(false);
+        };
+        if pagemap
+            .read_exact_at(&mut pm_buf[..byte_len], pm_offset)
+            .is_err()
+        {
+            return Ok(false);
+        }
+
+        for (i, chunk) in pm_buf[..byte_len].as_chunks::<8>().0.iter().enumerate() {
+            let idx = page_idx + i;
+            let entry = u64::from_le_bytes(*chunk);
+            if (entry & PAGEMAP_PRESENT_OR_SWAPPED) != 0 {
+                let start = idx * SPARSE_PAGE_SIZE;
+                is_ram_nonzero[idx] = !is_zero_page(&region_bytes[start..start + SPARSE_PAGE_SIZE]);
+            } else if let Some(extents) = backing_extents.as_deref() {
+                let page_off = file_offset + (idx as u64) * (SPARSE_PAGE_SIZE as u64);
+                let page_end = page_off + (SPARSE_PAGE_SIZE as u64);
+                while extent_idx < extents.len() && extents[extent_idx].1 <= page_off {
+                    extent_idx += 1;
+                }
+                if extent_idx < extents.len() && extents[extent_idx].0 < page_end {
+                    from_backing[idx] = true;
+                }
+            }
+        }
+        page_idx += count;
+    }
+
+    for run in coalesce_nonzero_runs(&is_ram_nonzero) {
+        let start = run.start_page * SPARSE_PAGE_SIZE;
+        let end = start + run.page_count * SPARSE_PAGE_SIZE;
+        let off = file_offset + (start as u64);
+        out_file.write_all_at(&region_bytes[start..end], off)?;
+    }
+
+    if let Some(backing_file) = backing {
+        let backing_runs = coalesce_nonzero_runs(&from_backing);
+        if !backing_runs.is_empty() {
+            let mut copy_buf = vec![0u8; MAX_RUN_PAGES * SPARSE_PAGE_SIZE];
+            for run in backing_runs {
+                let run_bytes = run.page_count * SPARSE_PAGE_SIZE;
+                let off = file_offset + (run.start_page as u64) * (SPARSE_PAGE_SIZE as u64);
+                let slice = &mut copy_buf[..run_bytes];
+                backing_file.read_exact_at(slice, off)?;
+                // Filter out any zero pages that fell inside a coarser filesystem extent.
+                let mut sub_nonzero = vec![false; run.page_count];
+                for (j, flag) in sub_nonzero.iter_mut().enumerate() {
+                    let s = j * SPARSE_PAGE_SIZE;
+                    *flag = !is_zero_page(&slice[s..s + SPARSE_PAGE_SIZE]);
+                }
+                for sub in coalesce_nonzero_runs(&sub_nonzero) {
+                    let s = sub.start_page * SPARSE_PAGE_SIZE;
+                    let e = s + sub.page_count * SPARSE_PAGE_SIZE;
+                    out_file.write_all_at(&slice[s..e], off + (s as u64))?;
+                }
+            }
+        }
+    }
+
+    Ok(true)
 }
 
 /// Validates that a saved `memory.img` file matches `expected_bytes` before
@@ -282,6 +487,90 @@ mod tests {
         file.read_exact_at(&mut check, 60 * 4096).unwrap();
         assert_eq!(check, [0xef; 4096]);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restored_private_mmap_resnapshot_preserves_untouched_and_modified_pages_even_after_unlink() {
+        let pages = 64usize;
+        let total_bytes = (pages * 4096) as u64;
+        let snap1 =
+            std::env::temp_dir().join(format!("kumoba-sparse-snap1-{}.img", std::process::id()));
+        let snap2 =
+            std::env::temp_dir().join(format!("kumoba-sparse-snap2-{}.img", std::process::id()));
+
+        // 1. Write initial snapshot with pages 3, 10, 40 populated.
+        let mem1 = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), pages * 4096)]).unwrap();
+        mem1.write_slice(&[0x11; 4096], GuestAddress(3 * 4096))
+            .unwrap();
+        mem1.write_slice(&[0x22; 4096], GuestAddress(10 * 4096))
+            .unwrap();
+        mem1.write_slice(&[0x33; 4096], GuestAddress(40 * 4096))
+            .unwrap();
+        write_sparse_memory(&mem1, &snap1).unwrap();
+
+        // 2. Restore into a fresh GuestMemoryMmap via MAP_PRIVATE, then unlink snap1.
+        let mem2 = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), pages * 4096)]).unwrap();
+        let backing = open_memory_image_checked(&snap1, total_bytes).unwrap();
+        crate::snapshot::map_memory_image_private(&mem2, &backing).unwrap();
+        std::fs::remove_file(&snap1).unwrap();
+
+        // 3. Mutate selectively:
+        //    - page 3: untouched non-zero from backing (must stay 0x11)
+        //    - page 10: overwritten with 0xaa (must become 0xaa)
+        //    - page 40: zeroed out (must become 0x00)
+        //    - page 50: newly written 0xbb (must become 0xbb)
+        //    - page 0, 20: untouched holes (must stay 0x00)
+        mem2.write_slice(&[0xaa; 4096], GuestAddress(10 * 4096))
+            .unwrap();
+        mem2.write_slice(&[0x00; 4096], GuestAddress(40 * 4096))
+            .unwrap();
+        mem2.write_slice(&[0xbb; 4096], GuestAddress(50 * 4096))
+            .unwrap();
+
+        write_sparse_memory_with_options(&mem2, &snap2, Some(&backing), false).unwrap();
+
+        let out = open_memory_image_checked(&snap2, total_bytes).unwrap();
+        let mut buf = [0u8; 4096];
+        for (idx, expected) in [
+            (0usize, 0x00u8),
+            (3, 0x11),
+            (10, 0xaa),
+            (20, 0x00),
+            (40, 0x00),
+            (50, 0xbb),
+        ] {
+            out.read_exact_at(&mut buf, (idx * 4096) as u64).unwrap();
+            assert_eq!(buf, [expected; 4096], "page {idx} mismatch");
+        }
+        let _ = std::fs::remove_file(&snap2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pagemap_scan_does_not_fault_untouched_anonymous_pages() {
+        let pages = 256usize;
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), pages * 4096)]).unwrap();
+        mem.write_slice(&[0x77; 4096], GuestAddress(128 * 4096))
+            .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("kumoba-sparse-nofault-{}.img", std::process::id()));
+        write_sparse_memory_with_options(&mem, &path, None, false).unwrap();
+
+        // Untouched page 10 must remain non-resident in /proc/self/pagemap.
+        if let Some(pagemap) = open_linux_pagemap() {
+            let region = mem.iter().next().unwrap();
+            let addr = region.as_ptr() as u64 + 10 * 4096;
+            let mut raw = [0u8; 8];
+            pagemap.read_exact_at(&mut raw, (addr / 4096) * 8).unwrap();
+            let entry = u64::from_le_bytes(raw);
+            assert_eq!(
+                entry & ((1u64 << 63) | (1u64 << 62)),
+                0,
+                "untouched page 10 should not have been faulted in"
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 }
