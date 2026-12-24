@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-24
+
 ### Changed
 
 - Shrinks Linux release binaries by ~44% (31.34 MiB down to 17.66 MiB across all five binaries) using thin LTO and symbol stripping, and excludes guest RAM from Linux host core dumps (`MADV_DONTDUMP`).
@@ -601,7 +603,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/Parassharmaa/kumoba/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/Parassharmaa/kumoba/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/Parassharmaa/kumoba/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/Parassharmaa/kumoba/compare/v0.22.0...v0.23.0
