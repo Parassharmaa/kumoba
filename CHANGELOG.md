@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-24
+
 ### Fixed
 
 - Sandboxes running in layer mode now reclaim host disk space when files are deleted inside the guest: the root ext4 filesystem mounts with `discard` enabled, and `virtio-blk` punches holes in freed `root.qcow2` host clusters after durably flushing and syncing qcow2 metadata (on both Linux and macOS), while preserving backing-image blocks and crash safety.
@@ -608,7 +610,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.26.1...HEAD
+[0.26.1]: https://github.com/Parassharmaa/kumoba/compare/v0.26.0...v0.26.1
 [0.26.0]: https://github.com/Parassharmaa/kumoba/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/Parassharmaa/kumoba/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/Parassharmaa/kumoba/compare/v0.23.0...v0.24.0
