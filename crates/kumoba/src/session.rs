@@ -1005,6 +1005,8 @@ impl Sandbox {
             return Err(error.into());
         }
         let ready = tokio::time::timeout(boot_timeout, async {
+            let mut poll_delay = Duration::from_millis(1);
+            let max_poll_delay = Duration::from_millis(20);
             loop {
                 if let Some(crate::VmExit { status, .. }) = guard.vm.exit.borrow().as_ref() {
                     if machine_vm
@@ -1046,7 +1048,8 @@ impl Sandbox {
                     guard.vm.os = os;
                     return Ok(());
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(poll_delay).await;
+                poll_delay = (poll_delay * 2).min(max_poll_delay);
             }
         })
         .await

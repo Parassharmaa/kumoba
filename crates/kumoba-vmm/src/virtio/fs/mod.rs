@@ -109,7 +109,6 @@ pub struct VirtioFsSnapshot {
 enum WorkerMsg {
     FuseRequest {
         req: Vec<u8>,
-        reply: mpsc::Sender<Option<Vec<u8>>>,
     },
     Snapshot {
         reply: mpsc::Sender<Result<VirtioFsSnapshot>>,
@@ -231,14 +230,21 @@ mod server {
         Ok(unsafe { OwnedFd::from_raw_fd(dup) })
     }
 
+    type StartShareResult = (
+        mpsc::Sender<WorkerMsg>,
+        mpsc::Receiver<Option<Vec<u8>>>,
+        JoinHandle<()>,
+    );
+
     impl ShareServer {
         pub fn start(
             tag: String,
             source: PathBuf,
             mount_id: MountIdentity,
             read_only: bool,
-        ) -> Result<(mpsc::Sender<WorkerMsg>, JoinHandle<()>)> {
+        ) -> Result<StartShareResult> {
             let (tx, rx) = mpsc::channel::<WorkerMsg>();
+            let (reply_tx, reply_rx) = mpsc::channel::<Option<Vec<u8>>>();
             let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
             let thread_name = format!("kumoba-fs-{tag}");
             let handle = std::thread::Builder::new()
@@ -254,12 +260,12 @@ mod server {
                             return;
                         }
                     };
-                    server.run_loop(&rx);
+                    server.run_loop(&rx, &reply_tx);
                 })
                 .map_err(VmmError::Io)?;
 
             match init_rx.recv() {
-                Ok(Ok(())) => Ok((tx, handle)),
+                Ok(Ok(())) => Ok((tx, reply_rx, handle)),
                 Ok(Err(e)) => {
                     let _ = handle.join();
                     Err(e)
@@ -318,12 +324,16 @@ mod server {
             Ok(())
         }
 
-        fn run_loop(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
+        fn run_loop(
+            mut self,
+            rx: &mpsc::Receiver<WorkerMsg>,
+            fuse_reply: &mpsc::Sender<Option<Vec<u8>>>,
+        ) {
             while let Ok(msg) = rx.recv() {
                 match msg {
-                    WorkerMsg::FuseRequest { req, reply } => {
+                    WorkerMsg::FuseRequest { req } => {
                         let resp = self.handle_fuse_request(&req);
-                        let _ = reply.send(resp);
+                        let _ = fuse_reply.send(resp);
                     }
                     WorkerMsg::Snapshot { reply } => {
                         let _ = reply.send(self.capture_snapshot());
@@ -1400,6 +1410,7 @@ struct ActiveFs {
 pub struct VirtioFs {
     tag: String,
     tx: mpsc::Sender<WorkerMsg>,
+    fuse_reply: mpsc::Receiver<Option<Vec<u8>>>,
     worker: Option<JoinHandle<()>>,
     paused: bool,
     active: Option<ActiveFs>,
@@ -1435,10 +1446,12 @@ impl VirtioFs {
                 "invalid virtio-fs tag {tag:?} (must be 1..={TAG_BYTES} bytes)"
             )));
         }
-        let (tx, worker) = server::ShareServer::start(tag.clone(), source, mount_id, read_only)?;
+        let (tx, fuse_reply, worker) =
+            server::ShareServer::start(tag.clone(), source, mount_id, read_only)?;
         Ok(Self {
             tag,
             tx,
+            fuse_reply,
             worker: Some(worker),
             paused: false,
             active: None,
@@ -1446,18 +1459,10 @@ impl VirtioFs {
     }
 
     fn dispatch_fuse(&self, req: Vec<u8>) -> Option<Vec<u8>> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .tx
-            .send(WorkerMsg::FuseRequest {
-                req,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
+        if self.tx.send(WorkerMsg::FuseRequest { req }).is_err() {
             return None;
         }
-        reply_rx.recv().ok().flatten()
+        self.fuse_reply.recv().ok().flatten()
     }
 }
 
