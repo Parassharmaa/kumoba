@@ -126,6 +126,23 @@ impl Arm64MmioBus {
         Ok(())
     }
 
+    /// Updates the `virtio-balloon` target (in 4 KiB pages) on the bus.
+    ///
+    /// # Errors
+    /// Returns an error if the balloon transport mutex is poisoned or IRQ
+    /// injection fails.
+    pub fn set_balloon_pages(&self, num_pages: u32) -> Result<()> {
+        for (_, transport) in &self.devices {
+            let mut dev = transport
+                .lock()
+                .map_err(|_| VmmError::Hypervisor("device mutex poisoned".into()))?;
+            if dev.device_id() == crate::virtio::device_id::BALLOON {
+                let _ = dev.set_balloon_pages(num_pages)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Captures snapshots for all registered `virtio-mmio` transports.
     ///
     /// # Errors

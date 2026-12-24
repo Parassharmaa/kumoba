@@ -136,12 +136,16 @@ def spawn(name):
 
 
 def wait_for(check, seconds=15):
-    deadline = time.time() + seconds
-    while time.time() < deadline:
+    deadline = time.monotonic() + seconds
+    delay = 0.02
+    while True:
         if check():
             return True
-        time.sleep(0.1)
-    return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.1)
 
 
 def display_ready():

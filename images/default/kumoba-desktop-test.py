@@ -148,6 +148,27 @@ class Helper(unittest.TestCase):
         self.assertFalse(start())
         self.assertTrue((self.helper.STATE / "start.lock").is_file())
 
+    def test_wait_for_uses_fast_initial_backoff(self):
+        sleeps = []
+        now = {"t": 0.0}
+        attempts = {"n": 0}
+
+        def fake_monotonic():
+            return now["t"]
+
+        def fake_sleep(dt):
+            sleeps.append(round(dt, 4))
+            now["t"] += dt
+
+        def ready_on_sixth_try():
+            attempts["n"] += 1
+            return attempts["n"] >= 6
+
+        self.patch(self.helper.time, "monotonic", fake_monotonic)
+        self.patch(self.helper.time, "sleep", fake_sleep)
+        self.assertTrue(self.helper.wait_for(ready_on_sixth_try, seconds=5))
+        self.assertEqual(sleeps, [0.02, 0.04, 0.08, 0.1, 0.1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,7 @@ const OP_CREDIT_REQUEST: u16 = 7;
 
 const RX_QUEUE: usize = 0;
 const TX_QUEUE: usize = 1;
+const EVENT_QUEUE: usize = 2;
 const QUEUE_SIZES: &[u16] = &[256, 256, 16];
 const MAX_RX_PAYLOAD: usize = 64 * 1024;
 const MAX_TX_CHAIN_BYTES: usize = VSOCK_HDR_LEN + MAX_RX_PAYLOAD;
@@ -407,20 +408,30 @@ struct VsockEngine {
     connections: HashMap<ConnKey, UnixConn>,
     pending_ctrl: VecDeque<(VsockHeader, Vec<u8>)>,
     pending_resets: VecDeque<ConnKey>,
+    /// True after injecting `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` on restore
+    /// until the guest finishes processing the event and refills/kicks
+    /// `EVENT_QUEUE`. Prevents newly accepted post-restore host connections
+    /// from being killed by the guest's asynchronous `virtio_vsock_event_work`.
+    awaiting_transport_reset_ack: bool,
     next_host_port: u32,
     tx_buf: Vec<u8>,
     rx_buf: Vec<u8>,
 }
 
 impl VsockEngine {
+    fn can_accept_listeners(&self) -> bool {
+        self.pending_resets.is_empty() && !self.awaiting_transport_reset_ack
+    }
+
     fn inject_transport_reset(&mut self) -> Result<()> {
         let Some(event_q) = self.event_queue.as_mut() else {
+            self.awaiting_transport_reset_ack = false;
             return Ok(());
         };
         let mem = self.mem.as_ref();
+        let mut wrote = false;
         if let Some(chain) = event_q.pop_descriptor_chain(mem) {
             let head = chain.head_index();
-            let mut wrote = false;
             for desc in chain {
                 if desc.is_write_only() && desc.len() >= 4 {
                     let event_bytes = VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes();
@@ -432,7 +443,10 @@ impl VsockEngine {
             }
             let used_len = if wrote { 4 } else { 0 };
             let _ = event_q.add_used(mem, head, used_len);
+            self.awaiting_transport_reset_ack = wrote;
             self.interrupt.signal_used_queue()?;
+        } else {
+            self.awaiting_transport_reset_ack = false;
         }
         Ok(())
     }
@@ -652,7 +666,7 @@ impl VsockEngine {
     }
 
     fn accept_listeners(&mut self) {
-        if !self.pending_resets.is_empty() {
+        if !self.can_accept_listeners() {
             return;
         }
         let mut accepted = Vec::new();
@@ -1044,7 +1058,7 @@ impl VsockEngine {
         if !self.ctrl_has_room() {
             return fds;
         }
-        if self.pending_resets.is_empty() {
+        if self.can_accept_listeners() {
             for (_, listener) in &self.listeners {
                 fds.push(libc::pollfd {
                     fd: listener.as_raw_fd(),
@@ -1101,6 +1115,7 @@ pub struct VirtioVsock {
     guest_cid: u64,
     ports: Vec<VsockUnixPort>,
     stale_connections: Vec<(u32, u32)>,
+    restoring: bool,
     active: Option<ActiveVsock>,
 }
 
@@ -1112,6 +1127,7 @@ impl VirtioVsock {
             guest_cid,
             ports,
             stale_connections: Vec::new(),
+            restoring: false,
             active: None,
         }
     }
@@ -1223,6 +1239,7 @@ impl VirtioDevice for VirtioVsock {
             }
         }
 
+        let awaiting_transport_reset_ack = self.restoring && event_queue.is_some();
         let wake = Arc::new(WakePipe::new()?);
         let stop = Arc::new(AtomicBool::new(false));
         let engine = Arc::new(Mutex::new(VsockEngine {
@@ -1243,6 +1260,7 @@ impl VirtioDevice for VirtioVsock {
                     guest_port,
                 })
                 .collect(),
+            awaiting_transport_reset_ack,
             next_host_port: EPHEMERAL_HOST_PORT_START,
             tx_buf: Vec::new(),
             rx_buf: Vec::new(),
@@ -1272,12 +1290,23 @@ impl VirtioDevice for VirtioVsock {
                 }
                 active.wake.wake();
             }
+            EVENT_QUEUE => {
+                if let Ok(mut eng) = active.engine.lock()
+                    && eng.awaiting_transport_reset_ack
+                {
+                    eng.awaiting_transport_reset_ack = false;
+                    eng.accept_listeners();
+                    eng.drive_rx()?;
+                }
+                active.wake.wake();
+            }
             _ => {}
         }
         Ok(())
     }
 
     fn reset(&mut self) {
+        self.restoring = false;
         self.active = None;
     }
 
@@ -1338,6 +1367,7 @@ impl VirtioDevice for VirtioVsock {
 
     fn restore_device_state(&mut self, state: &serde_json::Value) -> Result<()> {
         self.stale_connections.clear();
+        self.restoring = true;
         if let Some(arr) = state
             .get("active_connections")
             .and_then(serde_json::Value::as_array)
@@ -1357,6 +1387,7 @@ impl VirtioDevice for VirtioVsock {
 
     fn on_post_restore(&mut self) -> Result<()> {
         self.stale_connections.clear();
+        self.restoring = false;
         if let Some(active) = self.active.as_ref() {
             if let Ok(mut eng) = active.engine.lock() {
                 eng.inject_transport_reset()?;
@@ -1434,6 +1465,7 @@ mod tests {
             connections,
             pending_ctrl: VecDeque::new(),
             pending_resets: VecDeque::new(),
+            awaiting_transport_reset_ack: false,
             next_host_port: EPHEMERAL_HOST_PORT_START,
             tx_buf: Vec::new(),
             rx_buf: Vec::new(),
@@ -1706,6 +1738,89 @@ mod tests {
         assert!(eng.pending_resets.is_empty());
         assert_eq!(eng.pending_ctrl.len(), 1);
         assert_eq!(eng.pending_ctrl.front().unwrap().0.op, OP_RST);
+    }
+
+    #[test]
+    fn post_restore_gates_new_connections_until_event_queue_ack() {
+        let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 128 * 1024)]).unwrap());
+        let sock_path = std::env::temp_dir().join(format!(
+            "kumoba-vsock-restore-ack-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        // Prepare one writable 4-byte descriptor in event_queue (desc=0x7000, avail=0x8000, used=0x9000).
+        let event_buf = 0xa000u64;
+        mem.write_slice(&0xffff_ffffu32.to_le_bytes(), GuestAddress(event_buf))
+            .unwrap();
+        mem.write_slice(&event_buf.to_le_bytes(), GuestAddress(0x7000))
+            .unwrap();
+        mem.write_slice(&4u32.to_le_bytes(), GuestAddress(0x7008))
+            .unwrap();
+        mem.write_slice(&2u16.to_le_bytes(), GuestAddress(0x700c))
+            .unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(0x700e))
+            .unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(0x8004))
+            .unwrap();
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(0x8002))
+            .unwrap();
+
+        let mut device = VirtioVsock::new(
+            GUEST_CID,
+            vec![VsockUnixPort {
+                port: 9000,
+                path: sock_path.clone(),
+                listen: true,
+            }],
+        );
+        device
+            .restore_device_state(&serde_json::json!({"active_connections": []}))
+            .unwrap();
+        device
+            .activate(
+                Arc::clone(&mem),
+                vec![
+                    test_queue(0x4000, 0x5000, 0x6000),
+                    test_queue(0x1000, 0x2000, 0x3000),
+                    test_queue(0x7000, 0x8000, 0x9000),
+                ],
+                Arc::new(InterruptTrigger::new(
+                    0,
+                    Arc::new(NoopIrq),
+                    Arc::new(Mutex::new(0)),
+                )),
+                0,
+            )
+            .unwrap();
+        device.pause().unwrap();
+
+        // A host client connects before transport reset is acknowledged.
+        let _client = UnixStream::connect(&sock_path).unwrap();
+        device.on_post_restore().unwrap();
+
+        // Transport reset was written to the event buffer and listener is gated.
+        let mut ev = [0u8; 4];
+        mem.read_slice(&mut ev, GuestAddress(event_buf)).unwrap();
+        assert_eq!(u32::from_le_bytes(ev), VIRTIO_VSOCK_EVENT_TRANSPORT_RESET);
+        {
+            let mut eng = device.active.as_ref().unwrap().engine.lock().unwrap();
+            assert!(eng.awaiting_transport_reset_ack);
+            assert_eq!(eng.build_poll_fds(-1).len(), 1);
+            eng.accept_listeners();
+            assert!(eng.connections.is_empty());
+        }
+
+        // Guest finishes virtio_vsock_event_work and kicks EVENT_QUEUE.
+        device.process_queue(EVENT_QUEUE).unwrap();
+        {
+            let eng = device.active.as_ref().unwrap().engine.lock().unwrap();
+            assert!(!eng.awaiting_transport_reset_ack);
+            assert_eq!(eng.connections.len(), 1);
+            assert_eq!(eng.pending_ctrl.front().unwrap().0.op, OP_REQUEST);
+        }
+
+        let _ = std::fs::remove_file(&sock_path);
     }
 
     #[test]

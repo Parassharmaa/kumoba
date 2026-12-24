@@ -292,7 +292,19 @@ mod runtime {
                 ControlCommand::Resume => self.resume(),
                 ControlCommand::Snapshot(dir) => self.snapshot(&dir),
                 ControlCommand::SnapshotEphemeral(dir) => self.snapshot_with_sync(&dir, false),
+                ControlCommand::Balloon(mib) => self.set_balloon_mib(mib),
             }
+        }
+
+        /// Adjusts the guest memory balloon target in MiB (`0` deflates fully).
+        ///
+        /// # Errors
+        /// Returns [`VmmError::InvalidConfig`] if `target_mib >= memory_mib`, or
+        /// propagates any bus/IRQ failure.
+        pub fn set_balloon_mib(&self, target_mib: u32) -> Result<()> {
+            let pages =
+                crate::virtio::balloon::validate_balloon_target_mib(target_mib, self.memory_mib)?;
+            self.bus.set_balloon_pages(pages)
         }
 
         /// Synchronously pauses all HVF vCPUs and freezes the guest virtual counter.
