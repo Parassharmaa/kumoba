@@ -4,6 +4,19 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- Shrinks Linux release binaries by ~44% (31.34 MiB down to 17.66 MiB across all five binaries) using thin LTO and symbol stripping, and excludes guest RAM from Linux host core dumps (`MADV_DONTDUMP`).
+- Accelerates Linux hibernate and sandbox forking by skipping untouched guest memory pages via `/proc/self/pagemap` and `SEEK_DATA`/`SEEK_HOLE` (eliminating minor page faults and page-table memory bloat), skipping redundant `fsync` on ephemeral fork checkpoints, and booting multi-fork children concurrently.
+- Moves `virtio-blk` disk I/O off the vCPU thread onto a dedicated background worker, eliminates redundant per-write `fsync` calls (relying on guest flush commands and pause-time sync), reuses I/O scratch buffers, and adds `DISCARD` and `WRITE_ZEROES` support so deleted guest files reclaim host disk space.
+- Speeds up sandbox boot, restore, vsock streams, and shared-folder I/O through coalesced `virtio-vsock` credit updates, direct non-blocking Unix socket writes with buffer reuse, a persistent `virtio-fs` reply channel, exponential agent-readiness polling backoff, and fast-boot microVM kernel flags.
+- Reduces sandbox storage footprint: fresh 16 GiB `root.qcow2` layers stay sparse (~20 KiB instead of 1.1 MiB), tuned `mkfs.ext4` layout trims ~112 MiB of empty filesystem metadata while adding ~819 MiB of usable space for the `kumoba` user, the default Linux image drops unused man pages, headers, and non-English locales, and release image archives use tighter `zstd` compression.
+- Enables `virtio-balloon` deflate-on-OOM so guests safely reclaim memory under pressure, adds dynamic balloon target resizing (`balloon <mib>`), batches contiguous `MADV_DONTNEED` page releases, and replaces fixed 100 ms waits in `kumoba-desktop` with faster monotonic exponential backoff.
+
+### Fixed
+
+- Waits for the guest kernel to acknowledge the post-restore `virtio-vsock` transport reset before accepting new host agent connections, preventing a race where an immediate command after resume could see a connection reset.
+
 ## [0.25.0] - 2026-12-23
 
 ### Before upgrading
