@@ -835,3 +835,73 @@ async fn mounted_folders_keep_handles_and_access_across_restore_and_fork()
     parent.delete().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a host worker, libkrunfw and a test image; run scripts/test-vm.sh"]
+async fn layer_discard_reclaims_host_disk_space() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let state = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let mut runtime_config = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), state.path())?;
+    runtime_config.disk_mode = Some(DiskMode::Layer);
+    let runtime = Runtime::open(runtime_config).await?;
+    assert_eq!(runtime.disk_mode(), DiskMode::Layer);
+
+    let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
+    config.memory_mib = 512;
+    let mut sandbox = runtime.create(config).await?;
+    sandbox.start().await?;
+
+    let mounts = sandbox
+        .exec(shell("awk '$2 == \"/\" { print $4 }' /proc/mounts"))
+        .await?;
+    assert!(mounts.success(), "{mounts:?}");
+    let mount_opts = String::from_utf8(mounts.stdout)?;
+    assert!(
+        mount_opts.trim().split(',').any(|opt| opt == "discard"),
+        "expected root filesystem mounted with discard, got: {mount_opts:?}"
+    );
+
+    let layer_path = state
+        .path()
+        .join("sandboxes")
+        .join(sandbox.id().to_string())
+        .join("root.qcow2");
+    let initial_bytes = std::fs::metadata(&layer_path)?.blocks() * 512;
+
+    let write = sandbox
+        .exec(shell(
+            "mkdir -p /workspace && dd if=/dev/urandom of=/workspace/big.bin bs=1M count=48 2>/dev/null && sync",
+        ))
+        .await?;
+    assert!(write.success(), "{write:?}");
+    let after_write_bytes = std::fs::metadata(&layer_path)?.blocks() * 512;
+    assert!(
+        after_write_bytes >= initial_bytes + 32 * 1024 * 1024,
+        "expected root.qcow2 allocated blocks to grow: initial={initial_bytes}, after_write={after_write_bytes}"
+    );
+
+    let delete = sandbox
+        .exec(shell("rm -f /workspace/big.bin && sync"))
+        .await?;
+    assert!(delete.success(), "{delete:?}");
+    let after_delete_bytes = std::fs::metadata(&layer_path)?.blocks() * 512;
+    assert!(
+        after_delete_bytes + 24 * 1024 * 1024 <= after_write_bytes,
+        "expected root.qcow2 allocated blocks to shrink after guest rm+sync: after_write={after_write_bytes}, after_delete={after_delete_bytes}"
+    );
+
+    // Ensure the layer remains completely healthy across stop/restart after hole punching.
+    sandbox.stop().await?;
+    sandbox.start().await?;
+    let verify = sandbox
+        .exec(shell("echo healthy > /workspace/ok && cat /workspace/ok"))
+        .await?;
+    assert!(verify.success(), "{verify:?}");
+    assert_eq!(verify.stdout, b"healthy\n");
+
+    sandbox.delete().await?;
+    Ok(())
+}
