@@ -10,7 +10,7 @@ verus! {
 pub const MAX_CMDLINE_BYTES: usize = 4096;
 
 /// Base command line for booting `/dev/vda` directly into `kumoba-guest`.
-pub const BASE_CMDLINE: &str = "console=hvc0 quiet 8250.nr_uarts=0 no_timer_check random.trust_cpu=on reboot=k panic=-1 root=/dev/vda rw rootfstype=ext4 init=/usr/local/bin/kumoba-guest";
+pub const BASE_CMDLINE: &str = "console=hvc0 quiet 8250.nr_uarts=0 no_timer_check random.trust_cpu=on reboot=k panic=-1 root=/dev/vda rw rootfstype=ext4 rootflags=discard init=/usr/local/bin/kumoba-guest";
 
 /// Suffix appended when the guest egress proxy is enabled.
 pub const EGRESS_FLAG: &str = " kumoba.egress=1";
@@ -169,6 +169,7 @@ mod tests {
         assert_eq!(plain.last(), Some(&0));
         let text = std::str::from_utf8(&plain[..plain.len() - 1]).unwrap();
         assert!(text.contains("root=/dev/vda"));
+        assert!(text.contains("rootflags=discard"));
         assert!(text.contains("init=/usr/local/bin/kumoba-guest"));
         assert!(!text.contains("kumoba.egress=1"));
 

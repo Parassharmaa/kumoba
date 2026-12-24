@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use imago::{
-    DynStorage, Storage, StorageOpenOptions, SyncFormatAccess, file::File as ImagoFile,
+    DynStorage, Mapping, Storage, StorageOpenOptions, SyncFormatAccess, file::File as ImagoFile,
     qcow2::Qcow2,
 };
 use kumoba_protocol::DiskFormat;
@@ -94,10 +94,94 @@ pub mod geometry {
         })
     }
 
+    /// Specification of the largest `cluster_size`-aligned interior subrange of `[offset, offset + len)`.
+    pub open spec fn is_cluster_aligned_subrange(
+        offset: u64,
+        len: u64,
+        cluster_size: u64,
+        aligned_offset: u64,
+        aligned_len: u64,
+    ) -> bool {
+        &&& cluster_size > 0
+        &&& aligned_len > 0
+        &&& (aligned_offset as int) % (cluster_size as int) == 0
+        &&& (aligned_len as int) % (cluster_size as int) == 0
+        &&& (offset as int) <= (aligned_offset as int)
+        &&& (aligned_offset as int) - (offset as int) < (cluster_size as int)
+        &&& (aligned_offset as int) + (aligned_len as int) <= (offset as int) + (len as int)
+        &&& ((offset as int) + (len as int)) - ((aligned_offset as int) + (aligned_len as int))
+            < (cluster_size as int)
+    }
+
+    /// Computes the largest `cluster_size`-aligned interior subrange of `[offset, offset + len)`.
+    ///
+    /// Returns `None` if `cluster_size == 0`, `offset + len` overflows `u64`, or the range
+    /// does not cover at least one complete aligned cluster.
+    #[must_use]
+    pub fn cluster_aligned_subrange(
+        offset: u64,
+        len: u64,
+        cluster_size: u64,
+    ) -> (res: Option<ValidatedBlkRange>)
+        ensures
+            match res {
+                Some(r) => is_cluster_aligned_subrange(offset, len, cluster_size, r.offset, r.len),
+                None => true,
+            },
+    {
+        if cluster_size == 0 || len < cluster_size || len > u64::MAX - offset {
+            return None;
+        }
+        let end = offset + len;
+        let rem = offset % cluster_size;
+        let aligned_start = if rem == 0 {
+            offset
+        } else {
+            let bump = cluster_size - rem;
+            if bump > len {
+                return None;
+            }
+            offset + bump
+        };
+        let avail = end - aligned_start;
+        if avail < cluster_size {
+            return None;
+        }
+        let avail_rem = avail % cluster_size;
+        let aligned_len = avail - avail_rem;
+        proof {
+            let cs = cluster_size as int;
+            if rem != 0 {
+                let q = (offset as int) / cs;
+                vstd::arithmetic::div_mod::lemma_fundamental_div_mod(offset as int, cs);
+                vstd::arithmetic::div_mod::lemma_mod_multiples_basic(q + 1, cs);
+                assert(aligned_start as int == (q + 1) * cs) by (nonlinear_arith)
+                    requires
+                        offset as int == cs * q + (rem as int),
+                        aligned_start as int == (offset as int) + (cs - (rem as int)),
+                ;
+            }
+            let qa = (avail as int) / cs;
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(avail as int, cs);
+            vstd::arithmetic::div_mod::lemma_mod_multiples_basic(qa, cs);
+            assert(aligned_len as int == qa * cs) by (nonlinear_arith)
+                requires
+                    avail as int == cs * qa + (avail_rem as int),
+                    aligned_len as int == (avail as int) - (avail_rem as int),
+            ;
+        }
+        Some(ValidatedBlkRange {
+            offset: aligned_start,
+            len: aligned_len,
+        })
+    }
+
     } // verus!
 }
 
-pub use geometry::{SECTOR_SIZE, ValidatedBlkRange, validate_blk_request};
+pub use geometry::{
+    SECTOR_SIZE, ValidatedBlkRange, cluster_aligned_subrange, validate_blk_request,
+};
 
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
@@ -130,12 +214,81 @@ enum DiskBackend {
     },
     Qcow2 {
         access: SyncFormatAccess<Box<dyn DynStorage>>,
+        raw_file: File,
+        cluster_size: u64,
         size: u64,
     },
 }
 
 // SAFETY: `DiskBackend` is accessed exclusively through a mutex-guarded `BlkCore`.
 unsafe impl Send for DiskBackend {}
+
+fn coalesce_host_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable_by_key(|&(off, _)| off);
+    let mut write = 0usize;
+    for read in 0..ranges.len() {
+        let (off, len) = ranges[read];
+        if len == 0 {
+            continue;
+        }
+        if write > 0 {
+            let (prev_off, prev_len) = ranges[write - 1];
+            let prev_end = prev_off.saturating_add(prev_len);
+            if off <= prev_end {
+                let new_end = prev_end.max(off.saturating_add(len));
+                ranges[write - 1].1 = new_end - prev_off;
+                continue;
+            }
+        }
+        ranges[write] = (off, len);
+        write += 1;
+    }
+    ranges.truncate(write);
+}
+
+struct Qcow2AlignedRuns {
+    writable: Vec<(u64, u64, u64)>,
+    non_writable: Vec<(u64, u64)>,
+}
+
+fn scan_qcow2_aligned_runs(
+    access: &SyncFormatAccess<Box<dyn DynStorage>>,
+    aligned: ValidatedBlkRange,
+    cluster_size: u64,
+) -> std::io::Result<Qcow2AlignedRuns> {
+    let mut writable = Vec::new();
+    let mut non_writable = Vec::new();
+    let end = aligned.offset + aligned.len;
+    let mut cur = aligned.offset;
+    while cur < end {
+        let (mapping, step) = access.get_mapping_sync(cur, end - cur)?;
+        if step == 0 {
+            break;
+        }
+        match mapping {
+            Mapping::Raw {
+                offset: host_off,
+                writable: true,
+                ..
+            } => {
+                if host_off.is_multiple_of(cluster_size) && step.is_multiple_of(cluster_size) {
+                    writable.push((cur, host_off, step));
+                } else {
+                    non_writable.push((cur, step));
+                }
+            }
+            Mapping::Zero { .. } | Mapping::Eof { .. } => {}
+            _ => {
+                non_writable.push((cur, step));
+            }
+        }
+        cur = cur.saturating_add(step);
+    }
+    Ok(Qcow2AlignedRuns {
+        writable,
+        non_writable,
+    })
+}
 
 impl DiskBackend {
     fn open(path: &Path, format: &DiskFormat) -> Result<Self> {
@@ -149,6 +302,16 @@ impl DiskBackend {
                 let filename = path.to_str().ok_or_else(|| {
                     VmmError::InvalidConfig("qcow2 disk path must be valid UTF-8".into())
                 })?;
+                let raw_file = OpenOptions::new().read(true).write(true).open(path)?;
+                let mut hdr = [0u8; 24];
+                raw_file.read_exact_at(&mut hdr, 0)?;
+                let cluster_bits = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+                if !(9..=21).contains(&cluster_bits) {
+                    return Err(VmmError::InvalidConfig(format!(
+                        "invalid qcow2 cluster_bits: {cluster_bits}"
+                    )));
+                }
+                let cluster_size = 1u64 << cluster_bits;
                 let file =
                     ImagoFile::open_sync(StorageOpenOptions::new().write(true).filename(filename))
                         .map_err(|e| {
@@ -173,7 +336,12 @@ impl DiskBackend {
                     )))
                 })?;
                 let size = access.size();
-                Ok(Self::Qcow2 { access, size })
+                Ok(Self::Qcow2 {
+                    access,
+                    raw_file,
+                    cluster_size,
+                    size,
+                })
             }
         }
     }
@@ -186,8 +354,10 @@ impl DiskBackend {
 
     fn discard_sector_alignment(&self) -> u32 {
         match self {
-            Self::Raw { .. } => 8,     // 4 KiB filesystem block
-            Self::Qcow2 { .. } => 128, // 64 KiB qcow2 cluster
+            Self::Raw { .. } => 8, // 4 KiB filesystem block
+            Self::Qcow2 { cluster_size, .. } => u32::try_from(*cluster_size / SECTOR_SIZE)
+                .unwrap_or(128)
+                .max(1),
         }
     }
 
@@ -215,61 +385,136 @@ impl DiskBackend {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn punch_hole_raw(file: &File, offset: u64, len: u64) -> std::io::Result<bool> {
-        use std::os::fd::AsRawFd;
-
         if len == 0 {
             return Ok(true);
         }
-        let (Ok(off_t), Ok(len_t)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len))
-        else {
-            return Ok(false);
-        };
-        // SAFETY: `file` is a valid open writable file descriptor.
-        let rc = unsafe {
-            libc::fallocate(
-                file.as_raw_fd(),
-                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                off_t,
-                len_t,
-            )
-        };
-        if rc == 0 {
-            return Ok(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (Ok(off_t), Ok(len_t)) =
+                (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+            else {
+                return Ok(false);
+            };
+            // SAFETY: `file` is a valid open writable file descriptor.
+            let rc = unsafe {
+                libc::fallocate(
+                    file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    off_t,
+                    len_t,
+                )
+            };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+            ) {
+                Ok(false)
+            } else {
+                Err(err)
+            }
         }
-        let err = std::io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-        ) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+
+            let (Ok(off_t), Ok(len_t)) =
+                (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+            else {
+                return Ok(false);
+            };
+            let mut arg = libc::fpunchhole_t {
+                fp_flags: 0,
+                reserved: 0,
+                fp_offset: off_t,
+                fp_length: len_t,
+            };
+            // SAFETY: `file` is a valid open writable file descriptor and `arg` matches `F_PUNCHHOLE`.
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
+            ) {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (file, offset, len);
             Ok(false)
-        } else {
-            Err(err)
         }
     }
 
-    fn discard(&mut self, offset: u64, len: u64) -> std::io::Result<()> {
+    /// Durably flushes qcow2 metadata (L2 zero entries and refcount decrements)
+    /// before punching holes in unreferenced host clusters.
+    fn reclaim_qcow2_holes(&self, freed_host_ranges: &mut Vec<(u64, u64)>) -> std::io::Result<()> {
+        if freed_host_ranges.is_empty() {
+            return Ok(());
+        }
+        if let Self::Qcow2 {
+            access, raw_file, ..
+        } = self
+        {
+            access.flush()?;
+            access.sync()?;
+            coalesce_host_ranges(freed_host_ranges);
+            for (host_off, len) in freed_host_ranges.drain(..) {
+                let _ = Self::punch_hole_raw(raw_file, host_off, len)?;
+            }
+        } else {
+            freed_host_ranges.clear();
+        }
+        Ok(())
+    }
+
+    fn discard(
+        &mut self,
+        offset: u64,
+        len: u64,
+        freed_host_ranges: &mut Vec<(u64, u64)>,
+    ) -> std::io::Result<()> {
         if len == 0 {
             return Ok(());
         }
         match self {
             Self::Raw { file, .. } => {
-                #[cfg(target_os = "linux")]
-                {
-                    let _ = Self::punch_hole_raw(file, offset, len)?;
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = (file, offset, len);
+                let _ = Self::punch_hole_raw(file, offset, len)?;
+                Ok(())
+            }
+            Self::Qcow2 {
+                access,
+                cluster_size,
+                ..
+            } => {
+                let Some(aligned) = cluster_aligned_subrange(offset, len, *cluster_size) else {
+                    return Ok(());
+                };
+                let runs = scan_qcow2_aligned_runs(access, aligned, *cluster_size)?;
+                // Only discard clusters already allocated exclusively in the top-level
+                // qcow2 layer (`writable: true`). Their L2 tables and refblocks already
+                // exist, so `discard_to_zero` never allocates or reuses clusters during
+                // a multi-segment discard batch.
+                for (guest_off, host_off, step) in runs.writable {
+                    match access.discard_to_zero(guest_off, step) {
+                        Ok(()) => freed_host_ranges.push((host_off, step)),
+                        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+                        Err(e) => return Err(e),
+                    }
                 }
                 Ok(())
             }
-            Self::Qcow2 { access, .. } => match access.discard_to_zero(offset, len) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(()),
-                Err(e) => Err(e),
-            },
         }
     }
 
@@ -279,18 +524,16 @@ impl DiskBackend {
         len: u64,
         unmap: bool,
         io_buf: &mut Vec<u8>,
+        freed_host_ranges: &mut Vec<(u64, u64)>,
     ) -> std::io::Result<()> {
         if len == 0 {
             return Ok(());
         }
         match self {
             Self::Raw { file, .. } => {
-                #[cfg(target_os = "linux")]
                 if unmap && Self::punch_hole_raw(file, offset, len)? {
                     return Ok(());
                 }
-                #[cfg(not(target_os = "linux"))]
-                let _ = unmap;
 
                 let chunk_len = usize::try_from(len.min(IO_CHUNK_BYTES as u64)).unwrap_or(0);
                 if io_buf.len() < chunk_len {
@@ -307,15 +550,74 @@ impl DiskBackend {
                 }
                 Ok(())
             }
-            Self::Qcow2 { access, .. } => {
-                if unmap {
-                    match access.discard_to_zero(offset, len) {
-                        Ok(()) => return Ok(()),
-                        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+            Self::Qcow2 { .. } => {
+                if !unmap {
+                    self.reclaim_qcow2_holes(freed_host_ranges)?;
+                    if let Self::Qcow2 { access, .. } = self {
+                        return access.write_zeroes(offset, len);
+                    }
+                    unreachable!();
+                }
+
+                let cluster_size = match self {
+                    Self::Qcow2 { cluster_size, .. } => *cluster_size,
+                    Self::Raw { .. } => unreachable!(),
+                };
+                let Some(aligned) = cluster_aligned_subrange(offset, len, cluster_size) else {
+                    self.reclaim_qcow2_holes(freed_host_ranges)?;
+                    if let Self::Qcow2 { access, .. } = self {
+                        return access.write_zeroes(offset, len);
+                    }
+                    unreachable!();
+                };
+
+                let end = offset + len;
+                let head_len = aligned.offset - offset;
+                let aligned_end = aligned.offset + aligned.len;
+                let tail_len = end - aligned_end;
+
+                let runs = match self {
+                    Self::Qcow2 { access, .. } => {
+                        scan_qcow2_aligned_runs(access, aligned, cluster_size)?
+                    }
+                    Self::Raw { .. } => unreachable!(),
+                };
+
+                // Flush and punch any previously freed clusters before any operation
+                // (partial-cluster zeroing or backing-cluster L2 creation) that could
+                // allocate a cluster from the qcow2 free list.
+                if head_len > 0 || tail_len > 0 || !runs.non_writable.is_empty() {
+                    self.reclaim_qcow2_holes(freed_host_ranges)?;
+                }
+
+                let Self::Qcow2 { access, .. } = self else {
+                    unreachable!();
+                };
+                if head_len > 0 {
+                    access.write_zeroes(offset, head_len)?;
+                }
+                if tail_len > 0 {
+                    access.write_zeroes(aligned_end, tail_len)?;
+                }
+                for (guest_off, step) in runs.non_writable {
+                    match access.discard_to_zero(guest_off, step) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                            access.write_zeroes(guest_off, step)?;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
-                access.write_zeroes(offset, len)
+                for (guest_off, host_off, step) in runs.writable {
+                    match access.discard_to_zero(guest_off, step) {
+                        Ok(()) => freed_host_ranges.push((host_off, step)),
+                        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                            access.write_zeroes(guest_off, step)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -455,6 +757,7 @@ impl BlkCore {
             return (VIRTIO_BLK_S_IOERR, 1);
         }
         let disk_size = self.backend.size();
+        let mut freed_host_ranges = Vec::new();
         for seg in raw.as_chunks::<DISCARD_DESC_BYTES>().0 {
             let seg_sector = u64::from_le_bytes([
                 seg[0], seg[1], seg[2], seg[3], seg[4], seg[5], seg[6], seg[7],
@@ -473,14 +776,27 @@ impl BlkCore {
             };
             let res = if is_write_zeroes {
                 let unmap = (flags & VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP) != 0;
-                self.backend
-                    .write_zeroes(range.offset, range.len, unmap, &mut self.io_buf)
+                self.backend.write_zeroes(
+                    range.offset,
+                    range.len,
+                    unmap,
+                    &mut self.io_buf,
+                    &mut freed_host_ranges,
+                )
             } else {
-                self.backend.discard(range.offset, range.len)
+                self.backend
+                    .discard(range.offset, range.len, &mut freed_host_ranges)
             };
             if res.is_err() {
                 return (VIRTIO_BLK_S_IOERR, 1);
             }
+        }
+        if self
+            .backend
+            .reclaim_qcow2_holes(&mut freed_host_ranges)
+            .is_err()
+        {
+            return (VIRTIO_BLK_S_IOERR, 1);
         }
         let _ = self.ensure_buf(0);
         (VIRTIO_BLK_S_OK, 1)
@@ -1079,5 +1395,240 @@ mod tests {
         assert_eq!(guard.core.handle_chain(&mem, &descs), (VIRTIO_BLK_S_OK, 1));
         drop(guard);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cluster_aligned_subrange_and_coalesce_cover_edges() {
+        const C: u64 = 65_536;
+        assert_eq!(cluster_aligned_subrange(0, 0, C), None);
+        assert_eq!(cluster_aligned_subrange(0, C, 0), None);
+        assert_eq!(cluster_aligned_subrange(0, C - 512, C), None);
+        assert_eq!(cluster_aligned_subrange(4096, C, C), None);
+        assert_eq!(
+            cluster_aligned_subrange(0, C, C),
+            Some(ValidatedBlkRange { offset: 0, len: C })
+        );
+        assert_eq!(
+            cluster_aligned_subrange(4096, 3 * C, C),
+            Some(ValidatedBlkRange {
+                offset: C,
+                len: 2 * C,
+            })
+        );
+        assert_eq!(cluster_aligned_subrange(u64::MAX - 512, 1024, C), None);
+
+        let mut ranges = vec![
+            (3 * C, C),
+            (C, C),
+            (2 * C, C),
+            (6 * C, C),
+            (6 * C, 2 * C),
+            (0, 0),
+        ];
+        coalesce_host_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(C, 3 * C), (6 * C, 2 * C)]);
+    }
+
+    fn create_test_qcow2(path: &Path, size_bytes: u64, backing_name: &str) {
+        const CLUSTER: u64 = 65_536;
+        const CLUSTER_BITS: u32 = 16;
+        const COPIED: u64 = 1 << 63;
+        const BACKING_NAME_OFFSET: u64 = 128;
+
+        let mut header = Vec::new();
+        header.extend_from_slice(&0x5146_49fb_u32.to_be_bytes()); // magic
+        header.extend_from_slice(&3_u32.to_be_bytes()); // version 3
+        header.extend_from_slice(&BACKING_NAME_OFFSET.to_be_bytes());
+        header.extend_from_slice(&u32::try_from(backing_name.len()).unwrap().to_be_bytes());
+        header.extend_from_slice(&CLUSTER_BITS.to_be_bytes());
+        header.extend_from_slice(&size_bytes.to_be_bytes());
+        header.extend_from_slice(&0_u32.to_be_bytes()); // crypt_method
+        header.extend_from_slice(&1_u32.to_be_bytes()); // l1_size (1 entry covers 512 MiB)
+        header.extend_from_slice(&(3 * CLUSTER).to_be_bytes()); // l1_table_offset
+        header.extend_from_slice(&CLUSTER.to_be_bytes()); // refcount_table_offset
+        header.extend_from_slice(&1_u32.to_be_bytes()); // refcount_table_clusters
+        header.extend_from_slice(&0_u32.to_be_bytes()); // nb_snapshots
+        header.extend_from_slice(&0_u64.to_be_bytes()); // snapshots_offset
+        header.extend_from_slice(&0_u64.to_be_bytes()); // incompatible_features
+        header.extend_from_slice(&0_u64.to_be_bytes()); // compatible_features
+        header.extend_from_slice(&0_u64.to_be_bytes()); // autoclear_features
+        header.extend_from_slice(&4_u32.to_be_bytes()); // refcount_order (16-bit)
+        header.extend_from_slice(&104_u32.to_be_bytes()); // header_length
+        header.extend_from_slice(&0xe279_2aca_u32.to_be_bytes()); // backing format ext
+        header.extend_from_slice(&3_u32.to_be_bytes());
+        header.extend_from_slice(b"raw\0\0\0\0\0");
+        header.extend_from_slice(&0_u64.to_be_bytes()); // end of extensions
+        assert_eq!(header.len(), usize::try_from(BACKING_NAME_OFFSET).unwrap());
+        header.extend_from_slice(backing_name.as_bytes());
+
+        let file = File::create(path).unwrap();
+        file.set_len(5 * CLUSTER).unwrap();
+        file.write_all_at(&header, 0).unwrap();
+        // Reftable at cluster 1 -> refblock at cluster 2.
+        file.write_all_at(&(2 * CLUSTER).to_be_bytes(), CLUSTER)
+            .unwrap();
+        // Refblock at cluster 2: refcount = 1 for metadata clusters 0..5.
+        let mut refblock = [0u8; 10];
+        for i in 0..5 {
+            refblock[i * 2..i * 2 + 2].copy_from_slice(&1_u16.to_be_bytes());
+        }
+        file.write_all_at(&refblock, 2 * CLUSTER).unwrap();
+        // L1 table at cluster 3 -> L2 table at cluster 4 (preallocated, all zeros = backing).
+        file.write_all_at(&((4 * CLUSTER) | COPIED).to_be_bytes(), 3 * CLUSTER)
+            .unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn send_discard_or_write_zeroes(
+        core: &mut BlkCore,
+        req_type: u32,
+        offset: u64,
+        len: u64,
+        flags: u32,
+    ) -> (u8, u32) {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).unwrap();
+        let mut hdr = [0u8; 16];
+        hdr[..4].copy_from_slice(&req_type.to_le_bytes());
+        mem.write_slice(&hdr, GuestAddress(0)).unwrap();
+        let mut seg = [0u8; 16];
+        seg[0..8].copy_from_slice(&(offset / SECTOR_SIZE).to_le_bytes());
+        seg[8..12].copy_from_slice(&u32::try_from(len / SECTOR_SIZE).unwrap().to_le_bytes());
+        seg[12..16].copy_from_slice(&flags.to_le_bytes());
+        mem.write_slice(&seg, GuestAddress(64)).unwrap();
+        let descs = [
+            (GuestAddress(0), 16, false),
+            (GuestAddress(64), 16, false),
+            (GuestAddress(128), 1, true),
+        ];
+        core.handle_chain(&mem, &descs)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn qcow2_discard_and_write_zeroes_reclaim_host_blocks() {
+        use std::os::unix::fs::MetadataExt;
+
+        const CLUSTER_USIZE: usize = 65_536;
+        const CLUSTER: u64 = CLUSTER_USIZE as u64;
+        const DISK_SIZE: usize = 4 * 1024 * 1024;
+        const WRITE_LEN: usize = 16 * CLUSTER_USIZE; // 1 MiB
+
+        let alloc_bytes = |p: &Path| std::fs::metadata(p).unwrap().blocks() * 512;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kumoba-vmm-qcow2-discard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.raw");
+        let qcow2_path = dir.join("root.qcow2");
+
+        std::fs::write(&base_path, vec![0x5au8; DISK_SIZE]).unwrap();
+        create_test_qcow2(&qcow2_path, DISK_SIZE as u64, "base.raw");
+
+        let blk = VirtioBlk::open(&qcow2_path, &DiskFormat::Qcow2 { backing: base_path }).unwrap();
+        let initial_alloc = alloc_bytes(&qcow2_path);
+
+        let write_offset = 2 * CLUSTER;
+        let payload: Vec<u8> = (0..WRITE_LEN)
+            .map(|i| u8::try_from((i * 31 + 7) & 0xff).unwrap())
+            .collect();
+        let mut guard = blk.data.lock().unwrap();
+        guard
+            .core
+            .backend
+            .write_chunk(&payload, write_offset)
+            .unwrap();
+        guard.core.backend.flush().unwrap();
+        let after_write_alloc = alloc_bytes(&qcow2_path);
+        assert!(
+            after_write_alloc >= initial_alloc + 768 * 1024,
+            "expected qcow2 host blocks to grow: before={initial_alloc}, after={after_write_alloc}"
+        );
+
+        let discard_start = write_offset + 4096;
+        let discard_len = u64::try_from(WRITE_LEN).unwrap() - 8192;
+        assert_eq!(
+            send_discard_or_write_zeroes(
+                &mut guard.core,
+                VIRTIO_BLK_T_DISCARD,
+                discard_start,
+                discard_len,
+                0,
+            ),
+            (VIRTIO_BLK_S_OK, 1)
+        );
+        let after_discard_alloc = alloc_bytes(&qcow2_path);
+        assert!(
+            after_discard_alloc + 768 * 1024 <= after_write_alloc,
+            "expected qcow2 discard to reclaim host blocks: after_write={after_write_alloc}, after_discard={after_discard_alloc}"
+        );
+
+        // Interior discarded clusters must read back as zeroes (not leaking base.raw's 0x5a).
+        let mut zero_check = vec![0xffu8; CLUSTER_USIZE];
+        guard
+            .core
+            .backend
+            .read_at(&mut zero_check, 3 * CLUSTER)
+            .unwrap();
+        assert!(zero_check.iter().all(|&b| b == 0));
+
+        // Partial head cluster 2 must retain its written data untouched.
+        let mut head_check = vec![0u8; 4096];
+        guard
+            .core
+            .backend
+            .read_at(&mut head_check, write_offset)
+            .unwrap();
+        assert_eq!(head_check, payload[..4096]);
+
+        // Unwritten backing cluster 0 must still read 0x5a from base.raw.
+        let mut base_check = [0u8; 4096];
+        guard.core.backend.read_at(&mut base_check, 0).unwrap();
+        assert_eq!(base_check, [0x5au8; 4096]);
+
+        // Writing new data to a previously discarded cluster must succeed cleanly.
+        let rewrite = vec![0xa5u8; CLUSTER_USIZE];
+        guard
+            .core
+            .backend
+            .write_chunk(&rewrite, 3 * CLUSTER)
+            .unwrap();
+        guard
+            .core
+            .backend
+            .read_at(&mut zero_check, 3 * CLUSTER)
+            .unwrap();
+        assert_eq!(zero_check, rewrite);
+
+        // WRITE_ZEROES with UNMAP across an unaligned head (in backing cluster 0),
+        // full cluster 1 (backing), cluster 2 (written), and cluster 3 (rewritten)
+        // must zero all bytes including unaligned edges and reclaim clusters 2..4.
+        let wz_start = 4096_u64;
+        let wz_len = 4 * CLUSTER - 8192;
+        assert_eq!(
+            send_discard_or_write_zeroes(
+                &mut guard.core,
+                VIRTIO_BLK_T_WRITE_ZEROES,
+                wz_start,
+                wz_len,
+                VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP,
+            ),
+            (VIRTIO_BLK_S_OK, 1)
+        );
+
+        let mut wz_read = vec![0xffu8; usize::try_from(wz_len).unwrap()];
+        guard.core.backend.read_at(&mut wz_read, wz_start).unwrap();
+        assert!(wz_read.iter().all(|&b| b == 0));
+        // Bytes before wz_start in cluster 0 remain 0x5a from base.raw.
+        guard.core.backend.read_at(&mut base_check, 0).unwrap();
+        assert_eq!(base_check, [0x5au8; 4096]);
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
