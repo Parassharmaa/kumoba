@@ -2445,3 +2445,160 @@ async fn a_restarted_daemon_keeps_native_memory_out_of_moves_and_cold_boots() {
     assert!(service.summary(&entry).unwrap().hibernated);
     assert!(!dir.join("worker.log").exists());
 }
+
+fn labeled_open_create(team: &str, env: &str) -> CreateRequest {
+    serde_json::from_value(serde_json::json!({
+        "image": "default",
+        "labels": {"team": team, "env": env},
+        "network": {"mode": "open", "hosts": []},
+    }))
+    .unwrap()
+}
+
+fn labels_patch(labels: &serde_json::Value) -> UpdateRequest {
+    serde_json::from_value(serde_json::json!({ "labels": labels })).unwrap()
+}
+
+async fn run_concurrent_index_mutations(service: Arc<Service>, ids: Vec<String>) {
+    let label_svc = service.clone();
+    let label_ids = ids.clone();
+    let labels_task = tokio::spawn(async move {
+        for round in 0..8 {
+            for (idx, id) in label_ids.iter().enumerate() {
+                let team = if (idx + round) % 2 == 0 {
+                    "alpha"
+                } else {
+                    "beta"
+                };
+                let patch = if round % 3 == 0 {
+                    labels_patch(&serde_json::json!({"team": team}))
+                } else {
+                    labels_patch(&serde_json::json!({"team": team, "env": "prod", "tier": "hot"}))
+                };
+                let _ = label_svc.update(id, patch).await;
+            }
+        }
+    });
+
+    let secret_svc = service.clone();
+    let secret_ids = ids.clone();
+    let secrets_task = tokio::spawn(async move {
+        for round in 0..6 {
+            for (idx, id) in secret_ids.iter().enumerate() {
+                let mut specs = vec![secret("shared-a", "api.example.com", "SHARED_A")];
+                if (idx + round) % 2 == 0 {
+                    specs.push(secret("shared-b", "other.example.com", "SHARED_B"));
+                }
+                let _ = secret_svc.put_secrets(id, specs).await;
+            }
+            let _ = secret_svc.delete_secrets(&["shared-a".to_string()]).await;
+            if let Some(id) = secret_ids.first() {
+                let _ = secret_svc.update(id, network(&["api.example.com"])).await;
+                let _ = secret_svc
+                    .update(
+                        id,
+                        serde_json::from_value(serde_json::json!({
+                            "network": {"mode": "open", "hosts": []},
+                        }))
+                        .unwrap(),
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let run_svc = service.clone();
+    let run_ids = ids[..4].to_vec();
+    let lifecycle_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            for id in &run_ids {
+                let _ = run_svc.start(id).await;
+                let _ = run_svc.stop(id).await;
+            }
+        }
+    });
+
+    let churn_svc = service.clone();
+    let delete_targets = ids[6..].to_vec();
+    let churn_task = tokio::spawn(async move {
+        let mut extras = Vec::new();
+        for idx in 0..4 {
+            let team = if idx % 2 == 0 { "alpha" } else { "gamma" };
+            if let Ok(summary) = churn_svc
+                .create(labeled_open_create(team, "ephemeral"), false)
+                .await
+            {
+                let _ = churn_svc
+                    .put_secrets(
+                        &summary.meta.id,
+                        vec![secret("ephemeral-sec", "api.example.com", "EPHEMERAL_SEC")],
+                    )
+                    .await;
+                extras.push(summary.meta.id);
+            }
+        }
+        for id in delete_targets.into_iter().chain(extras.into_iter().take(2)) {
+            let _ = churn_svc.delete(&id).await;
+        }
+    });
+
+    let verify_svc = service.clone();
+    let verify_task = tokio::spawn(async move {
+        let filter = vec![("team".to_string(), "alpha".to_string())];
+        for _ in 0..25 {
+            verify_svc.assert_indexes_consistent().await;
+            let _ = verify_svc.list(&[], None, 50).await;
+            let _ = verify_svc.list(&filter, None, 50).await;
+            tokio::task::yield_now().await;
+        }
+    });
+
+    labels_task.await.unwrap();
+    secrets_task.await.unwrap();
+    lifecycle_task.await.unwrap();
+    churn_task.await.unwrap();
+    verify_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secondary_indexes_stay_consistent_under_concurrent_mutations() {
+    let daemon = crate::testing::Daemon::with_trusting_guest();
+    let (service, _store) = daemon.service_with_secrets().await;
+    let runtime = service.runtime.clone();
+
+    let mut ids = Vec::new();
+    for idx in 0..8 {
+        let team = if idx % 2 == 0 { "alpha" } else { "beta" };
+        let env = if idx % 3 == 0 { "prod" } else { "dev" };
+        let summary = service
+            .create(labeled_open_create(team, env), false)
+            .await
+            .unwrap();
+        ids.push(summary.meta.id);
+    }
+    service.assert_indexes_consistent().await;
+
+    run_concurrent_index_mutations(service.clone(), ids).await;
+    service.assert_indexes_consistent().await;
+
+    // Verify indexed list queries match a full scan of entries.
+    let (all, truncated) = service.list(&[], None, 100).await.unwrap();
+    assert!(!truncated);
+    let alpha_filter = vec![("team".to_string(), "alpha".to_string())];
+    let (alpha_listed, _) = service.list(&alpha_filter, None, 100).await.unwrap();
+    let expected_alpha: Vec<String> = all
+        .iter()
+        .filter(|s| s.meta.labels.get("team").map(String::as_str) == Some("alpha"))
+        .map(|s| s.meta.id.clone())
+        .collect();
+    let actual_alpha: Vec<String> = alpha_listed.iter().map(|s| s.meta.id.clone()).collect();
+    assert_eq!(actual_alpha, expected_alpha);
+
+    // Reopen / reconcile from disk and re-verify secondary indexes.
+    let expected_ids: Vec<String> = all.iter().map(|s| s.meta.id.clone()).collect();
+    let reopened = reopen(&daemon, &runtime, service).await;
+    reopened.assert_indexes_consistent().await;
+    let (reopened_all, _) = reopened.list(&[], None, 100).await.unwrap();
+    let reopened_ids: Vec<String> = reopened_all.iter().map(|s| s.meta.id.clone()).collect();
+    assert_eq!(reopened_ids, expected_ids);
+}

@@ -273,12 +273,29 @@ impl AccessLog {
     }
 
     fn load_hour_index(&self, hour: u64, dev: u64, ino: u64, len: u64) -> Option<HourIndex> {
-        let guard = self
-            .blocks
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let index = guard.get(&hour)?;
-        (index.dev == dev && index.ino == ino && index.indexed_len <= len).then(|| index.clone())
+        let stale = {
+            let guard = self
+                .blocks
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let index = guard.get(&hour)?;
+            if index.dev == dev && index.ino == ino && index.indexed_len <= len {
+                return Some(index.clone());
+            }
+            true
+        };
+        if stale {
+            let mut guard = self
+                .blocks
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.get(&hour).is_some_and(|index| {
+                index.dev != dev || index.ino != ino || index.indexed_len > len
+            }) {
+                guard.remove(&hour);
+            }
+        }
+        None
     }
 
     fn save_hour_blocks(&self, file: &File, hour: u64, update: BlockUpdate) {
@@ -432,17 +449,6 @@ impl AccessLog {
                 min_ts = u64::MAX;
                 max_ts = 0;
             }
-        }
-        if !stopped && idx > block_start_line {
-            new_blocks.push(Block {
-                start_line: block_start_line,
-                end_line: idx,
-                start_offset: block_start_offset,
-                min_ts,
-                max_ts,
-            });
-            committed_len = stream.pos;
-            committed_lines = idx;
         }
         self.save_hour_blocks(
             stream.reader.get_ref(),
@@ -805,6 +811,81 @@ mod tests {
             first["entries"].as_array().unwrap().len()
                 + second["entries"].as_array().unwrap().len(),
             15
+        );
+    }
+
+    #[test]
+    fn block_index_tracks_appends_out_of_order_rollover_truncation_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AccessLog::open(dir.path().join("access")).unwrap();
+        let query_hosts = |since: u64, until: u64| -> Vec<String> {
+            let raw: serde_json::Value =
+                serde_json::from_slice(&log.query_json(since, until, 10_000, None).unwrap())
+                    .unwrap();
+            let decoded: Vec<AccessEntry> = serde_json::from_value(raw["entries"].clone()).unwrap();
+            decoded.into_iter().map(|item| item.host).collect()
+        };
+
+        // 1. Seed 2 full blocks (2,048 rows) + 52 tail rows in hour 1.
+        for i in 0..2_100u64 {
+            log.append(&entry(HOUR_MS + i * 100, &format!("h{i}.example")))
+                .unwrap();
+        }
+        // Populate the block index via a narrow window inside block 0.
+        assert_eq!(
+            query_hosts(HOUR_MS + 500, HOUR_MS + 700),
+            vec!["h5.example", "h6.example"]
+        );
+        assert_eq!(log.blocks.read().unwrap()[&HOUR_MS].blocks.len(), 2);
+
+        // 2. Append a newer entry AND an out-of-order entry whose timestamp falls inside
+        //    block 0's earlier window; query_json must return both immediately.
+        log.append(&entry(HOUR_MS + 2_100 * 100, "tail-new.example"))
+            .unwrap();
+        log.append(&entry(HOUR_MS + 550, "out-of-order.example"))
+            .unwrap();
+        assert_eq!(
+            query_hosts(HOUR_MS + 500, HOUR_MS + 700),
+            vec!["h5.example", "h6.example", "out-of-order.example"]
+        );
+        assert_eq!(
+            query_hosts(HOUR_MS + 2_100 * 100, HOUR_MS + 2_101 * 100),
+            vec!["tail-new.example"]
+        );
+        // Active tail was not fragmented into tiny partial blocks.
+        assert_eq!(log.blocks.read().unwrap()[&HOUR_MS].blocks.len(), 2);
+
+        // 3. Hour rollover into hour 2: cross-hour query sees entries from both hours.
+        log.append(&entry(2 * HOUR_MS + 50, "hour2.example"))
+            .unwrap();
+        assert_eq!(
+            query_hosts(HOUR_MS + 2_100 * 100, 2 * HOUR_MS + 100),
+            vec!["tail-new.example", "hour2.example"]
+        );
+
+        // 4. Truncate/shrink hour 1's file in place: stale block index must invalidate.
+        let hour1_path = log.log.file_for(HOUR_MS);
+        let replacement_short = format!(
+            "{}\n",
+            serde_json::to_string(&entry(HOUR_MS + 550, "truncated.example")).unwrap()
+        );
+        std::fs::write(&hour1_path, &replacement_short).unwrap();
+        assert_eq!(
+            query_hosts(HOUR_MS, HOUR_MS + HOUR_MS),
+            vec!["truncated.example"]
+        );
+
+        // 5. Replace hour 1's file via atomic rename (new inode): stale index invalidates.
+        let tmp = hour1_path.with_extension("tmp");
+        let replacement_renamed = format!(
+            "{}\n",
+            serde_json::to_string(&entry(HOUR_MS + 650, "replaced-inode.example")).unwrap()
+        );
+        std::fs::write(&tmp, &replacement_renamed).unwrap();
+        std::fs::rename(&tmp, &hour1_path).unwrap();
+        assert_eq!(
+            query_hosts(HOUR_MS, HOUR_MS + HOUR_MS),
+            vec!["replaced-inode.example"]
         );
     }
 }

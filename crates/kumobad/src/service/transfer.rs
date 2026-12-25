@@ -237,9 +237,6 @@ impl Service {
         let mut created_entries = Vec::with_capacity(metas.len());
         for (meta, child) in metas.into_iter().zip(children) {
             let entry = self.new_entry(meta.clone(), child, meta.stopped_at_ms.unwrap_or(0));
-            if fork {
-                self.mark_running(&entry);
-            }
             {
                 let mut sandbox = entry.sandbox.lock().await;
                 self.observe_async(&entry, &mut sandbox).await?;
@@ -251,6 +248,9 @@ impl Service {
             let mut entries = self.entries.write().await;
             for (meta, entry, _) in &created_entries {
                 entries.insert(meta.id.clone(), entry.clone());
+                if entry.last_state() == State::Running {
+                    self.mark_running(entry);
+                }
             }
         }
         for (meta, _, summary) in created_entries {

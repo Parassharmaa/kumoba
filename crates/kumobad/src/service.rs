@@ -222,20 +222,65 @@ impl Service {
     }
 
     pub(super) fn mark_running(&self, entry: &Arc<Entry>) {
-        if !entry.in_running.swap(true, Ordering::SeqCst) {
-            self.running_entries
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(entry.id.clone(), entry.clone());
+        if entry.in_running.load(Ordering::Acquire) {
+            return;
+        }
+        let mut running = self
+            .running_entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !entry.in_running.load(Ordering::Relaxed) {
+            running.insert(entry.id.clone(), entry.clone());
+            entry.in_running.store(true, Ordering::Release);
         }
     }
 
     pub(super) fn unmark_running(&self, entry: &Entry) {
-        if entry.in_running.swap(false, Ordering::SeqCst) {
-            self.running_entries
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&entry.id);
+        if !entry.in_running.load(Ordering::Acquire) {
+            return;
+        }
+        let mut running = self
+            .running_entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entry.in_running.load(Ordering::Relaxed) {
+            running.remove(&entry.id);
+            entry.in_running.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn assert_indexes_consistent(&self) {
+        let entries = self.entries.read().await;
+        entries.assert_consistent();
+        let running = self
+            .running_entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, entry) in running.iter() {
+            assert_eq!(id, &entry.id, "running_entries key mismatch");
+            assert!(
+                entries.get(id).is_some(),
+                "running_entries contains orphan {id} missing from entries"
+            );
+            assert!(
+                entry.in_running.load(Ordering::Acquire),
+                "running_entries contains {id} with in_running=false"
+            );
+        }
+        for (id, entry) in entries.iter() {
+            let flagged = entry.in_running.load(Ordering::Acquire);
+            assert_eq!(
+                flagged,
+                running.contains_key(id),
+                "in_running flag drifted from running_entries for {id}"
+            );
+            if entry.last_state() == State::Running {
+                assert!(
+                    flagged,
+                    "entry {id} has last_state=Running but is missing from running_entries"
+                );
+            }
         }
     }
 
@@ -1086,14 +1131,12 @@ impl Service {
             apply_update(&mut next, &request);
             self.save_meta_async(id, &next, &previous).await?;
             let labels_changed = request.labels.is_some() && previous.labels != next.labels;
-            *entry.meta.lock().expect("meta lock") = next.clone();
             if labels_changed {
-                self.entries.write().await.update_labels(
-                    id,
-                    entry.created_at_ms,
-                    &previous.labels,
-                    &next.labels,
-                );
+                let mut entries = self.entries.write().await;
+                *entry.meta.lock().expect("meta lock") = next.clone();
+                entries.update_labels(id, entry.created_at_ms, &previous.labels, &next.labels);
+            } else {
+                *entry.meta.lock().expect("meta lock") = next.clone();
             }
             drop(sandbox);
             return Ok(Updated {
@@ -1132,6 +1175,7 @@ impl Service {
         self.save_meta_async(id, &next, &previous).await?;
         let switched = if request.drop_unreachable_secrets {
             self.drop_unreachable(id, entry, &mut sandbox, policy)
+                .await
                 .map(|(revoked, names)| (revoked, Some(names)))
         } else {
             sandbox
@@ -1142,21 +1186,12 @@ impl Service {
         let (dropped_secrets, revoked) = match switched {
             Ok((revoked, dropped)) => {
                 let labels_changed = request.labels.is_some() && previous.labels != next.labels;
-                *entry.meta.lock().expect("meta lock") = next.clone();
-                let dropped_nonempty = dropped.as_ref().is_some_and(|names| !names.is_empty());
-                if labels_changed || dropped_nonempty {
+                if labels_changed {
                     let mut entries = self.entries.write().await;
-                    if labels_changed {
-                        entries.update_labels(
-                            id,
-                            entry.created_at_ms,
-                            &previous.labels,
-                            &next.labels,
-                        );
-                    }
-                    if let Some(names) = dropped.as_ref().filter(|names| !names.is_empty()) {
-                        entries.remove_secret_names(id, names);
-                    }
+                    *entry.meta.lock().expect("meta lock") = next.clone();
+                    entries.update_labels(id, entry.created_at_ms, &previous.labels, &next.labels);
+                } else {
+                    *entry.meta.lock().expect("meta lock") = next.clone();
                 }
                 (dropped, revoked)
             }

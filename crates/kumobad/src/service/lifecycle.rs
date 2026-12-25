@@ -460,17 +460,19 @@ impl Service {
         entry.set_last_state(State::Deleted);
         self.unmark_running(entry);
         self.record_deleted_async(entry, reason).await;
-        let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
-        let secret_names: Vec<String> = secrets.keys().cloned().collect();
+        let secrets = {
+            let mut entries = self.entries.write().await;
+            let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
+            let secret_names: Vec<&str> = secrets.keys().map(String::as_str).collect();
+            if !secret_names.is_empty() {
+                entries.remove_secret_names(id, &secret_names);
+            }
+            entries.remove(id);
+            secrets
+        };
         for (secret, _) in secrets.into_values() {
             let _ = self.store.delete(secret);
         }
-        let mut entries = self.entries.write().await;
-        if !secret_names.is_empty() {
-            entries.remove_secret_names(id, &secret_names);
-        }
-        entries.remove(id);
-        drop(entries);
         let _ = std::fs::remove_file(self.meta_path(id));
     }
 
@@ -519,17 +521,19 @@ impl Service {
             self.unmark_running(&entry);
         }
         self.record_deleted_async(&entry, None).await;
-        let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
-        let secret_names: Vec<String> = secrets.keys().cloned().collect();
+        let secrets = {
+            let mut entries = self.entries.write().await;
+            let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
+            let secret_names: Vec<&str> = secrets.keys().map(String::as_str).collect();
+            if !secret_names.is_empty() {
+                entries.remove_secret_names(id, &secret_names);
+            }
+            secrets
+        };
         for (secret, _) in secrets.into_values() {
             self.store.delete(secret)?;
         }
-        let mut entries = self.entries.write().await;
-        if !secret_names.is_empty() {
-            entries.remove_secret_names(id, &secret_names);
-        }
-        entries.remove(id);
-        drop(entries);
+        self.entries.write().await.remove(id);
         match std::fs::remove_file(self.meta_path(id)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),

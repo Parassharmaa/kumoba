@@ -197,26 +197,70 @@ pub struct Page {
     pub gap: bool,
 }
 
+struct SyncWaiter {
+    done: Arc<(Mutex<bool>, Condvar)>,
+    notified: bool,
+}
+
+impl SyncWaiter {
+    fn new(done: Arc<(Mutex<bool>, Condvar)>) -> Self {
+        Self {
+            done,
+            notified: false,
+        }
+    }
+
+    fn wake(&mut self) {
+        if !self.notified {
+            self.notified = true;
+            let (lock, cv) = &*self.done;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = true;
+            cv.notify_all();
+        }
+    }
+}
+
+impl Drop for SyncWaiter {
+    fn drop(&mut self) {
+        self.wake();
+    }
+}
+
 enum Waiter {
-    Sync(Arc<(Mutex<bool>, Condvar)>),
+    Sync(SyncWaiter),
     Async(tokio::sync::oneshot::Sender<()>),
 }
 
 impl Waiter {
     fn notify(self) {
         match self {
-            Self::Sync(done) => {
-                let (lock, cv) = &*done;
-                let mut guard = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *guard = true;
-                cv.notify_one();
-            }
+            Self::Sync(mut waiter) => waiter.wake(),
             Self::Async(sender) => {
                 let _ = sender.send(());
             }
         }
+    }
+}
+
+struct WriterGuard<'a> {
+    queue: &'a (Mutex<WriteQueue>, Condvar),
+}
+
+impl Drop for WriterGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.queue;
+        let drained: VecDeque<WriteOp> = {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            cv.notify_all();
+            std::mem::take(&mut guard.ops)
+        };
+        drop(drained);
     }
 }
 
@@ -375,6 +419,7 @@ fn process_one(log: &HourlyLog, dropped: &mut BTreeMap<String, Event>, op: Write
 }
 
 fn writer_loop(log: &HourlyLog, queue: &(Mutex<WriteQueue>, Condvar)) {
+    let _guard = WriterGuard { queue };
     let mut dropped: BTreeMap<String, Event> = BTreeMap::new();
     let mut batch: VecDeque<WriteOp> = VecDeque::new();
     let mut serialized: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -490,13 +535,18 @@ impl EventLog {
         let mut queue = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.closed {
+            drop(queue);
+            drop(op);
+            return;
+        }
         queue.ops.push_back(op);
         cv.notify_one();
     }
 
     fn submit_sync(&self, make_op: impl FnOnce(Waiter) -> WriteOp) {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
-        self.enqueue(make_op(Waiter::Sync(done.clone())));
+        self.enqueue(make_op(Waiter::Sync(SyncWaiter::new(done.clone()))));
         let (lock, cv) = &*done;
         let mut finished = lock
             .lock()
@@ -1051,5 +1101,124 @@ mod tests {
         let all = reopened.page(None, 1000).unwrap();
         assert_eq!(all.events.len(), 200);
         assert!(!all.truncated);
+    }
+
+    #[tokio::test]
+    async fn io_errors_and_dropped_callers_never_hang() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let log = Arc::new(EventLog::open(path.clone()).unwrap());
+
+        // 1. Read-only directory triggers I/O errors on concurrent batch writes:
+        //    no caller hangs and all dropped events are tallied once writable again.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut tasks = Vec::new();
+        for i in 0..8u64 {
+            let log = log.clone();
+            tasks.push(tokio::spawn(async move {
+                log.record_async(
+                    Event::new(EventKind::Created, "ro-sbx", BTreeMap::new(), HOUR_MS + i),
+                    HOUR_MS + i,
+                )
+                .await;
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        })
+        .await
+        .expect("callers must not hang on read-only event dir");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        log.flush_dropped_async(HOUR_MS + 100).await;
+        let recovered = log.page(None, 20).unwrap();
+        assert_eq!(recovered.events.len(), 1);
+        assert_eq!(recovered.events[0].kind, EventKind::Dropped);
+        assert_eq!(recovered.events[0].dropped, 8);
+
+        // 2. Dropping async record futures mid-wait must not stall or break other callers.
+        for i in 0..16u64 {
+            let fut = log.record_async(
+                Event::new(
+                    EventKind::Started,
+                    &format!("dropped-fut-{i}"),
+                    BTreeMap::new(),
+                    HOUR_MS + 200 + i,
+                ),
+                HOUR_MS + 200 + i,
+            );
+            let _ = tokio::time::timeout(Duration::ZERO, fut).await;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            log.record_async(
+                Event::new(
+                    EventKind::Deleted,
+                    "survivor",
+                    BTreeMap::new(),
+                    HOUR_MS + 300,
+                ),
+                HOUR_MS + 300,
+            ),
+        )
+        .await
+        .expect("subsequent caller must complete after dropped futures");
+        let after_drops = log.page(None, 100).unwrap();
+        assert!(
+            after_drops
+                .events
+                .iter()
+                .any(|event| event.sandbox_id == "survivor")
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_writer_never_hangs_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(EventLog::open(dir.path().join("events")).unwrap());
+        {
+            let (lock, cv) = &*log.queue;
+            lock.lock().unwrap().closed = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = log.writer.lock().unwrap().take() {
+            handle.join().unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            log.record_async(
+                Event::new(
+                    EventKind::Created,
+                    "after-exit-async",
+                    BTreeMap::new(),
+                    HOUR_MS + 400,
+                ),
+                HOUR_MS + 400,
+            ),
+        )
+        .await
+        .expect("async caller must not hang when writer has exited");
+        let log_for_sync = log.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                log_for_sync.record(
+                    Event::new(
+                        EventKind::Created,
+                        "after-exit-sync",
+                        BTreeMap::new(),
+                        HOUR_MS + 401,
+                    ),
+                    HOUR_MS + 401,
+                );
+            }),
+        )
+        .await
+        .expect("sync caller must not hang when writer has exited")
+        .unwrap();
     }
 }

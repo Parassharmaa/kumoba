@@ -103,6 +103,15 @@ impl Registry {
                     .insert(key.clone());
             }
         }
+        {
+            let secrets = entry.secrets.lock().expect("secrets lock");
+            for name in secrets.keys() {
+                self.secrets
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
         self.entries.insert(id, entry);
     }
 
@@ -119,6 +128,13 @@ impl Registry {
         };
         for pair in &labels {
             self.remove_label_key(pair, &key);
+        }
+        let secret_names: Vec<String> = {
+            let secrets = entry.secrets.lock().expect("secrets lock");
+            secrets.keys().cloned().collect()
+        };
+        if !secret_names.is_empty() {
+            self.remove_secret_names(id, &secret_names);
         }
         Some(entry)
     }
@@ -258,6 +274,62 @@ impl Registry {
             }
         }
         (result, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_consistent(&self) {
+        assert_eq!(
+            self.created.len(),
+            self.entries.len(),
+            "created index length drifted from entries"
+        );
+        let mut expected_labels: HashMap<(String, String), BTreeSet<OrderKey>> = HashMap::new();
+        let mut expected_secrets: HashMap<String, HashSet<String>> = HashMap::new();
+        for (id, entry) in &self.entries {
+            assert_eq!(id, &entry.id, "entry key mismatch");
+            let key = (Reverse(entry.created_at_ms), id.clone());
+            assert!(
+                self.created.contains(&key),
+                "missing entry {id} from created index"
+            );
+            {
+                let meta = entry.meta.lock().expect("meta lock");
+                assert_eq!(
+                    entry.created_at_ms, meta.created_at_ms,
+                    "created_at_ms drifted for {id}"
+                );
+                for (k, v) in &meta.labels {
+                    expected_labels
+                        .entry((k.clone(), v.clone()))
+                        .or_default()
+                        .insert(key.clone());
+                }
+            }
+            {
+                let secrets = entry.secrets.lock().expect("secrets lock");
+                for name in secrets.keys() {
+                    expected_secrets
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(id.clone());
+                }
+            }
+        }
+        for (Reverse(ts), id) in &self.created {
+            let entry = self
+                .entries
+                .get(id)
+                .unwrap_or_else(|| panic!("orphan {id} in created index"));
+            assert_eq!(entry.created_at_ms, *ts, "created index timestamp mismatch");
+        }
+        assert_eq!(
+            self.labels, expected_labels,
+            "label secondary index drifted from entries"
+        );
+        assert_eq!(
+            self.secrets, expected_secrets,
+            "secret secondary index drifted from entries"
+        );
     }
 }
 
