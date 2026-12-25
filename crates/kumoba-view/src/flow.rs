@@ -5,6 +5,7 @@ use std::time::Duration;
 const MIN_RATE: f64 = 400_000.0;
 const START_RATE: f64 = 10_000_000.0;
 const BURST: f64 = 0.25;
+const MAX_DEBT: f64 = 1.0;
 const HISTORY: Duration = Duration::from_secs(10);
 const RECENT: usize = 3;
 const CUT: f64 = 0.8;
@@ -49,8 +50,12 @@ impl Flow {
     fn refill(&mut self, now: Duration) {
         let elapsed = now.saturating_sub(self.updated).as_secs_f64();
         self.updated = now;
-        let limit = self.rate / 8.0 * BURST;
-        self.tokens = (self.rate / 8.0).mul_add(elapsed, self.tokens).min(limit);
+        let bytes_per_sec = self.rate / 8.0;
+        let limit = bytes_per_sec * BURST;
+        let floor = -(bytes_per_sec * MAX_DEBT);
+        self.tokens = bytes_per_sec
+            .mul_add(elapsed, self.tokens)
+            .clamp(floor, limit);
     }
 
     #[cfg(test)]
@@ -84,7 +89,8 @@ impl Flow {
 
     #[allow(clippy::cast_precision_loss)]
     pub fn sent(&mut self, bytes: usize, limited: bool) {
-        self.tokens -= bytes as f64;
+        let floor = -(self.rate / 8.0 * MAX_DEBT);
+        self.tokens = (self.tokens - bytes as f64).max(floor);
         self.limited |= limited;
     }
 
@@ -203,5 +209,33 @@ mod tests {
         }
         assert!(near.window() <= 3);
         assert!(far.window() >= 10);
+    }
+
+    #[test]
+    fn a_large_keyframe_on_a_slow_link_does_not_freeze_for_many_seconds() {
+        for mbps in [1, 2, 4] {
+            let mut flow = Flow::new(mbps, 60, Duration::ZERO);
+            assert!(flow.budget(Duration::ZERO).is_some());
+            flow.sent(1_600_000, false);
+            assert!(flow.budget(MS * 10).is_none());
+            assert!(flow.wait() <= Duration::from_secs(1));
+            assert!(flow.budget(MS * 1050).is_some());
+        }
+    }
+
+    #[test]
+    fn a_rate_cut_while_in_debt_keeps_the_wait_bounded() {
+        let mut flow = Flow::new(8, 60, Duration::ZERO);
+        for step in 0..10 {
+            flow.acked(MS * 20, MS * 16 * step);
+        }
+        let at = MS * 200;
+        assert!(flow.budget(at).is_some());
+        flow.sent(1_500_000, false);
+        for step in 1..=6 {
+            flow.acked(MS * 250, at + MS * 50 * step);
+        }
+        assert!(flow.rate() < 8_000_000.0);
+        assert!(flow.wait() <= Duration::from_secs(1));
     }
 }

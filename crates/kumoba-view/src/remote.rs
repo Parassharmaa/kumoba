@@ -131,23 +131,79 @@ impl Drop for Shared {
     }
 }
 
+const DIFF_CHUNK: usize = 16;
+
+#[inline]
+fn chunk_differs(was: &[u32; DIFF_CHUNK], now: &[u32; DIFF_CHUNK]) -> bool {
+    let mut diff = 0u32;
+    for i in 0..DIFF_CHUNK {
+        diff |= was[i] ^ (now[i] & COLOUR);
+    }
+    diff != 0
+}
+
+fn first_diff(was: &[u32], now: &[u32]) -> Option<usize> {
+    let (was_chunks, was_tail) = was.as_chunks::<DIFF_CHUNK>();
+    let (now_chunks, now_tail) = now.as_chunks::<DIFF_CHUNK>();
+    for (chunk_idx, (w, n)) in was_chunks.iter().zip(now_chunks).enumerate() {
+        if chunk_differs(w, n) {
+            let offset = w
+                .iter()
+                .zip(n)
+                .position(|(&a, &b)| a != b & COLOUR)
+                .unwrap_or(0);
+            return Some(chunk_idx * DIFF_CHUNK + offset);
+        }
+    }
+    was_tail
+        .iter()
+        .zip(now_tail)
+        .position(|(&a, &b)| a != b & COLOUR)
+        .map(|offset| was_chunks.len() * DIFF_CHUNK + offset)
+}
+
+fn last_diff(was: &[u32], now: &[u32]) -> Option<usize> {
+    let (was_chunks, was_tail) = was.as_chunks::<DIFF_CHUNK>();
+    let (now_chunks, now_tail) = now.as_chunks::<DIFF_CHUNK>();
+    if let Some(offset) = was_tail
+        .iter()
+        .zip(now_tail)
+        .rposition(|(&a, &b)| a != b & COLOUR)
+    {
+        return Some(was_chunks.len() * DIFF_CHUNK + offset);
+    }
+    for (chunk_idx, (w, n)) in was_chunks.iter().zip(now_chunks).enumerate().rev() {
+        if chunk_differs(w, n) {
+            let offset = w
+                .iter()
+                .zip(n)
+                .rposition(|(&a, &b)| a != b & COLOUR)
+                .unwrap_or(0);
+            return Some(chunk_idx * DIFF_CHUNK + offset);
+        }
+    }
+    None
+}
+
 pub fn changed(old: &mut [u32], new: &[u32], width: usize) -> Rect {
+    if width == 0 {
+        return NOTHING;
+    }
     let (mut top, mut bottom, mut left, mut right) = (usize::MAX, 0, usize::MAX, 0);
     for (row, (was, now)) in old
         .chunks_exact_mut(width)
         .zip(new.chunks_exact(width))
         .enumerate()
     {
-        let differs = |(a, b): (&u32, &u32)| *a != *b & COLOUR;
-        let Some(first) = was.iter().zip(now).position(differs) else {
+        let Some(first) = first_diff(was, now) else {
             continue;
         };
-        let last = was.iter().zip(now).rposition(differs).unwrap_or(first);
+        let last = first + last_diff(&was[first..], &now[first..]).unwrap_or(0);
         top = top.min(row);
         bottom = row;
         left = left.min(first);
         right = right.max(last);
-        for (kept, seen) in was.iter_mut().zip(now) {
+        for (kept, seen) in was[first..=last].iter_mut().zip(&now[first..=last]) {
             *kept = *seen & COLOUR;
         }
     }
@@ -1170,5 +1226,34 @@ mod tests {
         );
         assert_eq!(old, new);
         assert_eq!(changed(&mut old, &new, 8), NOTHING);
+    }
+
+    #[test]
+    fn changed_handles_unaligned_widths_chunk_boundaries_and_partial_rows() {
+        assert_eq!(changed(&mut [], &[], 0), NOTHING);
+        for width in [1usize, 7, 15, 16, 17, 31, 32, 33, 65] {
+            let height = 5;
+            let mut old = vec![0x0011_2233u32; width * height];
+            let mut new = vec![0xff11_2233u32; width * height];
+            assert_eq!(changed(&mut old, &new, width), NOTHING);
+
+            // Change one pixel at the very start of row 1 and one at the very end of row 3
+            new[width] = 0xaa44_5566;
+            new[3 * width + width - 1] = 0xbb77_8899;
+            let area = changed(&mut old, &new, width);
+            assert_eq!(
+                area,
+                Rect {
+                    x: 0,
+                    y: 1,
+                    width,
+                    height: 3,
+                }
+            );
+            assert_eq!(old[width], 0x0044_5566);
+            assert_eq!(old[3 * width + width - 1], 0x0077_8899);
+            assert!(old.iter().all(|pixel| pixel >> 24 == 0));
+            assert_eq!(changed(&mut old, &new, width), NOTHING);
+        }
     }
 }

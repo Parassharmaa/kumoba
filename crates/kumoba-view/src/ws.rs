@@ -154,10 +154,27 @@ impl Reader {
     }
 }
 
+const MAX_HEAD: usize = 32;
+const MAX_SPARE: usize = 8;
+const MAX_RETAINED_CAPACITY: usize = 2 * 1024 * 1024;
+
+struct Outbound {
+    head: [u8; MAX_HEAD],
+    head_len: usize,
+    body: Vec<u8>,
+}
+
+impl Outbound {
+    fn len(&self) -> usize {
+        self.head_len + self.body.len()
+    }
+}
+
 #[derive(Default)]
 pub struct Writer {
-    queue: VecDeque<Vec<u8>>,
-    pong: Option<Vec<u8>>,
+    queue: VecDeque<Outbound>,
+    pong: Option<Outbound>,
+    spare: Vec<Vec<u8>>,
     offset: usize,
     queued: usize,
 }
@@ -167,28 +184,129 @@ impl Writer {
         self.frame(0x2, payload);
     }
 
+    pub fn take_buffer(&mut self) -> Vec<u8> {
+        let Some((best, _)) = self
+            .spare
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, buf)| buf.capacity())
+        else {
+            return Vec::new();
+        };
+        let mut buf = self.spare.swap_remove(best);
+        buf.clear();
+        buf
+    }
+
+    pub fn push_owned(&mut self, prefix: &[u8], body: Vec<u8>) {
+        let total_payload = prefix.len() + body.len();
+        let (header, used) = frame_header(0x2, total_payload);
+        let head_len = used + prefix.len();
+        if head_len <= MAX_HEAD {
+            let mut head = [0u8; MAX_HEAD];
+            head[..used].copy_from_slice(&header[..used]);
+            head[used..head_len].copy_from_slice(prefix);
+            let outbound = Outbound {
+                head,
+                head_len,
+                body,
+            };
+            self.queued += outbound.len();
+            self.queue.push_back(outbound);
+        } else {
+            let mut merged = self.acquire(total_payload);
+            merged.extend_from_slice(prefix);
+            merged.extend_from_slice(&body);
+            self.recycle(body);
+            let mut head = [0u8; MAX_HEAD];
+            head[..used].copy_from_slice(&header[..used]);
+            let outbound = Outbound {
+                head,
+                head_len: used,
+                body: merged,
+            };
+            self.queued += outbound.len();
+            self.queue.push_back(outbound);
+        }
+    }
+
     pub fn ping(&mut self) {
         self.frame(0x9, &[]);
     }
 
     pub fn pong(&mut self, payload: &[u8]) {
         let payload = &payload[..payload.len().min(MAX_CONTROL)];
-        let (header, used) = frame_header(0xa, payload.len());
-        let mut frame = header[..used].to_vec();
-        frame.extend_from_slice(payload);
-        self.queued += frame.len();
-        if let Some(waiting) = self.pong.replace(frame) {
+        let outbound = self.build(0xa, payload);
+        self.queued += outbound.len();
+        if let Some(waiting) = self.pong.replace(outbound) {
             self.queued -= waiting.len();
+            self.recycle(waiting.body);
+        }
+    }
+
+    fn build(&mut self, opcode: u8, payload: &[u8]) -> Outbound {
+        let (header, used) = frame_header(opcode, payload.len());
+        let mut head = [0u8; MAX_HEAD];
+        head[..used].copy_from_slice(&header[..used]);
+        if used + payload.len() <= MAX_HEAD {
+            let head_len = used + payload.len();
+            head[used..head_len].copy_from_slice(payload);
+            Outbound {
+                head,
+                head_len,
+                body: Vec::new(),
+            }
+        } else {
+            let mut body = self.acquire(payload.len());
+            body.extend_from_slice(payload);
+            Outbound {
+                head,
+                head_len: used,
+                body,
+            }
         }
     }
 
     fn frame(&mut self, opcode: u8, payload: &[u8]) {
-        let (header, used) = frame_header(opcode, payload.len());
-        let mut frame = Vec::with_capacity(used + payload.len());
-        frame.extend_from_slice(&header[..used]);
-        frame.extend_from_slice(payload);
-        self.queued += frame.len();
-        self.queue.push_back(frame);
+        let outbound = self.build(opcode, payload);
+        self.queued += outbound.len();
+        self.queue.push_back(outbound);
+    }
+
+    fn acquire(&mut self, needed: usize) -> Vec<u8> {
+        let mut best_fit: Option<(usize, usize)> = None;
+        let mut largest: Option<(usize, usize)> = None;
+        for (index, buf) in self.spare.iter().enumerate() {
+            let cap = buf.capacity();
+            if cap >= needed && best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
+                best_fit = Some((index, cap));
+            }
+            if largest.is_none_or(|(_, max_cap)| cap > max_cap) {
+                largest = Some((index, cap));
+            }
+        }
+        if let Some((index, _)) = best_fit {
+            let mut buf = self.spare.swap_remove(index);
+            buf.clear();
+            buf
+        } else if let Some((index, _)) = largest {
+            let mut buf = self.spare.swap_remove(index);
+            buf.clear();
+            buf.reserve(needed);
+            buf
+        } else {
+            Vec::with_capacity(needed)
+        }
+    }
+
+    fn recycle(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0
+            && buf.capacity() <= MAX_RETAINED_CAPACITY
+            && self.spare.len() < MAX_SPARE
+        {
+            buf.clear();
+            self.spare.push(buf);
+        }
     }
 
     pub fn queued(&self) -> usize {
@@ -205,13 +323,26 @@ impl Writer {
             let Some(front) = self.queue.front() else {
                 return Ok(());
             };
-            match stream.write(&front[self.offset..]) {
+            let result = if self.offset < front.head_len {
+                let head_rem = &front.head[self.offset..front.head_len];
+                if front.body.is_empty() {
+                    stream.write(head_rem)
+                } else {
+                    let slices = [io::IoSlice::new(head_rem), io::IoSlice::new(&front.body)];
+                    stream.write_vectored(&slices)
+                }
+            } else {
+                stream.write(&front.body[self.offset - front.head_len..])
+            };
+            match result {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(count) => {
                     self.offset += count;
                     self.queued -= count;
                     if self.offset == front.len() {
-                        self.queue.pop_front();
+                        if let Some(done) = self.queue.pop_front() {
+                            self.recycle(done.body);
+                        }
                         self.offset = 0;
                     }
                 }
@@ -470,5 +601,63 @@ mod tests {
         expected.extend_from_slice(&[0x89, 0x00]);
         assert_eq!(sent, expected);
         assert_eq!(writer.queued(), 0);
+    }
+
+    #[test]
+    fn push_owned_frames_exact_wire_bytes_across_sizes_partial_writes_and_recycles() {
+        struct TrickleWrite {
+            sent: Vec<u8>,
+            limit: usize,
+        }
+        impl Write for TrickleWrite {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.limit == 0 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let count = data.len().min(self.limit);
+                self.limit -= count;
+                self.sent.extend_from_slice(&data[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = Writer::default();
+        let prefix = [2u8, 1, 0, 0, 0, 9, 8, 7, 6, 5, 4, 3, 2];
+        for size in [10usize, 300, 70_000] {
+            let mut body = writer.take_buffer();
+            body.extend((0..size).map(|i| (i & 0xff) as u8));
+            let expected_body = body.clone();
+            writer.push_owned(&prefix, body);
+
+            let mut out = TrickleWrite {
+                sent: Vec::new(),
+                limit: 0,
+            };
+            while writer.queued() > 0 {
+                out.limit = 7;
+                writer.flush(&mut out).unwrap();
+            }
+
+            let (header, used) = frame_header(0x2, prefix.len() + expected_body.len());
+            let mut expected = Vec::with_capacity(used + prefix.len() + expected_body.len());
+            expected.extend_from_slice(&header[..used]);
+            expected.extend_from_slice(&prefix);
+            expected.extend_from_slice(&expected_body);
+            assert_eq!(out.sent, expected);
+        }
+
+        let recycled = writer.take_buffer();
+        assert!(recycled.capacity() >= 70_000);
+        assert_eq!(recycled.len(), 0);
+
+        // Oversized buffers are dropped rather than retained indefinitely
+        writer.push_owned(&prefix, vec![0u8; MAX_RETAINED_CAPACITY + 1024]);
+        let mut sink = Vec::new();
+        writer.flush(&mut sink).unwrap();
+        assert_eq!(writer.queued(), 0);
+        assert_eq!(writer.take_buffer().capacity(), 0);
     }
 }
