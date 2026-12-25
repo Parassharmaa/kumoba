@@ -20,6 +20,9 @@ serde_json.workspace = true
 tempfile.workspace = true
 vstd.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14", default-features = false, features = ["xtest"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 
