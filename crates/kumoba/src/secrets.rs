@@ -2,9 +2,12 @@ use crate::{EgressEndpoint, Error, HttpConnectPolicy, Result};
 use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use zeroize::Zeroizing;
 
@@ -71,9 +74,25 @@ impl fmt::Debug for SecretBackup {
     }
 }
 
+#[derive(Default)]
+struct StoreState {
+    records: HashMap<SecretId, Arc<StoredSecret>>,
+    names: HashSet<String>,
+    total_bytes: usize,
+    revision: u64,
+}
+
+impl StoreState {
+    fn bump_revision(&mut self, published: &AtomicU64) {
+        self.revision = self.revision.wrapping_add(1);
+        published.store(self.revision, Ordering::Release);
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct SecretStore {
-    records: Arc<RwLock<BTreeMap<SecretId, Arc<StoredSecret>>>>,
+    state: Arc<RwLock<StoreState>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for SecretStore {
@@ -146,7 +165,11 @@ impl SecretStore {
             return Err(invalid("at most 32 secret bindings are allowed"));
         }
         for name in names {
-            if !valid_name(name, false) || RESERVED.contains(&name.to_ascii_uppercase().as_str()) {
+            if !valid_name(name, false)
+                || RESERVED
+                    .iter()
+                    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+            {
                 return Err(invalid("invalid or reserved secret environment name"));
             }
         }
@@ -158,6 +181,14 @@ impl SecretStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.state.is_poisoned()
     }
 
     /// Creates and stores a new secret with the given `name`, `value`, and endpoint `scope`.
@@ -179,18 +210,12 @@ impl SecretStore {
         if !valid_name(&name, true) {
             return Err(invalid("invalid secret name"));
         }
-        let mut records = self.records.write().map_err(|_| poisoned())?;
-        if records.values().any(|record| record.metadata.name == name) {
+        let mut state = self.state.write().map_err(|_| poisoned())?;
+        if state.names.contains(&name) {
             return Err(invalid("secret name already exists"));
         }
-        if records.len() >= MAX_SECRETS
-            || records
-                .values()
-                .map(|record| record.value.0.len())
-                .sum::<usize>()
-                + value.0.len()
-                > MAX_VALUE_BYTES
-        {
+        let value_len = value.0.len();
+        if state.records.len() >= MAX_SECRETS || state.total_bytes + value_len > MAX_VALUE_BYTES {
             return Err(invalid("secret store capacity exceeded"));
         }
         let metadata = SecretMetadata {
@@ -200,13 +225,16 @@ impl SecretStore {
             revision: 1,
             scope,
         };
-        records.insert(
+        state.names.insert(metadata.name.clone());
+        state.total_bytes += value_len;
+        state.records.insert(
             metadata.id,
             Arc::new(StoredSecret {
                 metadata: metadata.clone(),
                 value: Arc::new(value),
             }),
         );
+        state.bump_revision(&self.revision);
         Ok(metadata)
     }
 
@@ -217,9 +245,10 @@ impl SecretStore {
     /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn get(&self, id: SecretId) -> Result<Option<SecretMetadata>> {
         Ok(self
-            .records
+            .state
             .read()
             .map_err(|_| poisoned())?
+            .records
             .get(&id)
             .map(|record| record.metadata.clone()))
     }
@@ -231,9 +260,10 @@ impl SecretStore {
     /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn list(&self) -> Result<Vec<SecretMetadata>> {
         Ok(self
-            .records
+            .state
             .read()
             .map_err(|_| poisoned())?
+            .records
             .values()
             .map(|record| record.metadata.clone())
             .collect())
@@ -246,18 +276,13 @@ impl SecretStore {
     /// Returns an error if the secret does not exist, store capacity or revision limit is
     /// exceeded, or the store lock is poisoned.
     pub fn rotate(&self, id: SecretId, value: SecretValue) -> Result<SecretMetadata> {
-        let mut records = self.records.write().map_err(|_| poisoned())?;
-        let current = records
+        let mut state = self.state.write().map_err(|_| poisoned())?;
+        let current = state
+            .records
             .get(&id)
             .ok_or_else(|| invalid("secret does not exist"))?;
-        if records
-            .values()
-            .map(|record| record.value.0.len())
-            .sum::<usize>()
-            - current.value.0.len()
-            + value.0.len()
-            > MAX_VALUE_BYTES
-        {
+        let next_total = state.total_bytes - current.value.0.len() + value.0.len();
+        if next_total > MAX_VALUE_BYTES {
             return Err(invalid("secret store capacity exceeded"));
         }
         let mut metadata = current.metadata.clone();
@@ -265,13 +290,15 @@ impl SecretStore {
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid("secret revision exhausted"))?;
-        records.insert(
+        state.total_bytes = next_total;
+        state.records.insert(
             id,
             Arc::new(StoredSecret {
                 metadata: metadata.clone(),
                 value: Arc::new(value),
             }),
         );
+        state.bump_revision(&self.revision);
         Ok(metadata)
     }
 
@@ -285,8 +312,9 @@ impl SecretStore {
         if scope.is_public_web() {
             return Err(invalid("secret scopes require exact endpoints"));
         }
-        let mut records = self.records.write().map_err(|_| poisoned())?;
-        let current = records
+        let mut state = self.state.write().map_err(|_| poisoned())?;
+        let current = state
+            .records
             .get(&id)
             .ok_or_else(|| invalid("secret does not exist"))?;
         let mut metadata = current.metadata.clone();
@@ -295,14 +323,15 @@ impl SecretStore {
             .checked_add(1)
             .ok_or_else(|| invalid("secret revision exhausted"))?;
         metadata.scope = scope;
-        let value = current.value.clone();
-        records.insert(
+        let value = Arc::clone(&current.value);
+        state.records.insert(
             id,
             Arc::new(StoredSecret {
                 metadata: metadata.clone(),
                 value,
             }),
         );
+        state.bump_revision(&self.revision);
         Ok(metadata)
     }
 
@@ -313,9 +342,10 @@ impl SecretStore {
     /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn backup(&self, id: SecretId) -> Result<Option<SecretBackup>> {
         Ok(self
-            .records
+            .state
             .read()
             .map_err(|_| poisoned())?
+            .records
             .get(&id)
             .cloned()
             .map(SecretBackup))
@@ -327,14 +357,16 @@ impl SecretStore {
     ///
     /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn restore(&self, backup: SecretBackup) -> Result<bool> {
-        let mut records = self.records.write().map_err(|_| poisoned())?;
-        Ok(match records.get_mut(&backup.0.metadata.id) {
-            Some(record) => {
-                *record = backup.0;
-                true
-            }
-            None => false,
-        })
+        let mut state = self.state.write().map_err(|_| poisoned())?;
+        let Some(record) = state.records.get_mut(&backup.0.metadata.id) else {
+            return Ok(false);
+        };
+        let old_len = record.value.0.len();
+        let new_len = backup.0.value.0.len();
+        *record = backup.0;
+        state.total_bytes = state.total_bytes - old_len + new_len;
+        state.bump_revision(&self.revision);
+        Ok(true)
     }
 
     /// Atomically applies a batch of secret creations and replacements.
@@ -344,18 +376,16 @@ impl SecretStore {
     /// Returns an error if any change is invalid, targets a missing or duplicate secret,
     /// exceeds store capacity, or the store lock is poisoned.
     pub fn apply(&self, changes: Vec<SecretChange>) -> Result<Vec<SecretId>> {
-        let mut records = self.records.write().map_err(|_| poisoned())?;
-        let mut bytes: usize = records.values().map(|record| record.value.0.len()).sum();
-        let mut count = records.len();
-        let mut names: BTreeSet<&str> = records
-            .values()
-            .map(|record| record.metadata.name.as_str())
-            .collect();
-        let mut replaced = BTreeSet::new();
+        let mut state = self.state.write().map_err(|_| poisoned())?;
+        let mut bytes = state.total_bytes;
+        let mut count = state.records.len();
+        let mut created_names = HashSet::new();
+        let mut replaced = HashSet::new();
         for change in &changes {
             match change {
                 SecretChange::Replace { id, value, scope } => {
-                    let current = records
+                    let current = state
+                        .records
                         .get(id)
                         .ok_or_else(|| invalid("secret does not exist"))?;
                     if scope.is_public_web() {
@@ -378,7 +408,7 @@ impl SecretStore {
                     if !valid_name(name, true) {
                         return Err(invalid("invalid secret name"));
                     }
-                    if !names.insert(name) {
+                    if state.names.contains(name.as_str()) || !created_names.insert(name.as_str()) {
                         return Err(invalid("secret name already exists"));
                     }
                     count += 1;
@@ -393,7 +423,7 @@ impl SecretStore {
         for change in changes {
             let record = match change {
                 SecretChange::Replace { id, value, scope } => {
-                    let mut metadata = records[&id].metadata.clone();
+                    let mut metadata = state.records[&id].metadata.clone();
                     metadata.revision += 1;
                     metadata.scope = scope;
                     StoredSecret {
@@ -401,19 +431,26 @@ impl SecretStore {
                         value: Arc::new(value),
                     }
                 }
-                SecretChange::Create { name, value, scope } => StoredSecret {
-                    metadata: SecretMetadata {
-                        id: SecretId(uuid::Uuid::new_v4()),
-                        name,
-                        placeholder: placeholder(),
-                        revision: 1,
-                        scope,
-                    },
-                    value: Arc::new(value),
-                },
+                SecretChange::Create { name, value, scope } => {
+                    state.names.insert(name.clone());
+                    StoredSecret {
+                        metadata: SecretMetadata {
+                            id: SecretId(uuid::Uuid::new_v4()),
+                            name,
+                            placeholder: placeholder(),
+                            revision: 1,
+                            scope,
+                        },
+                        value: Arc::new(value),
+                    }
+                }
             };
             ids.push(record.metadata.id);
-            records.insert(record.metadata.id, Arc::new(record));
+            state.records.insert(record.metadata.id, Arc::new(record));
+        }
+        state.total_bytes = bytes;
+        if !ids.is_empty() {
+            state.bump_revision(&self.revision);
         }
         Ok(ids)
     }
@@ -424,12 +461,14 @@ impl SecretStore {
     ///
     /// Returns [`Error::Io`] if the store lock is poisoned.
     pub fn delete(&self, id: SecretId) -> Result<bool> {
-        Ok(self
-            .records
-            .write()
-            .map_err(|_| poisoned())?
-            .remove(&id)
-            .is_some())
+        let mut state = self.state.write().map_err(|_| poisoned())?;
+        let Some(removed) = state.records.remove(&id) else {
+            return Ok(false);
+        };
+        state.names.remove(&removed.metadata.name);
+        state.total_bytes -= removed.value.0.len();
+        state.bump_revision(&self.revision);
+        Ok(true)
     }
 
     /// Validates that all bound secrets exist, have valid environment names, and have at least
@@ -445,9 +484,10 @@ impl SecretStore {
         policy: &HttpConnectPolicy,
     ) -> Result<()> {
         validate_names(bindings)?;
-        let records = self.records.read().map_err(|_| poisoned())?;
+        let state = self.state.read().map_err(|_| poisoned())?;
         for id in bindings.values() {
-            let record = records
+            let record = state
+                .records
                 .get(id)
                 .ok_or_else(|| invalid("secret binding refers to a missing secret"))?;
             if !reaches(record, policy) {
@@ -469,10 +509,10 @@ impl SecretStore {
         ids: impl IntoIterator<Item = SecretId>,
         network: &crate::Network,
     ) -> Result<BTreeSet<SecretId>> {
-        let records = self.records.read().map_err(|_| poisoned())?;
+        let state = self.state.read().map_err(|_| poisoned())?;
         Ok(ids
             .into_iter()
-            .filter(|id| match (records.get(id), network) {
+            .filter(|id| match (state.records.get(id), network) {
                 (Some(record), crate::Network::HttpConnect(policy)) => !reaches(record, policy),
                 _ => true,
             })
@@ -492,19 +532,36 @@ fn placeholder() -> String {
     )
 }
 
+struct BindingsState {
+    entries: BTreeMap<String, SecretId>,
+    valid_names: bool,
+    revision: u64,
+}
+
 #[derive(Clone)]
-pub(crate) struct LiveBindings(Arc<RwLock<BTreeMap<String, SecretId>>>);
+pub(crate) struct LiveBindings {
+    state: Arc<RwLock<BindingsState>>,
+    revision: Arc<AtomicU64>,
+}
 
 impl LiveBindings {
     pub(crate) fn new(bindings: BTreeMap<String, SecretId>) -> Self {
-        Self(Arc::new(RwLock::new(bindings)))
+        let valid_names = validate_names(&bindings).is_ok();
+        Self {
+            state: Arc::new(RwLock::new(BindingsState {
+                entries: bindings,
+                valid_names,
+                revision: 0,
+            })),
+            revision: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn poison(&self) {
-        let bindings = self.0.clone();
+        let state = Arc::clone(&self.state);
         let _ = std::thread::spawn(move || {
-            let _held = bindings.write();
+            let _held = state.write();
             panic!("poison the bindings");
         })
         .join();
@@ -512,15 +569,39 @@ impl LiveBindings {
 
     pub(crate) fn replace(&self, bindings: BTreeMap<String, SecretId>) -> Result<()> {
         validate_names(&bindings)?;
-        *self.0.write().map_err(|_| poisoned())? = bindings;
+        let mut state = self.state.write().map_err(|_| poisoned())?;
+        state.entries = bindings;
+        state.valid_names = true;
+        state.revision = state.revision.wrapping_add(1);
+        self.revision.store(state.revision, Ordering::Release);
         Ok(())
     }
+
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.state.is_poisoned()
+    }
+}
+
+const REQUEST_CACHE_CAPACITY: usize = 256;
+
+#[derive(Default)]
+struct RequestCache {
+    store_rev: u64,
+    bindings_rev: u64,
+    initialized: bool,
+    entries: BTreeMap<EgressEndpoint, Arc<RequestSecrets>>,
+    order: VecDeque<EgressEndpoint>,
 }
 
 #[derive(Clone)]
 pub(crate) struct SecretSession {
     store: SecretStore,
     bindings: LiveBindings,
+    cache: Arc<RwLock<RequestCache>>,
     #[cfg(test)]
     requests: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -530,6 +611,7 @@ impl SecretSession {
         Self {
             store,
             bindings,
+            cache: Arc::default(),
             #[cfg(test)]
             requests: Arc::default(),
         }
@@ -537,39 +619,78 @@ impl SecretSession {
 
     #[cfg(test)]
     pub(crate) fn requests(&self) -> usize {
-        self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        self.requests.load(Ordering::SeqCst)
     }
 
     pub(crate) fn environment(&self) -> Result<BTreeMap<String, String>> {
-        let bindings = self.bindings.0.read().map_err(|_| poisoned())?;
-        validate_names(&bindings)?;
-        let records = self.store.records.read().map_err(|_| poisoned())?;
+        let bindings = self.bindings.state.read().map_err(|_| poisoned())?;
+        if !bindings.valid_names {
+            validate_names(&bindings.entries)?;
+        }
+        let store = self.store.state.read().map_err(|_| poisoned())?;
         Ok(bindings
+            .entries
             .iter()
             .filter_map(|(name, id)| {
-                records
+                store
+                    .records
                     .get(id)
                     .map(|record| (name.clone(), record.metadata.placeholder.clone()))
             })
             .collect())
     }
 
-    pub(crate) fn request(&self, endpoint: &EgressEndpoint) -> Result<RequestSecrets> {
+    pub(crate) fn covers(&self, endpoint: &EgressEndpoint) -> Result<bool> {
+        let bindings = self.bindings.state.read().map_err(|_| poisoned())?;
+        if !bindings.valid_names {
+            validate_names(&bindings.entries)?;
+        }
+        let store = self.store.state.read().map_err(|_| poisoned())?;
+        Ok(bindings.entries.values().any(|id| {
+            store
+                .records
+                .get(id)
+                .is_some_and(|record| record.metadata.scope.allows(endpoint))
+        }))
+    }
+
+    pub(crate) fn request(&self, endpoint: &EgressEndpoint) -> Result<Arc<RequestSecrets>> {
         #[cfg(test)]
-        self.requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let bindings = self.bindings.0.read().map_err(|_| poisoned())?;
-        validate_names(&bindings)?;
-        let records = self.store.records.read().map_err(|_| poisoned())?;
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.bindings.is_poisoned() || self.store.is_poisoned() {
+            return Err(poisoned());
+        }
+        let fast_store_rev = self.store.revision();
+        let fast_bindings_rev = self.bindings.revision();
+        {
+            let cache = self.cache.read().map_err(|_| poisoned())?;
+            if cache.initialized
+                && cache.store_rev == fast_store_rev
+                && cache.bindings_rev == fast_bindings_rev
+                && let Some(cached) = cache.entries.get(endpoint)
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+
+        let bindings = self.bindings.state.read().map_err(|_| poisoned())?;
+        if !bindings.valid_names {
+            validate_names(&bindings.entries)?;
+        }
+        let bindings_rev = bindings.revision;
+        let store = self.store.state.read().map_err(|_| poisoned())?;
+        let store_rev = store.revision;
         let bound: Vec<_> = bindings
+            .entries
             .values()
             .copied()
             .collect::<BTreeSet<_>>()
             .iter()
-            .filter_map(|id| records.get(id).cloned())
+            .filter_map(|id| store.records.get(id).cloned())
             .collect();
-        drop(records);
+        drop(store);
         drop(bindings);
+
         let grants = grant::Grants::new(&bound, endpoint)
             .ok_or_else(|| invalid("secret matcher capacity exceeded"))?;
         let scrubber = matcher(bound.iter().map(|record| record.value.0.as_bytes()))?;
@@ -577,12 +698,46 @@ impl SecretSession {
             .iter()
             .map(|record| scrub::Borders::new(record.value.0.as_bytes()))
             .collect();
-        Ok(RequestSecrets {
+        let longest_value = bound
+            .iter()
+            .map(|record| record.value.0.len())
+            .max()
+            .unwrap_or(0);
+        let compiled = Arc::new(RequestSecrets {
             bound,
             grants,
             scrubber,
             scrub_borders,
-        })
+            longest_value,
+        });
+
+        let mut cache = self.cache.write().map_err(|_| poisoned())?;
+        if !cache.initialized
+            || (store_rev >= cache.store_rev
+                && bindings_rev >= cache.bindings_rev
+                && (store_rev != cache.store_rev || bindings_rev != cache.bindings_rev))
+        {
+            cache.entries.clear();
+            cache.order.clear();
+            cache.store_rev = store_rev;
+            cache.bindings_rev = bindings_rev;
+            cache.initialized = true;
+        }
+        if cache.store_rev == store_rev && cache.bindings_rev == bindings_rev {
+            if let Some(existing) = cache.entries.get(endpoint) {
+                return Ok(Arc::clone(existing));
+            }
+            if cache.entries.len() >= REQUEST_CACHE_CAPACITY
+                && let Some(evicted) = cache.order.pop_front()
+            {
+                cache.entries.remove(&evicted);
+            }
+            cache.order.push_back(endpoint.clone());
+            cache
+                .entries
+                .insert(endpoint.clone(), Arc::clone(&compiled));
+        }
+        Ok(compiled)
     }
 }
 
@@ -601,9 +756,11 @@ pub(crate) struct RequestSecrets {
     grants: grant::Grants,
     scrubber: Option<AhoCorasick>,
     scrub_borders: Vec<scrub::Borders>,
+    longest_value: usize,
 }
 
 impl RequestSecrets {
+    #[allow(dead_code)]
     pub(crate) fn authorizes_any(&self) -> bool {
         self.grants.authorizes_any()
     }
@@ -615,28 +772,41 @@ impl RequestSecrets {
     }
 
     pub(crate) fn scrub(&self, bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
-        transform(
-            bytes,
-            limit,
-            self.scrubber.as_ref(),
-            &self.values(),
-            &self.scrub_borders,
-            &self.placeholders(),
-        )
+        self.with_scrub_slices(|values, placeholders| {
+            transform(
+                bytes,
+                limit,
+                self.scrubber.as_ref(),
+                values,
+                &self.scrub_borders,
+                placeholders,
+            )
+        })
     }
 
-    fn values(&self) -> Vec<&[u8]> {
-        self.bound
-            .iter()
-            .map(|record| record.value.0.as_bytes())
-            .collect()
-    }
-
-    fn placeholders(&self) -> Vec<&[u8]> {
-        self.bound
-            .iter()
-            .map(|record| record.metadata.placeholder.as_bytes())
-            .collect()
+    fn with_scrub_slices<R>(&self, f: impl FnOnce(&[&[u8]], &[&[u8]]) -> R) -> R {
+        let len = self.bound.len();
+        if len <= MAX_BINDINGS {
+            let mut values: [&[u8]; MAX_BINDINGS] = [b""; MAX_BINDINGS];
+            let mut placeholders: [&[u8]; MAX_BINDINGS] = [b""; MAX_BINDINGS];
+            for (index, record) in self.bound.iter().enumerate() {
+                values[index] = record.value.0.as_bytes();
+                placeholders[index] = record.metadata.placeholder.as_bytes();
+            }
+            f(&values[..len], &placeholders[..len])
+        } else {
+            let values: Vec<&[u8]> = self
+                .bound
+                .iter()
+                .map(|record| record.value.0.as_bytes())
+                .collect();
+            let placeholders: Vec<&[u8]> = self
+                .bound
+                .iter()
+                .map(|record| record.metadata.placeholder.as_bytes())
+                .collect();
+            f(&values, &placeholders)
+        }
     }
 }
 
@@ -649,8 +819,7 @@ pub(crate) struct StreamScrubber {
 
 impl StreamScrubber {
     pub(crate) fn new(secrets: Arc<RequestSecrets>) -> Self {
-        let longest = secrets.values().iter().map(|value| value.len()).max();
-        let capacity = 3 * longest.unwrap_or(0) + STREAM_CHUNK_LIMIT;
+        let capacity = 3 * secrets.longest_value + STREAM_CHUNK_LIMIT;
         Self {
             secrets,
             stream: scrub::Stream::new(capacity),
@@ -661,27 +830,31 @@ impl StreamScrubber {
         if chunk.len() > STREAM_CHUNK_LIMIT {
             return Err(invalid("secret stream chunk exceeds limit"));
         }
-        self.stream
-            .push(
-                self.secrets.scrubber.as_ref(),
-                &self.secrets.values(),
-                &self.secrets.scrub_borders,
-                &self.secrets.placeholders(),
-                chunk,
-                limit,
-            )
+        self.secrets
+            .with_scrub_slices(|values, placeholders| {
+                self.stream.push(
+                    self.secrets.scrubber.as_ref(),
+                    values,
+                    &self.secrets.scrub_borders,
+                    placeholders,
+                    chunk,
+                    limit,
+                )
+            })
             .ok_or_else(|| invalid("secret stream output exceeds limit"))
     }
 
     pub(crate) fn finish(self, limit: usize) -> Result<Vec<u8>> {
-        self.stream
-            .finish(
-                self.secrets.scrubber.as_ref(),
-                &self.secrets.values(),
-                &self.secrets.scrub_borders,
-                &self.secrets.placeholders(),
-                limit,
-            )
+        self.secrets
+            .with_scrub_slices(|values, placeholders| {
+                self.stream.finish(
+                    self.secrets.scrubber.as_ref(),
+                    values,
+                    &self.secrets.scrub_borders,
+                    placeholders,
+                    limit,
+                )
+            })
             .ok_or_else(|| invalid("secret transformation exceeds output limit"))
     }
 }
@@ -1062,7 +1235,7 @@ mod tests {
         let cloned = store.clone();
         assert!(
             std::thread::spawn(move || {
-                let _guard = cloned.records.write().unwrap();
+                let _guard = cloned.state.write().unwrap();
                 panic!("test lock poisoning");
             })
             .join()
@@ -1096,11 +1269,9 @@ mod tests {
                 .unwrap();
             refs.insert(format!("KEY_{index}"), secret.id);
         }
-        let secrets = Arc::new(
-            SecretSession::new(store, LiveBindings::new(refs))
-                .request(&endpoint("api.example"))
-                .unwrap(),
-        );
+        let secrets = SecretSession::new(store, LiveBindings::new(refs))
+            .request(&endpoint("api.example"))
+            .unwrap();
         let inputs = [
             "data: ordinary token\n\n",
             "prefixabcdefghijklmnop-moreabcdefghijklmnopend",
@@ -1161,7 +1332,7 @@ mod tests {
         let secrets = SecretSession::new(store, LiveBindings::new(refs))
             .request(&endpoint("api.example"))
             .unwrap();
-        (Arc::new(secrets), placeholders)
+        (secrets, placeholders)
     }
 
     fn streamed(
@@ -1299,5 +1470,179 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn request_cache_reuses_snapshot_and_invalidates_immediately_on_mutations() {
+        let store = SecretStore::new();
+        let secret = store
+            .create("api", value(OLD), policy("api.example"))
+            .unwrap();
+        let live = LiveBindings::new(bindings(secret.id));
+        let session = SecretSession::new(store.clone(), live.clone());
+        let api = endpoint("api.example");
+        let other = endpoint("other.example");
+        let token = secret.placeholder.as_bytes();
+
+        assert!(session.covers(&api).unwrap());
+        assert!(!session.covers(&other).unwrap());
+
+        let first = session.request(&api).unwrap();
+        let second = session.request(&api).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.substitute(token, 1024).unwrap(), OLD.as_bytes());
+
+        // Rotation immediately invalidates cache.
+        let backup = store.backup(secret.id).unwrap().unwrap();
+        store.rotate(secret.id, value(NEW)).unwrap();
+        let after_rotate = session.request(&api).unwrap();
+        assert!(!Arc::ptr_eq(&first, &after_rotate));
+        assert_eq!(
+            after_rotate.substitute(token, 1024).unwrap(),
+            NEW.as_bytes()
+        );
+        // Existing in-flight snapshot keeps OLD.
+        assert_eq!(first.substitute(token, 1024).unwrap(), OLD.as_bytes());
+
+        // Restore immediately invalidates cache.
+        assert!(store.restore(backup).unwrap());
+        let after_restore = session.request(&api).unwrap();
+        assert!(!Arc::ptr_eq(&after_rotate, &after_restore));
+        assert_eq!(
+            after_restore.substitute(token, 1024).unwrap(),
+            OLD.as_bytes()
+        );
+
+        // Scope update immediately invalidates cache and covers().
+        store
+            .update_scope(secret.id, policy("other.example"))
+            .unwrap();
+        assert!(!session.covers(&api).unwrap());
+        assert!(session.covers(&other).unwrap());
+        let after_scope = session.request(&api).unwrap();
+        assert_eq!(after_scope.substitute(token, 1024).unwrap(), token);
+
+        // Batch apply immediately invalidates cache.
+        store
+            .apply(vec![SecretChange::Replace {
+                id: secret.id,
+                value: value(NEW),
+                scope: policy("api.example"),
+            }])
+            .unwrap();
+        assert!(session.covers(&api).unwrap());
+        let after_apply = session.request(&api).unwrap();
+        assert_eq!(after_apply.substitute(token, 1024).unwrap(), NEW.as_bytes());
+
+        // Unbinding immediately invalidates cache and covers().
+        live.replace(BTreeMap::new()).unwrap();
+        assert!(!session.covers(&api).unwrap());
+        let after_unbind = session.request(&api).unwrap();
+        assert_eq!(after_unbind.substitute(token, 1024).unwrap(), token);
+
+        // Rebinding restores access, and deletion revokes it immediately.
+        live.replace(bindings(secret.id)).unwrap();
+        assert!(session.covers(&api).unwrap());
+        assert_eq!(
+            session
+                .request(&api)
+                .unwrap()
+                .substitute(token, 1024)
+                .unwrap(),
+            NEW.as_bytes()
+        );
+        assert!(store.delete(secret.id).unwrap());
+        assert!(!session.covers(&api).unwrap());
+        assert_eq!(
+            session
+                .request(&api)
+                .unwrap()
+                .substitute(token, 1024)
+                .unwrap(),
+            token
+        );
+
+        // Poisoning bindings after cache warm-up still fails closed.
+        live.poison();
+        assert!(session.covers(&api).is_err());
+        assert!(session.request(&api).is_err());
+    }
+
+    #[test]
+    fn request_cache_stays_bounded_under_endpoint_fanout() {
+        let store = SecretStore::new();
+        let secret = store
+            .create("api", value(OLD), policy("api.example"))
+            .unwrap();
+        let session = SecretSession::new(store, LiveBindings::new(bindings(secret.id)));
+        for index in 0..(REQUEST_CACHE_CAPACITY + 64) {
+            let host = format!("host-{index}.example");
+            let ep = endpoint(&host);
+            assert!(!session.covers(&ep).unwrap());
+            let snapshot = session.request(&ep).unwrap();
+            assert!(!snapshot.authorizes_any());
+        }
+        let cache = session.cache.read().unwrap();
+        assert_eq!(cache.entries.len(), REQUEST_CACHE_CAPACITY);
+        assert_eq!(cache.order.len(), REQUEST_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn store_tracks_names_and_total_bytes_across_mutations() {
+        let store = SecretStore::new();
+        let first = store
+            .create("one", value("12345678"), policy("api.example"))
+            .unwrap();
+        assert_eq!(store.state.read().unwrap().total_bytes, 8);
+        assert!(store.state.read().unwrap().names.contains("one"));
+
+        let backup = store.backup(first.id).unwrap().unwrap();
+        store.rotate(first.id, value("1234567890123456")).unwrap();
+        assert_eq!(store.state.read().unwrap().total_bytes, 16);
+
+        assert!(store.restore(backup).unwrap());
+        assert_eq!(store.state.read().unwrap().total_bytes, 8);
+
+        // Failed atomic apply leaves names and total_bytes untouched.
+        assert!(
+            store
+                .apply(vec![
+                    SecretChange::Create {
+                        name: "two".into(),
+                        value: value("abcdefgh"),
+                        scope: policy("api.example"),
+                    },
+                    SecretChange::Create {
+                        name: "two".into(),
+                        value: value("ijklmnop"),
+                        scope: policy("api.example"),
+                    },
+                ])
+                .is_err()
+        );
+        assert_eq!(store.state.read().unwrap().total_bytes, 8);
+        assert!(!store.state.read().unwrap().names.contains("two"));
+
+        let ids = store
+            .apply(vec![
+                SecretChange::Replace {
+                    id: first.id,
+                    value: value("1234567890"),
+                    scope: policy("api.example"),
+                },
+                SecretChange::Create {
+                    name: "two".into(),
+                    value: value("abcdefghij"),
+                    scope: policy("api.example"),
+                },
+            ])
+            .unwrap();
+        assert_eq!(store.state.read().unwrap().total_bytes, 20);
+        assert!(store.delete(ids[0]).unwrap());
+        assert_eq!(store.state.read().unwrap().total_bytes, 10);
+        assert!(!store.state.read().unwrap().names.contains("one"));
+        assert!(store.delete(ids[1]).unwrap());
+        assert_eq!(store.state.read().unwrap().total_bytes, 0);
+        assert!(store.state.read().unwrap().names.is_empty());
     }
 }

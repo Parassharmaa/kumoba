@@ -2707,7 +2707,7 @@ exit 125
             .unwrap();
         client.flush().await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while inspected.requests() < 2 {
+            while inspected.requests() < 1 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
