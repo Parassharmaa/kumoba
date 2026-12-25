@@ -82,10 +82,30 @@ pub fn pair(payload: &[u8]) -> Option<(u16, u16)> {
 #[derive(Default)]
 pub struct Parser {
     buffer: Vec<u8>,
+    head: usize,
 }
 
 impl Parser {
+    fn compact(&mut self) {
+        if self.head == 0 {
+            return;
+        }
+        if self.head >= self.buffer.len() {
+            self.buffer.clear();
+        } else {
+            self.buffer.copy_within(self.head.., 0);
+            self.buffer.truncate(self.buffer.len() - self.head);
+        }
+        self.head = 0;
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.head > 0
+            && (self.head >= self.buffer.len()
+                || self.buffer.capacity() - self.buffer.len() < bytes.len())
+        {
+            self.compact();
+        }
         self.buffer.extend_from_slice(bytes);
     }
 
@@ -96,7 +116,8 @@ impl Parser {
     /// Returns [`io::ErrorKind::InvalidData`] if a message declares a payload
     /// larger than [`MAX_MESSAGE`].
     pub fn take(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
-        let Some(head) = self.buffer.get(..HEAD) else {
+        let unread = &self.buffer[self.head..];
+        let Some(head) = unread.get(..HEAD) else {
             return Ok(None);
         };
         let length = usize::try_from(u32::from_le_bytes([head[1], head[2], head[3], head[4]]))
@@ -107,12 +128,19 @@ impl Parser {
                 "a screen message is larger than allowed",
             ));
         }
-        if self.buffer.len() < HEAD + length {
+        let frame_len = HEAD + length;
+        if unread.len() < frame_len {
             return Ok(None);
         }
-        let kind = self.buffer[0];
-        let payload = self.buffer[HEAD..HEAD + length].to_vec();
-        self.buffer.drain(..HEAD + length);
+        let kind = unread[0];
+        let payload = unread[HEAD..frame_len].to_vec();
+        self.head += frame_len;
+        if self.head == self.buffer.len() {
+            self.buffer.clear();
+            self.head = 0;
+        } else if self.head >= self.buffer.len() / 2 {
+            self.compact();
+        }
         Ok(Some((kind, payload)))
     }
 }
@@ -201,5 +229,66 @@ mod tests {
     #[test]
     fn a_short_size_is_not_read() {
         assert_eq!(pair(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn large_batches_drain_linearly_and_reset_buffer_state() {
+        let mut batch = Vec::new();
+        for i in 0u32..20_000 {
+            batch.extend(frame(POINTER, &i.to_le_bytes()));
+        }
+        let mut parser = Parser::default();
+        parser.push(&batch);
+        for i in 0u32..20_000 {
+            let (kind, payload) = parser.take().unwrap().unwrap();
+            assert_eq!(kind, POINTER);
+            assert_eq!(payload, i.to_le_bytes());
+        }
+        assert_eq!(parser.take().unwrap(), None);
+        assert_eq!(parser.buffer.len(), 0);
+        assert_eq!(parser.head, 0);
+    }
+
+    #[test]
+    fn streaming_interleaved_pushes_compact_without_unbounded_growth() {
+        let mut parser = Parser::default();
+        let sample = frame(DAMAGE, &[0x55; 64]);
+        for _ in 0..5_000 {
+            // Push two frames plus half of a third, then drain the two complete frames.
+            parser.push(&sample);
+            parser.push(&sample);
+            parser.push(&sample[..10]);
+            assert_eq!(parser.take().unwrap().unwrap().0, DAMAGE);
+            assert_eq!(parser.take().unwrap().unwrap().0, DAMAGE);
+            assert_eq!(parser.take().unwrap(), None);
+            // Finish the partial frame and drain it.
+            parser.push(&sample[10..]);
+            assert_eq!(parser.take().unwrap().unwrap().0, DAMAGE);
+        }
+        assert_eq!(parser.buffer.len(), 0);
+        assert_eq!(parser.head, 0);
+        assert!(
+            parser.buffer.capacity() <= 1024,
+            "unexpected capacity growth: {}",
+            parser.buffer.capacity()
+        );
+    }
+
+    #[test]
+    fn corrupt_frame_after_valid_frame_is_rejected_cleanly() {
+        let mut parser = Parser::default();
+        parser.push(&frame(GRAB, &[]));
+        let mut bad = vec![CLIPBOARD];
+        bad.extend_from_slice(&(u32::try_from(MAX_MESSAGE + 1).unwrap()).to_le_bytes());
+        parser.push(&bad);
+
+        assert_eq!(parser.take().unwrap(), Some((GRAB, Vec::new())));
+        let err = parser.take().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Repeated take keeps rejecting the bad frame cleanly without advancing past it.
+        assert_eq!(
+            parser.take().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

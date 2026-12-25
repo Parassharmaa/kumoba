@@ -97,8 +97,13 @@ pub(super) async fn read_head(
                     "guest preview closed the connection".into(),
                 ));
             }
+            let search_start = buffer.len().saturating_sub(3);
             buffer.extend_from_slice(&chunk[..count]);
-            if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            if let Some(offset) = buffer[search_start..]
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let end = search_start + offset;
                 let rest = buffer.split_off(end + 4);
                 return Ok((buffer, rest));
             }
@@ -453,4 +458,82 @@ pub(super) async fn preview(
         }
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn read_head_handles_split_terminator_at_every_offset_and_preserves_body() {
+        let prefix = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain";
+        let body = b"hello world\r\n\r\ntrailing";
+        let mut full = Vec::new();
+        full.extend_from_slice(prefix);
+        full.extend_from_slice(b"\r\n\r\n");
+        full.extend_from_slice(body);
+        let head_len = prefix.len() + 4;
+
+        // Test splitting right before and inside the \r\n\r\n terminator.
+        for split in (prefix.len().saturating_sub(2))..=(head_len + 2) {
+            let (mut writer, mut reader) = tokio::net::UnixStream::pair().unwrap();
+            let first = full[..split].to_vec();
+            let second = full[split..].to_vec();
+            let send = tokio::spawn(async move {
+                writer.write_all(&first).await.unwrap();
+                tokio::task::yield_now().await;
+                writer.write_all(&second).await.unwrap();
+            });
+            let (head, mut rest) = read_head(&mut reader).await.unwrap();
+            send.await.unwrap();
+            reader.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(head, &full[..head_len], "split={split}");
+            assert_eq!(rest, body, "split={split}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_head_handles_trickled_large_headers_up_to_cap() {
+        let mut payload = b"HTTP/1.1 200 OK\r\n".to_vec();
+        let line = b"x-padding: 0123456789abcdef0123456789abcdef\r\n";
+        while payload.len() + line.len() + 2 <= 64 * 1024 {
+            payload.extend_from_slice(line);
+        }
+        payload.extend_from_slice(b"\r\n");
+        let head_len = payload.len();
+        payload.extend_from_slice(b"body-bytes");
+
+        let (mut writer, mut reader) = tokio::net::UnixStream::pair().unwrap();
+        let to_send = payload.clone();
+        let send = tokio::spawn(async move {
+            for chunk in to_send.chunks(16) {
+                writer.write_all(chunk).await.unwrap();
+            }
+        });
+        let (head, rest) = read_head(&mut reader).await.unwrap();
+        send.await.unwrap();
+        assert_eq!(head, &payload[..head_len]);
+        assert_eq!(rest, b"body-bytes");
+    }
+
+    #[tokio::test]
+    async fn read_head_rejects_oversized_header_and_mid_header_eof() {
+        // Mid-header EOF
+        let (mut writer, mut reader) = tokio::net::UnixStream::pair().unwrap();
+        writer.write_all(b"HTTP/1.1 200 OK\r\n\r").await.unwrap();
+        drop(writer);
+        let err = read_head(&mut reader).await.unwrap_err();
+        assert!(matches!(err, ApiError::Status(502, _)));
+
+        // Oversized header (> 64 KiB without terminator)
+        let (mut writer, mut reader) = tokio::net::UnixStream::pair().unwrap();
+        let oversized = vec![b'a'; 64 * 1024 + 128];
+        let send = tokio::spawn(async move {
+            let _ = writer.write_all(&oversized).await;
+        });
+        let err = read_head(&mut reader).await.unwrap_err();
+        send.await.unwrap();
+        assert!(matches!(err, ApiError::Status(502, _)));
+    }
 }

@@ -264,9 +264,13 @@ async fn read_head(stream: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
         if count == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
+        let search_start = bytes.len().saturating_sub(3);
         bytes.extend_from_slice(&buffer[..count]);
-        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-            let end = end + 4;
+        if let Some(offset) = bytes[search_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let end = search_start + offset + 4;
             let pending = bytes.split_off(end);
             return Ok((bytes, pending));
         }
@@ -494,4 +498,76 @@ where
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_head_handles_split_terminator_at_every_offset_and_preserves_pending() {
+        let prefix = b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443";
+        let pending_data = b"\x16\x03\x01\x00tls-client-hello";
+        let mut full = Vec::new();
+        full.extend_from_slice(prefix);
+        full.extend_from_slice(b"\r\n\r\n");
+        full.extend_from_slice(pending_data);
+        let head_len = prefix.len() + 4;
+
+        for split in (prefix.len().saturating_sub(2))..=(head_len + 2) {
+            let (mut writer, mut reader) = UnixStream::pair().unwrap();
+            let first = full[..split].to_vec();
+            let second = full[split..].to_vec();
+            let send = tokio::spawn(async move {
+                writer.write_all(&first).await.unwrap();
+                tokio::task::yield_now().await;
+                writer.write_all(&second).await.unwrap();
+            });
+            let (head, mut pending) = read_head(&mut reader).await.unwrap();
+            send.await.unwrap();
+            reader.read_to_end(&mut pending).await.unwrap();
+            assert_eq!(head, &full[..head_len], "split={split}");
+            assert_eq!(pending, pending_data, "split={split}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_head_accepts_exact_cap_and_rejects_oversized_or_eof() {
+        // Exact 8 KiB header trickled in 16-byte chunks succeeds
+        let mut exact = b"CONNECT example.org:443 HTTP/1.1\r\nX-Pad: ".to_vec();
+        exact.resize(MAX_HEADERS - 4, b'x');
+        exact.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(exact.len(), MAX_HEADERS);
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let to_send = exact.clone();
+        let send = tokio::spawn(async move {
+            for chunk in to_send.chunks(16) {
+                writer.write_all(chunk).await.unwrap();
+            }
+        });
+        let (head, pending) = read_head(&mut reader).await.unwrap();
+        send.await.unwrap();
+        assert_eq!(head, exact);
+        assert_eq!(pending, b"");
+
+        // Oversized (> 8 KiB without terminator) fails with InvalidData
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let oversized = vec![b'a'; MAX_HEADERS + 64];
+        let send = tokio::spawn(async move {
+            let _ = writer.write_all(&oversized).await;
+        });
+        let err = read_head(&mut reader).await.unwrap_err();
+        send.await.unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Dropped connection mid-header fails with UnexpectedEof
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        writer
+            .write_all(b"CONNECT example.org:443 HTTP/1.1\r\n\r")
+            .await
+            .unwrap();
+        drop(writer);
+        let err = read_head(&mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
 }

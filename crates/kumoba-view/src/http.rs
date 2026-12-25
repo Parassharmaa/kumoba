@@ -117,7 +117,7 @@ fn read_request(
     let whole = last_read + whole;
     let mut head = Vec::new();
     let mut chunk = [0u8; 2048];
-    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+    loop {
         let left = (last_read + idle)
             .min(whole)
             .saturating_duration_since(Instant::now());
@@ -140,7 +140,14 @@ fn read_request(
         if count == 0 || head.len() + count > MAX_HEAD {
             return Ok(None);
         }
+        let search_start = head.len().saturating_sub(3);
         head.extend_from_slice(&chunk[..count]);
+        if head[search_start..]
+            .windows(4)
+            .any(|window| window == b"\r\n\r\n")
+        {
+            break;
+        }
         last_read = Instant::now();
     }
     let text = String::from_utf8_lossy(&head);
@@ -1426,5 +1433,103 @@ mod tests {
             &request(&[("host", "127.0.0.1:6091")]),
             6090
         ));
+    }
+
+    struct ChunkedLink {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+    }
+
+    impl Read for ChunkedLink {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(self.step).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for ChunkedLink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsRawFd for ChunkedLink {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            -1
+        }
+    }
+
+    impl Link for ChunkedLink {
+        fn limit(&self, _wait: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn streaming(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn peer(&self) -> Option<IpAddr> {
+            None
+        }
+    }
+
+    #[test]
+    fn read_request_handles_split_terminators_trickled_chunks_and_limits() {
+        let idle = Duration::from_secs(5);
+        let whole = Duration::from_secs(10);
+
+        // 1-byte, 2-byte, 3-byte, and 16-byte chunked reads across \r\n\r\n
+        let simple =
+            b"GET /stream?token=abc HTTP/1.1\r\nhost: 127.0.0.1:6090\r\nupgrade: websocket\r\n\r\n";
+        for step in [1, 2, 3, 4, 7, 16] {
+            let mut link = ChunkedLink {
+                data: simple.to_vec(),
+                pos: 0,
+                step,
+            };
+            let req = read_request(&mut link, idle, whole).unwrap().unwrap();
+            assert_eq!(req.method, "GET", "step={step}");
+            assert_eq!(req.path, "/stream", "step={step}");
+            assert_eq!(req.query, "token=abc", "step={step}");
+            assert_eq!(req.header("upgrade"), Some("websocket"), "step={step}");
+        }
+
+        // Exact MAX_HEAD boundary accepted, MAX_HEAD + 1 rejected
+        let mut exact = b"GET / HTTP/1.1\r\nhost: a\r\nx-pad: ".to_vec();
+        exact.resize(MAX_HEAD - 4, b'x');
+        exact.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(exact.len(), MAX_HEAD);
+        let mut link = ChunkedLink {
+            data: exact,
+            pos: 0,
+            step: 16,
+        };
+        assert!(read_request(&mut link, idle, whole).unwrap().is_some());
+
+        let mut too_big = b"GET / HTTP/1.1\r\nx-pad: ".to_vec();
+        too_big.resize(MAX_HEAD - 3, b'x');
+        too_big.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(too_big.len(), MAX_HEAD + 1);
+        let mut link = ChunkedLink {
+            data: too_big,
+            pos: 0,
+            step: 16,
+        };
+        assert!(read_request(&mut link, idle, whole).unwrap().is_none());
+
+        // Dropped connection (EOF) mid-header returns None
+        let mut eof_link = ChunkedLink {
+            data: b"GET / HTTP/1.1\r\nhost: a\r\n\r".to_vec(),
+            pos: 0,
+            step: 3,
+        };
+        assert!(read_request(&mut eof_link, idle, whole).unwrap().is_none());
     }
 }
