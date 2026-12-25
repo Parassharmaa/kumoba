@@ -544,6 +544,9 @@ pub fn run<S: Screen>(
             }
         };
         let moves = screen.moves();
+        if payload.capacity() == 0 {
+            payload = writer.take_buffer();
+        }
         let stats = encoder.encode(screen.pixels(), area, &moves, budget, &mut payload);
         pace.spend(Instant::now());
         if !stats.changed {
@@ -551,13 +554,13 @@ pub fn run<S: Screen>(
         }
         full = false;
         sequence += 1;
-        message.clear();
-        message.push(SERVER_FRAME);
-        message.extend_from_slice(&sequence.to_le_bytes());
-        message.extend_from_slice(&(captured.as_micros() as u64).to_le_bytes());
-        message.extend_from_slice(&payload);
-        writer.push(&message);
-        flow.sent(message.len(), stats.lossy_blocks > 0);
+        let mut prefix = [0u8; 13];
+        prefix[0] = SERVER_FRAME;
+        prefix[1..5].copy_from_slice(&sequence.to_le_bytes());
+        prefix[5..13].copy_from_slice(&(captured.as_micros() as u64).to_le_bytes());
+        let frame_len = prefix.len() + payload.len();
+        writer.push_owned(&prefix, std::mem::take(&mut payload));
+        flow.sent(frame_len, stats.lossy_blocks > 0);
         flight.push_back(Sent {
             sequence,
             at: Instant::now(),

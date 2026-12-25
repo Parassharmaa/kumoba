@@ -1,12 +1,9 @@
 mod limits;
 
 use crate::{Error, Result};
-use limits::Limits;
+use limits::{GrantPass, Limits, Short};
 pub(crate) use limits::{Need, Usage};
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::{sync::oneshot, time::Instant};
 
 struct Waiter {
@@ -15,11 +12,99 @@ struct Waiter {
     grant: oneshot::Sender<Slot>,
 }
 
+struct Entry {
+    waiter: Option<Waiter>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+#[derive(Default)]
+struct WaitQueue {
+    entries: Vec<Entry>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    len: usize,
+}
+
+impl WaitQueue {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push_back(&mut self, waiter: Waiter) -> usize {
+        let prev = self.tail;
+        let entry = Entry {
+            waiter: Some(waiter),
+            prev,
+            next: None,
+        };
+        let index = if let Some(slot) = self.free.pop() {
+            self.entries[slot] = entry;
+            slot
+        } else {
+            let slot = self.entries.len();
+            self.entries.push(entry);
+            slot
+        };
+        if let Some(tail) = prev {
+            self.entries[tail].next = Some(index);
+        } else {
+            self.head = Some(index);
+        }
+        self.tail = Some(index);
+        self.len += 1;
+        index
+    }
+
+    fn unlink(&mut self, index: usize) -> Waiter {
+        let prev = self.entries[index].prev;
+        let next = self.entries[index].next;
+        let waiter = self.entries[index]
+            .waiter
+            .take()
+            .expect("linked queue entry must hold a waiter");
+        self.entries[index].prev = None;
+        self.entries[index].next = None;
+        if let Some(prev) = prev {
+            self.entries[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(next) = next {
+            self.entries[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.len -= 1;
+        if self.len == 0 {
+            self.entries.clear();
+            self.free.clear();
+            if self.entries.capacity() > 1024 {
+                self.entries.shrink_to(64);
+                self.free.shrink_to(64);
+            }
+        } else {
+            self.free.push(index);
+        }
+        waiter
+    }
+
+    fn remove(&mut self, index: usize, id: u64) -> Option<Waiter> {
+        let matches = self
+            .entries
+            .get(index)
+            .and_then(|entry| entry.waiter.as_ref())
+            .is_some_and(|waiter| waiter.id == id);
+        matches.then(|| self.unlink(index))
+    }
+}
+
 #[derive(Default)]
 struct Ledger {
     usage: Usage,
     next_id: u64,
-    queue: VecDeque<Waiter>,
+    queue: WaitQueue,
 }
 
 pub(crate) struct Admission {
@@ -51,15 +136,29 @@ impl Drop for Slot {
 struct Queued {
     admission: Arc<Admission>,
     id: u64,
+    index: usize,
+    granted: bool,
     receiver: oneshot::Receiver<Slot>,
 }
 
 impl Drop for Queued {
     fn drop(&mut self) {
+        if self.granted {
+            return;
+        }
         let undelivered = {
             let mut ledger = self.admission.ledger();
-            ledger.queue.retain(|waiter| waiter.id != self.id);
-            self.admission.grant(&mut ledger)
+            let Some(removed) = ledger.queue.remove(self.index, self.id) else {
+                return;
+            };
+            if self.admission.limits.budget_mib.is_some()
+                && ledger.usage.running < self.admission.limits.max_running
+                && limits::short(self.admission.limits, ledger.usage, removed.need).memory
+            {
+                self.admission.grant(&mut ledger)
+            } else {
+                Vec::new()
+            }
         };
         drop(undelivered);
     }
@@ -114,15 +213,20 @@ impl Admission {
             let id = ledger.next_id;
             ledger.next_id += 1;
             let (grant, receiver) = oneshot::channel();
-            ledger.queue.push_back(Waiter { id, need, grant });
+            let index = ledger.queue.push_back(Waiter { id, need, grant });
             Queued {
                 admission: self.clone(),
                 id,
+                index,
+                granted: false,
                 receiver,
             }
         };
         match tokio::time::timeout_at(deadline, &mut queued.receiver).await {
-            Ok(Ok(slot)) => Ok(slot),
+            Ok(Ok(slot)) => {
+                queued.granted = true;
+                Ok(slot)
+            }
             _ => Err(Error::Capacity),
         }
     }
@@ -132,8 +236,24 @@ impl Admission {
     }
 
     fn take(self: &Arc<Self>, ledger: &mut Ledger, need: Need) -> Option<Slot> {
-        let queue: Vec<Need> = ledger.queue.iter().map(|waiter| waiter.need).collect();
-        ledger.usage = limits::arrive(self.limits, ledger.usage, &queue, need)?;
+        if limits::short(self.limits, ledger.usage, need).any() {
+            return None;
+        }
+        let mut blocked = Short::default();
+        let mut cursor = ledger.queue.head;
+        while let Some(index) = cursor {
+            let entry = &ledger.queue.entries[index];
+            let waiter = entry
+                .waiter
+                .as_ref()
+                .expect("linked queue entry must hold a waiter");
+            blocked.add(limits::short(self.limits, ledger.usage, waiter.need));
+            if blocked.hits(need) {
+                return None;
+            }
+            cursor = entry.next;
+        }
+        ledger.usage = limits::admit(self.limits, ledger.usage, blocked, need)?;
         Some(Slot {
             admission: self.clone(),
             need,
@@ -141,26 +261,37 @@ impl Admission {
     }
 
     fn grant(self: &Arc<Self>, ledger: &mut Ledger) -> Vec<Slot> {
-        let needs: Vec<Need> = ledger.queue.iter().map(|waiter| waiter.need).collect();
-        let (usage, granted) = limits::grant(self.limits, ledger.usage, &needs);
-        ledger.usage = usage;
-        let mut undelivered = Vec::new();
-        let mut granted = granted.into_iter();
-        let mut waiting = VecDeque::with_capacity(ledger.queue.len());
-        for waiter in std::mem::take(&mut ledger.queue) {
-            if granted.next() != Some(true) {
-                waiting.push_back(waiter);
-                continue;
-            }
-            let slot = Slot {
-                admission: self.clone(),
-                need: waiter.need,
-            };
-            if let Err(slot) = waiter.grant.send(slot) {
-                undelivered.push(slot);
-            }
+        if ledger.queue.is_empty() || ledger.usage.running >= self.limits.max_running {
+            return Vec::new();
         }
-        ledger.queue = waiting;
+        let mut pass = GrantPass::new(ledger.usage);
+        let mut undelivered = Vec::new();
+        let mut cursor = ledger.queue.head;
+        while let Some(index) = cursor {
+            let next = ledger.queue.entries[index].next;
+            let need = ledger.queue.entries[index]
+                .waiter
+                .as_ref()
+                .expect("linked queue entry must hold a waiter")
+                .need;
+            if pass.step(self.limits, need) {
+                let waiter = ledger.queue.unlink(index);
+                let slot = Slot {
+                    admission: self.clone(),
+                    need: waiter.need,
+                };
+                if let Err(slot) = waiter.grant.send(slot) {
+                    undelivered.push(slot);
+                }
+                if pass.usage.running >= self.limits.max_running {
+                    break;
+                }
+            } else if pass.done() {
+                break;
+            }
+            cursor = next;
+        }
+        ledger.usage = pass.usage;
         undelivered
     }
 
@@ -394,6 +525,102 @@ mod tests {
         );
         drop(held);
         drop(waiting);
+        assert_eq!(admission.usage().running, 0);
+        assert!(admission.try_admit(linux(512)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_memory_blocker_behind_a_macos_waiter_unblocks_linux() {
+        let admission = Admission::new(8, 1, Some(8192));
+        let held_macos = admission.try_admit(macos(2048)).unwrap();
+        let _held_linux = admission.try_admit(linux(2048)).unwrap();
+        let mac_waiter = {
+            let admission = admission.clone();
+            tokio::spawn(async move { admission.admit(macos(1024), later(10_000)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let big_linux = {
+            let admission = admission.clone();
+            tokio::spawn(async move { admission.admit(linux(6144), later(10_000)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let small_linux = {
+            let admission = admission.clone();
+            tokio::spawn(async move { admission.admit(linux(1024), later(10_000)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!small_linux.is_finished());
+
+        big_linux.abort();
+        let _ = big_linux.await;
+
+        let small = tokio::time::timeout(Duration::from_secs(2), small_linux)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.usage().memory_mib, 5120);
+        assert!(!mac_waiter.is_finished());
+
+        drop(held_macos);
+        let granted_mac = tokio::time::timeout(Duration::from_secs(2), mac_waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop((small, granted_mac));
+    }
+
+    #[test]
+    fn limits_arrive_and_grant_match_early_exit_fairness() {
+        let lim = Limits {
+            max_running: 4,
+            macos_max: 1,
+            budget_mib: Some(8192),
+        };
+        let usage = Usage {
+            running: 1,
+            macos: 1,
+            memory_mib: 4096,
+        };
+        let queue = [macos(1024), linux(1024), linux(6144), linux(512)];
+        assert!(limits::arrive(lim, usage, &[macos(1024)], linux(1024)).is_some());
+        assert!(limits::arrive(lim, usage, &[macos(1024)], macos(1024)).is_none());
+        assert!(limits::arrive(lim, usage, &queue, linux(512)).is_none());
+
+        let (after, granted) = limits::grant(lim, usage, &queue);
+        assert_eq!(granted, vec![false, true, false, false]);
+        assert_eq!(
+            after,
+            Usage {
+                running: 2,
+                macos: 1,
+                memory_mib: 5120,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_many_waiters_clears_and_reuses_the_queue_cleanly() {
+        let admission = Admission::new(1, 1, None);
+        let held = admission.try_admit(linux(512)).unwrap();
+        let mut waiting = Vec::new();
+        for _ in 0..200 {
+            let admission = admission.clone();
+            let mut fut = Box::pin(async move { admission.admit(linux(512), later(10_000)).await });
+            let _ = tokio::time::timeout(Duration::ZERO, &mut fut).await;
+            waiting.push(fut);
+        }
+        // Cancel odd-indexed waiters out of order, then the rest
+        for idx in (0..waiting.len()).rev().step_by(2) {
+            drop(waiting.swap_remove(idx));
+        }
+        drop(waiting);
+        {
+            let ledger = admission.ledger();
+            assert!(ledger.queue.is_empty());
+        }
+        drop(held);
         assert_eq!(admission.usage().running, 0);
         assert!(admission.try_admit(linux(512)).is_ok());
     }

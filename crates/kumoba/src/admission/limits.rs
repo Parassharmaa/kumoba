@@ -51,6 +51,10 @@ pub(crate) open spec fn hits_spec(short: Short, need: Need) -> bool {
     short.count || short.memory || (short.macos && need.macos)
 }
 
+pub(crate) open spec fn blocks_all_spec(short: Short) -> bool {
+    short.count || short.memory
+}
+
 pub(crate) open spec fn taken(usage: Usage, need: Need) -> Usage {
     Usage {
         running: (usage.running + 1) as usize,
@@ -72,6 +76,14 @@ impl Short {
             r == hits_spec(self, need),
     {
         self.count || self.memory || (self.macos && need.macos)
+    }
+
+    pub(crate) fn blocks_all(self) -> (r: bool)
+        ensures
+            r == blocks_all_spec(self),
+            r ==> forall|need: Need| hits_spec(self, need),
+    {
+        self.count || self.memory
     }
 
     pub(crate) fn add(&mut self, other: Self)
@@ -279,6 +291,55 @@ proof fn a_decision_keeps_the_order(limits: Limits, usage: Usage, needs: Seq<Nee
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GrantPass {
+    pub usage: Usage,
+    pub blocked: Short,
+}
+
+impl GrantPass {
+    pub(crate) fn new(usage: Usage) -> (r: Self)
+        ensures
+            r.usage == usage,
+            r.blocked == nothing(),
+    {
+        Self {
+            usage,
+            blocked: Short { count: false, memory: false, macos: false },
+        }
+    }
+
+    pub(crate) fn done(self) -> (r: bool)
+        ensures
+            r == blocks_all_spec(self.blocked),
+            r ==> forall|need: Need| hits_spec(self.blocked, need),
+    {
+        self.blocked.blocks_all()
+    }
+
+    pub(crate) fn step(&mut self, limits: Limits, need: Need) -> (granted: bool)
+        ensures
+            granted <==> !hits_spec(old(self).blocked, need)
+                && !any_spec(short_spec(limits, old(self).usage, need))
+                && old(self).usage.memory_mib + need.memory_mib <= u64::MAX,
+            granted ==> final(self).usage == taken(old(self).usage, need)
+                && final(self).blocked == old(self).blocked
+                && stays_within(limits, final(self).usage, need)
+                && (within(limits, old(self).usage) ==> within(limits, final(self).usage)),
+            !granted ==> final(self).usage == old(self).usage
+                && final(self).blocked == union(old(self).blocked, short_spec(limits, old(self).usage, need)),
+    {
+        if let Some(after) = admit(limits, self.usage, self.blocked, need) {
+            self.usage = after;
+            true
+        } else {
+            self.blocked.add(short(limits, self.usage, need));
+            false
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn arrive(limits: Limits, usage: Usage, queue: &[Need], need: Need) -> (r: Option<Usage>)
     ensures
         r is Some <==> (forall|j: int| 0 <= j < queue@.len() ==> !hits_spec(#[trigger] short_spec(limits, usage, queue@[j]), need))
@@ -288,6 +349,9 @@ pub(crate) fn arrive(limits: Limits, usage: Usage, queue: &[Need], need: Need) -
             && stays_within(limits, after, need)
             && (within(limits, usage) ==> within(limits, after)),
 {
+    if short(limits, usage, need).any() {
+        return None;
+    }
     let mut blocked = Short { count: false, memory: false, macos: false };
     let mut index = 0;
     while index < queue.len()
@@ -297,6 +361,12 @@ pub(crate) fn arrive(limits: Limits, usage: Usage, queue: &[Need], need: Need) -
         decreases queue@.len() - index,
     {
         blocked.add(short(limits, usage, queue[index]));
+        if blocked.hits(need) {
+            proof {
+                waiting_hits(limits, usage, queue@, (index + 1) as nat, need);
+            }
+            return None;
+        }
         index += 1;
     }
     proof {
@@ -305,6 +375,7 @@ pub(crate) fn arrive(limits: Limits, usage: Usage, queue: &[Need], need: Need) -
     admit(limits, usage, blocked, need)
 }
 
+#[allow(dead_code)]
 pub(crate) fn grant(limits: Limits, usage: Usage, needs: &[Need]) -> (r: (Usage, Vec<bool>))
     ensures
         granted_in_order(limits, usage, needs@, r.1@),
@@ -315,20 +386,19 @@ pub(crate) fn grant(limits: Limits, usage: Usage, needs: &[Need]) -> (r: (Usage,
         r.0 == ahead(usage, needs@, r.1@, needs@.len()),
         within(limits, usage) ==> within(limits, r.0),
 {
-    let mut current = usage;
-    let mut blocked = Short { count: false, memory: false, macos: false };
-    let mut granted: Vec<bool> = Vec::new();
+    let mut pass = GrantPass::new(usage);
+    let mut granted: Vec<bool> = Vec::with_capacity(needs.len());
     let mut index = 0;
-    while index < needs.len()
+    while index < needs.len() && !pass.done()
         invariant
             index <= needs@.len(),
             granted@.len() == index,
-            current == ahead(usage, needs@, granted@, index as nat),
-            blocked == passed_over(limits, usage, needs@, granted@, index as nat),
+            pass.usage == ahead(usage, needs@, granted@, index as nat),
+            pass.blocked == passed_over(limits, usage, needs@, granted@, index as nat),
             forall|i: int| 0 <= i < index ==> (#[trigger] granted@[i] <==> admitted_at(limits, usage, needs@, granted@, i)),
             forall|i: int| 0 <= i < index && #[trigger] granted@[i]
                 ==> stays_within(limits, ahead(usage, needs@, granted@, (i + 1) as nat), needs@[i]),
-            within(limits, usage) ==> within(limits, current),
+            within(limits, usage) ==> within(limits, pass.usage),
         decreases needs@.len() - index,
     {
         let need = needs[index];
@@ -336,13 +406,7 @@ pub(crate) fn grant(limits: Limits, usage: Usage, needs: &[Need]) -> (r: (Usage,
         proof {
             passed_over_hits(limits, usage, needs@, before, index as nat, need);
         }
-        let more = if let Some(after) = admit(limits, current, blocked, need) {
-            current = after;
-            true
-        } else {
-            blocked.add(short(limits, current, need));
-            false
-        };
+        let more = pass.step(limits, need);
         granted.push(more);
         proof {
             assert(more == admitted_at(limits, usage, needs@, before, index as int));
@@ -351,7 +415,31 @@ pub(crate) fn grant(limits: Limits, usage: Usage, needs: &[Need]) -> (r: (Usage,
         }
         index += 1;
     }
-    (current, granted)
+    while index < needs.len()
+        invariant
+            index <= needs@.len(),
+            granted@.len() == index,
+            pass.usage == ahead(usage, needs@, granted@, index as nat),
+            index < needs@.len() ==> blocks_all_spec(passed_over(limits, usage, needs@, granted@, index as nat)),
+            forall|i: int| 0 <= i < index ==> (#[trigger] granted@[i] <==> admitted_at(limits, usage, needs@, granted@, i)),
+            forall|i: int| 0 <= i < index && #[trigger] granted@[i]
+                ==> stays_within(limits, ahead(usage, needs@, granted@, (i + 1) as nat), needs@[i]),
+            within(limits, usage) ==> within(limits, pass.usage),
+        decreases needs@.len() - index,
+    {
+        let ghost before = granted@;
+        proof {
+            passed_over_hits(limits, usage, needs@, before, index as nat, needs@[index as int]);
+        }
+        granted.push(false);
+        proof {
+            assert(!admitted_at(limits, usage, needs@, before, index as int));
+            a_decision_keeps_the_order(limits, usage, needs@, before, false);
+            the_past_stays_put(limits, usage, needs@, before, false, index as nat);
+        }
+        index += 1;
+    }
+    (pass.usage, granted)
 }
 
 pub(crate) open spec fn releasable(usage: Usage, need: Need) -> bool {
@@ -516,6 +604,22 @@ pub(crate) proof fn a_release_of_a_held_slot_never_underflows(limits: Limits, us
 {
     letting_go(held, i);
     holding_nothing_negative(held.remove(i));
+}
+
+pub(crate) proof fn leaving_only_unblocks_when_memory_short(
+    limits: Limits,
+    usage: Usage,
+    departed: Need,
+    waiter: Need,
+)
+    requires
+        !any_spec(short_spec(limits, usage, waiter)),
+        hits_spec(short_spec(limits, usage, departed), waiter),
+    ensures
+        limits.budget_mib is Some,
+        usage.running < limits.max_running,
+        short_spec(limits, usage, departed).memory,
+{
 }
 
 }
