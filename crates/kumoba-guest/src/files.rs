@@ -1,5 +1,10 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use kumoba_protocol::{Entry, EntryKind, MAX_DATA, MAX_FRAME, Response};
+#[cfg(target_os = "linux")]
+use std::{
+    collections::HashMap,
+    sync::{PoisonError, RwLock},
+};
 use std::{
     io::{self, Read, Seek, Write},
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -13,6 +18,7 @@ pub(crate) struct Account {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct User {
     pub account: Account,
     pub home: String,
@@ -32,25 +38,209 @@ fn invalid(message: &str) -> io::Error {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn resolve_user(name: &str) -> io::Result<User> {
-    let passwd = std::fs::read_to_string("/etc/passwd")?;
-    passwd
-        .lines()
-        .find_map(|line| {
-            let fields: Vec<&str> = line.split(':').collect();
-            (fields.len() >= 7 && fields[0] == name).then(|| {
-                Some(User {
-                    account: Account {
-                        uid: fields[2].parse().ok()?,
-                        gid: fields[3].parse().ok()?,
-                    },
-                    home: fields[5].to_string(),
-                    name: name.to_string(),
-                    shell: fields[6].to_string(),
-                })
-            })?
+const MAX_IDENTITY_CACHE_ENTRIES: usize = 1024;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    len: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionalFileStamp {
+    Missing,
+    Present(FileStamp),
+}
+
+#[cfg(target_os = "linux")]
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            len: meta.len(),
+        }
+    }
+
+    fn of(path: &Path) -> io::Result<Self> {
+        Ok(Self::from_metadata(&std::fs::metadata(path)?))
+    }
+
+    fn of_optional(path: &Path) -> io::Result<OptionalFileStamp> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(OptionalFileStamp::Present(Self::from_metadata(&meta))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(OptionalFileStamp::Missing),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_passwd_user(passwd: &str, name: &str) -> Option<User> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        if fields.next()? != name {
+            return None;
+        }
+        let _password = fields.next()?;
+        let uid = fields.next()?.parse().ok()?;
+        let gid = fields.next()?.parse().ok()?;
+        let _gecos = fields.next()?;
+        let home = fields.next()?;
+        let shell = fields.next()?;
+        Some(User {
+            account: Account { uid, gid },
+            home: home.to_string(),
+            name: name.to_string(),
+            shell: shell.to_string(),
         })
-        .ok_or_else(|| invalid("unknown guest user"))
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PasswdCacheState {
+    stamp: Option<FileStamp>,
+    entries: HashMap<String, Option<User>>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct PasswdCache {
+    state: RwLock<PasswdCacheState>,
+}
+
+#[cfg(target_os = "linux")]
+impl PasswdCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: RwLock::new(PasswdCacheState::default()),
+        }
+    }
+
+    fn lookup_cached<T>(
+        &self,
+        path: &Path,
+        name: &str,
+        extract: impl Fn(&User) -> T,
+    ) -> io::Result<T> {
+        let stamp_before = FileStamp::of(path)?;
+        {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            if guard.stamp == Some(stamp_before)
+                && let Some(cached) = guard.entries.get(name)
+            {
+                return cached
+                    .as_ref()
+                    .map(extract)
+                    .ok_or_else(|| invalid("unknown guest user"));
+            }
+        }
+        let passwd = std::fs::read_to_string(path)?;
+        let parsed = parse_passwd_user(&passwd, name);
+        let result = parsed
+            .as_ref()
+            .map(extract)
+            .ok_or_else(|| invalid("unknown guest user"));
+        if FileStamp::of(path).ok() == Some(stamp_before) {
+            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            if guard.stamp != Some(stamp_before) {
+                guard.entries.clear();
+                guard.stamp = Some(stamp_before);
+            } else if guard.entries.len() >= MAX_IDENTITY_CACHE_ENTRIES {
+                guard.entries.clear();
+            }
+            guard.entries.insert(name.to_string(), parsed);
+        }
+        result
+    }
+
+    pub(crate) fn resolve_user(&self, path: &Path, name: &str) -> io::Result<User> {
+        self.lookup_cached(path, name, User::clone)
+    }
+
+    fn resolve_account(&self, path: &Path, name: &str) -> io::Result<Account> {
+        self.lookup_cached(path, name, |user| user.account)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct GroupCacheState {
+    stamp: Option<OptionalFileStamp>,
+    entries: HashMap<String, (libc::gid_t, std::sync::Arc<[libc::gid_t]>)>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct GroupCache {
+    state: RwLock<GroupCacheState>,
+}
+
+#[cfg(target_os = "linux")]
+impl GroupCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: RwLock::new(GroupCacheState::default()),
+        }
+    }
+
+    fn resolve_with(
+        &self,
+        group_path: &Path,
+        name: &str,
+        gid: libc::gid_t,
+        load: impl FnOnce(&str, libc::gid_t) -> io::Result<Vec<libc::gid_t>>,
+    ) -> io::Result<std::sync::Arc<[libc::gid_t]>> {
+        let Ok(stamp_before) = FileStamp::of_optional(group_path) else {
+            return Ok(std::sync::Arc::from(load(name, gid)?));
+        };
+        {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            if guard.stamp == Some(stamp_before)
+                && let Some((cached_gid, groups)) = guard.entries.get(name)
+                && *cached_gid == gid
+            {
+                return Ok(std::sync::Arc::clone(groups));
+            }
+        }
+        let groups: std::sync::Arc<[libc::gid_t]> = std::sync::Arc::from(load(name, gid)?);
+        if FileStamp::of_optional(group_path).ok() == Some(stamp_before) {
+            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            if guard.stamp != Some(stamp_before) {
+                guard.entries.clear();
+                guard.stamp = Some(stamp_before);
+            } else if guard.entries.len() >= MAX_IDENTITY_CACHE_ENTRIES {
+                guard.entries.clear();
+            }
+            guard
+                .entries
+                .insert(name.to_string(), (gid, std::sync::Arc::clone(&groups)));
+        }
+        Ok(groups)
+    }
+}
+
+#[cfg(target_os = "linux")]
+static PASSWD_CACHE: std::sync::OnceLock<PasswdCache> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static GROUP_CACHE: std::sync::OnceLock<GroupCache> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_user(name: &str) -> io::Result<User> {
+    PASSWD_CACHE
+        .get_or_init(PasswdCache::new)
+        .resolve_user(Path::new("/etc/passwd"), name)
 }
 
 #[cfg(target_os = "macos")]
@@ -105,12 +295,26 @@ const KAUTH_ID_NONE: u32 = u32::MAX - 100;
 pub(crate) struct Owner {
     account: Account,
     #[cfg(target_os = "linux")]
-    groups: Vec<libc::gid_t>,
+    groups: std::sync::Arc<[libc::gid_t]>,
     #[cfg(target_os = "macos")]
     name: std::ffi::CString,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_owner(name: &str) -> io::Result<Owner> {
+    let account = PASSWD_CACHE
+        .get_or_init(PasswdCache::new)
+        .resolve_account(Path::new("/etc/passwd"), name)?;
+    let groups = GROUP_CACHE.get_or_init(GroupCache::new).resolve_with(
+        Path::new("/etc/group"),
+        name,
+        account.gid,
+        group_list,
+    )?;
+    Ok(Owner { account, groups })
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn resolve_owner(name: &str) -> io::Result<Owner> {
     Owner::of(&resolve_user(name)?)
 }
@@ -121,7 +325,12 @@ impl Owner {
         #[cfg(target_os = "linux")]
         let owner = Self {
             account: user.account,
-            groups: group_list(&user.name, user.account.gid)?,
+            groups: GROUP_CACHE.get_or_init(GroupCache::new).resolve_with(
+                Path::new("/etc/group"),
+                &user.name,
+                user.account.gid,
+                group_list,
+            )?,
         };
         #[cfg(target_os = "macos")]
         let owner = Self {
@@ -1394,7 +1603,7 @@ mod tests {
     fn owner(uid: u32, gid: u32, groups: &[libc::gid_t]) -> Owner {
         Owner {
             account: Account { uid, gid },
-            groups: groups.to_vec(),
+            groups: std::sync::Arc::from(groups),
         }
     }
 
@@ -1682,5 +1891,186 @@ mod tests {
     fn rejects_parent_traversal() {
         assert!(!path_valid("/workspace/../etc/passwd"));
         assert!(list("relative", None).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn passwd_cache_invalidates_on_edit_and_atomic_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let passwd = dir.path().join("passwd");
+        let cache = PasswdCache::new();
+
+        // Missing file returns NotFound cleanly.
+        assert_eq!(
+            cache.resolve_user(&passwd, "alice").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        std::fs::write(&passwd, "alice:x:1001:1001::/home/alice:/bin/sh\n").unwrap();
+        let u1 = cache.resolve_user(&passwd, "alice").unwrap();
+        assert_eq!(
+            u1.account,
+            Account {
+                uid: 1001,
+                gid: 1001
+            }
+        );
+        assert_eq!(u1.shell, "/bin/sh");
+        assert!(cache.resolve_user(&passwd, "bob").is_err());
+
+        // In-place edit (different length & mtime/ctime) invalidates immediately.
+        std::fs::write(
+            &passwd,
+            "alice:x:1001:1002::/home/alice:/bin/bash\nbob:x:1003:1003::/home/bob:/bin/zsh\n",
+        )
+        .unwrap();
+        let u2 = cache.resolve_user(&passwd, "alice").unwrap();
+        assert_eq!(
+            u2.account,
+            Account {
+                uid: 1001,
+                gid: 1002
+            }
+        );
+        assert_eq!(u2.shell, "/bin/bash");
+        let bob = cache.resolve_user(&passwd, "bob").unwrap();
+        assert_eq!(
+            bob.account,
+            Account {
+                uid: 1003,
+                gid: 1003
+            }
+        );
+
+        // Atomic rename (same length, new inode) invalidates immediately.
+        let staged = dir.path().join("passwd.new");
+        std::fs::write(
+            &staged,
+            "alice:x:2001:2002::/home/alice:/bin/bash\nbob:x:2003:2003::/home/bob:/bin/zsh\n",
+        )
+        .unwrap();
+        std::fs::rename(&staged, &passwd).unwrap();
+        let u3 = cache.resolve_user(&passwd, "alice").unwrap();
+        assert_eq!(
+            u3.account,
+            Account {
+                uid: 2001,
+                gid: 2002
+            }
+        );
+
+        // Removal returns NotFound instead of stale entry.
+        std::fs::remove_file(&passwd).unwrap();
+        assert_eq!(
+            cache.resolve_user(&passwd, "alice").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn passwd_cache_bounds_memory_and_supports_concurrent_lookups() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let passwd = dir.path().join("passwd");
+        let mut content = String::new();
+        for i in 0..1200u32 {
+            let _ = writeln!(
+                content,
+                "user{i:04}:x:{}:{}::/home/user{i:04}:/bin/sh",
+                2000 + i,
+                2000 + i
+            );
+        }
+        std::fs::write(&passwd, &content).unwrap();
+
+        let cache = std::sync::Arc::new(PasswdCache::new());
+        for i in 0..1200u32 {
+            let name = format!("user{i:04}");
+            let user = cache.resolve_user(&passwd, &name).unwrap();
+            assert_eq!(user.account.uid, 2000 + i);
+        }
+        let cached_len = cache
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len();
+        assert!(
+            cached_len <= MAX_IDENTITY_CACHE_ENTRIES,
+            "cache grew to {cached_len}, exceeding cap {MAX_IDENTITY_CACHE_ENTRIES}"
+        );
+
+        let mut threads = Vec::new();
+        for t in 0..8u32 {
+            let cache = std::sync::Arc::clone(&cache);
+            let passwd = passwd.clone();
+            threads.push(std::thread::spawn(move || {
+                for r in 0..200u32 {
+                    let idx = (t * 31 + r) % 550;
+                    let name = format!("user{idx:04}");
+                    let user = cache.resolve_user(&passwd, &name).unwrap();
+                    assert_eq!(user.account.uid, 2000 + idx);
+                }
+            }));
+        }
+        for handle in threads {
+            handle.join().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn group_cache_hits_invalidates_handles_missing_and_caps_entries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path().join("group");
+        let cache = GroupCache::new();
+        let calls = AtomicUsize::new(0);
+
+        // Missing /etc/group caches cleanly and still detects creation later.
+        let load = |_: &str, gid: libc::gid_t| {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![gid, 100 + u32::try_from(n).unwrap()])
+        };
+        let g1 = cache.resolve_with(&group, "alice", 1000, load).unwrap();
+        let g2 = cache.resolve_with(&group, "alice", 1000, load).unwrap();
+        assert_eq!(g1, g2);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Primary GID change bypasses stale entry even if /etc/group didn't change.
+        let g3 = cache.resolve_with(&group, "alice", 1001, load).unwrap();
+        assert_eq!(g3[0], 1001);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Creating /etc/group invalidates the missing-file stamp.
+        std::fs::write(&group, "staff:x:50:alice\n").unwrap();
+        let g4 = cache.resolve_with(&group, "alice", 1001, load).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let g5 = cache.resolve_with(&group, "alice", 1001, load).unwrap();
+        assert_eq!(g4, g5);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        // Atomic replacement of /etc/group invalidates immediately.
+        let staged = dir.path().join("group.new");
+        std::fs::write(&staged, "staff:x:50:alice,bob\n").unwrap();
+        std::fs::rename(&staged, &group).unwrap();
+        let _ = cache.resolve_with(&group, "alice", 1001, load).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+
+        // Cap at MAX_IDENTITY_CACHE_ENTRIES.
+        for i in 0..1200u32 {
+            let name = format!("u{i}");
+            let _ = cache.resolve_with(&group, &name, i, |_, gid| Ok(vec![gid]));
+        }
+        let cached_len = cache
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len();
+        assert!(cached_len <= MAX_IDENTITY_CACHE_ENTRIES);
     }
 }

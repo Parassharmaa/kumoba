@@ -264,7 +264,7 @@ fn open_linux_pagemap() -> Option<File> {
 }
 
 #[cfg(target_os = "linux")]
-fn backing_data_extents(backing: &File, base_offset: u64, len: u64) -> Vec<(u64, u64)> {
+fn backing_data_extents(backing: &File, base_offset: u64, len: u64) -> (Vec<(u64, u64)>, bool) {
     use std::os::fd::AsRawFd;
 
     let end = base_offset.saturating_add(len);
@@ -274,7 +274,7 @@ fn backing_data_extents(backing: &File, base_offset: u64, len: u64) -> Vec<(u64,
 
     while cursor < end {
         let Ok(off_t) = libc::off_t::try_from(cursor) else {
-            return vec![(base_offset, end)];
+            return (vec![(base_offset, end)], false);
         };
         // SAFETY: `fd` is a valid open file descriptor; `SEEK_DATA` queries the next data extent.
         let data_start = unsafe { libc::lseek(fd, off_t, libc::SEEK_DATA) };
@@ -283,16 +283,16 @@ fn backing_data_extents(backing: &File, base_offset: u64, len: u64) -> Vec<(u64,
             if err.raw_os_error() == Some(libc::ENXIO) {
                 break;
             }
-            return vec![(base_offset, end)];
+            return (vec![(base_offset, end)], false);
         }
         let Ok(data_start_u64) = u64::try_from(data_start) else {
-            return vec![(base_offset, end)];
+            return (vec![(base_offset, end)], false);
         };
         if data_start_u64 >= end {
             break;
         }
         let Ok(hole_off) = libc::off_t::try_from(data_start_u64) else {
-            return vec![(base_offset, end)];
+            return (vec![(base_offset, end)], false);
         };
         // SAFETY: `fd` is a valid open file descriptor; `SEEK_HOLE` finds the end of the extent.
         let data_end = unsafe { libc::lseek(fd, hole_off, libc::SEEK_HOLE) };
@@ -306,7 +306,228 @@ fn backing_data_extents(backing: &File, base_offset: u64, len: u64) -> Vec<(u64,
         }
         cursor = data_end_u64.max(cursor.saturating_add(1));
     }
-    extents
+    (extents, true)
+}
+
+#[cfg(target_os = "linux")]
+fn merge_adjacent_runs(file_offset: u64, runs: &[PageRun]) -> Vec<(u64, u64)> {
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for run in runs {
+        let off = file_offset + (run.start_page as u64) * (SPARSE_PAGE_SIZE as u64);
+        let len = (run.page_count as u64) * (SPARSE_PAGE_SIZE as u64);
+        if let Some(last) = merged.last_mut()
+            && last.0.checked_add(last.1) == Some(off)
+        {
+            last.1 += len;
+        } else {
+            merged.push((off, len));
+        }
+    }
+    merged
+}
+
+#[cfg(target_os = "linux")]
+fn is_unsupported_fast_copy_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::EOPNOTSUPP
+                | libc::EXDEV
+                | libc::ENOSYS
+                | libc::EINVAL
+                | libc::EBADF
+                | libc::EISDIR
+                | libc::EPERM
+                | libc::EACCES
+        )
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn try_ficlonerange(backing: &File, out_file: &File, off: u64, len: u64) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    #[repr(C)]
+    struct FileCloneRange {
+        src_fd: i64,
+        src_offset: u64,
+        src_length: u64,
+        dest_offset: u64,
+    }
+
+    // `_IOW(0x94, 13, struct file_clone_range)` from Linux `uapi/linux/fs.h`.
+    #[allow(clippy::unnecessary_cast)]
+    const FICLONERANGE: libc::Ioctl = 0x4020_940d as libc::Ioctl;
+
+    let range = FileCloneRange {
+        src_fd: i64::from(backing.as_raw_fd()),
+        src_offset: off,
+        src_length: len,
+        dest_offset: off,
+    };
+
+    loop {
+        // SAFETY: `out_file` and `backing` are valid open file descriptors and
+        // `range` is a valid initialized `FileCloneRange` struct.
+        let rc = unsafe { libc::ioctl(out_file.as_raw_fd(), FICLONERANGE, &raw const range) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if is_unsupported_fast_copy_error(&err) {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+}
+
+/// Copies up to `len` bytes from `backing` at `off` into `out_file` at `off`
+/// using `copy_file_range`. Returns `(copied_bytes, cfr_supported)`.
+#[cfg(target_os = "linux")]
+fn try_copy_file_range(
+    backing: &File,
+    out_file: &File,
+    off: u64,
+    len: u64,
+) -> std::io::Result<(u64, bool)> {
+    use std::os::fd::AsRawFd;
+
+    const MAX_CFR_CHUNK: usize = 0x7fff_f000;
+
+    let mut copied_total = 0u64;
+    while copied_total < len {
+        let cur = off + copied_total;
+        let Ok(mut in_off) = libc::off_t::try_from(cur) else {
+            return Ok((copied_total, false));
+        };
+        let mut out_off = in_off;
+        let remaining = len - copied_total;
+        let chunk = usize::try_from(remaining)
+            .unwrap_or(MAX_CFR_CHUNK)
+            .min(MAX_CFR_CHUNK);
+        // SAFETY: `backing` and `out_file` are valid open file descriptors, and
+        // `in_off`/`out_off` point to valid writable `off_t` offsets.
+        let rc = unsafe {
+            libc::copy_file_range(
+                backing.as_raw_fd(),
+                &raw mut in_off,
+                out_file.as_raw_fd(),
+                &raw mut out_off,
+                chunk,
+                0,
+            )
+        };
+        if rc > 0 {
+            copied_total += u64::try_from(rc).unwrap_or(0);
+            continue;
+        }
+        if rc == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "backing snapshot file truncated during copy_file_range",
+            ));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if is_unsupported_fast_copy_error(&err) {
+            return Ok((copied_total, false));
+        }
+        return Err(err);
+    }
+    Ok((copied_total, true))
+}
+
+#[cfg(target_os = "linux")]
+fn copy_range_userspace(
+    backing: &File,
+    out_file: &File,
+    mut off: u64,
+    mut remaining: u64,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let chunk_cap = MAX_RUN_PAGES * SPARSE_PAGE_SIZE;
+    if buf.len() < chunk_cap {
+        buf.resize(chunk_cap, 0);
+    }
+    while remaining > 0 {
+        let chunk = usize::try_from(remaining)
+            .unwrap_or(chunk_cap)
+            .min(chunk_cap);
+        let slice = &mut buf[..chunk];
+        backing.read_exact_at(slice, off)?;
+        out_file.write_all_at(slice, off)?;
+        off += chunk as u64;
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_backing_runs(
+    backing_file: &File,
+    out_file: &File,
+    file_offset: u64,
+    backing_runs: &[PageRun],
+    exact_extents: bool,
+    mut try_reflink: bool,
+    mut try_cfr: bool,
+) -> std::io::Result<()> {
+    if exact_extents {
+        let merged = merge_adjacent_runs(file_offset, backing_runs);
+        let mut fallback_buf = Vec::new();
+        for (off, len) in merged {
+            if try_reflink {
+                if try_ficlonerange(backing_file, out_file, off, len)? {
+                    continue;
+                }
+                try_reflink = false;
+            }
+            let mut copied = 0u64;
+            if try_cfr {
+                let (n, supported) = try_copy_file_range(backing_file, out_file, off, len)?;
+                copied = n;
+                if !supported {
+                    try_cfr = false;
+                }
+            }
+            if copied < len {
+                copy_range_userspace(
+                    backing_file,
+                    out_file,
+                    off + copied,
+                    len - copied,
+                    &mut fallback_buf,
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Fallback when SEEK_DATA is unavailable on the backing filesystem:
+    // read 1 MiB at a time and skip zero pages so sparse holes are preserved.
+    let mut copy_buf = vec![0u8; MAX_RUN_PAGES * SPARSE_PAGE_SIZE];
+    for run in backing_runs {
+        let run_bytes = run.page_count * SPARSE_PAGE_SIZE;
+        let off = file_offset + (run.start_page as u64) * (SPARSE_PAGE_SIZE as u64);
+        let slice = &mut copy_buf[..run_bytes];
+        backing_file.read_exact_at(slice, off)?;
+        let mut sub_nonzero = vec![false; run.page_count];
+        for (j, flag) in sub_nonzero.iter_mut().enumerate() {
+            let s = j * SPARSE_PAGE_SIZE;
+            *flag = !is_zero_page(&slice[s..s + SPARSE_PAGE_SIZE]);
+        }
+        for sub in coalesce_nonzero_runs(&sub_nonzero) {
+            let s = sub.start_page * SPARSE_PAGE_SIZE;
+            let e = s + sub.page_count * SPARSE_PAGE_SIZE;
+            out_file.write_all_at(&slice[s..e], off + (s as u64))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -365,7 +586,7 @@ fn write_region_linux_pagemap(
             if (entry & PAGEMAP_PRESENT_OR_SWAPPED) != 0 {
                 let start = idx * SPARSE_PAGE_SIZE;
                 is_ram_nonzero[idx] = !is_zero_page(&region_bytes[start..start + SPARSE_PAGE_SIZE]);
-            } else if let Some(extents) = backing_extents.as_deref() {
+            } else if let Some((extents, _)) = backing_extents.as_ref() {
                 let page_off = file_offset + (idx as u64) * (SPARSE_PAGE_SIZE as u64);
                 let page_end = page_off + (SPARSE_PAGE_SIZE as u64);
                 while extent_idx < extents.len() && extents[extent_idx].1 <= page_off {
@@ -387,26 +608,18 @@ fn write_region_linux_pagemap(
     }
 
     if let Some(backing_file) = backing {
+        let exact_extents = backing_extents.as_ref().is_some_and(|(_, exact)| *exact);
         let backing_runs = coalesce_nonzero_runs(&from_backing);
         if !backing_runs.is_empty() {
-            let mut copy_buf = vec![0u8; MAX_RUN_PAGES * SPARSE_PAGE_SIZE];
-            for run in backing_runs {
-                let run_bytes = run.page_count * SPARSE_PAGE_SIZE;
-                let off = file_offset + (run.start_page as u64) * (SPARSE_PAGE_SIZE as u64);
-                let slice = &mut copy_buf[..run_bytes];
-                backing_file.read_exact_at(slice, off)?;
-                // Filter out any zero pages that fell inside a coarser filesystem extent.
-                let mut sub_nonzero = vec![false; run.page_count];
-                for (j, flag) in sub_nonzero.iter_mut().enumerate() {
-                    let s = j * SPARSE_PAGE_SIZE;
-                    *flag = !is_zero_page(&slice[s..s + SPARSE_PAGE_SIZE]);
-                }
-                for sub in coalesce_nonzero_runs(&sub_nonzero) {
-                    let s = sub.start_page * SPARSE_PAGE_SIZE;
-                    let e = s + sub.page_count * SPARSE_PAGE_SIZE;
-                    out_file.write_all_at(&slice[s..e], off + (s as u64))?;
-                }
-            }
+            copy_backing_runs(
+                backing_file,
+                out_file,
+                file_offset,
+                &backing_runs,
+                exact_extents,
+                true,
+                true,
+            )?;
         }
     }
 
@@ -572,5 +785,204 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn merge_adjacent_runs_coalesces_beyond_1mib_and_keeps_gaps() {
+        let runs = vec![
+            PageRun {
+                start_page: 0,
+                page_count: 256,
+            },
+            PageRun {
+                start_page: 256,
+                page_count: 256,
+            },
+            PageRun {
+                start_page: 512,
+                page_count: 10,
+            },
+            PageRun {
+                start_page: 600,
+                page_count: 4,
+            },
+        ];
+        assert_eq!(
+            merge_adjacent_runs(4096, &runs),
+            vec![(4096, 522 * 4096), (4096 + 600 * 4096, 4 * 4096),]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_backing_copy_matches_userspace_fallback_byte_for_byte_and_preserves_holes() {
+        // 8 MiB guest memory with >1 MiB contiguous backing bands + holes + dirty overlays.
+        let pages = 2048usize;
+        let total_bytes = (pages * SPARSE_PAGE_SIZE) as u64;
+        let pid = std::process::id();
+        let snap1 = std::env::temp_dir().join(format!("kumoba-sparse-eq-base-{pid}.img"));
+        let snap_fast = std::env::temp_dir().join(format!("kumoba-sparse-eq-fast-{pid}.img"));
+
+        let mem1 =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), pages * SPARSE_PAGE_SIZE)]).unwrap();
+        // Band 1: pages 16..560 (544 pages = 2.125 MiB -> splits into 3 PageRuns merged into 1 range)
+        // Band 2: pages 1200..1500 (300 pages = 1.17 MiB)
+        let mut page = [0u8; SPARSE_PAGE_SIZE];
+        for p in (16..560).chain(1200..1500) {
+            page.fill(u8::try_from((p % 251) + 1).unwrap());
+            mem1.write_slice(&page, GuestAddress((p * SPARSE_PAGE_SIZE) as u64))
+                .unwrap();
+        }
+        write_sparse_memory(&mem1, &snap1).unwrap();
+
+        let mem2 =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), pages * SPARSE_PAGE_SIZE)]).unwrap();
+        let backing = open_memory_image_checked(&snap1, total_bytes).unwrap();
+        crate::snapshot::map_memory_image_private(&mem2, &backing).unwrap();
+
+        // Dirty overlay: overwrite inside band 1, zero-out inside band 1 & 2, write into hole.
+        mem2.write_slice(
+            &[0xee; SPARSE_PAGE_SIZE],
+            GuestAddress((200 * SPARSE_PAGE_SIZE) as u64),
+        )
+        .unwrap();
+        mem2.write_slice(
+            &[0x00; SPARSE_PAGE_SIZE],
+            GuestAddress((300 * SPARSE_PAGE_SIZE) as u64),
+        )
+        .unwrap();
+        mem2.write_slice(
+            &[0x00; SPARSE_PAGE_SIZE],
+            GuestAddress((1300 * SPARSE_PAGE_SIZE) as u64),
+        )
+        .unwrap();
+        mem2.write_slice(
+            &[0xdd; SPARSE_PAGE_SIZE],
+            GuestAddress((900 * SPARSE_PAGE_SIZE) as u64),
+        )
+        .unwrap();
+
+        // 1. Fast path (FICLONERANGE -> copy_file_range -> userspace fallback).
+        write_sparse_memory_with_options(&mem2, &snap_fast, Some(&backing), false).unwrap();
+
+        // 2. Read the true guest RAM bytes through the MAP_PRIVATE mapping (after snap_fast
+        //    so snap_fast exercises the non-resident backing path without pre-faulting).
+        let mut ref_bytes = vec![0u8; pages * SPARSE_PAGE_SIZE];
+        mem2.read_slice(&mut ref_bytes, GuestAddress(0)).unwrap();
+
+        let fast_bytes = std::fs::read(&snap_fast).unwrap();
+        assert_eq!(fast_bytes.len(), ref_bytes.len());
+        assert_eq!(
+            fast_bytes, ref_bytes,
+            "fast backing copy diverged from restored guest memory"
+        );
+
+        // Verify sparse holes are preserved (pages 0..16, 560..900, 1500..2048 remain unallocated).
+        let fast_file = File::open(&snap_fast).unwrap();
+        let (extents, exact) = backing_data_extents(&fast_file, 0, total_bytes);
+        assert!(exact, "expected SEEK_DATA support on temp filesystem");
+        let allocated: u64 = extents.iter().map(|(s, e)| e - s).sum();
+        assert!(
+            allocated < total_bytes / 2,
+            "sparse holes were not preserved: allocated {allocated} of {total_bytes} bytes"
+        );
+
+        // 3. Explicitly exercise copy_backing_runs with both fallback modes (exact + non-exact).
+        let fallback_exact = std::env::temp_dir().join(format!("kumoba-sparse-eq-fb1-{pid}.img"));
+        let fallback_nonexact =
+            std::env::temp_dir().join(format!("kumoba-sparse-eq-fb2-{pid}.img"));
+        let runs = vec![
+            PageRun {
+                start_page: 16,
+                page_count: 256,
+            },
+            PageRun {
+                start_page: 272,
+                page_count: 256,
+            },
+            PageRun {
+                start_page: 528,
+                page_count: 32,
+            },
+        ];
+        for (target, exact_mode) in [(&fallback_exact, true), (&fallback_nonexact, false)] {
+            let out = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(target)
+                .unwrap();
+            out.set_len(total_bytes).unwrap();
+            copy_backing_runs(&backing, &out, 0, &runs, exact_mode, false, false).unwrap();
+            let mut actual = vec![0u8; 544 * SPARSE_PAGE_SIZE];
+            let mut expected = vec![0u8; 544 * SPARSE_PAGE_SIZE];
+            let check_f = File::open(target).unwrap();
+            check_f
+                .read_exact_at(&mut actual, (16 * SPARSE_PAGE_SIZE) as u64)
+                .unwrap();
+            backing
+                .read_exact_at(&mut expected, (16 * SPARSE_PAGE_SIZE) as u64)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+
+        let _ = std::fs::remove_file(&snap1);
+        let _ = std::fs::remove_file(&snap_fast);
+        let _ = std::fs::remove_file(&fallback_exact);
+        let _ = std::fs::remove_file(&fallback_nonexact);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cross_filesystem_backing_copy_preserves_exact_bytes() {
+        let shm_dir = Path::new("/dev/shm");
+        if !shm_dir.is_dir() {
+            return;
+        }
+        let pid = std::process::id();
+        let src_path = shm_dir.join(format!("kumoba-sparse-xfs-src-{pid}.img"));
+        let dst_path = std::env::temp_dir().join(format!("kumoba-sparse-xfs-dst-{pid}.img"));
+        let pages = 512usize;
+        let total_bytes = (pages * SPARSE_PAGE_SIZE) as u64;
+
+        let mem1 =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), pages * SPARSE_PAGE_SIZE)]).unwrap();
+        mem1.write_slice(
+            &[0x42; SPARSE_PAGE_SIZE],
+            GuestAddress((10 * SPARSE_PAGE_SIZE) as u64),
+        )
+        .unwrap();
+        mem1.write_slice(
+            &[0x84; SPARSE_PAGE_SIZE],
+            GuestAddress((400 * SPARSE_PAGE_SIZE) as u64),
+        )
+        .unwrap();
+        if write_sparse_memory(&mem1, &src_path).is_err() {
+            return;
+        }
+
+        let mem2 =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), pages * SPARSE_PAGE_SIZE)]).unwrap();
+        let backing = open_memory_image_checked(&src_path, total_bytes).unwrap();
+        crate::snapshot::map_memory_image_private(&mem2, &backing).unwrap();
+        mem2.write_slice(
+            &[0x99; SPARSE_PAGE_SIZE],
+            GuestAddress((200 * SPARSE_PAGE_SIZE) as u64),
+        )
+        .unwrap();
+
+        write_sparse_memory_with_options(&mem2, &dst_path, Some(&backing), false).unwrap();
+
+        let out = open_memory_image_checked(&dst_path, total_bytes).unwrap();
+        let mut buf = [0u8; SPARSE_PAGE_SIZE];
+        for (idx, expected) in [(0usize, 0x00u8), (10, 0x42), (200, 0x99), (400, 0x84)] {
+            out.read_exact_at(&mut buf, (idx * SPARSE_PAGE_SIZE) as u64)
+                .unwrap();
+            assert_eq!(buf, [expected; SPARSE_PAGE_SIZE], "page {idx} mismatch");
+        }
+
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
     }
 }

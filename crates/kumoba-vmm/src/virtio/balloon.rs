@@ -92,6 +92,8 @@ pub struct VirtioBalloon {
     num_pages: u32,
     actual_pages: u32,
     pfns_scratch: Vec<u8>,
+    pfn_values_scratch: Vec<u32>,
+    ranges_scratch: Vec<(u64, usize)>,
     active: Option<ActiveBalloon>,
 }
 
@@ -103,39 +105,9 @@ impl VirtioBalloon {
             num_pages: 0,
             actual_pages: 0,
             pfns_scratch: Vec::new(),
+            pfn_values_scratch: Vec::new(),
+            ranges_scratch: Vec::new(),
             active: None,
-        }
-    }
-
-    fn advise_dontneed(mem: &GuestMemoryMmap, gpa: u64, len: usize) {
-        if len == 0 {
-            return;
-        }
-        let Some(region) = mem.find_region(GuestAddress(gpa)) else {
-            return;
-        };
-        let Some(offset) = gpa.checked_sub(region.start_addr().0) else {
-            return;
-        };
-        let Some(end) = offset.checked_add(u64::try_from(len).unwrap_or(u64::MAX)) else {
-            return;
-        };
-        if end > region.len() {
-            return;
-        }
-        let Some(hva) = region
-            .as_ptr()
-            .cast::<u8>()
-            .wrapping_add(usize::try_from(offset).unwrap_or(0))
-            .into()
-        else {
-            return;
-        };
-        let hva: *mut u8 = hva;
-        // SAFETY: `hva..hva + len` lies strictly inside `region`, which is an
-        // mmap-backed guest RAM allocation owned by `mem`.
-        unsafe {
-            let _ = libc::madvise(hva.cast::<libc::c_void>(), len, libc::MADV_DONTNEED);
         }
     }
 
@@ -147,12 +119,21 @@ impl VirtioBalloon {
             let Some(offset) = gpa.checked_sub(region.start_addr().0) else {
                 break;
             };
+            let Ok(offset_usize) = usize::try_from(offset) else {
+                break;
+            };
             let avail = usize::try_from(region.len().saturating_sub(offset)).unwrap_or(usize::MAX);
             let chunk = len.min(avail);
-            if chunk == 0 {
+            if chunk == 0 || offset_usize.checked_add(chunk).is_none() {
                 break;
             }
-            Self::advise_dontneed(mem, gpa, chunk);
+            let hva = region.as_ptr().cast::<u8>().wrapping_add(offset_usize);
+            // SAFETY: `chunk <= region.len() - offset` guarantees `hva..hva + chunk` lies
+            // strictly inside `region`, which is an mmap-backed guest RAM allocation owned
+            // by `mem`.
+            unsafe {
+                let _ = libc::madvise(hva.cast::<libc::c_void>(), chunk, libc::MADV_DONTNEED);
+            }
             len -= chunk;
             let Some(next_gpa) = gpa.checked_add(u64::try_from(chunk).unwrap_or(u64::MAX)) else {
                 break;
@@ -161,32 +142,57 @@ impl VirtioBalloon {
         }
     }
 
-    /// Coalesces contiguous 4 KiB PFNs into single `madvise(MADV_DONTNEED)`
-    /// ranges to minimize syscall overhead during large balloon inflations.
-    fn coalesce_pfn_ranges(pfns: &[u8]) -> Vec<(u64, usize)> {
-        let mut ranges = Vec::new();
-        let mut run_start: Option<u64> = None;
-        let mut run_len: usize = 0;
+    /// Sorts, deduplicates, and coalesces contiguous 4 KiB PFNs into single
+    /// `madvise(MADV_DONTNEED)` ranges to minimize syscall overhead even when
+    /// the guest submits descending or interleaved PFN batches.
+    fn coalesce_pfn_ranges_into(
+        pfns: &[u8],
+        pfn_values: &mut Vec<u32>,
+        ranges: &mut Vec<(u64, usize)>,
+    ) {
+        pfn_values.clear();
+        ranges.clear();
+        let chunks = pfns.as_chunks::<4>().0;
+        if chunks.is_empty() {
+            return;
+        }
+        pfn_values.extend(chunks.iter().map(|&chunk| u32::from_le_bytes(chunk)));
+        pfn_values.sort_unstable();
 
-        for &chunk in pfns.as_chunks::<4>().0 {
-            let pfn = u32::from_le_bytes(chunk);
-            let gpa = u64::from(pfn) << BALLOON_PAGE_SHIFT;
-            if let Some(start) = run_start
-                && start.checked_add(u64::try_from(run_len).unwrap_or(u64::MAX)) == Some(gpa)
+        let mut iter = pfn_values.iter().copied();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let mut run_start_pfn = u64::from(first);
+        let mut run_end_pfn = run_start_pfn + 1;
+        let mut run_len = BALLOON_PAGE_SIZE;
+
+        for pfn in iter {
+            let pfn_u64 = u64::from(pfn);
+            if pfn_u64 < run_end_pfn {
+                // Duplicate PFN in the same batch; already covered by the active run.
+                continue;
+            }
+            if pfn_u64 == run_end_pfn
                 && let Some(next_len) = run_len.checked_add(BALLOON_PAGE_SIZE)
             {
+                run_end_pfn += 1;
                 run_len = next_len;
                 continue;
             }
-            if let Some(start) = run_start {
-                ranges.push((start, run_len));
-            }
-            run_start = Some(gpa);
+            ranges.push((run_start_pfn << BALLOON_PAGE_SHIFT, run_len));
+            run_start_pfn = pfn_u64;
+            run_end_pfn = pfn_u64 + 1;
             run_len = BALLOON_PAGE_SIZE;
         }
-        if let Some(start) = run_start {
-            ranges.push((start, run_len));
-        }
+        ranges.push((run_start_pfn << BALLOON_PAGE_SHIFT, run_len));
+    }
+
+    #[cfg(test)]
+    fn coalesce_pfn_ranges(pfns: &[u8]) -> Vec<(u64, usize)> {
+        let mut pfn_values = Vec::new();
+        let mut ranges = Vec::new();
+        Self::coalesce_pfn_ranges_into(pfns, &mut pfn_values, &mut ranges);
         ranges
     }
 }
@@ -305,7 +311,12 @@ impl VirtioDevice for VirtioBalloon {
                 }
             }
             if queue_index == INFLATE_QUEUE && valid {
-                for (gpa, len) in Self::coalesce_pfn_ranges(&self.pfns_scratch) {
+                Self::coalesce_pfn_ranges_into(
+                    &self.pfns_scratch,
+                    &mut self.pfn_values_scratch,
+                    &mut self.ranges_scratch,
+                );
+                for &(gpa, len) in &self.ranges_scratch {
                     Self::advise_dontneed_range(mem, gpa, len);
                 }
             }
@@ -323,6 +334,8 @@ impl VirtioDevice for VirtioBalloon {
         self.num_pages = 0;
         self.actual_pages = 0;
         self.pfns_scratch.clear();
+        self.pfn_values_scratch.clear();
+        self.ranges_scratch.clear();
         self.active = None;
     }
 
@@ -361,6 +374,15 @@ impl VirtioDevice for VirtioBalloon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vm_memory::Bytes;
+
+    fn encode_pfns(pfns: impl IntoIterator<Item = u32>) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for pfn in pfns {
+            raw.extend_from_slice(&pfn.to_le_bytes());
+        }
+        raw
+    }
 
     #[test]
     fn advertises_deflate_on_oom_and_reporting() {
@@ -393,19 +415,87 @@ mod tests {
     }
 
     #[test]
-    fn coalesces_contiguous_pfns_into_runs() {
-        let mut pfns = Vec::new();
-        for pfn in [10u32, 11, 12, 20, 21, 5] {
-            pfns.extend_from_slice(&pfn.to_le_bytes());
-        }
+    fn coalesces_contiguous_pfns_into_sorted_runs() {
+        let pfns = encode_pfns([10, 11, 12, 20, 21, 5]);
         let ranges = VirtioBalloon::coalesce_pfn_ranges(&pfns);
         assert_eq!(
             ranges,
             vec![
+                (5 * 4096, 4096),
                 (10 * 4096, 3 * 4096),
                 (20 * 4096, 2 * 4096),
-                (5 * 4096, 4096),
             ]
         );
+    }
+
+    #[test]
+    fn coalesces_descending_and_interleaved_256_pfn_batches_into_single_run() {
+        let descending = encode_pfns((1000..1256).rev());
+        assert_eq!(
+            VirtioBalloon::coalesce_pfn_ranges(&descending),
+            vec![(1000 * 4096, 256 * 4096)]
+        );
+
+        let mut interleaved_pfns = Vec::with_capacity(256);
+        for p in (2000..2256).step_by(2).rev() {
+            interleaved_pfns.push(p);
+        }
+        for p in (2001..2256).step_by(2).rev() {
+            interleaved_pfns.push(p);
+        }
+        let interleaved = encode_pfns(interleaved_pfns);
+        assert_eq!(
+            VirtioBalloon::coalesce_pfn_ranges(&interleaved),
+            vec![(2000 * 4096, 256 * 4096)]
+        );
+    }
+
+    #[test]
+    fn deduplicates_duplicate_pfns_and_handles_edge_inputs() {
+        let dupes = encode_pfns([12, 10, 11, 10, 12, 11, 50, 50, u32::MAX, u32::MAX]);
+        assert_eq!(
+            VirtioBalloon::coalesce_pfn_ranges(&dupes),
+            vec![
+                (10 * 4096, 3 * 4096),
+                (50 * 4096, 4096),
+                (u64::from(u32::MAX) * 4096, 4096),
+            ]
+        );
+        assert_eq!(VirtioBalloon::coalesce_pfn_ranges(&[]), vec![]);
+        assert_eq!(VirtioBalloon::coalesce_pfn_ranges(&[1, 2, 3]), vec![]);
+    }
+
+    #[test]
+    fn advise_dontneed_range_handles_cross_region_and_out_of_bounds_safely() {
+        // Two adjacent 64 KiB regions plus a third region after a 64 KiB MMIO gap.
+        let mem = GuestMemoryMmap::from_ranges(&[
+            (GuestAddress(0), 16 * 4096),
+            (GuestAddress(16 * 4096), 16 * 4096),
+            (GuestAddress(48 * 4096), 16 * 4096),
+        ])
+        .unwrap();
+        for pfn in [14u64, 15, 16, 17, 48] {
+            mem.write_slice(&[0xab; 4096], GuestAddress(pfn * 4096))
+                .unwrap();
+        }
+        // Untouched page that must NOT be reclaimed.
+        mem.write_slice(&[0xcd; 4096], GuestAddress(0)).unwrap();
+
+        // Cross-region range spanning region 0 (PFNs 14..16) and region 1 (PFNs 16..18).
+        VirtioBalloon::advise_dontneed_range(&mem, 14 * 4096, 4 * 4096);
+        // Range extending past region 2 into unmapped guest address space.
+        VirtioBalloon::advise_dontneed_range(&mem, 48 * 4096, 32 * 4096);
+        // Completely out-of-bounds range.
+        VirtioBalloon::advise_dontneed_range(&mem, 0x1000_0000, 16 * 4096);
+
+        let mut buf = [0u8; 4096];
+        mem.read_slice(&mut buf, GuestAddress(0)).unwrap();
+        assert_eq!(buf, [0xcd; 4096]);
+
+        #[cfg(target_os = "linux")]
+        for pfn in [14u64, 15, 16, 17, 48] {
+            mem.read_slice(&mut buf, GuestAddress(pfn * 4096)).unwrap();
+            assert_eq!(buf, [0u8; 4096], "PFN {pfn} was not reclaimed");
+        }
     }
 }

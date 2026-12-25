@@ -2,7 +2,13 @@
 //! image's Dockerfile `ENV` instructions during image build and applied by
 //! `kumoba-guest` to commands, shells, and desktop sessions.
 
-use std::{collections::BTreeMap, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    io,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{Arc, OnceLock, PoisonError, RwLock},
+};
 #[cfg(any(target_os = "linux", test))]
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 
@@ -76,23 +82,119 @@ pub(crate) fn parse(bytes: &[u8]) -> BTreeMap<String, String> {
     env
 }
 
-/// Loads `/etc/kumoba/env.json` if present, returning an empty map when absent.
-pub(crate) fn load() -> BTreeMap<String, String> {
-    load_from(Path::new(IMAGE_ENV_PATH))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvFileStamp {
+    Missing,
+    Present {
+        dev: u64,
+        ino: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+        len: u64,
+    },
 }
 
-fn load_from(path: &Path) -> BTreeMap<String, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => parse(&bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(error) => {
-            eprintln!(
-                "kumoba-guest: ignoring unreadable {}: {error}",
-                path.display()
-            );
-            BTreeMap::new()
+impl EnvFileStamp {
+    fn of(path: &Path) -> io::Result<Self> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Self::Present {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                len: meta.len(),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::Missing),
+            Err(error) => Err(error),
         }
     }
+}
+
+struct EnvCacheState {
+    stamp: Option<EnvFileStamp>,
+    env: Arc<BTreeMap<String, String>>,
+}
+
+pub(crate) struct EnvCache {
+    state: RwLock<EnvCacheState>,
+}
+
+impl EnvCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: RwLock::new(EnvCacheState {
+                stamp: None,
+                env: Arc::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    pub(crate) fn load(&self, path: &Path) -> Arc<BTreeMap<String, String>> {
+        let stamp_before = match EnvFileStamp::of(path) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                eprintln!(
+                    "kumoba-guest: ignoring unreadable {}: {error}",
+                    path.display()
+                );
+                return Arc::new(BTreeMap::new());
+            }
+        };
+        {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            if guard.stamp == Some(stamp_before) {
+                return Arc::clone(&guard.env);
+            }
+        }
+
+        let (env, cacheable) = match stamp_before {
+            EnvFileStamp::Missing => (Arc::new(BTreeMap::new()), true),
+            EnvFileStamp::Present { .. } => match std::fs::read(path) {
+                Ok(bytes) => {
+                    let parsed = Arc::new(parse(&bytes));
+                    let stable = EnvFileStamp::of(path).ok() == Some(stamp_before);
+                    (parsed, stable)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    (Arc::new(BTreeMap::new()), false)
+                }
+                Err(error) => {
+                    eprintln!(
+                        "kumoba-guest: ignoring unreadable {}: {error}",
+                        path.display()
+                    );
+                    return Arc::new(BTreeMap::new());
+                }
+            },
+        };
+
+        if cacheable {
+            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            guard.stamp = Some(stamp_before);
+            guard.env = Arc::clone(&env);
+        }
+        env
+    }
+}
+
+/// Loads `/etc/kumoba/env.json` if present, returning an empty map when absent.
+///
+/// Results are cached and validated against the file's `stat` metadata so edits,
+/// replacements, or deletions take effect immediately with zero staleness.
+pub(crate) fn load() -> Arc<BTreeMap<String, String>> {
+    static CACHE: OnceLock<EnvCache> = OnceLock::new();
+    CACHE
+        .get_or_init(EnvCache::new)
+        .load(Path::new(IMAGE_ENV_PATH))
+}
+
+#[cfg(test)]
+fn load_from(path: &Path) -> BTreeMap<String, String> {
+    (*EnvCache::new().load(path)).clone()
 }
 
 /// Builds the child environment for `exec` and `shell`:
@@ -368,5 +470,83 @@ mod tests {
         ]);
         write_env_file(&path, &env).unwrap();
         assert_eq!(load_from(&path), env);
+    }
+
+    #[test]
+    fn env_cache_hits_and_invalidates_across_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env.json");
+        let cache = EnvCache::new();
+
+        // Missing file caches an empty Arc and reuses it on repeated calls.
+        let m1 = cache.load(&path);
+        let m2 = cache.load(&path);
+        assert!(m1.is_empty());
+        assert!(Arc::ptr_eq(&m1, &m2));
+
+        // Creating the file immediately invalidates the Missing stamp.
+        let v1 = BTreeMap::from([("MODE".into(), "v1".into())]);
+        write_env_file(&path, &v1).unwrap();
+        let l1 = cache.load(&path);
+        let l2 = cache.load(&path);
+        assert_eq!(*l1, v1);
+        assert!(Arc::ptr_eq(&l1, &l2));
+
+        // In-place edit invalidates immediately.
+        let v2 = BTreeMap::from([
+            ("MODE".into(), "v2".into()),
+            ("EXTRA".into(), "added".into()),
+        ]);
+        write_env_file(&path, &v2).unwrap();
+        let l3 = cache.load(&path);
+        assert_eq!(*l3, v2);
+        assert!(!Arc::ptr_eq(&l2, &l3));
+
+        // Atomic rename (same byte length, new inode) invalidates immediately.
+        let staged = dir.path().join("env.json.new");
+        let v3 = BTreeMap::from([
+            ("MODE".into(), "v3".into()),
+            ("EXTRA".into(), "swap!".into()),
+        ]);
+        write_env_file(&staged, &v3).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        let l4 = cache.load(&path);
+        assert_eq!(*l4, v3);
+
+        // Deleting the file transitions back to empty without stale entries.
+        std::fs::remove_file(&path).unwrap();
+        let after_delete = cache.load(&path);
+        assert!(after_delete.is_empty());
+    }
+
+    #[test]
+    fn env_cache_handles_200_vars_and_concurrent_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env.json");
+        let mut expected = BTreeMap::new();
+        for i in 0..200 {
+            expected.insert(format!("VAR_{i:03}"), format!("/opt/bin/val_{i:03}"));
+        }
+        write_env_file(&path, &expected).unwrap();
+
+        let cache = Arc::new(EnvCache::new());
+        let first = cache.load(&path);
+        assert_eq!(*first, expected);
+
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let path = path.clone();
+            let first = Arc::clone(&first);
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..250 {
+                    let loaded = cache.load(&path);
+                    assert!(Arc::ptr_eq(&loaded, &first));
+                }
+            }));
+        }
+        for handle in threads {
+            handle.join().unwrap();
+        }
     }
 }
