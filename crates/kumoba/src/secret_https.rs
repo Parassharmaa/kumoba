@@ -18,10 +18,11 @@ use rustls::{
     pki_types::{PrivatePkcs8KeyDer, ServerName},
 };
 use std::{
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock, RwLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -36,6 +37,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const HEADER_LIMIT: usize = 16 * 1024;
 const HEADER_COUNT: usize = 64;
 const REQUEST_LIMIT: usize = 1024 * 1024;
+const SERVER_CONFIG_CACHE_CAPACITY: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_TIMEOUT: Duration = Duration::from_mins(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,17 +55,27 @@ fn configuration_failure() -> Error {
     Error::InvalidInput("cannot initialize network secret TLS".into())
 }
 
+#[derive(Default)]
+struct ServerConfigCache {
+    entries: HashMap<String, Arc<ServerConfig>>,
+    order: VecDeque<String>,
+}
+
 pub(crate) struct Authority {
     issuer: CertifiedIssuer<'static, KeyPair>,
     upstream: Arc<ClientConfig>,
+    server_configs: RwLock<ServerConfigCache>,
     #[cfg(test)]
     test_routes: std::collections::BTreeMap<EgressEndpoint, std::net::SocketAddr>,
 }
 
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    // Keep ring as the shared crypto provider across rustls, tokio-rustls, and rcgen.
-    #[allow(deprecated)]
-    Arc::new(rustls::crypto::ring::default_provider())
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| {
+        // Keep ring as the shared crypto provider across rustls, tokio-rustls, and rcgen.
+        #[allow(deprecated)]
+        Arc::new(rustls::crypto::ring::default_provider())
+    }))
 }
 
 impl Authority {
@@ -83,6 +95,7 @@ impl Authority {
         Ok(Self {
             issuer,
             upstream: Arc::new(client_config(roots)),
+            server_configs: RwLock::default(),
             #[cfg(test)]
             test_routes: std::collections::BTreeMap::default(),
         })
@@ -93,6 +106,12 @@ impl Authority {
     }
 
     fn server_config(&self, host: &str) -> io::Result<Arc<ServerConfig>> {
+        {
+            let cache = self.server_configs.read().map_err(|_| failure())?;
+            if let Some(config) = cache.entries.get(host) {
+                return Ok(Arc::clone(config));
+            }
+        }
         let key = KeyPair::generate().map_err(|_| failure())?;
         let mut params = CertificateParams::new(vec![host.to_owned()]).map_err(|_| failure())?;
         params.distinguished_name.push(DnType::CommonName, host);
@@ -110,7 +129,20 @@ impl Authority {
             )
             .map_err(|_| failure())?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Arc::new(config))
+        let config = Arc::new(config);
+        let mut cache = self.server_configs.write().map_err(|_| failure())?;
+        if let Some(existing) = cache.entries.get(host) {
+            return Ok(Arc::clone(existing));
+        }
+        if cache.entries.len() >= SERVER_CONFIG_CACHE_CAPACITY
+            && let Some(evicted) = cache.order.pop_front()
+        {
+            cache.entries.remove(&evicted);
+        }
+        let key = host.to_owned();
+        cache.order.push_back(key.clone());
+        cache.entries.insert(key, Arc::clone(&config));
+        Ok(config)
     }
 
     #[cfg(test)]
@@ -164,9 +196,7 @@ impl Inspection {
     }
 
     pub(crate) fn covers(&self, endpoint: &EgressEndpoint) -> bool {
-        self.secrets
-            .request(endpoint)
-            .map_or(true, |secrets| secrets.authorizes_any())
+        self.secrets.covers(endpoint).unwrap_or(true)
     }
 
     #[cfg(test)]
@@ -266,7 +296,7 @@ async fn process(
     remote: tokio_rustls::client::TlsStream<TcpStream>,
 ) -> io::Result<Response<ResponseBody>> {
     validate_request(&request, endpoint)?;
-    let secrets = Arc::new(session.request(endpoint).map_err(|_| failure())?);
+    let secrets = session.request(endpoint).map_err(|_| failure())?;
     let (mut parts, body) = request.into_parts();
     let body = body_bytes(body, REQUEST_LIMIT).await?;
     remove_hop_headers(&mut parts.headers)?;
@@ -580,6 +610,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Prefix<T> {
 
 struct HeaderGuard<T> {
     io: Prefix<T>,
+    scanned: usize,
     checked: bool,
     secrets: Option<Arc<RequestSecrets>>,
 }
@@ -587,6 +618,7 @@ impl<T> HeaderGuard<T> {
     fn new(inner: T) -> Self {
         Self {
             io: Prefix::new(inner, Vec::new()),
+            scanned: 0,
             checked: false,
             secrets: None,
         }
@@ -594,6 +626,7 @@ impl<T> HeaderGuard<T> {
     fn response(inner: T, secrets: Arc<RequestSecrets>) -> Self {
         Self {
             io: Prefix::new(inner, Vec::new()),
+            scanned: 0,
             checked: false,
             secrets: Some(secrets),
         }
@@ -607,21 +640,24 @@ impl<T: AsyncRead + Unpin> AsyncRead for HeaderGuard<T> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         while !this.checked {
-            if let Some(end) = this
-                .io
-                .bytes
-                .windows(4)
-                .position(|bytes| bytes == b"\r\n\r\n")
-            {
-                check_wire_headers(&this.io.bytes[..end + 4])?;
-                if let Some(secrets) = &this.secrets {
-                    let head = scrub_wire_header_names(&this.io.bytes[..end + 4], secrets)?;
-                    let body = this.io.bytes.split_off(end + 4);
-                    this.io.bytes = head;
-                    this.io.bytes.extend_from_slice(&body);
+            if this.io.bytes.len() > this.scanned {
+                let start = this.scanned.saturating_sub(3);
+                if let Some(rel) = this.io.bytes[start..]
+                    .windows(4)
+                    .position(|bytes| bytes == b"\r\n\r\n")
+                {
+                    let end = start + rel;
+                    check_wire_headers(&this.io.bytes[..end + 4])?;
+                    if let Some(secrets) = &this.secrets {
+                        let head = scrub_wire_header_names(&this.io.bytes[..end + 4], secrets)?;
+                        let body = this.io.bytes.split_off(end + 4);
+                        this.io.bytes = head;
+                        this.io.bytes.extend_from_slice(&body);
+                    }
+                    this.checked = true;
+                    break;
                 }
-                this.checked = true;
-                break;
+                this.scanned = this.io.bytes.len();
             }
             if this.io.bytes.len() >= HEADER_LIMIT {
                 return Poll::Ready(Err(failure()));
@@ -1295,5 +1331,114 @@ mod tests {
     #[tokio::test]
     async fn cancelling_after_stream_headers_closes_upstream() {
         streaming_exchange(Duration::ZERO, true).await;
+    }
+
+    #[test]
+    fn authority_caches_and_bounds_server_configs_under_host_fanout() {
+        let authority = Authority::new().unwrap();
+        assert!(Arc::ptr_eq(&crypto_provider(), &crypto_provider()));
+        let first = authority.test_server_config("api.example.com");
+        let second = authority.test_server_config("api.example.com");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        for index in 0..(SERVER_CONFIG_CACHE_CAPACITY + 16) {
+            let host = format!("host-{index}.example.com");
+            let _ = authority.test_server_config(&host);
+        }
+        let cache = authority.server_configs.read().unwrap();
+        assert_eq!(cache.entries.len(), SERVER_CONFIG_CACHE_CAPACITY);
+        assert_eq!(cache.order.len(), SERVER_CONFIG_CACHE_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn header_guard_handles_one_byte_trickle_and_boundary_splits() {
+        struct ScriptedReader {
+            chunks: VecDeque<Option<Vec<u8>>>,
+        }
+        impl AsyncRead for ScriptedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                match self.chunks.pop_front() {
+                    Some(None) => {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    Some(Some(chunk)) => {
+                        let count = chunk.len().min(buf.remaining());
+                        buf.put_slice(&chunk[..count]);
+                        if count < chunk.len() {
+                            self.chunks.push_front(Some(chunk[count..].to_vec()));
+                        }
+                        Poll::Ready(Ok(()))
+                    }
+                    None => Poll::Ready(Ok(())),
+                }
+            }
+        }
+
+        // Split right across \r\n\r | \n with Pending wakeups in between.
+        let split_chunks = VecDeque::from([
+            Some(b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r".to_vec()),
+            None,
+            Some(b"\nbody".to_vec()),
+        ]);
+        let mut guard = HeaderGuard::new(ScriptedReader {
+            chunks: split_chunks,
+        });
+        let mut out = Vec::new();
+        guard.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\nbody");
+
+        // 15 KiB headers delivered 1 byte at a time must finish quickly and intact.
+        let mut raw = String::from("GET / HTTP/1.1\r\nHost: api.example.com\r\n");
+        let pad = "a".repeat(240);
+        for index in 0..60 {
+            use std::fmt::Write as _;
+            let _ = write!(raw, "X-Header-{index:02}: {pad}\r\n");
+        }
+        raw.push_str("\r\npayload");
+        let raw_bytes = raw.into_bytes();
+        assert!(raw_bytes.len() > 15_000 && raw_bytes.len() < HEADER_LIMIT);
+        let one_byte_chunks: VecDeque<_> = raw_bytes.iter().map(|&b| Some(vec![b])).collect();
+        let mut guard = HeaderGuard::new(ScriptedReader {
+            chunks: one_byte_chunks,
+        });
+        let mut out = Vec::new();
+        guard.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, raw_bytes);
+
+        // Over-limit headers without terminator must be rejected.
+        let over_limit = vec![b'x'; HEADER_LIMIT + 16];
+        let mut guard = HeaderGuard::new(ScriptedReader {
+            chunks: VecDeque::from([Some(over_limit)]),
+        });
+        let mut out = Vec::new();
+        assert!(guard.read_to_end(&mut out).await.is_err());
+    }
+
+    #[test]
+    fn inspection_covers_matches_scope_and_fails_closed_when_poisoned() {
+        let api = EgressEndpoint::new("api.example.com", 443).unwrap();
+        let other = EgressEndpoint::new("other.example.com", 443).unwrap();
+        let store = SecretStore::new();
+        let secret = store
+            .create(
+                "token",
+                SecretValue::new(VALUE).unwrap(),
+                HttpConnectPolicy::new([api.clone()]).unwrap(),
+            )
+            .unwrap();
+        let live = LiveBindings::new(BTreeMap::from([("TOKEN".into(), secret.id)]));
+        let inspection = Inspection::new(
+            Arc::new(Authority::new().unwrap()),
+            SecretSession::new(store, live.clone()),
+        );
+        assert!(inspection.covers(&api));
+        assert!(!inspection.covers(&other));
+        live.poison();
+        assert!(inspection.covers(&other));
     }
 }
