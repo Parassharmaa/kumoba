@@ -4,6 +4,25 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- Dramatically speeds up HTTPS secret inspection and secret store updates by caching compiled secret patterns and per-host MITM TLS configs, eliminating quadratic header-guard rescans on slow links, and skipping unnecessary work on secret store refreshes (#410).
+- Speeds up streaming secret redaction for large secrets, many secrets, and frequent SSE/streaming chunks using a verified fast suffix-hold index and zero-copy fast paths (#420).
+- Accelerates snapshot restores, snapshot flattening, exports, archive imports, and manifest loading by caching verified read-only snapshot digests, preserving sparse holes via `SEEK_DATA`/`SEEK_HOLE` during flattening and hashing, switching archive hashing to hardware-accelerated SHA-256, and skipping unnecessary zero-block work (#415).
+- Speeds up Linux desktop mouse actions (clicks, moves, drags, and scrolling) by hundreds of times using a persistent pure-Rust X11 XTEST connection with automatic reconnect and transparent fallback to `xdotool`, while caching guest desktop session environments (#416).
+- Speeds up `virtio-fs`, `virtio-blk`, `virtio-vsock`, and descriptor I/O by batching qcow2 discard flushes, bounding `READDIR`/`READDIRPLUS` file descriptor usage, coalescing scatter-gather writes, and cutting idle-connection overhead on host-guest vsock RPCs (#411).
+- Scales `kumobad` smoothly for large accounts (thousands of sandboxes and large access logs) with secondary in-memory indexes, group-committed event logging, block-indexed access log queries, and lock-free read paths (#413).
+- Reuses pooled HTTP/mTLS connections across fleet calls, CLI commands, and MCP servers while fixing quadratic terminal frame buffering in the TypeScript SDK (#412).
+- Speeds up live desktop streaming and sandbox shutdown via faster screen block matching and encoding, zero-copy WebSocket frame assembly, faster screen-diff scanning, and `pidfd`-based guest process quiescing (#414, #417).
+- Speeds up sandbox admission under heavy concurrency by eliminating quadratic waiter queue scans (#417).
+- Speeds up previews, outbound proxy connections, and live screen frame parsing with incremental HTTP header scanning, peek-based upstream proxy `CONNECT` handshakes, netlink-invalidated host address caching, and cursor-based screen frame parsing (#419).
+- Speeds up guest commands, VMM memory reclamation, and repeat sparse snapshots by stat-validating cached `/etc/passwd`, `/etc/group`, and `/etc/kumoba/env.json` lookups, sorting and coalescing `virtio-balloon` page batches to drastically cut `madvise` syscalls, and copying untouched sparse backing extents in-kernel via `FICLONERANGE`/`copy_file_range` (#418).
+
+### Fixed
+
+- Fixes `-EMFILE` directory listing failures on large shared directories (`virtio-fs` `READDIRPLUS`) under low file-descriptor limits (#411).
+- Fixes multi-second live-view keyframe stalls and spurious 5-second `STALL` disconnects on slow networks (1–4 Mbps links) by capping flow-control debt (#417).
+
 ## [0.26.1] - 2026-12-24
 
 ### Fixed
