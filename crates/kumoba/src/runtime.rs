@@ -2,9 +2,10 @@ pub mod transfer;
 use crate::admission::{Admission, Need, Slot};
 use crate::{DiskMode, Error, Result, RuntimeConfig, Sandbox, SandboxConfig, SandboxId};
 use fs2::FileExt;
+use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -12,6 +13,64 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+const DIGEST_CACHE_CAPACITY: usize = 4096;
+const HASH_BUFFER_BYTES: usize = 256 * 1024;
+const ARCHIVE_READ_BUFFER_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mode: u32,
+    mtime: (i64, i64),
+}
+
+impl FileStamp {
+    pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = std::fs::metadata(path)?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mode: meta.mode(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        })
+    }
+
+    fn is_readonly(self) -> bool {
+        self.mode & 0o222 == 0
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DigestCache {
+    entries: HashMap<FileStamp, String>,
+    order: VecDeque<FileStamp>,
+}
+
+impl DigestCache {
+    fn get(&self, stamp: &FileStamp) -> Option<&str> {
+        self.entries.get(stamp).map(String::as_str)
+    }
+
+    fn insert(&mut self, stamp: FileStamp, digest: String) {
+        if !stamp.is_readonly() || self.entries.contains_key(&stamp) {
+            return;
+        }
+        while self.entries.len() >= DIGEST_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(stamp, digest);
+        self.order.push_back(stamp);
+    }
+}
 
 pub(crate) struct Inner {
     pub config: RuntimeConfig,
@@ -22,6 +81,7 @@ pub(crate) struct Inner {
     pub authority: Option<Arc<crate::secret_https::Authority>>,
     pub disk_mode: DiskMode,
     pub bases: crate::bases::Bases,
+    pub digests: std::sync::Mutex<DigestCache>,
 }
 impl Inner {
     fn uses_bases(&self) -> bool {
@@ -30,6 +90,49 @@ impl Inner {
 
     fn pinned(&self, source: &Path) -> bool {
         source.starts_with(self.config.state_dir.join("snapshots"))
+    }
+
+    pub(crate) fn record_digest(&self, path: &Path, digest: &str) {
+        let Ok(stamp) = FileStamp::of(path) else {
+            return;
+        };
+        if !stamp.is_readonly() {
+            return;
+        }
+        let mut cache = self
+            .digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(stamp, digest.to_owned());
+    }
+
+    pub(crate) fn hash_file_cached(&self, path: &Path) -> Result<String> {
+        let before = FileStamp::of(path)?;
+        if before.is_readonly() {
+            let cache = self
+                .digests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(digest) = cache.get(&before) {
+                return Ok(digest.to_owned());
+            }
+        }
+        let digest = hash_file(path)?;
+        if before.is_readonly() && FileStamp::of(path).is_ok_and(|after| after == before) {
+            let mut cache = self
+                .digests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.insert(before, digest.clone());
+        }
+        Ok(digest)
+    }
+
+    fn verify_pinned(&self, path: &Path, expected: &str) -> Result<()> {
+        if self.hash_file_cached(path)? != expected {
+            return Err(Error::Integrity);
+        }
+        Ok(())
     }
 
     fn copy_claimed(
@@ -164,12 +267,15 @@ impl Inner {
                     Ok(Disk::Layer)
                 };
                 if self.pinned(source) {
-                    verify(source)?;
+                    if let Some(digest) = digest {
+                        self.verify_pinned(source, digest)?;
+                    }
                     return place(source);
                 }
                 self.bases.with_base(source, &mut build, |base| {
                     if let Some(digest) = digest {
                         self.bases.verify(base, digest)?;
+                        self.record_digest(base, digest);
                     }
                     place(base)
                 })
@@ -178,10 +284,26 @@ impl Inner {
                 self.bases.with_base(source, &mut build, |base| {
                     if let Some(digest) = digest {
                         self.bases.verify(base, digest)?;
+                        self.record_digest(base, digest);
                     }
                     self.copy_claimed(crate::disk_copy::copy_disk, base, &raw, 0)?;
                     Ok(Disk::Raw)
                 })
+            }
+            _ if self.pinned(source) => {
+                if let Some(digest) = digest {
+                    let before = FileStamp::of(source)?;
+                    self.verify_pinned(source, digest)?;
+                    self.copy_claimed(copy, source, &raw, 0)?;
+                    let unchanged = FileStamp::of(source).is_ok_and(|after| after == before)
+                        && std::fs::metadata(&raw).is_ok_and(|meta| meta.len() == before.len);
+                    if !unchanged && hash_file(&raw)? != digest {
+                        return Err(Error::Integrity);
+                    }
+                } else {
+                    self.copy_claimed(copy, source, &raw, 0)?;
+                }
+                Ok(Disk::Raw)
             }
             _ => {
                 self.copy_claimed(copy, source, &raw, 0)?;
@@ -286,7 +408,7 @@ pub struct Runtime {
 
 pub struct Importing<R> {
     inner: Arc<Inner>,
-    reading: crate::archive::Reading<R>,
+    reading: crate::archive::Reading<tokio::io::BufReader<R>>,
 }
 
 impl<R: tokio::io::AsyncRead + Unpin> Importing<R> {
@@ -378,7 +500,7 @@ pub(crate) fn is_machine(directory: &Path) -> bool {
 }
 
 fn machine_shape(directory: &Path) -> Result<MachineShape> {
-    Ok(serde_json::from_reader(File::open(
+    Ok(serde_json::from_slice(&std::fs::read(
         directory.join("machine.json"),
     )?)?)
 }
@@ -557,6 +679,7 @@ impl Runtime {
                 authority,
                 disk_mode,
                 bases,
+                digests: std::sync::Mutex::new(DigestCache::default()),
             }),
         })
     }
@@ -634,6 +757,7 @@ impl Runtime {
         &self,
         reader: R,
     ) -> Result<Importing<R>> {
+        let reader = tokio::io::BufReader::with_capacity(ARCHIVE_READ_BUFFER_BYTES, reader);
         Ok(Importing {
             inner: self.inner.clone(),
             reading: crate::archive::Reading::start(reader).await?,
@@ -821,7 +945,7 @@ impl Runtime {
             .join(id.to_string());
         let lock = locked(&directory.join("disk.lock"))?;
         let manifest: Manifest =
-            serde_json::from_reader(File::open(directory.join("manifest.json"))?)?;
+            serde_json::from_slice(&std::fs::read(directory.join("manifest.json"))?)?;
         if manifest.id != id || !matches!(manifest.version, 2 | 3 | MACOS_SAVED) {
             return Err(Error::InvalidInput(
                 "incompatible sandbox manifest; protocol v2 requires a rebuilt image".into(),
@@ -889,7 +1013,7 @@ impl Runtime {
         let directory = snapshot.directory.clone();
         let (config, digest) = tokio::task::spawn_blocking(move || {
             let manifest: SnapshotManifest =
-                serde_json::from_reader(File::open(directory.join("snapshot.json"))?)?;
+                serde_json::from_slice(&std::fs::read(directory.join("snapshot.json"))?)?;
             if manifest.version != 2 {
                 return Err(Error::Integrity);
             }
@@ -1139,7 +1263,6 @@ pub(crate) fn snapshot(
             })?;
         }
     }
-    File::open(&target)?.sync_all()?;
     let manifest = SnapshotManifest {
         version: 2,
         config,
@@ -1151,7 +1274,7 @@ pub(crate) fn snapshot(
         .create_new(true)
         .mode(0o600)
         .open(temp.path().join("snapshot.json"))?;
-    serde_json::to_writer(&mut file, &manifest)?;
+    file.write_all(&serde_json::to_vec(&manifest)?)?;
     file.sync_all()?;
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400))?;
     let directory = parent.join(uuid::Uuid::new_v4().to_string());
@@ -1159,6 +1282,7 @@ pub(crate) fn snapshot(
     File::open(temp.path())?.sync_all()?;
     std::fs::rename(temp.path(), &directory)?;
     File::open(parent)?.sync_all()?;
+    inner.record_digest(&directory.join("root.raw"), &manifest.sha256);
     Ok(Snapshot { directory })
 }
 
@@ -1170,7 +1294,7 @@ pub(crate) fn save_manifest(directory: &Path, manifest: &Manifest) -> Result<()>
 
 pub(crate) fn persist_manifest(directory: &Path, manifest: &Manifest) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut temp, manifest)?;
+    temp.write_all(&serde_json::to_vec(manifest)?)?;
     temp.flush()?;
     temp.as_file().sync_all()?;
     temp.persist(directory.join("manifest.json"))
@@ -1218,12 +1342,111 @@ fn locked(path: &Path) -> Result<File> {
     file.try_lock_exclusive().map_err(|_| Error::InUse)?;
     Ok(file)
 }
-pub(crate) fn hash_file(path: &Path) -> Result<String> {
+
+pub(crate) fn format_digest(digest: &ring::digest::Digest) -> String {
     use std::fmt::Write as _;
 
+    let mut hex = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[cfg(target_os = "linux")]
+fn try_hash_sparse(source: &File, size: u64) -> std::io::Result<Option<ring::digest::Digest>> {
+    use std::os::{fd::AsRawFd, unix::fs::FileExt as _};
+
+    static ZEROES: [u8; HASH_BUFFER_BYTES] = [0u8; HASH_BUFFER_BYTES];
+
+    let seek = |offset: u64, whence: libc::c_int| -> std::io::Result<Option<u64>> {
+        let at = libc::off_t::try_from(offset).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset exceeds off_t")
+        })?;
+        // SAFETY: `source` is a valid open file descriptor and `at`/`whence` are valid `lseek` arguments.
+        let position = unsafe { libc::lseek(source.as_raw_fd(), at, whence) };
+        if let Ok(position) = u64::try_from(position) {
+            return Ok(Some(position));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENXIO) {
+            return Ok(None);
+        }
+        Err(error)
+    };
+
+    let update_zeroes = |hash: &mut Context, mut remaining: u64| {
+        while remaining > 0 {
+            let step =
+                usize::try_from(remaining.min(HASH_BUFFER_BYTES as u64)).expect("chunk fits");
+            hash.update(&ZEROES[..step]);
+            remaining -= step as u64;
+        }
+    };
+
+    let mut hash = Context::new(&SHA256);
+    let mut buf = vec![0u8; HASH_BUFFER_BYTES];
+    let mut offset = 0u64;
+    while offset < size {
+        let data_start = match seek(offset, libc::SEEK_DATA) {
+            Ok(Some(pos)) => pos.min(size),
+            Ok(None) => {
+                update_zeroes(&mut hash, size - offset);
+                break;
+            }
+            Err(error)
+                if offset == 0
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ESPIPE)
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if data_start > offset {
+            update_zeroes(&mut hash, data_start - offset);
+        }
+        if data_start >= size {
+            break;
+        }
+        let data_end = seek(data_start, libc::SEEK_HOLE)?.unwrap_or(size).min(size);
+        let mut cursor = data_start;
+        while cursor < data_end {
+            let want = usize::try_from((data_end - cursor).min(HASH_BUFFER_BYTES as u64))
+                .expect("chunk fits");
+            let read = source.read_at(&mut buf[..want], cursor)?;
+            if read == 0 {
+                return Ok(None);
+            }
+            hash.update(&buf[..read]);
+            cursor += read as u64;
+        }
+        offset = data_end;
+    }
+    if source.metadata()?.len() != size {
+        return Ok(None);
+    }
+    Ok(Some(hash.finish()))
+}
+
+pub(crate) fn hash_file(path: &Path) -> Result<String> {
     let mut source = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0u8; 65536];
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Seek as _;
+
+        let meta = source.metadata()?;
+        if meta.is_file() && meta.len() >= HASH_BUFFER_BYTES as u64 {
+            if let Some(digest) = try_hash_sparse(&source, meta.len())? {
+                return Ok(format_digest(&digest));
+            }
+            source.seek(std::io::SeekFrom::Start(0))?;
+        }
+    }
+    let mut hash = Context::new(&SHA256);
+    let mut buf = vec![0u8; HASH_BUFFER_BYTES];
     loop {
         let n = source.read(&mut buf)?;
         if n == 0 {
@@ -1231,11 +1454,7 @@ pub(crate) fn hash_file(path: &Path) -> Result<String> {
         }
         hash.update(&buf[..n]);
     }
-    let mut digest = String::with_capacity(64);
-    for byte in hash.finalize() {
-        let _ = write!(digest, "{byte:02x}");
-    }
-    Ok(digest)
+    Ok(format_digest(&hash.finish()))
 }
 
 pub(crate) fn remove_trash(path: &Path) -> Result<()> {
@@ -1343,5 +1562,76 @@ mod tests {
                 .link_or_copy(denied, &base, &root.path().join("other.raw"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sparse_hash_file_matches_sequential_sha256() {
+        use std::os::unix::fs::FileExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.raw");
+        let file = File::create(&path).unwrap();
+        let total = 4 * 1024 * 1024 + 137;
+        file.set_len(total).unwrap();
+        file.write_all_at(b"head-bytes", 0).unwrap();
+        file.write_all_at(&vec![0x3cu8; 8192], 1024 * 1024 + 4096)
+            .unwrap();
+        file.write_all_at(b"tail", total - 4).unwrap();
+        drop(file);
+
+        let full = std::fs::read(&path).unwrap();
+        let expected = format_digest(&ring::digest::digest(&SHA256, &full));
+        assert_eq!(hash_file(&path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn snapshot_digest_cache_speeds_up_restore_and_still_detects_tampering() {
+        use std::os::unix::fs::FileExt as _;
+
+        for mode in [DiskMode::Layer, DiskMode::Copy] {
+            let root = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let mut config = RuntimeConfig::new(
+                "/usr/bin/false",
+                "/usr/bin/false",
+                root.path().join("state"),
+            );
+            config.disk_mode = Some(mode);
+            let runtime = Runtime::open(config).await.unwrap();
+            let image = root.path().join("base.raw");
+            std::fs::write(&image, vec![0x42u8; 4096]).unwrap();
+
+            let mut sb = runtime.create(SandboxConfig::new(&image)).await.unwrap();
+            let snapshot = sb.snapshot().await.unwrap();
+            let snap_raw = snapshot.path().join("root.raw");
+            let stamp = FileStamp::of(&snap_raw).unwrap();
+            assert!(
+                runtime.inner.digests.lock().unwrap().get(&stamp).is_some(),
+                "snapshot publish should seed digest cache"
+            );
+
+            // First and second restores both succeed and retain the cached stamp.
+            let mut r1 = runtime.restore(&snapshot).await.unwrap();
+            let mut r2 = runtime.restore(&snapshot).await.unwrap();
+            r1.delete().await.unwrap();
+            r2.delete().await.unwrap();
+
+            // Tampering and restoring mode back to 0400 must still fail closed.
+            std::fs::set_permissions(&snap_raw, std::fs::Permissions::from_mode(0o600)).unwrap();
+            File::options()
+                .write(true)
+                .open(&snap_raw)
+                .unwrap()
+                .write_all_at(b"EVIL", 0)
+                .unwrap();
+            std::fs::set_permissions(&snap_raw, std::fs::Permissions::from_mode(0o400)).unwrap();
+            assert!(matches!(
+                runtime.restore(&snapshot).await,
+                Err(Error::Integrity)
+            ));
+            sb.delete().await.unwrap();
+        }
     }
 }

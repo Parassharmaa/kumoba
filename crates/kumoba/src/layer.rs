@@ -322,6 +322,115 @@ pub(crate) fn sources(layer: &Path, base: &Path) -> io::Result<Vec<(u64, u64, So
     Ok(runs)
 }
 
+#[cfg(target_os = "linux")]
+fn punch_hole(file: &File, offset: u64, length: u64) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    let (Ok(offset), Ok(length)) = (libc::off_t::try_from(offset), libc::off_t::try_from(length))
+    else {
+        return Ok(false);
+    };
+    loop {
+        // SAFETY: `file` is a valid open file descriptor and `offset`/`length` are valid `off_t` values.
+        let rc = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset,
+                length,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => return Ok(false),
+            _ => return Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn punch_hole(file: &File, offset: u64, length: u64) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    let (Ok(offset), Ok(length)) = (libc::off_t::try_from(offset), libc::off_t::try_from(length))
+    else {
+        return Ok(false);
+    };
+    loop {
+        let mut punch = libc::fpunchhole_t {
+            fp_flags: 0,
+            reserved: 0,
+            fp_offset: offset,
+            fp_length: length,
+        };
+        // SAFETY: `file` is a valid open file descriptor and `punch` points to a valid `fpunchhole_t`.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &raw mut punch) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => {
+                return Ok(false);
+            }
+            _ => return Err(error),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn punch_hole(_file: &File, _offset: u64, _length: u64) -> io::Result<bool> {
+    Ok(false)
+}
+
+fn write_zeroes(
+    file: &File,
+    offset: u64,
+    length: u64,
+    zeroes: &mut Option<Vec<u8>>,
+) -> io::Result<()> {
+    let chunk_len = index(CLUSTER)?;
+    let buf = zeroes.get_or_insert_with(|| vec![0u8; chunk_len]);
+    let mut done = 0u64;
+    while done < length {
+        let step = usize::try_from((length - done).min(CLUSTER)).expect("cluster fits");
+        file.write_all_at(&buf[..step], offset + done)?;
+        done += step as u64;
+    }
+    Ok(())
+}
+
+fn clear_zero_run(
+    file: &File,
+    offset: u64,
+    length: u64,
+    can_punch: &mut bool,
+    zeroes: &mut Option<Vec<u8>>,
+) -> io::Result<()> {
+    if length == 0 {
+        return Ok(());
+    }
+    let aligned = length - (length % CLUSTER);
+    let tail = length % CLUSTER;
+    if aligned > 0 {
+        if *can_punch && punch_hole(file, offset, aligned)? {
+            // Punched hole keeps the cluster-aligned zero run sparse on disk.
+        } else {
+            *can_punch = false;
+            write_zeroes(file, offset, aligned, zeroes)?;
+        }
+    }
+    if tail > 0 {
+        write_zeroes(file, offset + aligned, tail, zeroes)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn flatten(
     layer: &Path,
     base: &Path,
@@ -339,21 +448,41 @@ pub(crate) fn flatten(
     std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600))?;
     let output = OpenOptions::new().write(true).open(target)?;
     let mut buffer = vec![0u8; index(CLUSTER)?];
+    let mut zeroes = None;
+    let mut can_punch = true;
+    let mut zero_run: Option<(u64, u64)> = None;
     for (guest, mapping) in mappings {
         let (offset, length) = layout.extent(guest);
-        let length = index(length)?;
         match mapping {
             Mapping::Data(host) => {
+                if let Some((start, run_len)) = zero_run.take() {
+                    clear_zero_run(&output, start, run_len, &mut can_punch, &mut zeroes)?;
+                }
+                let length = index(length)?;
                 if read_full_at(&source, &mut buffer[..length], host * CLUSTER)? < length {
                     return Err(invalid("a data cluster is truncated").into());
                 }
+                output.write_all_at(&buffer[..length], offset)?;
             }
-            Mapping::Zero | Mapping::ZeroAt(_) => buffer[..length].fill(0),
+            Mapping::Zero | Mapping::ZeroAt(_) => {
+                if let Some((start, run_len)) = &mut zero_run
+                    && *start + *run_len == offset
+                {
+                    *run_len += length;
+                } else {
+                    if let Some((start, run_len)) = zero_run.take() {
+                        clear_zero_run(&output, start, run_len, &mut can_punch, &mut zeroes)?;
+                    }
+                    zero_run = Some((offset, length));
+                }
+            }
         }
-        output.write_all_at(&buffer[..length], offset)?;
+    }
+    if let Some((start, run_len)) = zero_run {
+        clear_zero_run(&output, start, run_len, &mut can_punch, &mut zeroes)?;
     }
     output.set_len(layout.size)?;
-    output.sync_all()?;
+    // Caller syncs `target` durably before publishing.
     Ok(())
 }
 

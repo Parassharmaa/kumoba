@@ -519,3 +519,36 @@ fn a_new_16gib_layer_keeps_empty_refblocks_sparse() {
         );
     }
 }
+
+#[test]
+fn flatten_punches_sparse_holes_for_coalesced_zero_clusters() {
+    use std::os::unix::fs::MetadataExt;
+
+    let size = 64 * MIB + CLUSTER + 512;
+    let fixture = fixture(size);
+    let mut disk = open(&fixture.layer, true);
+    // Write non-zero data to the base region, then zero out a 32 MiB run plus the unaligned EOF tail.
+    disk.write(&vec![0xabu8; 512][..], size - 512).unwrap();
+    let mut offset = 8 * MIB;
+    while offset < 40 * MIB {
+        disk.write_zeroes(offset, CLUSTER).unwrap();
+        offset += CLUSTER;
+    }
+    disk.discard_to_zero(size - 512, 512).unwrap();
+    disk.flush().unwrap();
+    let expected = whole(&disk, size);
+    drop(disk);
+
+    let target = fixture.layer.with_file_name("flat-sparse.raw");
+    flatten(&fixture.layer, &fixture.base, &target, copy).unwrap();
+    let flat = std::fs::read(&target).unwrap();
+    assert_eq!(flat.len() as u64, size);
+    assert!(flat == expected, "flattened disk differs from guest view");
+    if cfg!(target_os = "linux") {
+        let allocated = std::fs::metadata(&target).unwrap().blocks() * 512;
+        assert!(
+            allocated < 4 * MIB,
+            "32 MiB zeroed run should stay sparse on disk, got {allocated} bytes"
+        );
+    }
+}

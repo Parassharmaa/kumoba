@@ -3,15 +3,15 @@ mod record;
 use crate::{Error, Result};
 use bytes::Bytes;
 use record::Record;
+use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io,
     os::{fd::AsRawFd, unix::fs::FileExt},
     path::Path,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(crate) const MAGIC: &[u8; 16] = b"kumoba-sandbox\0\0";
 pub(crate) const FORMAT: u32 = 1;
@@ -20,7 +20,8 @@ pub(crate) const MAX_DISK_BYTES: u64 = 16 << 40;
 const RECORD_BYTES: usize = 16;
 const DIGEST_BYTES: usize = 32;
 const CHUNK: u64 = 1 << 20;
-const CHUNK_BYTES: usize = 1 << 20;
+const WRITE_BATCH_BYTES: usize = 1 << 20;
+const WRITE_BATCH_OPS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -178,7 +179,7 @@ pub(crate) fn write(
     files: &Files,
     mut send: impl FnMut(Bytes) -> io::Result<()>,
 ) -> Result<()> {
-    let mut hash = Sha256::new();
+    let mut hash = Context::new(&SHA256);
     let mut emit = |bytes: Vec<u8>| -> io::Result<()> {
         hash.update(&bytes);
         send(Bytes::from(bytes))
@@ -214,7 +215,7 @@ pub(crate) fn write(
     end.extend_from_slice(&0u64.to_be_bytes());
     emit(end)?;
     drop(emit);
-    send(Bytes::copy_from_slice(&hash.finalize()))?;
+    send(Bytes::copy_from_slice(hash.finish().as_ref()))?;
     Ok(())
 }
 
@@ -283,8 +284,103 @@ fn damaged(message: &str) -> Error {
 
 pub(crate) struct Reading<R> {
     reader: R,
-    hash: Sha256,
+    hash: Context,
     pub(crate) info: ArchiveInfo,
+}
+
+type WriteOp = (u64, usize, usize);
+type RecycledBatch = (Vec<u8>, Vec<WriteOp>);
+
+enum WriteCmd {
+    Batch { buf: Vec<u8>, ops: Vec<WriteOp> },
+    Sync,
+}
+
+struct DiskWriter {
+    cmd_tx: Option<tokio::sync::mpsc::Sender<WriteCmd>>,
+    recycle_rx: tokio::sync::mpsc::Receiver<RecycledBatch>,
+    handle: tokio::task::JoinHandle<io::Result<()>>,
+    buf: Vec<u8>,
+    ops: Vec<WriteOp>,
+    buffers_created: usize,
+}
+
+impl DiskWriter {
+    fn spawn(file: File, disk_bytes: u64) -> Self {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<WriteCmd>(2);
+        let (recycle_tx, recycle_rx) = tokio::sync::mpsc::channel::<RecycledBatch>(2);
+        let handle = tokio::task::spawn_blocking(move || -> io::Result<()> {
+            file.set_len(disk_bytes)?;
+            while let Some(cmd) = cmd_rx.blocking_recv() {
+                match cmd {
+                    WriteCmd::Batch { mut buf, mut ops } => {
+                        for &(offset, start, len) in &ops {
+                            file.write_all_at(&buf[start..start + len], offset)?;
+                        }
+                        buf.clear();
+                        ops.clear();
+                        let _ = recycle_tx.try_send((buf, ops));
+                    }
+                    WriteCmd::Sync => {
+                        file.sync_all()?;
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        });
+        Self {
+            cmd_tx: Some(cmd_tx),
+            recycle_rx,
+            handle,
+            buf: Vec::with_capacity(WRITE_BATCH_BYTES),
+            ops: Vec::with_capacity(256),
+            buffers_created: 1,
+        }
+    }
+
+    async fn flush(&mut self) -> bool {
+        if self.ops.is_empty() {
+            return true;
+        }
+        let next = if let Ok(recycled) = self.recycle_rx.try_recv() {
+            recycled
+        } else if self.buffers_created < 2 {
+            self.buffers_created += 1;
+            (
+                Vec::with_capacity(WRITE_BATCH_BYTES),
+                Vec::with_capacity(256),
+            )
+        } else if let Some(recycled) = self.recycle_rx.recv().await {
+            recycled
+        } else {
+            return false;
+        };
+        let buf = std::mem::replace(&mut self.buf, next.0);
+        let ops = std::mem::replace(&mut self.ops, next.1);
+        let Some(tx) = &self.cmd_tx else {
+            return false;
+        };
+        tx.send(WriteCmd::Batch { buf, ops }).await.is_ok()
+    }
+
+    async fn finish_and_sync(mut self) -> Result<()> {
+        if self.flush().await
+            && let Some(tx) = self.cmd_tx.take()
+        {
+            let _ = tx.send(WriteCmd::Sync).await;
+        }
+        self.cmd_tx = None;
+        self.handle
+            .await
+            .map_err(|e| Error::Io(io::Error::other(e)))??;
+        Ok(())
+    }
+
+    async fn abort(mut self) -> io::Result<()> {
+        self.cmd_tx = None;
+        self.handle.await.map_err(io::Error::other)?
+    }
 }
 
 impl<R: AsyncRead + Unpin> Reading<R> {
@@ -297,7 +393,7 @@ impl<R: AsyncRead + Unpin> Reading<R> {
     // The private transfer also carries non-sector-aligned files. Its caller
     // supplies a tighter per-file size bound before writing anything.
     pub(crate) async fn part(mut reader: R) -> Result<Self> {
-        let mut hash = Sha256::new();
+        let mut hash = Context::new(&SHA256);
         let mut head = [0u8; 24];
         reader
             .read_exact(&mut head)
@@ -321,7 +417,7 @@ impl<R: AsyncRead + Unpin> Reading<R> {
             .read_exact(&mut manifest)
             .await
             .map_err(|_| damaged("it ends inside its manifest"))?;
-        hash.update(head);
+        hash.update(&head);
         hash.update(&manifest);
         let info: ArchiveInfo = serde_json::from_slice(&manifest)
             .map_err(|error| damaged(&format!("its manifest is unreadable: {error}")))?;
@@ -337,19 +433,16 @@ impl<R: AsyncRead + Unpin> Reading<R> {
         Ok(())
     }
 
-    pub(crate) async fn copy_part(mut self, disk: &Path) -> Result<R> {
-        let mut file = tokio::fs::OpenOptions::new().write(true).open(disk).await?;
-        file.set_len(self.info.disk_bytes).await?;
+    async fn read_extents(&mut self, writer: &mut DiskWriter) -> Result<bool> {
         let mut next = 0u64;
         let mut data = 0u64;
-        let mut buffer = vec![0u8; CHUNK_BYTES];
         loop {
             let mut record = [0u8; RECORD_BYTES];
             self.reader
                 .read_exact(&mut record)
                 .await
                 .map_err(|_| damaged("it ends before its last record"))?;
-            self.hash.update(record);
+            self.hash.update(&record);
             let offset = u64::from_be_bytes(record[..8].try_into().expect("eight bytes"));
             let length = u64::from_be_bytes(record[8..].try_into().expect("eight bytes"));
             let end = match record::verdict(
@@ -377,30 +470,61 @@ impl<R: AsyncRead + Unpin> Reading<R> {
                     return Err(damaged("it holds more data than its manifest says"));
                 }
             };
-            file.seek(io::SeekFrom::Start(offset)).await?;
             let mut at = offset;
             while at < end {
-                let size = usize::try_from(CHUNK.min(end - at)).expect("chunk fits");
+                let space = WRITE_BATCH_BYTES.saturating_sub(writer.buf.len());
+                if space == 0 || writer.ops.len() >= WRITE_BATCH_OPS {
+                    if !writer.flush().await {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                let max_step = CHUNK.min(space as u64);
+                let size = usize::try_from(max_step.min(end - at)).expect("chunk fits");
+                let start = writer.buf.len();
+                writer.buf.resize(start + size, 0);
                 self.reader
-                    .read_exact(&mut buffer[..size])
+                    .read_exact(&mut writer.buf[start..start + size])
                     .await
                     .map_err(|_| damaged("it ends inside a record"))?;
-                self.hash.update(&buffer[..size]);
-                file.write_all(&buffer[..size]).await?;
+                self.hash.update(&writer.buf[start..start + size]);
+                writer.ops.push((at, start, size));
                 at += size as u64;
             }
             next = end;
         }
+        Ok(true)
+    }
+
+    pub(crate) async fn copy_part(mut self, disk: &Path) -> Result<R> {
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(disk)
+            .await?
+            .into_std()
+            .await;
+        let mut writer = DiskWriter::spawn(file, self.info.disk_bytes);
+        match self.read_extents(&mut writer).await {
+            Ok(true) => {}
+            Ok(false) => {
+                writer.abort().await?;
+                return Err(Error::Io(io::Error::other("archive writer stopped early")));
+            }
+            Err(error) => {
+                let _ = writer.abort().await;
+                return Err(error);
+            }
+        }
         let mut digest = [0u8; DIGEST_BYTES];
-        self.reader
-            .read_exact(&mut digest)
-            .await
-            .map_err(|_| damaged("it ends before its checksum"))?;
-        if digest[..] != self.hash.finalize()[..] {
+        if self.reader.read_exact(&mut digest).await.is_err() {
+            let _ = writer.abort().await;
+            return Err(damaged("it ends before its checksum"));
+        }
+        if digest[..] != *self.hash.finish().as_ref() {
+            let _ = writer.abort().await;
             return Err(damaged("its checksum does not match its contents"));
         }
-        file.flush().await?;
-        file.sync_all().await?;
+        writer.finish_and_sync().await?;
         Ok(self.reader)
     }
 }

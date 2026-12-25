@@ -770,6 +770,7 @@ dependencies = [
  "kumoba-protocol",
  "libc",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
