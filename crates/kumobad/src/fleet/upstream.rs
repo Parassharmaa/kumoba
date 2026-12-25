@@ -1,8 +1,10 @@
 use super::hosts::Credentials;
 use crate::{http::Body, service::ApiError};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::{Request, Response, body::Incoming, client::conn::http1::SendRequest};
+use bytes::{Buf, Bytes};
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use hyper::{
+    Request, Response, StatusCode, Version, body::Incoming, client::conn::http1::SendRequest,
+};
 use rustls::{
     DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -10,17 +12,169 @@ use rustls::{
 };
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_rustls::TlsConnector;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_IDLE_CONNECTIONS: usize = 16;
+const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(60);
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type PooledBody = UnsyncBoxBody<Bytes, BoxError>;
+type PooledSender = SendRequest<PooledBody>;
+
+struct IdleConnection {
+    sender: PooledSender,
+    returned_at: Instant,
+}
+
+#[derive(Default)]
+struct Pool {
+    idle: Mutex<VecDeque<IdleConnection>>,
+}
+
+impl Pool {
+    fn pop(&self) -> Option<PooledSender> {
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        while idle.front().is_some_and(|entry| {
+            now.saturating_duration_since(entry.returned_at) >= IDLE_CONNECTION_TTL
+        }) {
+            idle.pop_front();
+        }
+        while let Some(entry) = idle.pop_back() {
+            if !entry.sender.is_closed() {
+                return Some(entry.sender);
+            }
+        }
+        None
+    }
+
+    async fn checkout(&self) -> Option<PooledSender> {
+        while let Some(mut sender) = self.pop() {
+            if sender.is_ready() || sender.ready().await.is_ok() {
+                return Some(sender);
+            }
+        }
+        None
+    }
+
+    fn put(&self, sender: PooledSender) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        while idle.front().is_some_and(|entry| {
+            now.saturating_duration_since(entry.returned_at) >= IDLE_CONNECTION_TTL
+        }) {
+            idle.pop_front();
+        }
+        while idle.len() >= MAX_IDLE_CONNECTIONS {
+            idle.pop_front();
+        }
+        idle.push_back(IdleConnection {
+            sender,
+            returned_at: now,
+        });
+    }
+
+    fn release(pool: Arc<Self>, mut sender: PooledSender) {
+        if sender.is_closed() {
+            return;
+        }
+        if sender.is_ready() {
+            pool.put(sender);
+            return;
+        }
+        tokio::spawn(async move {
+            if sender.ready().await.is_ok() {
+                pool.put(sender);
+            }
+        });
+    }
+}
+
+fn box_body<B>(body: B) -> PooledBody
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<BoxError>,
+{
+    body.map_frame(|frame| frame.map_data(|mut data| data.copy_to_bytes(data.remaining())))
+        .map_err(Into::into)
+        .boxed_unsync()
+}
+
+fn empty_body() -> PooledBody {
+    http_body_util::Empty::<Bytes>::new()
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn has_connection_token(headers: &hyper::HeaderMap, token: &str) -> bool {
+    headers
+        .get_all(hyper::header::CONNECTION)
+        .iter()
+        .any(|value| {
+            value.to_str().is_ok_and(|text| {
+                text.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+            })
+        })
+}
+
+fn is_request_keep_alive(headers: &hyper::HeaderMap) -> bool {
+    !headers.contains_key(hyper::header::UPGRADE)
+        && !has_connection_token(headers, "close")
+        && !has_connection_token(headers, "upgrade")
+}
+
+fn is_response_keep_alive(
+    status: StatusCode,
+    version: Version,
+    headers: &hyper::HeaderMap,
+) -> bool {
+    version == Version::HTTP_11
+        && status != StatusCode::SWITCHING_PROTOCOLS
+        && !status.is_server_error()
+        && !has_connection_token(headers, "close")
+        && !has_connection_token(headers, "upgrade")
+}
+
+fn is_stale_connection_error(error: &hyper::Error) -> bool {
+    if crate::dial::refused_by_tls(error) {
+        return false;
+    }
+    if error.is_closed() || error.is_incomplete_message() || error.is_canceled() {
+        return true;
+    }
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        })
+}
 
 pub struct Failure {
     pub reached: bool,
@@ -126,6 +280,7 @@ enum Endpoint {
 pub struct Target {
     endpoint: Endpoint,
     authority: String,
+    pool: Arc<Pool>,
 }
 
 fn verifier(credentials: &Credentials) -> Result<Arc<dyn ServerCertVerifier>, String> {
@@ -171,6 +326,7 @@ impl Target {
             return Ok(Self {
                 endpoint: Endpoint::Unix(PathBuf::from(path)),
                 authority: "kumobad".into(),
+                pool: Arc::new(Pool::default()),
             });
         }
         let parsed = url::Url::parse(url).map_err(|_| format!("{url} is not a URL"))?;
@@ -213,6 +369,7 @@ impl Target {
         Ok(Self {
             endpoint,
             authority: address,
+            pool: Arc::new(Pool::default()),
         })
     }
 
@@ -236,6 +393,7 @@ impl Target {
                     let stream = tokio::net::TcpStream::connect(address)
                         .await
                         .map_err(|error| error.to_string())?;
+                    let _ = stream.set_nodelay(true);
                     let _ = crate::listen::keep_alive(&stream);
                     crate::dial::handshake(stream)
                         .await
@@ -249,6 +407,7 @@ impl Target {
                     let stream = tokio::net::TcpStream::connect(address)
                         .await
                         .map_err(|error| error.to_string())?;
+                    let _ = stream.set_nodelay(true);
                     let _ = crate::listen::keep_alive(&stream);
                     let stream = connector
                         .connect(name.clone(), stream)
@@ -293,7 +452,7 @@ pub fn splice(
     mut response: Response<Incoming>,
     client: hyper::upgrade::OnUpgrade,
 ) -> Response<Body> {
-    if response.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         return respond(response);
     }
     let host = hyper::upgrade::on(&mut response);
@@ -334,6 +493,124 @@ impl Upstream {
         })
     }
 
+    fn map_send_error(&self, unsent: bool, error: &hyper::Error) -> Failure {
+        if unsent || crate::dial::refused_by_tls(error) {
+            return Failure {
+                reached: false,
+                error: unavailable(
+                    &self.host_id,
+                    &format!("the request did not reach the host: {error}"),
+                ),
+            };
+        }
+        Failure {
+            reached: true,
+            error: unavailable(
+                &self.host_id,
+                &format!("the request was sent but no answer came: {error}"),
+            ),
+        }
+    }
+
+    async fn send_raw<B>(
+        &self,
+        mut request: Request<B>,
+        connected: &AtomicBool,
+    ) -> Result<(Response<Incoming>, PooledSender, bool), Failure>
+    where
+        B: hyper::body::Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let unreached = |error: ApiError| Failure {
+            reached: false,
+            error,
+        };
+        let header = |value: &str| {
+            hyper::header::HeaderValue::from_str(value)
+                .map_err(|error| unreached(ApiError::Status(500, error.to_string())))
+        };
+        let host = header(self.api.authority())?;
+        let authorization = header(&format!("Bearer {}", self.token))?;
+        let headers = request.headers_mut();
+        headers.insert(hyper::header::HOST, host);
+        headers.insert(hyper::header::AUTHORIZATION, authorization);
+
+        let req_keep_alive = is_request_keep_alive(request.headers());
+        let retry_head = (request.method() == hyper::Method::GET
+            && request.body().size_hint().exact() == Some(0))
+        .then(|| {
+            (
+                request.method().clone(),
+                request.uri().clone(),
+                request.version(),
+                request.headers().clone(),
+            )
+        });
+        let request = request.map(box_body);
+
+        let pooled = if req_keep_alive {
+            self.api.pool.checkout().await
+        } else {
+            None
+        };
+        let (mut sender, reused) = match pooled {
+            Some(sender) => (sender, true),
+            None => (
+                Box::pin(self.api.connect::<PooledBody>())
+                    .await
+                    .map_err(|why| unreached(unavailable(&self.host_id, &why)))?,
+                false,
+            ),
+        };
+        connected.store(true, Ordering::SeqCst);
+        let response = match sender.try_send_request(request).await {
+            Ok(response) => response,
+            Err(mut failed) if reused => {
+                let unsent = failed.take_message();
+                let error = failed.into_error();
+                let stale_get = unsent.is_none() && is_stale_connection_error(&error);
+                let retry_request = if let Some(original) = unsent {
+                    Some(original)
+                } else if stale_get {
+                    retry_head.map(|(method, uri, version, headers)| {
+                        let mut retry = Request::new(empty_body());
+                        *retry.method_mut() = method;
+                        *retry.uri_mut() = uri;
+                        *retry.version_mut() = version;
+                        *retry.headers_mut() = headers;
+                        retry
+                    })
+                } else {
+                    None
+                };
+                if let Some(retry_request) = retry_request {
+                    connected.store(false, Ordering::SeqCst);
+                    sender = Box::pin(self.api.connect::<PooledBody>())
+                        .await
+                        .map_err(|why| unreached(unavailable(&self.host_id, &why)))?;
+                    connected.store(true, Ordering::SeqCst);
+                    sender
+                        .try_send_request(retry_request)
+                        .await
+                        .map_err(|mut failed| {
+                            let unsent = failed.take_message().is_some();
+                            self.map_send_error(unsent, &failed.into_error())
+                        })?
+                } else {
+                    return Err(self.map_send_error(false, &error));
+                }
+            }
+            Err(mut failed) => {
+                let unsent = failed.take_message().is_some();
+                return Err(self.map_send_error(unsent, &failed.into_error()));
+            }
+        };
+        let keep_alive = req_keep_alive
+            && is_response_keep_alive(response.status(), response.version(), response.headers());
+        Ok((response, sender, keep_alive))
+    }
+
     pub async fn send<B>(&self, request: Request<B>) -> Result<Response<Incoming>, ApiError>
     where
         B: hyper::body::Body + Send + 'static,
@@ -354,7 +631,7 @@ impl Upstream {
 
     pub async fn send_watched<B>(
         &self,
-        mut request: Request<B>,
+        request: Request<B>,
         connected: &AtomicBool,
     ) -> Result<Response<Incoming>, Failure>
     where
@@ -362,43 +639,11 @@ impl Upstream {
         B::Data: Send,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let unreached = |error: ApiError| Failure {
-            reached: false,
-            error,
-        };
-        let header = |value: &str| {
-            hyper::header::HeaderValue::from_str(value)
-                .map_err(|error| unreached(ApiError::Status(500, error.to_string())))
-        };
-        let host = header(self.api.authority())?;
-        let authorization = header(&format!("Bearer {}", self.token))?;
-        let headers = request.headers_mut();
-        headers.insert(hyper::header::HOST, host);
-        headers.insert(hyper::header::AUTHORIZATION, authorization);
-        let mut sender = Box::pin(self.api.connect())
-            .await
-            .map_err(|why| unreached(unavailable(&self.host_id, &why)))?;
-        connected.store(true, Ordering::SeqCst);
-        sender
-            .try_send_request(request)
-            .await
-            .map_err(|mut failed| {
-                let unsent = failed.take_message().is_some();
-                let error = failed.into_error();
-                if unsent || crate::dial::refused_by_tls(&error) {
-                    return unreached(unavailable(
-                        &self.host_id,
-                        &format!("the request did not reach the host: {error}"),
-                    ));
-                }
-                Failure {
-                    reached: true,
-                    error: unavailable(
-                        &self.host_id,
-                        &format!("the request was sent but no answer came: {error}"),
-                    ),
-                }
-            })
+        let (response, sender, keep_alive) = self.send_raw(request, connected).await?;
+        if keep_alive {
+            Pool::release(self.api.pool.clone(), sender);
+        }
+        Ok(response)
     }
 
     pub async fn json(
@@ -431,7 +676,10 @@ impl Upstream {
             .header("content-type", "application/json")
             .body(Full::new(Bytes::from(payload)))
             .map_err(|error| ApiError::Status(500, error.to_string()))?;
-        let response = self.send(request).await?;
+        let (response, mut sender, keep_alive) = self
+            .send_raw(request, &AtomicBool::new(false))
+            .await
+            .map_err(ApiError::from)?;
         let status = response.status().as_u16();
         let bytes = response
             .into_body()
@@ -439,6 +687,10 @@ impl Upstream {
             .await
             .map_err(|error| unavailable(&self.host_id, &error.to_string()))?
             .to_bytes();
+        if keep_alive && !sender.is_closed() && (sender.is_ready() || sender.ready().await.is_ok())
+        {
+            self.api.pool.put(sender);
+        }
         let value = serde_json::from_slice(&bytes).map_err(|_| {
             unavailable(
                 &self.host_id,
@@ -474,5 +726,266 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("unencrypted"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn host_poll_reuses_one_mtls_connection_across_health_checks() {
+        use crate::fleet::{
+            health::{Host, State},
+            hosts::{NewHost, Store},
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let authority = crate::tls::testing::Authority::new("pool test CA");
+        let server_leaf = authority.server();
+        let client_leaf = authority.client();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(authority.pem().as_bytes()).unwrap())
+            .unwrap();
+        let provider = crate::dial::provider();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(server_leaf.pem.as_bytes()).unwrap()],
+                PrivateKeyDer::from_pem_slice(server_leaf.key_pem.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let handshakes_srv = handshakes.clone();
+        let requests_srv = requests.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let _ = stream.set_nodelay(true);
+                let acceptor = acceptor.clone();
+                let handshakes = handshakes_srv.clone();
+                let requests = requests_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    handshakes.fetch_add(1, Ordering::SeqCst);
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let requests = requests.clone();
+                        async move {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            let body = match req.uri().path() {
+                                "/healthz" => r#"{"ok":true}"#.to_string(),
+                                "/v1/capacity" => r#"{"maxRunning":4,"running":0}"#.to_string(),
+                                "/v1/info" => format!(
+                                    r#"{{"hostId":"h1","version":"{}","platform":{{"os":"linux","arch":"x86_64","hypervisorAvailable":true}},"guestProtocolVersion":1,"images":[],"labels":{{}},"draining":false}}"#,
+                                    crate::fleet::health::VERSION
+                                ),
+                                _ => "{}".to_string(),
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("hosts.json"), &dir.path().join("fleet.key")).unwrap();
+        let record = store
+            .add(NewHost {
+                host_id: "h1".into(),
+                url: format!("https://127.0.0.1:{port}"),
+                preview_url: None,
+                labels: std::collections::BTreeMap::new(),
+                credentials: Credentials {
+                    token: "tok".into(),
+                    ca_pem: Some(authority.pem()),
+                    cert_pem: Some(client_leaf.pem),
+                    key_pem: Some(client_leaf.key_pem),
+                    ..Credentials::default()
+                },
+            })
+            .unwrap();
+        let host = Host::new(record, &store);
+        host.poll().await;
+        host.poll().await;
+        assert_eq!(host.state(3), State::Active);
+        assert_eq!(requests.load(Ordering::SeqCst), 6);
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dropped_idle_keepalive_recovers_cleanly_and_never_duplicates_post() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let post_count_srv = post_count.clone();
+        let (drop_idle_1_tx, drop_idle_1_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drop_idle_2_tx, drop_idle_2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_idle_2_tx, dropped_idle_2_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // Conn 1: serve GET #1, then drop socket while idle (forces race on GET #2).
+            let (mut s1, _) = listener.accept().await.unwrap();
+            assert!(read_http_head(&mut s1).await.starts_with("GET /first "));
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"step\": 1}")
+                .await
+                .unwrap();
+            drop_idle_1_rx.await.unwrap();
+            drop(s1);
+
+            // Conn 2: serve retried GET #2, then drop socket while idle before POST #1.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            assert!(read_http_head(&mut s2).await.starts_with("GET /second "));
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"step\": 2}")
+                .await
+                .unwrap();
+            drop_idle_2_rx.await.unwrap();
+            drop(s2);
+            let _ = dropped_idle_2_tx.send(());
+
+            // Conn 3: serve POST #1, then accept POST #2 on the SAME reused connection and drop.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            assert!(read_http_head(&mut s3).await.starts_with("POST /once "));
+            post_count_srv.fetch_add(1, Ordering::SeqCst);
+            s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"step\": 3}")
+                .await
+                .unwrap();
+            assert!(read_http_head(&mut s3).await.starts_with("POST /drop "));
+            post_count_srv.fetch_add(1, Ordering::SeqCst);
+            drop(s3);
+        });
+
+        let upstream = Upstream::new(
+            "drop-test",
+            &format!("http://127.0.0.1:{port}"),
+            None,
+            &Credentials {
+                token: "tok".into(),
+                ..Credentials::default()
+            },
+        )
+        .unwrap();
+
+        let (st, val) = upstream
+            .json(hyper::Method::GET, "/first", None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!((st, val["step"].as_i64()), (200, Some(1)));
+
+        drop_idle_1_tx.send(()).unwrap();
+        let (st, val) = upstream
+            .json(hyper::Method::GET, "/second", None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!((st, val["step"].as_i64()), (200, Some(2)));
+
+        drop_idle_2_tx.send(()).unwrap();
+        dropped_idle_2_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (st, val) = upstream
+            .json(hyper::Method::POST, "/once", None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!((st, val["step"].as_i64()), (200, Some(3)));
+        assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+        let req = Request::post("/drop")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let failure = upstream.send_tracked(req).await.err().unwrap();
+        assert!(
+            failure.reached,
+            "POST that reached server must report reached=true"
+        );
+        assert_eq!(post_count.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_close_responses_are_not_reused() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            assert!(read_http_head(&mut s1).await.starts_with("GET /close "));
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n{\"step\": 4}",
+            )
+            .await
+            .unwrap();
+            let (mut s2, _) = listener.accept().await.unwrap();
+            assert!(
+                read_http_head(&mut s2)
+                    .await
+                    .starts_with("GET /after-close ")
+            );
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"step\": 5}")
+                .await
+                .unwrap();
+            drop(s1);
+            drop(s2);
+        });
+
+        let upstream = Upstream::new(
+            "close-test",
+            &format!("http://127.0.0.1:{port}"),
+            None,
+            &Credentials {
+                token: "tok".into(),
+                ..Credentials::default()
+            },
+        )
+        .unwrap();
+
+        let (st, val) = upstream
+            .json(hyper::Method::GET, "/close", None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!((st, val["step"].as_i64()), (200, Some(4)));
+        let (st, val) = upstream
+            .json(
+                hyper::Method::GET,
+                "/after-close",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!((st, val["step"].as_i64()), (200, Some(5)));
+        server.await.unwrap();
     }
 }

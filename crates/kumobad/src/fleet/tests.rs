@@ -20,7 +20,7 @@ struct TestHost {
     service: Arc<Service>,
     id: String,
     socket: PathBuf,
-    serving: tokio::task::JoinHandle<()>,
+    serving: ApiServer,
     _dir: tempfile::TempDir,
 }
 
@@ -146,22 +146,56 @@ impl TestHost {
     }
 }
 
-fn serve_api(socket: &std::path::Path, service: &Arc<Service>) -> tokio::task::JoinHandle<()> {
+struct ApiServer {
+    accept: tokio::task::JoinHandle<()>,
+    connections: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl ApiServer {
+    fn abort(&self) {
+        self.accept.abort();
+        for handle in self.connections.lock().unwrap().drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+fn serve_api(socket: &std::path::Path, service: &Arc<Service>) -> ApiServer {
     let listener = UnixListener::bind(socket).unwrap();
     let api = Arc::new(crate::http::Api {
         service: service.clone(),
         tokens: Arc::new(Tokens::fixed(HOST_TOKEN)),
     });
-    tokio::spawn(async move {
+    let connections = Arc::new(std::sync::Mutex::new(Vec::<tokio::task::AbortHandle>::new()));
+    let active = connections.clone();
+    let accept = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            crate::listen::serve(
-                stream,
-                api.clone(),
-                Listener::Api,
-                crate::listen::Limits::default(),
-            );
+            let api = api.clone();
+            let handle = tokio::spawn(async move {
+                let handler = hyper::service::service_fn(move |request| {
+                    let api = api.clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            crate::listen::Handler::handle(api, request, Listener::Api).await,
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(crate::listen::Limits::default().header_timeout)
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), handler)
+                    .with_upgrades()
+                    .await;
+            });
+            let mut list = active.lock().unwrap();
+            list.retain(|each| !each.is_finished());
+            list.push(handle.abort_handle());
         }
-    })
+    });
+    ApiServer {
+        accept,
+        connections,
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -2785,6 +2819,7 @@ async fn an_import_the_host_read_but_never_answered_may_exist() {
 struct Gate {
     port: u16,
     stall: Arc<std::sync::atomic::AtomicBool>,
+    bridges: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 impl Gate {
@@ -2793,6 +2828,8 @@ impl Gate {
         let port = listener.local_addr().unwrap().port();
         let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stalling = stall.clone();
+        let bridges = Arc::new(std::sync::Mutex::new(Vec::<tokio::task::AbortHandle>::new()));
+        let active = bridges.clone();
         tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((mut client, _)) = listener.accept().await {
@@ -2802,14 +2839,28 @@ impl Gate {
                     }
                     continue;
                 }
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     if let Ok(mut host) = tokio::net::TcpStream::connect(target).await {
                         let _ = tokio::io::copy_bidirectional(&mut client, &mut host).await;
                     }
                 });
+                let mut list = active.lock().unwrap();
+                list.retain(|each| !each.is_finished());
+                list.push(handle.abort_handle());
             }
         });
-        Self { port, stall }
+        Self {
+            port,
+            stall,
+            bridges,
+        }
+    }
+
+    fn begin_stall(&self) {
+        self.stall.store(true, std::sync::atomic::Ordering::SeqCst);
+        for handle in self.bridges.lock().unwrap().drain(..) {
+            handle.abort();
+        }
     }
 }
 
@@ -2831,7 +2882,8 @@ async fn a_call_whose_tls_handshake_never_finished_never_left_the_fleet() {
         entry.url = format!("https://127.0.0.1:{}", gate.port);
         let fleet = TestFleet::new(&[entry]).await;
         let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
-        gate.stall.store(true, std::sync::atomic::Ordering::SeqCst);
+        gate.begin_stall();
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let path = path.replace("<id>", &format!("{}.sbx-1", host.id));
         let calling = tokio::spawn(async move {
             let request = Request::post(path)

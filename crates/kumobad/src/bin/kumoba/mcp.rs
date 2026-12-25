@@ -38,6 +38,7 @@ pub struct Server {
     lookup: Lookup,
     user_home: fn() -> Option<PathBuf>,
     catalog: Mutex<Option<Arc<Value>>>,
+    connection: Mutex<Option<Arc<Connection>>>,
 }
 
 struct Rpc {
@@ -546,6 +547,7 @@ impl Server {
             lookup,
             user_home,
             catalog: Mutex::new(None),
+            connection: Mutex::new(None),
         }
     }
 
@@ -555,9 +557,17 @@ impl Server {
             .filter(|id| !id.is_empty())
     }
 
-    fn connect(&self, context: &mut Context) -> Result<Connection, Failure> {
-        let connection = Connection::from_lookup(|name| (self.lookup)(name), self.user_home)?;
+    fn connect(&self, context: &mut Context) -> Result<Arc<Connection>, Failure> {
+        if let Some(cached) = self.connection.lock().expect("connection lock").clone() {
+            context.token_source = Some(cached.token_source.clone());
+            return Ok(cached);
+        }
+        let connection = Arc::new(Connection::from_lookup(
+            |name| (self.lookup)(name),
+            self.user_home,
+        )?);
         context.token_source = Some(connection.token_source.clone());
+        *self.connection.lock().expect("connection lock") = Some(connection.clone());
         Ok(connection)
     }
 

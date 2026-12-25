@@ -522,7 +522,7 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       try {
         const { url, token, tls } = connection(io.env, io.home);
         io.stdout(
-          `kumobad ${(await fetchCatalog(new Http(url, token, tls, true), shownUrl(url))).version}\n`
+          `kumobad ${(await fetchCatalog(new Http(url, token, tls, true, false), shownUrl(url))).version}\n`
         );
       } catch {}
       return 0;
@@ -553,7 +553,7 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       const resolved = connection(io.env, io.home);
       url = shownUrl(resolved.url);
       context.tokenSource = resolved.tokenSource;
-      http = new Http(resolved.url, resolved.token, resolved.tls, true);
+      http = new Http(resolved.url, resolved.token, resolved.tls, true, false);
       catalog = await fetchCatalog(http, url);
     } catch (error) {
       if (wantsHelp && tokens.length <= 1) {

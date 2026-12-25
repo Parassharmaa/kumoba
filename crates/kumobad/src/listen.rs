@@ -344,6 +344,7 @@ fn accept<H: Handler>(
     let listener = tcp.kind;
     let peer = stream.peer_addr().ok();
     let _ = keep_alive(&stream);
+    let _ = stream.set_nodelay(true);
     let stream = Permitted::new(stream, permit);
     let Some(tls) = &tcp.tls else {
         serve(stream, handler, listener, limits);
