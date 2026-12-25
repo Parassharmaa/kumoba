@@ -69,7 +69,20 @@ struct ConnKey {
     guest_port: u32,
 }
 
-type RxChain = (u16, Vec<(GuestAddress, u32, bool)>);
+#[derive(Clone, Copy)]
+enum PollTarget {
+    Wake,
+    Listener,
+    Conn(ConnKey),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum PollerInterest {
+    #[default]
+    RxUnarmed,
+    RxArmed,
+    CtrlFull,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct VsockHeader {
@@ -416,6 +429,10 @@ struct VsockEngine {
     next_host_port: u32,
     tx_buf: Vec<u8>,
     rx_buf: Vec<u8>,
+    rx_descs: Vec<(GuestAddress, u32, bool)>,
+    tx_unblocked_rx: Vec<ConnKey>,
+    poll_interest_changed: bool,
+    poller_interest: PollerInterest,
 }
 
 impl VsockEngine {
@@ -532,15 +549,44 @@ impl VsockEngine {
         Ok(())
     }
 
+    fn apply_peer_credit(
+        key: ConnKey,
+        conn: &mut UnixConn,
+        buf_alloc: u32,
+        fwd_cnt: u32,
+        poll_interest_changed: &mut bool,
+        tx_unblocked_rx: &mut Vec<ConnKey>,
+    ) {
+        let was_blocked = conn.read_blocked_on_credit;
+        conn.state.on_peer_credit(buf_alloc, fwd_cnt);
+        if was_blocked && conn.state.peer_credit() > 0 {
+            conn.read_blocked_on_credit = false;
+            *poll_interest_changed = true;
+            tx_unblocked_rx.push(key);
+        }
+    }
+
     fn handle_tx_rw(&mut self, key: ConnKey, hdr: VsockHeader, payload: &[u8]) {
         let mut reset_needed = false;
+        let mut poll_interest_changed = false;
         if let Some(conn) = self.connections.get_mut(&key) {
-            conn.state.on_peer_credit(hdr.buf_alloc, hdr.fwd_cnt);
+            Self::apply_peer_credit(
+                key,
+                conn,
+                hdr.buf_alloc,
+                hdr.fwd_cnt,
+                &mut poll_interest_changed,
+                &mut self.tx_unblocked_rx,
+            );
+            let was_write_buf_empty = conn.write_buf.is_empty();
             if conn.state.phase != ConnPhase::Established
                 || conn.write_buf.len().saturating_add(payload.len()) > MAX_WRITE_BUF
             {
                 reset_needed = true;
             } else if let Ok(flushed) = conn.write_payload(payload) {
+                if was_write_buf_empty && !conn.write_buf.is_empty() {
+                    poll_interest_changed = true;
+                }
                 if let Ok(flushed_u32) = u32::try_from(flushed)
                     && flushed_u32 > 0
                 {
@@ -564,16 +610,31 @@ impl VsockEngine {
             reset_needed = true;
         }
         if reset_needed {
-            self.connections.remove(&key);
+            if self.connections.remove(&key).is_some() {
+                poll_interest_changed = true;
+            }
             self.enqueue_ctrl(VsockHeader::control(key, OP_RST, 0, 0, 0));
         }
+        self.poll_interest_changed |= poll_interest_changed;
     }
 
     fn handle_tx_shutdown(&mut self, key: ConnKey, hdr: VsockHeader) {
         let mut rst_hdr = None;
+        let mut poll_interest_changed = false;
         if let Some(conn) = self.connections.get_mut(&key) {
-            conn.state.on_peer_credit(hdr.buf_alloc, hdr.fwd_cnt);
+            Self::apply_peer_credit(
+                key,
+                conn,
+                hdr.buf_alloc,
+                hdr.fwd_cnt,
+                &mut poll_interest_changed,
+                &mut self.tx_unblocked_rx,
+            );
+            let was_recv_closed = conn.state.guest_recv_closed;
             let action = conn.state.on_guest_shutdown(hdr.flags);
+            if !was_recv_closed && conn.state.guest_recv_closed {
+                poll_interest_changed = true;
+            }
             if action.shutdown_host_write {
                 if conn.write_buf.is_empty() {
                     let _ = conn.stream.shutdown(Shutdown::Write);
@@ -592,9 +653,12 @@ impl VsockEngine {
             }
         }
         if let Some(rst) = rst_hdr {
-            self.connections.remove(&key);
+            if self.connections.remove(&key).is_some() {
+                poll_interest_changed = true;
+            }
             self.enqueue_ctrl(rst);
         }
+        self.poll_interest_changed |= poll_interest_changed;
     }
 
     fn handle_tx_packet(&mut self, hdr: VsockHeader, payload: &[u8]) {
@@ -620,6 +684,7 @@ impl VsockEngine {
                             conn.state.fwd_cnt,
                         );
                         self.connections.insert(key, conn);
+                        self.poll_interest_changed = true;
                         self.enqueue_ctrl(resp);
                         return;
                     }
@@ -628,9 +693,13 @@ impl VsockEngine {
             }
             OP_RESPONSE => {
                 if let Some(conn) = self.connections.get_mut(&key) {
-                    if !conn.state.on_guest_response(hdr.buf_alloc, hdr.fwd_cnt) {
+                    if conn.state.on_guest_response(hdr.buf_alloc, hdr.fwd_cnt) {
+                        self.poll_interest_changed = true;
+                        self.tx_unblocked_rx.push(key);
+                    } else {
                         conn.state.reset();
                         self.connections.remove(&key);
+                        self.poll_interest_changed = true;
                         self.enqueue_ctrl(VsockHeader::control(key, OP_RST, 0, 0, 0));
                     }
                 } else {
@@ -640,24 +709,47 @@ impl VsockEngine {
             OP_RW => self.handle_tx_rw(key, hdr, payload),
             OP_SHUTDOWN => self.handle_tx_shutdown(key, hdr),
             OP_RST => {
-                self.connections.remove(&key);
-            }
-            OP_CREDIT_UPDATE => {
-                if let Some(conn) = self.connections.get_mut(&key) {
-                    conn.state.on_peer_credit(hdr.buf_alloc, hdr.fwd_cnt);
+                if self.connections.remove(&key).is_some() {
+                    self.poll_interest_changed = true;
                 }
             }
-            OP_CREDIT_REQUEST => {
+            OP_CREDIT_UPDATE => {
+                let mut changed = false;
                 if let Some(conn) = self.connections.get_mut(&key) {
-                    conn.state.on_peer_credit(hdr.buf_alloc, hdr.fwd_cnt);
+                    Self::apply_peer_credit(
+                        key,
+                        conn,
+                        hdr.buf_alloc,
+                        hdr.fwd_cnt,
+                        &mut changed,
+                        &mut self.tx_unblocked_rx,
+                    );
+                }
+                self.poll_interest_changed |= changed;
+            }
+            OP_CREDIT_REQUEST => {
+                let mut changed = false;
+                let mut credit_hdr = None;
+                if let Some(conn) = self.connections.get_mut(&key) {
+                    Self::apply_peer_credit(
+                        key,
+                        conn,
+                        hdr.buf_alloc,
+                        hdr.fwd_cnt,
+                        &mut changed,
+                        &mut self.tx_unblocked_rx,
+                    );
                     conn.mark_fwd_reported();
-                    let credit = VsockHeader::control(
+                    credit_hdr = Some(VsockHeader::control(
                         key,
                         OP_CREDIT_UPDATE,
                         0,
                         conn.state.buf_alloc,
                         conn.state.fwd_cnt,
-                    );
+                    ));
+                }
+                self.poll_interest_changed |= changed;
+                if let Some(credit) = credit_hdr {
                     self.enqueue_ctrl(credit);
                 }
             }
@@ -700,9 +792,8 @@ impl VsockEngine {
         }
     }
 
-    fn flush_all_writes(&mut self) {
-        let keys: Vec<ConnKey> = self.connections.keys().copied().collect();
-        for key in keys {
+    fn flush_writes_for(&mut self, keys: &[ConnKey]) {
+        for &key in keys {
             if !self.ctrl_has_room() {
                 break;
             }
@@ -798,32 +889,33 @@ impl VsockEngine {
         u32::try_from(payload_cap).unwrap_or(u32::MAX)
     }
 
-    fn collect_rx_chain(&mut self) -> Option<RxChain> {
+    fn collect_rx_chain(&mut self) -> Option<u16> {
         let mem = self.mem.as_ref();
         let queue_size = self.rx_queue.size();
         let chain = self.rx_queue.pop_descriptor_chain(mem)?;
         let head = chain.head_index();
         let mut budget = DescriptorWalkBudget::new(queue_size);
-        let mut descs = Vec::new();
+        self.rx_descs.clear();
         for desc in chain {
             if !budget.step(head) {
                 break;
             }
-            descs.push((desc.addr(), desc.len(), desc.is_write_only()));
+            self.rx_descs
+                .push((desc.addr(), desc.len(), desc.is_write_only()));
         }
-        Some((head, descs))
+        Some(head)
     }
 
     fn drain_pending_ctrl_rx(&mut self) -> bool {
         let mut used_any = false;
         while let Some((hdr, payload_len)) = self.pending_ctrl.front().map(|(h, p)| (*h, p.len())) {
-            let Some((head, descs)) = self.collect_rx_chain() else {
+            let Some(head) = self.collect_rx_chain() else {
                 break;
             };
-            if Self::rx_chain_payload_cap(&descs) as usize >= payload_len {
+            if Self::rx_chain_payload_cap(&self.rx_descs) as usize >= payload_len {
                 let (_, payload) = self.pending_ctrl.pop_front().unwrap();
                 if let Some(used_len) =
-                    Self::write_rx_packet(self.mem.as_ref(), &descs, &hdr, &payload)
+                    Self::write_rx_packet(self.mem.as_ref(), &self.rx_descs, &hdr, &payload)
                 {
                     let _ = self.rx_queue.add_used(self.mem.as_ref(), head, used_len);
                     used_any = true;
@@ -850,10 +942,10 @@ impl VsockEngine {
         let outcome = self.connections.get_mut(&key).unwrap().peek_zero_credit();
         match outcome {
             Ok(SocketReadOutcome::Eof) => {
-                let Some((head, descs)) = self.collect_rx_chain() else {
+                let Some(head) = self.collect_rx_chain() else {
                     return (false, false);
                 };
-                if Self::rx_chain_writable_len(&descs) < VSOCK_HDR_LEN {
+                if Self::rx_chain_writable_len(&self.rx_descs) < VSOCK_HDR_LEN {
                     let _ = self.rx_queue.add_used(self.mem.as_ref(), head, 0);
                     return (true, true);
                 }
@@ -861,22 +953,26 @@ impl VsockEngine {
                     return (false, false);
                 };
                 let mut used_any = false;
-                if conn.state.on_host_eof() {
-                    let hdr = VsockHeader::control(
+                let eof_hdr = if conn.state.on_host_eof() {
+                    Some(VsockHeader::control(
                         key,
                         OP_SHUTDOWN,
                         SHUTDOWN_SEND,
                         conn.state.buf_alloc,
                         conn.state.fwd_cnt,
-                    );
-                    if let Some(used_len) =
-                        Self::write_rx_packet(self.mem.as_ref(), &descs, &hdr, &[])
-                    {
-                        let _ = self.rx_queue.add_used(self.mem.as_ref(), head, used_len);
-                        used_any = true;
-                    }
+                    ))
+                } else {
+                    None
+                };
+                let closed = conn.state.phase == ConnPhase::Closed;
+                if let Some(hdr) = eof_hdr
+                    && let Some(used_len) =
+                        Self::write_rx_packet(self.mem.as_ref(), &self.rx_descs, &hdr, &[])
+                {
+                    let _ = self.rx_queue.add_used(self.mem.as_ref(), head, used_len);
+                    used_any = true;
                 }
-                if conn.state.phase == ConnPhase::Closed {
+                if closed {
                     closed_keys.push(key);
                 }
                 (used_any, false)
@@ -895,16 +991,56 @@ impl VsockEngine {
         }
     }
 
+    fn deliver_credited_eof(
+        &mut self,
+        key: ConnKey,
+        head: u16,
+        closed_keys: &mut Vec<ConnKey>,
+    ) -> bool {
+        let (eof_hdr, closed) = {
+            let conn = self.connections.get_mut(&key).unwrap();
+            let hdr = if conn.state.on_host_eof() {
+                conn.mark_fwd_reported();
+                Some(VsockHeader::control(
+                    key,
+                    OP_SHUTDOWN,
+                    SHUTDOWN_SEND,
+                    conn.state.buf_alloc,
+                    conn.state.fwd_cnt,
+                ))
+            } else {
+                None
+            };
+            (hdr, conn.state.phase == ConnPhase::Closed)
+        };
+        let mut used_any = false;
+        if let Some(hdr) = eof_hdr {
+            if let Some(used_len) =
+                Self::write_rx_packet(self.mem.as_ref(), &self.rx_descs, &hdr, &[])
+            {
+                let _ = self.rx_queue.add_used(self.mem.as_ref(), head, used_len);
+                used_any = true;
+            }
+        } else {
+            let _ = self.rx_queue.add_used(self.mem.as_ref(), head, 0);
+            used_any = true;
+        }
+        if closed {
+            closed_keys.push(key);
+        }
+        used_any
+    }
+
     /// Reads one credited packet/EOF for `key`. Returns `(used_any, keep_looping)`.
     fn drive_conn_credited_rx(
         &mut self,
         key: ConnKey,
         closed_keys: &mut Vec<ConnKey>,
     ) -> (bool, bool) {
-        let Some((head, descs)) = self.collect_rx_chain() else {
+        let Some(head) = self.collect_rx_chain() else {
             return (false, false);
         };
-        let cap = Self::rx_chain_payload_cap(&descs);
+        let cap = Self::rx_chain_payload_cap(&self.rx_descs);
         if cap == 0 {
             // Header-only (or smaller) chains cannot carry data. Complete
             // them without consuming the host socket or rewinding forever.
@@ -921,24 +1057,26 @@ impl VsockEngine {
         let result = match outcome {
             Ok(SocketReadOutcome::Data(count)) => {
                 let len_u32 = u32::try_from(count).unwrap_or(0);
-                let conn = self.connections.get_mut(&key).unwrap();
-                conn.read_blocked_on_credit = false;
-                conn.state.record_host_sent(len_u32);
-                conn.mark_fwd_reported();
-                let hdr = VsockHeader {
-                    src_cid: HOST_CID,
-                    dst_cid: GUEST_CID,
-                    src_port: key.host_port,
-                    dst_port: key.guest_port,
-                    len: len_u32,
-                    kind: VIRTIO_VSOCK_TYPE_STREAM,
-                    op: OP_RW,
-                    flags: 0,
-                    buf_alloc: conn.state.buf_alloc,
-                    fwd_cnt: conn.state.fwd_cnt,
+                let hdr = {
+                    let conn = self.connections.get_mut(&key).unwrap();
+                    conn.read_blocked_on_credit = false;
+                    conn.state.record_host_sent(len_u32);
+                    conn.mark_fwd_reported();
+                    VsockHeader {
+                        src_cid: HOST_CID,
+                        dst_cid: GUEST_CID,
+                        src_port: key.host_port,
+                        dst_port: key.guest_port,
+                        len: len_u32,
+                        kind: VIRTIO_VSOCK_TYPE_STREAM,
+                        op: OP_RW,
+                        flags: 0,
+                        buf_alloc: conn.state.buf_alloc,
+                        fwd_cnt: conn.state.fwd_cnt,
+                    }
                 };
                 if let Some(used_len) =
-                    Self::write_rx_packet(self.mem.as_ref(), &descs, &hdr, &rx_buf[..count])
+                    Self::write_rx_packet(self.mem.as_ref(), &self.rx_descs, &hdr, &rx_buf[..count])
                 {
                     let _ = self.rx_queue.add_used(self.mem.as_ref(), head, used_len);
                     (true, true)
@@ -947,31 +1085,7 @@ impl VsockEngine {
                 }
             }
             Ok(SocketReadOutcome::Eof) => {
-                let conn = self.connections.get_mut(&key).unwrap();
-                let mut used_any = false;
-                if conn.state.on_host_eof() {
-                    conn.mark_fwd_reported();
-                    let hdr = VsockHeader::control(
-                        key,
-                        OP_SHUTDOWN,
-                        SHUTDOWN_SEND,
-                        conn.state.buf_alloc,
-                        conn.state.fwd_cnt,
-                    );
-                    if let Some(used_len) =
-                        Self::write_rx_packet(self.mem.as_ref(), &descs, &hdr, &[])
-                    {
-                        let _ = self.rx_queue.add_used(self.mem.as_ref(), head, used_len);
-                        used_any = true;
-                    }
-                } else {
-                    let _ = self.rx_queue.add_used(self.mem.as_ref(), head, 0);
-                    used_any = true;
-                }
-                if conn.state.phase == ConnPhase::Closed {
-                    closed_keys.push(key);
-                }
-                (used_any, false)
+                (self.deliver_credited_eof(key, head, closed_keys), false)
             }
             Ok(
                 SocketReadOutcome::WouldBlock
@@ -987,7 +1101,8 @@ impl VsockEngine {
             Err(_) => {
                 let hdr = VsockHeader::control(key, OP_RST, 0, 0, 0);
                 let mut used_any = false;
-                if let Some(used_len) = Self::write_rx_packet(self.mem.as_ref(), &descs, &hdr, &[])
+                if let Some(used_len) =
+                    Self::write_rx_packet(self.mem.as_ref(), &self.rx_descs, &hdr, &[])
                 {
                     let _ = self.rx_queue.add_used(self.mem.as_ref(), head, used_len);
                     used_any = true;
@@ -1000,44 +1115,44 @@ impl VsockEngine {
         result
     }
 
-    /// Drains control packets and readable Unix sockets into the guest RX queue.
-    fn drive_rx(&mut self) -> Result<()> {
+    /// Drains control packets and only the specified ready Unix sockets into the guest RX queue.
+    fn drive_rx_keys(&mut self, ready_keys: &[ConnKey]) -> Result<()> {
         self.enqueue_pending_resets();
 
         // 1. Deliver queued control packets first.
         let mut used_any = self.drain_pending_ctrl_rx();
 
-        // 2. Deliver host socket data / EOF into guest RX buffers.
-        let keys: Vec<ConnKey> = if self.ctrl_has_room() {
-            self.connections.keys().copied().collect()
-        } else {
-            Vec::new()
-        };
-        let mut closed_keys = Vec::new();
-        for key in keys {
-            if !self.ctrl_has_room() {
-                break;
-            }
-            while let Some(conn) = self.connections.get(&key) {
-                if conn.state.phase != ConnPhase::Established
-                    || conn.state.host_eof_sent
-                    || conn.state.guest_recv_closed
-                {
+        // 2. Deliver host socket data / EOF only for sockets reported ready.
+        if self.ctrl_has_room() && !ready_keys.is_empty() {
+            let mut closed_keys = Vec::new();
+            for &key in ready_keys {
+                if !self.ctrl_has_room() {
                     break;
                 }
-                let (used, keep_looping) = if conn.state.peer_credit() == 0 {
-                    self.drive_conn_zero_credit_rx(key, &mut closed_keys)
-                } else {
-                    self.drive_conn_credited_rx(key, &mut closed_keys)
-                };
-                used_any |= used;
-                if !keep_looping {
-                    break;
+                while let Some(conn) = self.connections.get(&key) {
+                    if conn.state.phase != ConnPhase::Established
+                        || conn.state.host_eof_sent
+                        || conn.state.guest_recv_closed
+                    {
+                        break;
+                    }
+                    let (used, keep_looping) = if conn.state.peer_credit() == 0 {
+                        self.drive_conn_zero_credit_rx(key, &mut closed_keys)
+                    } else {
+                        self.drive_conn_credited_rx(key, &mut closed_keys)
+                    };
+                    used_any |= used;
+                    if !keep_looping {
+                        break;
+                    }
                 }
             }
-        }
-        for key in closed_keys {
-            self.connections.remove(&key);
+            for key in closed_keys {
+                self.connections.remove(&key);
+            }
+            if !self.pending_ctrl.is_empty() {
+                used_any |= self.drain_pending_ctrl_rx();
+            }
         }
 
         if used_any {
@@ -1046,6 +1161,80 @@ impl VsockEngine {
         Ok(())
     }
 
+    /// Drains control packets and all readable Unix sockets into the guest RX queue.
+    fn drive_rx(&mut self) -> Result<()> {
+        let keys: Vec<ConnKey> = if self.ctrl_has_room() {
+            self.connections.keys().copied().collect()
+        } else {
+            Vec::new()
+        };
+        self.drive_rx_keys(&keys)
+    }
+
+    fn fill_poll_fds(
+        &mut self,
+        wake_fd: RawFd,
+        fds: &mut Vec<libc::pollfd>,
+        targets: &mut Vec<PollTarget>,
+    ) {
+        fds.clear();
+        targets.clear();
+        let needed = 1 + self.listeners.len() + self.connections.len();
+        fds.reserve(needed);
+        targets.reserve(needed);
+        fds.push(libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        targets.push(PollTarget::Wake);
+        // A full control queue cannot make progress without guest RX buffers.
+        // Polling ready listeners or sockets would wake us continuously.
+        if !self.ctrl_has_room() {
+            self.poller_interest = PollerInterest::CtrlFull;
+            return;
+        }
+        if self.can_accept_listeners() {
+            for (_, listener) in &self.listeners {
+                fds.push(libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                targets.push(PollTarget::Listener);
+            }
+        }
+        let rx_available = self
+            .rx_queue
+            .avail_idx(self.mem.as_ref(), Ordering::Acquire)
+            .is_ok_and(|idx| {
+                let distance = idx.0.wrapping_sub(self.rx_queue.next_avail());
+                distance != 0 && distance <= self.rx_queue.size()
+            });
+        self.poller_interest = if rx_available {
+            PollerInterest::RxArmed
+        } else {
+            PollerInterest::RxUnarmed
+        };
+        for (&key, conn) in &self.connections {
+            let mut events = conn.poll_events();
+            // Readable data (or EOF) cannot advance without a guest RX chain.
+            // The RX queue notification wakes us when one is posted.
+            if !rx_available {
+                events &= !libc::POLLIN;
+            }
+            if events != 0 {
+                fds.push(libc::pollfd {
+                    fd: conn.stream.as_raw_fd(),
+                    events,
+                    revents: 0,
+                });
+                targets.push(PollTarget::Conn(key));
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn build_poll_fds(&self, wake_fd: RawFd) -> Vec<libc::pollfd> {
         let mut fds = Vec::with_capacity(1 + self.listeners.len() + self.connections.len());
         fds.push(libc::pollfd {
@@ -1053,8 +1242,6 @@ impl VsockEngine {
             events: libc::POLLIN,
             revents: 0,
         });
-        // A full control queue cannot make progress without guest RX buffers.
-        // Polling ready listeners or sockets would wake us continuously.
         if !self.ctrl_has_room() {
             return fds;
         }
@@ -1076,8 +1263,6 @@ impl VsockEngine {
             });
         for conn in self.connections.values() {
             let mut events = conn.poll_events();
-            // Readable data (or EOF) cannot advance without a guest RX chain.
-            // The RX queue notification wakes us when one is posted.
             if !rx_available {
                 events &= !libc::POLLIN;
             }
@@ -1149,13 +1334,17 @@ impl VirtioVsock {
         std::thread::Builder::new()
             .name("kumoba-vsock".into())
             .spawn(move || {
+                let mut pollfds = Vec::new();
+                let mut targets = Vec::new();
+                let mut ready_rx = Vec::new();
+                let mut ready_tx = Vec::new();
                 while !stop.load(Ordering::Acquire) {
-                    let mut pollfds = {
-                        let Ok(guard) = engine.lock() else {
+                    {
+                        let Ok(mut guard) = engine.lock() else {
                             break;
                         };
-                        guard.build_poll_fds(wake.read_fd.as_raw_fd())
-                    };
+                        guard.fill_poll_fds(wake.read_fd.as_raw_fd(), &mut pollfds, &mut targets);
+                    }
                     let nfds = libc::nfds_t::try_from(pollfds.len()).unwrap_or(0);
                     // SAFETY: `pollfds` is a valid mutable slice of `pollfd` structs.
                     let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, 50) };
@@ -1166,16 +1355,54 @@ impl VirtioVsock {
                         }
                         break;
                     }
-                    wake.drain();
+                    if rc == 0 {
+                        continue;
+                    }
+                    let mut wake_ready = false;
+                    let mut listener_ready = false;
+                    ready_rx.clear();
+                    ready_tx.clear();
+                    for (pfd, &target) in pollfds.iter().zip(&targets) {
+                        let revents = pfd.revents;
+                        if revents == 0 {
+                            continue;
+                        }
+                        match target {
+                            PollTarget::Wake => wake_ready = true,
+                            PollTarget::Listener => listener_ready = true,
+                            PollTarget::Conn(key) => {
+                                if (pfd.events & libc::POLLIN) != 0
+                                    && (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR))
+                                        != 0
+                                {
+                                    ready_rx.push(key);
+                                }
+                                if (pfd.events & libc::POLLOUT) != 0
+                                    && (revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR))
+                                        != 0
+                                {
+                                    ready_tx.push(key);
+                                }
+                            }
+                        }
+                    }
+                    if wake_ready {
+                        wake.drain();
+                    }
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    if !listener_ready && ready_rx.is_empty() && ready_tx.is_empty() {
+                        continue;
+                    }
                     if let Ok(mut guard) = engine.lock() {
-                        guard.accept_listeners();
-                        guard.flush_all_writes();
-                        let _ = guard.drive_rx();
-                        let _ = guard.drive_tx();
-                        let _ = guard.drive_rx();
+                        if listener_ready {
+                            guard.accept_listeners();
+                        }
+                        if !ready_tx.is_empty() {
+                            guard.flush_writes_for(&ready_tx);
+                        }
+                        let _ = guard.drive_rx_keys(&ready_rx);
                     }
                 }
             })
@@ -1264,6 +1491,10 @@ impl VirtioDevice for VirtioVsock {
             next_host_port: EPHEMERAL_HOST_PORT_START,
             tx_buf: Vec::new(),
             rx_buf: Vec::new(),
+            rx_descs: Vec::new(),
+            tx_unblocked_rx: Vec::new(),
+            poll_interest_changed: false,
+            poller_interest: PollerInterest::RxUnarmed,
         }));
 
         let poller = Self::spawn_poller(Arc::clone(&engine), Arc::clone(&wake), Arc::clone(&stop))?;
@@ -1282,13 +1513,57 @@ impl VirtioDevice for VirtioVsock {
             return Ok(());
         };
         match queue_index {
-            RX_QUEUE | TX_QUEUE => {
+            RX_QUEUE => {
+                let mut need_wake = false;
                 if let Ok(mut eng) = active.engine.lock() {
-                    eng.drive_rx()?;
-                    eng.drive_tx()?;
-                    eng.drive_rx()?;
+                    let was_ctrl_full =
+                        !eng.ctrl_has_room() || eng.poller_interest == PollerInterest::CtrlFull;
+                    if !eng.pending_ctrl.is_empty() || !eng.pending_resets.is_empty() {
+                        eng.drive_rx_keys(&[])?;
+                    }
+                    if was_ctrl_full && eng.ctrl_has_room() {
+                        eng.poll_interest_changed = false;
+                        eng.tx_unblocked_rx.clear();
+                        eng.drive_tx()?;
+                        if !eng.pending_ctrl.is_empty()
+                            || !eng.pending_resets.is_empty()
+                            || !eng.tx_unblocked_rx.is_empty()
+                        {
+                            let unblocked = std::mem::take(&mut eng.tx_unblocked_rx);
+                            let res = eng.drive_rx_keys(&unblocked);
+                            eng.tx_unblocked_rx = unblocked;
+                            res?;
+                        }
+                        need_wake = true;
+                    }
+                    if eng.poller_interest != PollerInterest::RxArmed {
+                        need_wake = true;
+                    }
                 }
-                active.wake.wake();
+                if need_wake {
+                    active.wake.wake();
+                }
+            }
+            TX_QUEUE => {
+                let mut need_wake = false;
+                if let Ok(mut eng) = active.engine.lock() {
+                    eng.poll_interest_changed = false;
+                    eng.tx_unblocked_rx.clear();
+                    eng.drive_tx()?;
+                    if !eng.pending_ctrl.is_empty()
+                        || !eng.pending_resets.is_empty()
+                        || !eng.tx_unblocked_rx.is_empty()
+                    {
+                        let unblocked = std::mem::take(&mut eng.tx_unblocked_rx);
+                        let res = eng.drive_rx_keys(&unblocked);
+                        eng.tx_unblocked_rx = unblocked;
+                        res?;
+                    }
+                    need_wake = eng.poll_interest_changed;
+                }
+                if need_wake {
+                    active.wake.wake();
+                }
             }
             EVENT_QUEUE => {
                 if let Ok(mut eng) = active.engine.lock()
@@ -1296,7 +1571,7 @@ impl VirtioDevice for VirtioVsock {
                 {
                     eng.awaiting_transport_reset_ack = false;
                     eng.accept_listeners();
-                    eng.drive_rx()?;
+                    eng.drive_rx_keys(&[])?;
                 }
                 active.wake.wake();
             }
@@ -1469,6 +1744,10 @@ mod tests {
             next_host_port: EPHEMERAL_HOST_PORT_START,
             tx_buf: Vec::new(),
             rx_buf: Vec::new(),
+            rx_descs: Vec::new(),
+            tx_unblocked_rx: Vec::new(),
+            poll_interest_changed: false,
+            poller_interest: PollerInterest::RxUnarmed,
         }
     }
 
@@ -2014,5 +2293,307 @@ mod tests {
             read_socket_for_guest(conn.stream.as_raw_fd(), &conn.state, 1024, &mut buf).unwrap(),
             SocketReadOutcome::Eof
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn poller_dispatches_active_rpc_and_eof_with_idle_connections() {
+        use std::sync::Condvar;
+
+        struct IrqEpoch(u64);
+        struct SignalIrq {
+            state: Mutex<IrqEpoch>,
+            cv: Condvar,
+        }
+        impl IrqController for SignalIrq {
+            fn trigger_irq(&self, _irq: u32) -> Result<()> {
+                let mut g = self.state.lock().unwrap();
+                g.0 += 1;
+                self.cv.notify_all();
+                Ok(())
+            }
+        }
+
+        const IDLE_COUNT: usize = 64;
+        const ROUNDS: usize = 16;
+        const RX_BUF_BASE: u64 = 0x10_0000;
+        const TX_BUF_BASE: u64 = 0x120_0000;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kumoba-vsock-idle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let echo_sock = dir.join("echo.sock");
+        let idle_sock = dir.join("idle.sock");
+        let echo_listener = UnixListener::bind(&echo_sock).unwrap();
+        let idle_listener = UnixListener::bind(&idle_sock).unwrap();
+
+        let echo_srv = std::thread::spawn(move || {
+            let (mut s, _) = echo_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            for _ in 0..ROUNDS {
+                s.read_exact(&mut buf).unwrap();
+                s.write_all(&buf).unwrap();
+            }
+            // Drop `s` to trigger host-side EOF.
+        });
+        let idle_hold = Arc::new(Mutex::new(Vec::new()));
+        let idle_hold_t = Arc::clone(&idle_hold);
+        let idle_srv = std::thread::spawn(move || {
+            for _ in 0..IDLE_COUNT {
+                let (s, _) = idle_listener.accept().unwrap();
+                idle_hold_t.lock().unwrap().push(s);
+            }
+        });
+
+        let mem =
+            Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 24 * 1024 * 1024)]).unwrap());
+        let irq = Arc::new(SignalIrq {
+            state: Mutex::new(IrqEpoch(0)),
+            cv: Condvar::new(),
+        });
+        let mut dev = VirtioVsock::new(
+            GUEST_CID,
+            vec![
+                VsockUnixPort {
+                    port: 5000,
+                    path: echo_sock,
+                    listen: false,
+                },
+                VsockUnixPort {
+                    port: 5001,
+                    path: idle_sock,
+                    listen: false,
+                },
+            ],
+        );
+        dev.activate(
+            Arc::clone(&mem),
+            vec![
+                test_queue(0x4000, 0x5000, 0x6000),
+                test_queue(0x1000, 0x2000, 0x3000),
+            ],
+            Arc::new(InterruptTrigger::new(
+                0,
+                Arc::clone(&irq) as Arc<dyn IrqController>,
+                Arc::new(Mutex::new(0)),
+            )),
+            0,
+        )
+        .unwrap();
+
+        let post_rx = |rx_avail: &mut u16, slot: u16| {
+            let buf = RX_BUF_BASE + u64::from(slot) * 8192;
+            let desc = 0x4000 + u64::from(slot) * 16;
+            mem.write_slice(&buf.to_le_bytes(), GuestAddress(desc))
+                .unwrap();
+            mem.write_slice(&8192u32.to_le_bytes(), GuestAddress(desc + 8))
+                .unwrap();
+            mem.write_slice(&2u16.to_le_bytes(), GuestAddress(desc + 12))
+                .unwrap();
+            mem.write_slice(&0u16.to_le_bytes(), GuestAddress(desc + 14))
+                .unwrap();
+            let ring_idx = u64::from(*rx_avail % 256);
+            mem.write_slice(&slot.to_le_bytes(), GuestAddress(0x5004 + ring_idx * 2))
+                .unwrap();
+            *rx_avail = rx_avail.wrapping_add(1);
+            mem.write_slice(&rx_avail.to_le_bytes(), GuestAddress(0x5002))
+                .unwrap();
+        };
+
+        let mut rx_avail = 0u16;
+        let mut rx_used = 0u16;
+        let mut tx_avail = 0u16;
+        for slot in 0..256u16 {
+            post_rx(&mut rx_avail, slot);
+        }
+        dev.process_queue(RX_QUEUE).unwrap();
+
+        let send_tx = |dev: &mut VirtioVsock, tx_avail: &mut u16, hdr: VsockHeader, body: &[u8]| {
+            let slot = *tx_avail % 256;
+            let buf = TX_BUF_BASE + u64::from(slot) * 8192;
+            mem.write_slice(&hdr.to_bytes(), GuestAddress(buf)).unwrap();
+            if !body.is_empty() {
+                mem.write_slice(
+                    body,
+                    GuestAddress(buf + u64::try_from(VSOCK_HDR_LEN).unwrap()),
+                )
+                .unwrap();
+            }
+            let desc = 0x1000 + u64::from(slot) * 16;
+            mem.write_slice(&buf.to_le_bytes(), GuestAddress(desc))
+                .unwrap();
+            mem.write_slice(
+                &u32::try_from(VSOCK_HDR_LEN + body.len())
+                    .unwrap()
+                    .to_le_bytes(),
+                GuestAddress(desc + 8),
+            )
+            .unwrap();
+            mem.write_slice(&0u16.to_le_bytes(), GuestAddress(desc + 12))
+                .unwrap();
+            mem.write_slice(&0u16.to_le_bytes(), GuestAddress(desc + 14))
+                .unwrap();
+            let ring_idx = u64::from(*tx_avail % 256);
+            mem.write_slice(&slot.to_le_bytes(), GuestAddress(0x2004 + ring_idx * 2))
+                .unwrap();
+            *tx_avail = tx_avail.wrapping_add(1);
+            mem.write_slice(&tx_avail.to_le_bytes(), GuestAddress(0x2002))
+                .unwrap();
+            dev.process_queue(TX_QUEUE).unwrap();
+        };
+
+        let recv_rx =
+            |dev: &mut VirtioVsock, rx_avail: &mut u16, rx_used: &mut u16| -> (u16, Vec<u8>) {
+                loop {
+                    let mut cur_b = [0u8; 2];
+                    mem.read_slice(&mut cur_b, GuestAddress(0x6002)).unwrap();
+                    let cur = u16::from_le_bytes(cur_b);
+                    if cur != *rx_used {
+                        let ring_idx = u64::from(*rx_used % 256);
+                        let mut id_b = [0u8; 4];
+                        let mut len_b = [0u8; 4];
+                        mem.read_slice(&mut id_b, GuestAddress(0x6004 + ring_idx * 8))
+                            .unwrap();
+                        mem.read_slice(&mut len_b, GuestAddress(0x6004 + ring_idx * 8 + 4))
+                            .unwrap();
+                        let slot = u16::try_from(u32::from_le_bytes(id_b)).unwrap();
+                        let len = usize::try_from(u32::from_le_bytes(len_b)).unwrap();
+                        let buf = RX_BUF_BASE + u64::from(slot) * 8192;
+                        let mut hdr_b = [0u8; VSOCK_HDR_LEN];
+                        mem.read_slice(&mut hdr_b, GuestAddress(buf)).unwrap();
+                        let op = u16::from_le_bytes([hdr_b[30], hdr_b[31]]);
+                        let payload_len = len.saturating_sub(VSOCK_HDR_LEN);
+                        let mut payload = vec![0u8; payload_len];
+                        if payload_len > 0 {
+                            mem.read_slice(
+                                &mut payload,
+                                GuestAddress(buf + u64::try_from(VSOCK_HDR_LEN).unwrap()),
+                            )
+                            .unwrap();
+                        }
+                        *rx_used = rx_used.wrapping_add(1);
+                        post_rx(rx_avail, slot);
+                        dev.process_queue(RX_QUEUE).unwrap();
+                        return (op, payload);
+                    }
+                    let mut g = irq.state.lock().unwrap();
+                    let prev = g.0;
+                    mem.read_slice(&mut cur_b, GuestAddress(0x6002)).unwrap();
+                    if u16::from_le_bytes(cur_b) != *rx_used {
+                        continue;
+                    }
+                    while g.0 == prev {
+                        g = irq.cv.wait(g).unwrap();
+                    }
+                }
+            };
+
+        // Open 64 idle connections.
+        for i in 0..IDLE_COUNT {
+            let gp = 20_000 + u32::try_from(i).unwrap();
+            send_tx(
+                &mut dev,
+                &mut tx_avail,
+                VsockHeader {
+                    src_cid: GUEST_CID,
+                    dst_cid: HOST_CID,
+                    src_port: gp,
+                    dst_port: 5001,
+                    len: 0,
+                    kind: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: OP_REQUEST,
+                    flags: 0,
+                    buf_alloc: 65_536,
+                    fwd_cnt: 0,
+                },
+                &[],
+            );
+            let (op, _) = recv_rx(&mut dev, &mut rx_avail, &mut rx_used);
+            assert_eq!(op, OP_RESPONSE);
+        }
+        idle_srv.join().unwrap();
+
+        // Open active echo connection and run 4 KiB RPC ping-pong.
+        send_tx(
+            &mut dev,
+            &mut tx_avail,
+            VsockHeader {
+                src_cid: GUEST_CID,
+                dst_cid: HOST_CID,
+                src_port: 10_001,
+                dst_port: 5000,
+                len: 0,
+                kind: VIRTIO_VSOCK_TYPE_STREAM,
+                op: OP_REQUEST,
+                flags: 0,
+                buf_alloc: 256 * 1024,
+                fwd_cnt: 0,
+            },
+            &[],
+        );
+        let (op, _) = recv_rx(&mut dev, &mut rx_avail, &mut rx_used);
+        assert_eq!(op, OP_RESPONSE);
+
+        let mut fwd_cnt = 0u32;
+        for r in 0..ROUNDS {
+            let payload = vec![u8::try_from((r + 1) & 0xff).unwrap(); 4096];
+            send_tx(
+                &mut dev,
+                &mut tx_avail,
+                VsockHeader {
+                    src_cid: GUEST_CID,
+                    dst_cid: HOST_CID,
+                    src_port: 10_001,
+                    dst_port: 5000,
+                    len: 4096,
+                    kind: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: OP_RW,
+                    flags: 0,
+                    buf_alloc: 256 * 1024,
+                    fwd_cnt,
+                },
+                &payload,
+            );
+            let mut got = Vec::new();
+            while got.len() < 4096 {
+                let (op, data) = recv_rx(&mut dev, &mut rx_avail, &mut rx_used);
+                if op == OP_RW {
+                    fwd_cnt = fwd_cnt.wrapping_add(u32::try_from(data.len()).unwrap());
+                    got.extend_from_slice(&data);
+                }
+            }
+            assert_eq!(got, payload);
+        }
+
+        // Host echo server closes; poller must deliver OP_SHUTDOWN EOF.
+        echo_srv.join().unwrap();
+        loop {
+            let (op, _) = recv_rx(&mut dev, &mut rx_avail, &mut rx_used);
+            if op == OP_SHUTDOWN {
+                break;
+            }
+        }
+        // All 64 idle connections remain registered.
+        assert_eq!(
+            dev.active
+                .as_ref()
+                .unwrap()
+                .engine
+                .lock()
+                .unwrap()
+                .connections
+                .len(),
+            IDLE_COUNT + 1
+        );
+
+        drop(dev);
+        drop(idle_hold);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

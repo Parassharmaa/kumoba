@@ -21,7 +21,7 @@ pub(crate) fn append_guest_bytes(
     if total > max_chain_bytes || !GuestMemoryBackend::check_range(mem, addr, len) {
         return false;
     }
-    if output.try_reserve_exact(len).is_err() {
+    if output.try_reserve(len).is_err() {
         return false;
     }
     let old_len = output.len();
@@ -29,6 +29,55 @@ pub(crate) fn append_guest_bytes(
     if mem.read_slice(&mut output[old_len..], addr).is_err() {
         output.truncate(old_len);
         return false;
+    }
+    true
+}
+
+pub(crate) fn append_guest_descriptors(
+    mem: &GuestMemoryMmap,
+    output: &mut Vec<u8>,
+    descs: &[(GuestAddress, u32, bool)],
+    max_chain_bytes: usize,
+) -> bool {
+    let start_len = output.len();
+    let mut total = start_len;
+    for &(addr, len, write_only) in descs {
+        if write_only {
+            continue;
+        }
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        let Some(next) = total.checked_add(len) else {
+            return false;
+        };
+        if next > max_chain_bytes || (len != 0 && !GuestMemoryBackend::check_range(mem, addr, len))
+        {
+            return false;
+        }
+        total = next;
+    }
+    let add = total - start_len;
+    if add == 0 {
+        return true;
+    }
+    if output.try_reserve(add).is_err() {
+        return false;
+    }
+    for &(addr, len, write_only) in descs {
+        if write_only || len == 0 {
+            continue;
+        }
+        let Ok(len) = usize::try_from(len) else {
+            output.truncate(start_len);
+            return false;
+        };
+        let old_len = output.len();
+        output.resize(old_len + len, 0);
+        if mem.read_slice(&mut output[old_len..], addr).is_err() {
+            output.truncate(start_len);
+            return false;
+        }
     }
     true
 }
@@ -89,6 +138,24 @@ mod tests {
         assert_eq!(output, b"abcd");
         assert!(append_guest_bytes(&mem, &mut output, GuestAddress(4), 4, 8));
         assert_eq!(output, b"abcdefgh");
+    }
+
+    #[test]
+    fn append_guest_descriptors_pre_reserves_and_enforces_budget() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).unwrap();
+        mem.write_slice(b"hello world!", GuestAddress(0)).unwrap();
+        let descs = [
+            (GuestAddress(0), 6, false),
+            (GuestAddress(64), 16, true), // write-only skipped
+            (GuestAddress(6), 6, false),
+        ];
+        let mut output = Vec::new();
+        assert!(!append_guest_descriptors(&mem, &mut output, &descs, 11));
+        assert_eq!(output, b"");
+        assert_eq!(output.capacity(), 0);
+
+        assert!(append_guest_descriptors(&mem, &mut output, &descs, 12));
+        assert_eq!(output, b"hello world!");
     }
 
     #[test]

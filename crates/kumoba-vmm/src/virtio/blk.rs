@@ -26,6 +26,7 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 const IO_CHUNK_BYTES: usize = 1024 * 1024;
+const RECLAIM_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Verus-verified sector and byte-range geometry validation for `virtio-blk`.
 pub mod geometry {
@@ -459,8 +460,13 @@ impl DiskBackend {
 
     /// Durably flushes qcow2 metadata (L2 zero entries and refcount decrements)
     /// before punching holes in unreferenced host clusters.
-    fn reclaim_qcow2_holes(&self, freed_host_ranges: &mut Vec<(u64, u64)>) -> std::io::Result<()> {
+    fn reclaim_qcow2_holes(
+        &self,
+        freed_host_ranges: &mut Vec<(u64, u64)>,
+        freed_host_bytes: &mut u64,
+    ) -> std::io::Result<()> {
         if freed_host_ranges.is_empty() {
+            *freed_host_bytes = 0;
             return Ok(());
         }
         if let Self::Qcow2 {
@@ -469,12 +475,14 @@ impl DiskBackend {
         {
             access.flush()?;
             access.sync()?;
+            *freed_host_bytes = 0;
             coalesce_host_ranges(freed_host_ranges);
             for (host_off, len) in freed_host_ranges.drain(..) {
                 let _ = Self::punch_hole_raw(raw_file, host_off, len)?;
             }
         } else {
             freed_host_ranges.clear();
+            *freed_host_bytes = 0;
         }
         Ok(())
     }
@@ -484,6 +492,7 @@ impl DiskBackend {
         offset: u64,
         len: u64,
         freed_host_ranges: &mut Vec<(u64, u64)>,
+        freed_host_bytes: &mut u64,
     ) -> std::io::Result<()> {
         if len == 0 {
             return Ok(());
@@ -508,7 +517,10 @@ impl DiskBackend {
                 // a multi-segment discard batch.
                 for (guest_off, host_off, step) in runs.writable {
                     match access.discard_to_zero(guest_off, step) {
-                        Ok(()) => freed_host_ranges.push((host_off, step)),
+                        Ok(()) => {
+                            freed_host_ranges.push((host_off, step));
+                            *freed_host_bytes = freed_host_bytes.saturating_add(step);
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
                         Err(e) => return Err(e),
                     }
@@ -525,6 +537,7 @@ impl DiskBackend {
         unmap: bool,
         io_buf: &mut Vec<u8>,
         freed_host_ranges: &mut Vec<(u64, u64)>,
+        freed_host_bytes: &mut u64,
     ) -> std::io::Result<()> {
         if len == 0 {
             return Ok(());
@@ -552,7 +565,7 @@ impl DiskBackend {
             }
             Self::Qcow2 { .. } => {
                 if !unmap {
-                    self.reclaim_qcow2_holes(freed_host_ranges)?;
+                    self.reclaim_qcow2_holes(freed_host_ranges, freed_host_bytes)?;
                     if let Self::Qcow2 { access, .. } = self {
                         return access.write_zeroes(offset, len);
                     }
@@ -564,7 +577,7 @@ impl DiskBackend {
                     Self::Raw { .. } => unreachable!(),
                 };
                 let Some(aligned) = cluster_aligned_subrange(offset, len, cluster_size) else {
-                    self.reclaim_qcow2_holes(freed_host_ranges)?;
+                    self.reclaim_qcow2_holes(freed_host_ranges, freed_host_bytes)?;
                     if let Self::Qcow2 { access, .. } = self {
                         return access.write_zeroes(offset, len);
                     }
@@ -587,7 +600,7 @@ impl DiskBackend {
                 // (partial-cluster zeroing or backing-cluster L2 creation) that could
                 // allocate a cluster from the qcow2 free list.
                 if head_len > 0 || tail_len > 0 || !runs.non_writable.is_empty() {
-                    self.reclaim_qcow2_holes(freed_host_ranges)?;
+                    self.reclaim_qcow2_holes(freed_host_ranges, freed_host_bytes)?;
                 }
 
                 let Self::Qcow2 { access, .. } = self else {
@@ -610,7 +623,10 @@ impl DiskBackend {
                 }
                 for (guest_off, host_off, step) in runs.writable {
                     match access.discard_to_zero(guest_off, step) {
-                        Ok(()) => freed_host_ranges.push((host_off, step)),
+                        Ok(()) => {
+                            freed_host_ranges.push((host_off, step));
+                            *freed_host_bytes = freed_host_bytes.saturating_add(step);
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                             access.write_zeroes(guest_off, step)?;
                         }
@@ -626,6 +642,14 @@ impl DiskBackend {
 struct BlkCore {
     backend: DiskBackend,
     io_buf: Vec<u8>,
+    freed_host_ranges: Vec<(u64, u64)>,
+    freed_host_bytes: u64,
+}
+
+impl Drop for BlkCore {
+    fn drop(&mut self) {
+        let _ = self.reclaim_pending_holes();
+    }
 }
 
 impl BlkCore {
@@ -633,15 +657,23 @@ impl BlkCore {
         Self {
             backend,
             io_buf: Vec::new(),
+            freed_host_ranges: Vec::new(),
+            freed_host_bytes: 0,
         }
     }
 
-    fn ensure_buf(&mut self, len: usize) -> &mut [u8] {
-        let cap = IO_CHUNK_BYTES.min(len);
-        if self.io_buf.len() < cap {
-            self.io_buf.resize(cap, 0);
+    fn reclaim_pending_holes(&mut self) -> std::io::Result<()> {
+        self.backend
+            .reclaim_qcow2_holes(&mut self.freed_host_ranges, &mut self.freed_host_bytes)
+    }
+
+    fn flush_and_reclaim(&mut self) -> std::io::Result<()> {
+        if !self.freed_host_ranges.is_empty() && matches!(self.backend, DiskBackend::Qcow2 { .. }) {
+            // `reclaim_qcow2_holes` flushes and syncs qcow2 metadata before punching holes.
+            self.reclaim_pending_holes()
+        } else {
+            self.backend.flush()
         }
-        &mut self.io_buf[..cap]
     }
 
     fn handle_read(
@@ -660,31 +692,58 @@ impl BlkCore {
         let Some(range) = validate_blk_request(sector, total, self.backend.size()) else {
             return (VIRTIO_BLK_S_IOERR, 1);
         };
+        if total == 0 {
+            return (VIRTIO_BLK_S_OK, 1);
+        }
+        let cap = IO_CHUNK_BYTES.min(usize::try_from(total).unwrap_or(IO_CHUNK_BYTES));
+        if self.io_buf.len() < cap {
+            self.io_buf.resize(cap, 0);
+        }
+
         let mut cur = range.offset;
-        let mut written: u32 = 0;
-        for &(addr, len, _) in data_descs {
-            let mut remaining = u64::from(len);
-            let mut guest_addr = addr.0;
-            let want = usize::try_from(len).unwrap_or(0);
-            let cap = IO_CHUNK_BYTES.min(want);
-            if self.io_buf.len() < cap {
-                self.io_buf.resize(cap, 0);
+        let mut remaining_total = total;
+        let mut desc_idx = 0usize;
+        let mut desc_off = 0usize;
+        while remaining_total != 0 {
+            let chunk_len = usize::try_from(remaining_total.min(cap as u64)).unwrap();
+            if self
+                .backend
+                .read_at(&mut self.io_buf[..chunk_len], cur)
+                .is_err()
+            {
+                return (VIRTIO_BLK_S_IOERR, 1);
             }
-            while remaining != 0 {
-                let n = usize::try_from(remaining.min(IO_CHUNK_BYTES as u64)).unwrap();
-                if self.backend.read_at(&mut self.io_buf[..n], cur).is_err()
-                    || mem
-                        .write_slice(&self.io_buf[..n], GuestAddress(guest_addr))
-                        .is_err()
+            let mut buf_off = 0usize;
+            while buf_off < chunk_len {
+                let (addr, len, _) = data_descs[desc_idx];
+                let desc_len = usize::try_from(len).unwrap_or(0);
+                let desc_avail = desc_len - desc_off;
+                if desc_avail == 0 {
+                    desc_idx += 1;
+                    desc_off = 0;
+                    continue;
+                }
+                let n = (chunk_len - buf_off).min(desc_avail);
+                if mem
+                    .write_slice(
+                        &self.io_buf[buf_off..buf_off + n],
+                        GuestAddress(addr.0 + desc_off as u64),
+                    )
+                    .is_err()
                 {
                     return (VIRTIO_BLK_S_IOERR, 1);
                 }
-                cur += n as u64;
-                guest_addr += n as u64;
-                remaining -= n as u64;
+                buf_off += n;
+                desc_off += n;
+                if desc_off == desc_len {
+                    desc_idx += 1;
+                    desc_off = 0;
+                }
             }
-            written = written.saturating_add(len);
+            cur += chunk_len as u64;
+            remaining_total -= chunk_len as u64;
         }
+        let written = u32::try_from(total).unwrap_or(u32::MAX);
         (VIRTIO_BLK_S_OK, written.saturating_add(1))
     }
 
@@ -704,28 +763,58 @@ impl BlkCore {
         let Some(range) = validate_blk_request(sector, total, self.backend.size()) else {
             return (VIRTIO_BLK_S_IOERR, 1);
         };
+        // Flush and punch any deferred qcow2 discards before an allocating write
+        // can reuse a cluster from the qcow2 free list.
+        if !self.freed_host_ranges.is_empty() && self.reclaim_pending_holes().is_err() {
+            return (VIRTIO_BLK_S_IOERR, 1);
+        }
+        if total == 0 {
+            return (VIRTIO_BLK_S_OK, 1);
+        }
+        let cap = IO_CHUNK_BYTES.min(usize::try_from(total).unwrap_or(IO_CHUNK_BYTES));
+        if self.io_buf.len() < cap {
+            self.io_buf.resize(cap, 0);
+        }
+
         let mut cur = range.offset;
+        let mut buffered = 0usize;
         for &(addr, len, _) in data_descs {
-            let mut remaining = u64::from(len);
+            let mut remaining = usize::try_from(len).unwrap_or(0);
             let mut guest_addr = addr.0;
-            let want = usize::try_from(len).unwrap_or(0);
-            let cap = IO_CHUNK_BYTES.min(want);
-            if self.io_buf.len() < cap {
-                self.io_buf.resize(cap, 0);
-            }
             while remaining != 0 {
-                let n = usize::try_from(remaining.min(IO_CHUNK_BYTES as u64)).unwrap();
+                let n = remaining.min(cap - buffered);
                 if mem
-                    .read_slice(&mut self.io_buf[..n], GuestAddress(guest_addr))
+                    .read_slice(
+                        &mut self.io_buf[buffered..buffered + n],
+                        GuestAddress(guest_addr),
+                    )
                     .is_err()
-                    || self.backend.write_chunk(&self.io_buf[..n], cur).is_err()
                 {
                     return (VIRTIO_BLK_S_IOERR, 1);
                 }
-                cur += n as u64;
+                buffered += n;
                 guest_addr += n as u64;
-                remaining -= n as u64;
+                remaining -= n;
+                if buffered == cap {
+                    if self
+                        .backend
+                        .write_chunk(&self.io_buf[..buffered], cur)
+                        .is_err()
+                    {
+                        return (VIRTIO_BLK_S_IOERR, 1);
+                    }
+                    cur += buffered as u64;
+                    buffered = 0;
+                }
             }
+        }
+        if buffered != 0
+            && self
+                .backend
+                .write_chunk(&self.io_buf[..buffered], cur)
+                .is_err()
+        {
+            return (VIRTIO_BLK_S_IOERR, 1);
         }
         (VIRTIO_BLK_S_OK, 1)
     }
@@ -757,7 +846,6 @@ impl BlkCore {
             return (VIRTIO_BLK_S_IOERR, 1);
         }
         let disk_size = self.backend.size();
-        let mut freed_host_ranges = Vec::new();
         for seg in raw.as_chunks::<DISCARD_DESC_BYTES>().0 {
             let seg_sector = u64::from_le_bytes([
                 seg[0], seg[1], seg[2], seg[3], seg[4], seg[5], seg[6], seg[7],
@@ -781,24 +869,25 @@ impl BlkCore {
                     range.len,
                     unmap,
                     &mut self.io_buf,
-                    &mut freed_host_ranges,
+                    &mut self.freed_host_ranges,
+                    &mut self.freed_host_bytes,
                 )
             } else {
-                self.backend
-                    .discard(range.offset, range.len, &mut freed_host_ranges)
+                self.backend.discard(
+                    range.offset,
+                    range.len,
+                    &mut self.freed_host_ranges,
+                    &mut self.freed_host_bytes,
+                )
             };
             if res.is_err() {
                 return (VIRTIO_BLK_S_IOERR, 1);
             }
         }
-        if self
-            .backend
-            .reclaim_qcow2_holes(&mut freed_host_ranges)
-            .is_err()
+        if self.freed_host_bytes >= RECLAIM_THRESHOLD_BYTES && self.reclaim_pending_holes().is_err()
         {
             return (VIRTIO_BLK_S_IOERR, 1);
         }
-        let _ = self.ensure_buf(0);
         (VIRTIO_BLK_S_OK, 1)
     }
 
@@ -834,7 +923,7 @@ impl BlkCore {
         let (status, written_bytes): (u8, u32) = match req_type {
             VIRTIO_BLK_T_IN => self.handle_read(mem, sector, data_descs),
             VIRTIO_BLK_T_OUT => self.handle_write(mem, sector, data_descs),
-            VIRTIO_BLK_T_FLUSH => match self.backend.flush() {
+            VIRTIO_BLK_T_FLUSH => match self.flush_and_reclaim() {
                 Ok(()) => (VIRTIO_BLK_S_OK, 1),
                 Err(_) => (VIRTIO_BLK_S_IOERR, 1),
             },
@@ -1080,11 +1169,11 @@ impl VirtioBlk {
         if let Some(worker) = &self.worker {
             worker.pause_wait();
         }
-        let guard = self
+        let mut guard = self
             .data
             .lock()
             .map_err(|_| VmmError::Hypervisor("virtio-blk mutex poisoned".into()))?;
-        guard.core.backend.flush()?;
+        guard.core.flush_and_reclaim()?;
         Ok(())
     }
 
@@ -1182,6 +1271,7 @@ impl VirtioDevice for VirtioBlk {
             worker.stop();
         }
         if let Ok(mut guard) = self.data.lock() {
+            let _ = guard.core.reclaim_pending_holes();
             guard.active = None;
         }
         self.paused = false;
@@ -1562,10 +1652,26 @@ mod tests {
             ),
             (VIRTIO_BLK_S_OK, 1)
         );
+        // Below the 16 MiB reclaim threshold, freed clusters are queued until FLUSH/write/pause/drop.
+        assert!(guard.core.freed_host_bytes >= 768 * 1024);
+
+        let flush_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).unwrap();
+        let mut flush_hdr = [0u8; 16];
+        flush_hdr[..4].copy_from_slice(&VIRTIO_BLK_T_FLUSH.to_le_bytes());
+        flush_mem.write_slice(&flush_hdr, GuestAddress(0)).unwrap();
+        assert_eq!(
+            guard.core.handle_chain(
+                &flush_mem,
+                &[(GuestAddress(0), 16, false), (GuestAddress(128), 1, true)],
+            ),
+            (VIRTIO_BLK_S_OK, 1)
+        );
+        assert_eq!(guard.core.freed_host_bytes, 0);
+
         let after_discard_alloc = alloc_bytes(&qcow2_path);
         assert!(
             after_discard_alloc + 768 * 1024 <= after_write_alloc,
-            "expected qcow2 discard to reclaim host blocks: after_write={after_write_alloc}, after_discard={after_discard_alloc}"
+            "expected qcow2 discard+flush to reclaim host blocks: after_write={after_write_alloc}, after_discard={after_discard_alloc}"
         );
 
         // Interior discarded clusters must read back as zeroes (not leaking base.raw's 0x5a).
@@ -1629,6 +1735,242 @@ mod tests {
         assert_eq!(base_check, [0x5au8; 4096]);
 
         drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sg_coalesced_read_write_round_trip_raw_and_qcow2() {
+        const PAGES: usize = 64;
+        const PAGE: usize = 4096;
+        const TOTAL: usize = PAGES * PAGE; // 256 KiB
+        const DISK_SIZE: u64 = 4 * 1024 * 1024;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kumoba-vmm-blk-sg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw_path = dir.join("disk.raw");
+        let base_path = dir.join("base.raw");
+        let qcow2_path = dir.join("root.qcow2");
+        File::create(&raw_path).unwrap().set_len(DISK_SIZE).unwrap();
+        File::create(&base_path)
+            .unwrap()
+            .set_len(DISK_SIZE)
+            .unwrap();
+        create_test_qcow2(&qcow2_path, DISK_SIZE, "base.raw");
+
+        let payload: Vec<u8> = (0..TOTAL)
+            .map(|i| u8::try_from((i * 17 + (i >> 8)) & 0xff).unwrap())
+            .collect();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), TOTAL + 8192)]).unwrap();
+        let data_base = 4096u64;
+
+        let mut write_descs = Vec::with_capacity(PAGES + 3);
+        write_descs.push((GuestAddress(0), 16u32, false));
+        write_descs.push((GuestAddress(data_base), 0u32, false)); // zero-len segment skipped
+        for i in 0..PAGES {
+            write_descs.push((
+                GuestAddress(data_base + u64::try_from(i * PAGE).unwrap()),
+                u32::try_from(PAGE).unwrap(),
+                false,
+            ));
+        }
+        write_descs.push((GuestAddress(64), 1u32, true));
+
+        let mut read_descs = write_descs.clone();
+        for d in &mut read_descs[1..=PAGES + 1] {
+            d.2 = true;
+        }
+
+        for (path, fmt) in [
+            (raw_path.as_path(), DiskFormat::Raw),
+            (
+                qcow2_path.as_path(),
+                DiskFormat::Qcow2 { backing: base_path },
+            ),
+        ] {
+            let blk = VirtioBlk::open(path, &fmt).unwrap();
+            let mut guard = blk.data.lock().unwrap();
+            mem.write_slice(&payload, GuestAddress(data_base)).unwrap();
+
+            let mut hdr = [0u8; 16];
+            hdr[..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+            hdr[8..16].copy_from_slice(&16u64.to_le_bytes()); // sector 16
+            mem.write_slice(&hdr, GuestAddress(0)).unwrap();
+            assert_eq!(
+                guard.core.handle_chain(&mem, &write_descs),
+                (VIRTIO_BLK_S_OK, 1)
+            );
+
+            mem.write_slice(&vec![0u8; TOTAL], GuestAddress(data_base))
+                .unwrap();
+            hdr[..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+            mem.write_slice(&hdr, GuestAddress(0)).unwrap();
+            assert_eq!(
+                guard.core.handle_chain(&mem, &read_descs),
+                (VIRTIO_BLK_S_OK, u32::try_from(TOTAL + 1).unwrap())
+            );
+
+            let mut readback = vec![0u8; TOTAL];
+            mem.read_slice(&mut readback, GuestAddress(data_base))
+                .unwrap();
+            assert_eq!(readback, payload);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn qcow2_deferred_discard_reclaims_on_pause_write_threshold_and_drop() {
+        use std::os::unix::fs::MetadataExt;
+
+        const CLUSTER_USIZE: usize = 65_536;
+        const CLUSTER: u64 = CLUSTER_USIZE as u64;
+        const DISK_SIZE: u64 = 32 * 1024 * 1024; // 32 MiB
+
+        let alloc_bytes = |p: &Path| std::fs::metadata(p).unwrap().blocks() * 512;
+        let dir = std::env::temp_dir().join(format!(
+            "kumoba-vmm-qcow2-batch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.raw");
+        let qcow2_path = dir.join("root.qcow2");
+        File::create(&base_path)
+            .unwrap()
+            .set_len(DISK_SIZE)
+            .unwrap();
+        create_test_qcow2(&qcow2_path, DISK_SIZE, "base.raw");
+
+        let mut blk =
+            VirtioBlk::open(&qcow2_path, &DiskFormat::Qcow2 { backing: base_path }).unwrap();
+
+        // Populate 20 MiB (320 clusters) in qcow2.
+        let one_mib = vec![0x77u8; 1024 * 1024];
+        {
+            let guard = blk.data.lock().unwrap();
+            for m in 0..20u64 {
+                guard
+                    .core
+                    .backend
+                    .write_chunk(&one_mib, m * 1024 * 1024)
+                    .unwrap();
+            }
+            guard.core.backend.flush().unwrap();
+        }
+        let alloc_full = alloc_bytes(&qcow2_path);
+        assert!(alloc_full >= 18 * 1024 * 1024);
+
+        // 1. Reclaim on pause_and_sync (1 MiB discard < 16 MiB threshold).
+        {
+            let mut guard = blk.data.lock().unwrap();
+            assert_eq!(
+                send_discard_or_write_zeroes(
+                    &mut guard.core,
+                    VIRTIO_BLK_T_DISCARD,
+                    0,
+                    16 * CLUSTER,
+                    0,
+                ),
+                (VIRTIO_BLK_S_OK, 1)
+            );
+            assert_eq!(guard.core.freed_host_bytes, 16 * CLUSTER);
+        }
+        blk.pause_and_sync().unwrap();
+        blk.resume();
+        assert_eq!(blk.data.lock().unwrap().core.freed_host_bytes, 0);
+        let alloc_after_pause = alloc_bytes(&qcow2_path);
+        assert!(alloc_after_pause + 768 * 1024 <= alloc_full);
+
+        // 2. Reclaim automatically before an allocating VIRTIO_BLK_T_OUT write.
+        {
+            let mut guard = blk.data.lock().unwrap();
+            assert_eq!(
+                send_discard_or_write_zeroes(
+                    &mut guard.core,
+                    VIRTIO_BLK_T_DISCARD,
+                    16 * CLUSTER,
+                    16 * CLUSTER,
+                    0,
+                ),
+                (VIRTIO_BLK_S_OK, 1)
+            );
+            assert_eq!(guard.core.freed_host_bytes, 16 * CLUSTER);
+
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 8192)]).unwrap();
+            let mut hdr = [0u8; 16];
+            hdr[..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+            hdr[8..16].copy_from_slice(&0u64.to_le_bytes());
+            mem.write_slice(&hdr, GuestAddress(0)).unwrap();
+            mem.write_slice(&[0x33u8; 512], GuestAddress(4096)).unwrap();
+            assert_eq!(
+                guard.core.handle_chain(
+                    &mem,
+                    &[
+                        (GuestAddress(0), 16, false),
+                        (GuestAddress(4096), 512, false),
+                        (GuestAddress(128), 1, true),
+                    ],
+                ),
+                (VIRTIO_BLK_S_OK, 1)
+            );
+            assert_eq!(guard.core.freed_host_bytes, 0);
+        }
+
+        // 3. Reclaim automatically on >= 16 MiB threshold (256 consecutive 64 KiB discards).
+        let alloc_before_256 = alloc_bytes(&qcow2_path);
+        {
+            let mut guard = blk.data.lock().unwrap();
+            for c in 0..256u64 {
+                assert_eq!(
+                    send_discard_or_write_zeroes(
+                        &mut guard.core,
+                        VIRTIO_BLK_T_DISCARD,
+                        (32 + c) * CLUSTER,
+                        CLUSTER,
+                        0,
+                    ),
+                    (VIRTIO_BLK_S_OK, 1)
+                );
+            }
+            assert_eq!(guard.core.freed_host_bytes, 0);
+        }
+        let alloc_after_256 = alloc_bytes(&qcow2_path);
+        assert!(
+            alloc_after_256 + 14 * 1024 * 1024 <= alloc_before_256,
+            "expected >=14 MiB reclaimed at threshold: before={alloc_before_256}, after={alloc_after_256}"
+        );
+
+        // 4. Reclaim remaining pending discards on Drop.
+        {
+            let mut guard = blk.data.lock().unwrap();
+            assert_eq!(
+                send_discard_or_write_zeroes(
+                    &mut guard.core,
+                    VIRTIO_BLK_T_DISCARD,
+                    288 * CLUSTER,
+                    32 * CLUSTER,
+                    0,
+                ),
+                (VIRTIO_BLK_S_OK, 1)
+            );
+            assert_eq!(guard.core.freed_host_bytes, 32 * CLUSTER);
+        }
+        let alloc_before_drop = alloc_bytes(&qcow2_path);
+        drop(blk);
+        let alloc_after_drop = alloc_bytes(&qcow2_path);
+        assert!(alloc_after_drop + 1024 * 1024 <= alloc_before_drop);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -130,12 +130,9 @@ mod linux {
         Ok(stx)
     }
 
-    /// Extracts [`FileIdentity`] from an open file descriptor via `statx`.
-    ///
-    /// # Errors
-    /// Propagates any error from [`statx_fd`].
-    pub fn file_identity(fd: RawFd) -> std::io::Result<FileIdentity> {
-        let stx = statx_fd(fd)?;
+    /// Extracts [`FileIdentity`] directly from an already-fetched `libc::statx`.
+    #[must_use]
+    pub fn file_identity_from_statx(stx: &libc::statx) -> FileIdentity {
         let dev = libc::makedev(stx.stx_dev_major, stx.stx_dev_minor);
         let (born, nanos) = if (stx.stx_mask & libc::STATX_BTIME) != 0 && stx.stx_btime.tv_sec >= 0
         {
@@ -146,12 +143,21 @@ mod linux {
         } else {
             (0, 0)
         };
-        Ok(FileIdentity {
+        FileIdentity {
             dev,
             ino: stx.stx_ino,
             born,
             nanos,
-        })
+        }
+    }
+
+    /// Extracts [`FileIdentity`] from an open file descriptor via `statx`.
+    ///
+    /// # Errors
+    /// Propagates any error from [`statx_fd`].
+    pub fn file_identity(fd: RawFd) -> std::io::Result<FileIdentity> {
+        let stx = statx_fd(fd)?;
+        Ok(file_identity_from_statx(&stx))
     }
 
     /// Opens `rel_path` strictly beneath `dir_fd` using `openat2` with
@@ -302,7 +308,8 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    file_identity, open_pinned_root, openat2_beneath, restrict_thread_landlock_abi3, statx_fd,
+    file_identity, file_identity_from_statx, open_pinned_root, openat2_beneath,
+    restrict_thread_landlock_abi3, statx_fd,
 };
 
 #[cfg(all(test, target_os = "linux"))]
