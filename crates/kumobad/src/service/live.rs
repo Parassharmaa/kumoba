@@ -71,8 +71,8 @@ impl Service {
         };
         if sandbox.needs_resume() {
             sandbox.resume().await?;
-            self.observe(&entry, &mut sandbox)?;
-            self.record_memory(&entry, EventKind::Resumed);
+            self.observe_async(&entry, &mut sandbox).await?;
+            self.record_memory_async(&entry, EventKind::Resumed).await;
         }
         let live = screen.with_file_name(LIVE_SOCKET);
         let unavailable = |detail: String| {
@@ -167,8 +167,8 @@ impl Service {
         }
         if sandbox.needs_resume() {
             sandbox.resume().await?;
-            self.observe(&entry, &mut sandbox)?;
-            self.record_memory(&entry, EventKind::Resumed);
+            self.observe_async(&entry, &mut sandbox).await?;
+            self.record_memory_async(&entry, EventKind::Resumed).await;
         }
         entry.admit(sandbox.state()?)?;
         let prepared = command
@@ -194,11 +194,12 @@ impl Service {
                     ApiError::Sandbox(error) => preview_resume_error(error),
                     other => ApiError::Status(503, other.to_string()),
                 })?;
-            self.observe(&entry, &mut sandbox)?;
+            self.observe_async(&entry, &mut sandbox).await?;
             if sandbox.needs_resume() {
                 sandbox.resume().await.map_err(preview_resume_error)?;
-                self.observe(&entry, &mut sandbox)?;
-                self.record_resumed(&entry, Some(ResumeReason::Preview));
+                self.observe_async(&entry, &mut sandbox).await?;
+                self.record_resumed_async(&entry, Some(ResumeReason::Preview))
+                    .await;
             }
             entry.admit(sandbox.state()?)?;
             let agent = sandbox.agent()?;

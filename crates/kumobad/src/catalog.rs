@@ -1075,6 +1075,15 @@ pub fn catalog() -> Value {
     })
 }
 
+pub fn catalog_bytes() -> bytes::Bytes {
+    static BYTES: std::sync::OnceLock<bytes::Bytes> = std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
+            bytes::Bytes::from(serde_json::to_vec(&catalog()).expect("command catalog serializes"))
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,5 +1167,7 @@ mod tests {
         }
         assert!(exec.get("mcp").is_none());
         assert!(!catalog.to_string().contains("$ref"));
+        let cached: Value = serde_json::from_slice(&catalog_bytes()).unwrap();
+        assert_eq!(cached, catalog);
     }
 }

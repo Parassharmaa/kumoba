@@ -2,10 +2,10 @@ use crate::hourly::{Cursor, Durability, HourlyLog};
 use crate::model::NetworkMode;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::ControlFlow,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Condvar, Mutex, RwLock},
     time::Duration,
 };
 
@@ -188,6 +188,7 @@ impl std::fmt::Display for EventCursor {
     }
 }
 
+#[cfg(test)]
 pub struct Page {
     pub events: Vec<Event>,
     pub truncated: bool,
@@ -196,12 +197,75 @@ pub struct Page {
     pub gap: bool,
 }
 
+enum Waiter {
+    Sync(Arc<(Mutex<bool>, Condvar)>),
+    Async(tokio::sync::oneshot::Sender<()>),
+}
+
+impl Waiter {
+    fn notify(self) {
+        match self {
+            Self::Sync(done) => {
+                let (lock, cv) = &*done;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = true;
+                cv.notify_one();
+            }
+            Self::Async(sender) => {
+                let _ = sender.send(());
+            }
+        }
+    }
+}
+
+enum WriteOp {
+    Record {
+        event: Event,
+        now_ms: u64,
+        waiter: Waiter,
+    },
+    FlushDropped {
+        now_ms: u64,
+        waiter: Waiter,
+    },
+}
+
+#[derive(Default)]
+struct WriteQueue {
+    ops: VecDeque<WriteOp>,
+    closed: bool,
+}
+
 pub struct EventLog {
-    log: HourlyLog,
+    log: Arc<HourlyLog>,
     dir: PathBuf,
     id: String,
-    pruned: Mutex<Watermark>,
-    dropped: Mutex<BTreeMap<String, Event>>,
+    pruned: RwLock<Watermark>,
+    queue: Arc<(Mutex<WriteQueue>, Condvar)>,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for EventLog {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.queue;
+            let mut queue = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.closed = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -211,6 +275,19 @@ struct RunMark {
     kind: EventKind,
     sandbox_id: String,
     at_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventProbe {
+    #[serde(rename = "type")]
+    _kind: EventKind,
+    #[serde(default)]
+    _reason: Option<Reason>,
+    #[serde(default)]
+    _previous_mode: Option<NetworkMode>,
+    #[serde(default)]
+    _mode: Option<NetworkMode>,
 }
 
 const PRUNED: &str = "pruned-through";
@@ -258,18 +335,120 @@ fn log_id(dir: &Path) -> std::io::Result<String> {
     Ok(id)
 }
 
+fn flush_dropped_map(log: &HourlyLog, dropped: &mut BTreeMap<String, Event>, now_ms: u64) {
+    while let Some((id, mut marker)) = dropped.pop_first() {
+        marker.at_ms = now_ms;
+        if log.append_in_order(now_ms, &marker).is_err() {
+            dropped.insert(id, marker);
+            return;
+        }
+    }
+}
+
+fn process_one(log: &HourlyLog, dropped: &mut BTreeMap<String, Event>, op: WriteOp) {
+    match op {
+        WriteOp::FlushDropped { now_ms, waiter } => {
+            flush_dropped_map(log, dropped, now_ms);
+            waiter.notify();
+        }
+        WriteOp::Record {
+            event,
+            now_ms,
+            waiter,
+        } => {
+            flush_dropped_map(log, dropped, now_ms);
+            if let Err(error) = log.append_in_order(now_ms, &event) {
+                crate::service::log(
+                    "event_log_failed",
+                    &event.sandbox_id,
+                    Some(crate::service::ApiError::Io(error)),
+                );
+                let marker = dropped.entry(event.sandbox_id.clone()).or_insert_with(|| {
+                    Event::new(EventKind::Dropped, &event.sandbox_id, BTreeMap::new(), 0)
+                });
+                marker.labels = event.labels;
+                marker.dropped += 1;
+            }
+            waiter.notify();
+        }
+    }
+}
+
+fn writer_loop(log: &HourlyLog, queue: &(Mutex<WriteQueue>, Condvar)) {
+    let mut dropped: BTreeMap<String, Event> = BTreeMap::new();
+    let mut batch: VecDeque<WriteOp> = VecDeque::new();
+    let mut serialized: Vec<(u64, Vec<u8>)> = Vec::new();
+    loop {
+        {
+            let (lock, cv) = queue;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while guard.ops.is_empty() && !guard.closed {
+                guard = cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if guard.ops.is_empty() && guard.closed {
+                return;
+            }
+            std::mem::swap(&mut batch, &mut guard.ops);
+        }
+
+        if dropped.is_empty() {
+            serialized.clear();
+            let mut encode_ok = true;
+            for op in &batch {
+                if let WriteOp::Record { event, now_ms, .. } = op {
+                    if let Ok(mut line) = serde_json::to_vec(event) {
+                        line.push(b'\n');
+                        serialized.push((*now_ms, line));
+                    } else {
+                        encode_ok = false;
+                        break;
+                    }
+                }
+            }
+            if encode_ok && log.append_batch_in_order(&serialized).is_ok() {
+                while let Some(op) = batch.pop_front() {
+                    match op {
+                        WriteOp::Record { waiter, .. } | WriteOp::FlushDropped { waiter, .. } => {
+                            waiter.notify();
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        while let Some(op) = batch.pop_front() {
+            process_one(log, &mut dropped, op);
+        }
+    }
+}
+
 impl EventLog {
     pub fn open(dir: PathBuf) -> std::io::Result<Self> {
-        let log = HourlyLog::open(dir.clone(), Durability::Synced)?;
+        let log = Arc::new(HourlyLog::open(dir.clone(), Durability::Synced)?);
+        let id = log_id(&dir)?;
+        let through = pruned_through(&dir)?;
+        let queue = Arc::new((Mutex::new(WriteQueue::default()), Condvar::new()));
+        let writer_log = log.clone();
+        let writer_queue = queue.clone();
+        let handle = std::thread::Builder::new()
+            .name("kumobad-events".into())
+            .stack_size(256 * 1024)
+            .spawn(move || writer_loop(&writer_log, &writer_queue))?;
         Ok(Self {
             log,
-            id: log_id(&dir)?,
-            pruned: Mutex::new(Watermark {
-                through: pruned_through(&dir)?,
+            id,
+            pruned: RwLock::new(Watermark {
+                through,
                 stale: false,
             }),
             dir,
-            dropped: Mutex::new(BTreeMap::new()),
+            queue,
+            writer: Mutex::new(Some(handle)),
         })
     }
 
@@ -294,50 +473,69 @@ impl EventLog {
         Ok(runs)
     }
 
-    fn watermark(&self) -> std::sync::MutexGuard<'_, Watermark> {
+    fn watermark_read(&self) -> std::sync::RwLockReadGuard<'_, Watermark> {
         self.pruned
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Event>> {
-        self.dropped
-            .lock()
+    fn watermark_write(&self) -> std::sync::RwLockWriteGuard<'_, Watermark> {
+        self.pruned
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn enqueue(&self, op: WriteOp) {
+        let (lock, cv) = &*self.queue;
+        let mut queue = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.ops.push_back(op);
+        cv.notify_one();
+    }
+
+    fn submit_sync(&self, make_op: impl FnOnce(Waiter) -> WriteOp) {
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        self.enqueue(make_op(Waiter::Sync(done.clone())));
+        let (lock, cv) = &*done;
+        let mut finished = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*finished {
+            finished = cv
+                .wait(finished)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 
     pub fn record(&self, event: Event, now_ms: u64) {
-        self.flush_dropped(now_ms);
-        if let Err(error) = self.log.append_in_order(now_ms, &event) {
-            crate::service::log(
-                "event_log_failed",
-                &event.sandbox_id,
-                Some(crate::service::ApiError::Io(error)),
-            );
-            let mut pending = self.pending();
-            let marker = pending.entry(event.sandbox_id.clone()).or_insert_with(|| {
-                Event::new(EventKind::Dropped, &event.sandbox_id, BTreeMap::new(), 0)
-            });
-            marker.labels = event.labels;
-            marker.dropped += 1;
-        }
+        self.submit_sync(|waiter| WriteOp::Record {
+            event,
+            now_ms,
+            waiter,
+        });
     }
 
-    pub fn flush_dropped(&self, now_ms: u64) {
-        let mut pending = self.pending();
-        while let Some((id, mut marker)) = pending.pop_first() {
-            marker.at_ms = now_ms;
-            if self.log.append_in_order(now_ms, &marker).is_err() {
-                pending.insert(id, marker);
-                return;
-            }
-        }
+    pub async fn record_async(&self, event: Event, now_ms: u64) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.enqueue(WriteOp::Record {
+            event,
+            now_ms,
+            waiter: Waiter::Async(tx),
+        });
+        let _ = rx.await;
     }
 
-    pub fn page(&self, cursor: Option<EventCursor>, limit: usize) -> std::io::Result<Page> {
-        let reset = cursor.as_ref().is_some_and(|cursor| cursor.log != self.id);
-        let position = cursor.filter(|_| !reset).map(|cursor| cursor.position);
-        let watermark = self.watermark();
+    pub async fn flush_dropped_async(&self, now_ms: u64) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.enqueue(WriteOp::FlushDropped {
+            now_ms,
+            waiter: Waiter::Async(tx),
+        });
+        let _ = rx.await;
+    }
+
+    fn gap_status(&self, watermark: &Watermark, position: Option<Cursor>) -> std::io::Result<bool> {
         let pruned = watermark.through;
         let before_oldest = |position: Cursor| -> std::io::Result<bool> {
             Ok(self
@@ -346,13 +544,20 @@ impl EventLog {
                 .first()
                 .is_some_and(|oldest| position.hour < *oldest))
         };
-        let gap = match position {
-            None => false,
-            Some(position) => {
-                pruned.is_some_and(|pruned| position < pruned)
-                    || ((pruned.is_none() || watermark.stale) && before_oldest(position)?)
-            }
-        };
+        match position {
+            None => Ok(false),
+            Some(position) => Ok(pruned.is_some_and(|pruned| position < pruned)
+                || ((pruned.is_none() || watermark.stale) && before_oldest(position)?)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn page(&self, cursor: Option<EventCursor>, limit: usize) -> std::io::Result<Page> {
+        let reset = cursor.as_ref().is_some_and(|cursor| cursor.log != self.id);
+        let position = cursor.filter(|_| !reset).map(|cursor| cursor.position);
+        let watermark = self.watermark_read();
+        let pruned = watermark.through;
+        let gap = self.gap_status(&watermark, position)?;
         let scan =
             self.log
                 .scan::<Event>(position, limit.clamp(1, MAX_PAGE), |_| true, |_| true)?;
@@ -374,6 +579,59 @@ impl EventLog {
         })
     }
 
+    pub fn page_json(&self, cursor: Option<EventCursor>, limit: usize) -> std::io::Result<Vec<u8>> {
+        let reset = cursor.as_ref().is_some_and(|cursor| cursor.log != self.id);
+        let position = cursor.filter(|_| !reset).map(|cursor| cursor.position);
+        let limit = limit.clamp(1, MAX_PAGE);
+        let watermark = self.watermark_read();
+        let pruned = watermark.through;
+        let gap = self.gap_status(&watermark, position)?;
+
+        let mut out = Vec::with_capacity(limit.min(1024) * 160 + 128);
+        out.extend_from_slice(b"{\"events\":[");
+        let mut count = 0usize;
+        let mut last = position;
+        let mut truncated = false;
+        self.log.visit_raw(
+            position,
+            |_| true,
+            |pos, line| {
+                let trimmed = trim_line(line);
+                if serde_json::from_slice::<EventProbe>(trimmed).is_ok() {
+                    if count >= limit {
+                        truncated = true;
+                        return ControlFlow::Break(());
+                    }
+                    if count > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(trimmed);
+                    count += 1;
+                }
+                last = Some(pos);
+                ControlFlow::Continue(())
+            },
+        )?;
+        drop(watermark);
+
+        let next = if gap { last.max(pruned) } else { last };
+        out.extend_from_slice(b"],\"truncated\":");
+        out.extend_from_slice(if truncated { b"true" } else { b"false" });
+        out.extend_from_slice(b",\"nextCursor\":");
+        match next {
+            Some(pos) => {
+                use std::io::Write;
+                let _ = write!(out, "\"{}:{}\"", self.id, pos);
+            }
+            None => out.extend_from_slice(b"null"),
+        }
+        out.extend_from_slice(b",\"reset\":");
+        out.extend_from_slice(if reset { b"true" } else { b"false" });
+        out.extend_from_slice(b",\"gap\":");
+        out.extend_from_slice(if gap { b"true}" } else { b"false}" });
+        Ok(out)
+    }
+
     pub fn prune(&self, now_ms: u64) -> std::io::Result<usize> {
         let mut last = None;
         for hour in self.log.expired(now_ms, RETENTION)?.into_iter().rev() {
@@ -382,7 +640,7 @@ impl EventLog {
                 break;
             }
         }
-        let mut pruned = self.watermark();
+        let mut pruned = self.watermark_write();
         if let Some(last) = last.filter(|last| Some(*last) > pruned.through) {
             match write_durably(&self.dir, PRUNED, &last.to_string()) {
                 Ok(()) => {
@@ -401,6 +659,17 @@ impl EventLog {
         }
         self.log.prune(now_ms, RETENTION)
     }
+}
+
+fn trim_line(mut line: &[u8]) -> &[u8] {
+    while let Some(&last) = line.last() {
+        if last == b'\n' || last == b'\r' {
+            line = &line[..line.len() - 1];
+        } else {
+            break;
+        }
+    }
+    line
 }
 
 #[cfg(test)]
@@ -731,5 +1000,56 @@ mod tests {
             runs,
             HashMap::from([("after".to_string(), (EventKind::Started, 3))])
         );
+    }
+
+    #[test]
+    fn page_json_matches_page_and_concurrent_burst_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let log = Arc::new(EventLog::open(path.clone()).unwrap());
+        log.log
+            .append_in_order(
+                HOUR_MS,
+                &serde_json::json!({"type": "future_kind", "sandboxId": "x", "labels": {}, "atMs": 1}),
+            )
+            .unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25u64 {
+                        log.record(
+                            Event::new(
+                                EventKind::Created,
+                                &format!("sbx-{t}-{i}"),
+                                BTreeMap::from([("t".into(), t.to_string())]),
+                                HOUR_MS + t * 100 + i,
+                            ),
+                            HOUR_MS + t * 100 + i,
+                        );
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().unwrap();
+        }
+        let page = log.page(None, 50).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&log.page_json(None, 50).unwrap()).unwrap();
+        assert_eq!(raw["truncated"], page.truncated);
+        assert_eq!(
+            raw["nextCursor"].as_str().map(str::to_string),
+            page.next_cursor.as_ref().map(ToString::to_string)
+        );
+        assert_eq!(raw["reset"], page.reset);
+        assert_eq!(raw["gap"], page.gap);
+        let decoded: Vec<Event> = serde_json::from_value(raw["events"].clone()).unwrap();
+        assert_eq!(decoded, page.events);
+
+        let reopened = EventLog::open(path).unwrap();
+        let all = reopened.page(None, 1000).unwrap();
+        assert_eq!(all.events.len(), 200);
+        assert!(!all.truncated);
     }
 }

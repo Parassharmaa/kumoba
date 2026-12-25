@@ -3,8 +3,12 @@ use crate::hourly::{Durability, HOUR_MS, HourlyLog, hour_of};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
+    fs::File,
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    ops::ControlFlow,
+    os::unix::fs::MetadataExt,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -12,6 +16,7 @@ pub const RETENTION: Duration = Duration::from_hours(72);
 pub const MAX_QUERY: usize = 50_000;
 pub const MAX_PER_SANDBOX_HOUR: u64 = 10_000;
 pub const DROPPED_MARKER_INTERVAL: u64 = 1_000;
+const BLOCK_LINES: u64 = 1024;
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if requires &T
 fn is_zero(value: &u64) -> bool {
@@ -88,9 +93,144 @@ pub(crate) fn epoch_ms(time: SystemTime) -> u64 {
     })
 }
 
+#[derive(Clone, Copy)]
+struct Block {
+    start_line: u64,
+    end_line: u64,
+    start_offset: u64,
+    min_ts: u64,
+    max_ts: u64,
+}
+
+#[derive(Clone)]
+struct HourIndex {
+    dev: u64,
+    ino: u64,
+    indexed_len: u64,
+    indexed_lines: u64,
+    blocks: Vec<Block>,
+}
+
+struct BlockUpdate {
+    base_len: u64,
+    base_lines: u64,
+    new_blocks: Vec<Block>,
+    new_len: u64,
+    new_lines: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ScanRange {
+    hour: u64,
+    target: u64,
+    since_ms: u64,
+    until_ms: u64,
+}
+
+struct LineReader {
+    reader: BufReader<File>,
+    pos: u64,
+    buf: Vec<u8>,
+}
+
+impl LineReader {
+    fn new(file: File) -> Self {
+        Self {
+            reader: BufReader::new(file),
+            pos: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    fn seek_to(&mut self, offset: u64) -> std::io::Result<()> {
+        if self.pos != offset {
+            self.reader.seek(SeekFrom::Start(offset))?;
+            self.pos = offset;
+        }
+        Ok(())
+    }
+
+    fn read_line(&mut self) -> std::io::Result<Option<&[u8]>> {
+        self.buf.clear();
+        let bytes = self.reader.read_until(b'\n', &mut self.buf)? as u64;
+        if self.buf.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        self.pos += bytes;
+        Ok(Some(trim_line(&self.buf)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompletedProbe {
+    completed_at_ms: u64,
+}
+
+fn trim_line(mut line: &[u8]) -> &[u8] {
+    while let Some(&last) = line.last() {
+        if last == b'\n' || last == b'\r' {
+            line = &line[..line.len() - 1];
+        } else {
+            break;
+        }
+    }
+    line
+}
+
+fn parse_u64_prefix(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let mut len = 0;
+    let mut value = 0u64;
+    while len < bytes.len() && bytes[len].is_ascii_digit() {
+        value = value
+            .checked_mul(10)?
+            .checked_add(u64::from(bytes[len] - b'0'))?;
+        len += 1;
+    }
+    (len > 0).then_some((value, &bytes[len..]))
+}
+
+// Fast path for lines serialized by AccessEntry where `completedAtMs` sits at
+// the end of the JSON object (optionally followed only by `,"dropped":N}`).
+fn fast_completed_at_ms(line: &[u8]) -> Option<u64> {
+    const NEEDLE: &[u8] = b"\"completedAtMs\":";
+    const DROPPED: &[u8] = b",\"dropped\":";
+    if line.len() < NEEDLE.len() + 2 || *line.first()? != b'{' || *line.last()? != b'}' {
+        return None;
+    }
+    let tail_start = line.len().saturating_sub(80);
+    let tail = &line[tail_start..];
+    let pos = tail
+        .windows(NEEDLE.len())
+        .rposition(|window| window == NEEDLE)?;
+    let after = &tail[pos + NEEDLE.len()..];
+    let (ts, rest) = parse_u64_prefix(after)?;
+    if rest == b"}" {
+        return Some(ts);
+    }
+    if let Some(after_dropped) = rest.strip_prefix(DROPPED) {
+        let (_, end) = parse_u64_prefix(after_dropped)?;
+        if end == b"}" {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+// Returns (completed_at_ms, already_json_validated).
+fn extract_completed_at_ms(line: &[u8]) -> Option<(u64, bool)> {
+    if let Some(ts) = fast_completed_at_ms(line) {
+        return Some((ts, false));
+    }
+    serde_json::from_slice::<CompletedProbe>(line)
+        .ok()
+        .map(|probe| (probe.completed_at_ms, true))
+}
+
 pub struct AccessLog {
     log: HourlyLog,
     written: Mutex<HashMap<(String, String, u64), u64>>,
+    blocks: RwLock<HashMap<u64, HourIndex>>,
 }
 
 pub enum Appended {
@@ -98,6 +238,7 @@ pub enum Appended {
     OverCap,
 }
 
+#[cfg(test)]
 pub struct Page {
     pub entries: Vec<AccessEntry>,
     pub truncated: bool,
@@ -109,6 +250,7 @@ impl AccessLog {
         Ok(Self {
             log: HourlyLog::open(dir, Durability::Buffered)?,
             written: Mutex::new(HashMap::new()),
+            blocks: RwLock::new(HashMap::new()),
         })
     }
 
@@ -130,6 +272,246 @@ impl AccessLog {
         Ok(Appended::Written)
     }
 
+    fn load_hour_index(&self, hour: u64, dev: u64, ino: u64, len: u64) -> Option<HourIndex> {
+        let guard = self
+            .blocks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = guard.get(&hour)?;
+        (index.dev == dev && index.ino == ino && index.indexed_len <= len).then(|| index.clone())
+    }
+
+    fn save_hour_blocks(&self, file: &File, hour: u64, update: BlockUpdate) {
+        if update.new_blocks.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .blocks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(meta) = file.metadata() else { return };
+        if meta.nlink() == 0 || update.new_len > meta.len() {
+            return;
+        }
+        let entry = guard.entry(hour).or_insert_with(|| HourIndex {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            indexed_len: 0,
+            indexed_lines: 0,
+            blocks: Vec::new(),
+        });
+        if entry.dev != meta.dev() || entry.ino != meta.ino() || entry.indexed_len > meta.len() {
+            entry.dev = meta.dev();
+            entry.ino = meta.ino();
+            entry.indexed_len = 0;
+            entry.indexed_lines = 0;
+            entry.blocks.clear();
+        }
+        if entry.indexed_len == update.base_len && entry.indexed_lines == update.base_lines {
+            entry.blocks.extend(update.new_blocks);
+            entry.indexed_len = update.new_len;
+            entry.indexed_lines = update.new_lines;
+        }
+    }
+
+    fn scan_indexed_blocks(
+        stream: &mut LineReader,
+        blocks: &[Block],
+        range: ScanRange,
+        last: &mut Option<Cursor>,
+        on_match: &mut impl FnMut(Cursor, &[u8], bool) -> ControlFlow<()>,
+    ) -> std::io::Result<bool> {
+        for block in blocks {
+            if block.end_line <= range.target {
+                continue;
+            }
+            if block.min_ts > block.max_ts
+                || block.max_ts < range.since_ms
+                || block.min_ts >= range.until_ms
+            {
+                *last = Some(Cursor {
+                    hour: range.hour,
+                    line: block.end_line - 1,
+                });
+                continue;
+            }
+            stream.seek_to(block.start_offset)?;
+            let mut idx = block.start_line;
+            while idx < block.end_line {
+                let Some(trimmed) = stream.read_line()? else {
+                    break;
+                };
+                if idx >= range.target {
+                    if let Some((ts, validated)) = extract_completed_at_ms(trimmed)
+                        && ts >= range.since_ms
+                        && ts < range.until_ms
+                        && on_match(
+                            Cursor {
+                                hour: range.hour,
+                                line: idx,
+                            },
+                            trimmed,
+                            validated,
+                        )
+                        .is_break()
+                    {
+                        return Ok(true);
+                    }
+                    *last = Some(Cursor {
+                        hour: range.hour,
+                        line: idx,
+                    });
+                }
+                idx += 1;
+            }
+        }
+        Ok(false)
+    }
+
+    fn scan_tail(
+        &self,
+        stream: &mut LineReader,
+        indexed: (u64, u64),
+        range: ScanRange,
+        last: &mut Option<Cursor>,
+        on_match: &mut impl FnMut(Cursor, &[u8], bool) -> ControlFlow<()>,
+    ) -> std::io::Result<bool> {
+        let (indexed_len, indexed_lines) = indexed;
+        stream.seek_to(indexed_len)?;
+        let mut idx = indexed_lines;
+        let mut block_start_line = idx;
+        let mut block_start_offset = stream.pos;
+        let mut min_ts = u64::MAX;
+        let mut max_ts = 0u64;
+        let mut new_blocks = Vec::new();
+        let mut committed_len = indexed_len;
+        let mut committed_lines = indexed_lines;
+        let mut stopped = false;
+
+        while let Some(trimmed) = stream.read_line()? {
+            let extracted = extract_completed_at_ms(trimmed);
+            if let Some((ts, _)) = extracted {
+                min_ts = min_ts.min(ts);
+                max_ts = max_ts.max(ts);
+            }
+            if idx >= range.target {
+                if let Some((ts, validated)) = extracted
+                    && ts >= range.since_ms
+                    && ts < range.until_ms
+                    && on_match(
+                        Cursor {
+                            hour: range.hour,
+                            line: idx,
+                        },
+                        trimmed,
+                        validated,
+                    )
+                    .is_break()
+                {
+                    stopped = true;
+                    break;
+                }
+                *last = Some(Cursor {
+                    hour: range.hour,
+                    line: idx,
+                });
+            }
+            idx += 1;
+            if idx - block_start_line >= BLOCK_LINES {
+                new_blocks.push(Block {
+                    start_line: block_start_line,
+                    end_line: idx,
+                    start_offset: block_start_offset,
+                    min_ts,
+                    max_ts,
+                });
+                committed_len = stream.pos;
+                committed_lines = idx;
+                block_start_line = idx;
+                block_start_offset = stream.pos;
+                min_ts = u64::MAX;
+                max_ts = 0;
+            }
+        }
+        if !stopped && idx > block_start_line {
+            new_blocks.push(Block {
+                start_line: block_start_line,
+                end_line: idx,
+                start_offset: block_start_offset,
+                min_ts,
+                max_ts,
+            });
+            committed_len = stream.pos;
+            committed_lines = idx;
+        }
+        self.save_hour_blocks(
+            stream.reader.get_ref(),
+            range.hour,
+            BlockUpdate {
+                base_len: indexed_len,
+                base_lines: indexed_lines,
+                new_blocks,
+                new_len: committed_len,
+                new_lines: committed_lines,
+            },
+        );
+        Ok(stopped)
+    }
+
+    fn scan_window(
+        &self,
+        since_ms: u64,
+        until_ms: u64,
+        cursor: Option<Cursor>,
+        mut on_match: impl FnMut(Cursor, &[u8], bool) -> ControlFlow<()>,
+    ) -> std::io::Result<(Option<Cursor>, bool)> {
+        let mut last = cursor;
+        for hour in self.log.hours()? {
+            if !(hour + HOUR_MS > since_ms && hour < until_ms)
+                || cursor.is_some_and(|cursor| hour < cursor.hour)
+            {
+                continue;
+            }
+            let file = match File::open(self.log.file_for(hour)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let meta = file.metadata()?;
+            let target = cursor
+                .filter(|c| c.hour == hour)
+                .map_or(0, |c| c.line.saturating_add(1));
+            let range = ScanRange {
+                hour,
+                target,
+                since_ms,
+                until_ms,
+            };
+            let existing = self.load_hour_index(hour, meta.dev(), meta.ino(), meta.len());
+            let (indexed_len, indexed_lines, blocks) = match existing {
+                Some(index) => (index.indexed_len, index.indexed_lines, index.blocks),
+                None => (0, 0, Vec::new()),
+            };
+            let mut stream = LineReader::new(file);
+            if Self::scan_indexed_blocks(&mut stream, &blocks, range, &mut last, &mut on_match)? {
+                return Ok((last, true));
+            }
+            if indexed_len < meta.len()
+                && self.scan_tail(
+                    &mut stream,
+                    (indexed_len, indexed_lines),
+                    range,
+                    &mut last,
+                    &mut on_match,
+                )?
+            {
+                return Ok((last, true));
+            }
+        }
+        Ok((last, false))
+    }
+
+    #[cfg(test)]
     pub fn query(
         &self,
         since_ms: u64,
@@ -137,17 +519,62 @@ impl AccessLog {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> std::io::Result<Page> {
-        let scan = self.log.scan::<AccessEntry>(
-            cursor,
-            limit.clamp(1, MAX_QUERY),
-            |hour| hour + HOUR_MS > since_ms && hour < until_ms,
-            |entry| entry.completed_at_ms >= since_ms && entry.completed_at_ms < until_ms,
-        )?;
+        let limit = limit.clamp(1, MAX_QUERY);
+        let mut entries = Vec::new();
+        let (last, truncated) = self.scan_window(since_ms, until_ms, cursor, |_, line, _| {
+            if let Ok(entry) = serde_json::from_slice::<AccessEntry>(line) {
+                if entries.len() >= limit {
+                    return ControlFlow::Break(());
+                }
+                entries.push(entry);
+            }
+            ControlFlow::Continue(())
+        })?;
         Ok(Page {
-            entries: scan.items,
-            truncated: scan.truncated,
-            next_cursor: scan.truncated.then_some(scan.last).flatten(),
+            entries,
+            truncated,
+            next_cursor: truncated.then_some(last).flatten(),
         })
+    }
+
+    pub fn query_json(
+        &self,
+        since_ms: u64,
+        until_ms: u64,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> std::io::Result<Vec<u8>> {
+        let limit = limit.clamp(1, MAX_QUERY);
+        let mut out = Vec::with_capacity(limit.min(1024) * 200 + 128);
+        out.extend_from_slice(b"{\"entries\":[");
+        let mut count = 0usize;
+        let (last, truncated) =
+            self.scan_window(since_ms, until_ms, cursor, |_, line, validated| {
+                let ok = validated || serde_json::from_slice::<serde::de::IgnoredAny>(line).is_ok();
+                if ok {
+                    if count >= limit {
+                        return ControlFlow::Break(());
+                    }
+                    if count > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(line);
+                    count += 1;
+                }
+                ControlFlow::Continue(())
+            })?;
+        out.extend_from_slice(b"],\"truncated\":");
+        out.extend_from_slice(if truncated { b"true" } else { b"false" });
+        out.extend_from_slice(b",\"nextCursor\":");
+        match truncated.then_some(last).flatten() {
+            Some(pos) => {
+                use std::io::Write;
+                let _ = write!(out, "\"{pos}\"");
+            }
+            None => out.extend_from_slice(b"null"),
+        }
+        out.push(b'}');
+        Ok(out)
     }
 
     pub fn prune(&self, now_ms: u64, retention: Duration) -> std::io::Result<usize> {
@@ -158,6 +585,11 @@ impl AccessLog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         written.retain(|(_, _, hour), _| hour + HOUR_MS > cutoff);
+        let mut blocks = self
+            .blocks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        blocks.retain(|hour, _| hour + HOUR_MS > cutoff);
         Ok(removed)
     }
 }
@@ -329,5 +761,50 @@ mod tests {
         let entry = AccessEntry::new("sbx".into(), BTreeMap::new(), record);
         assert_eq!(entry.decision, "denied");
         assert_eq!((entry.started_at_ms, entry.completed_at_ms), (1_000, 1_007));
+    }
+
+    #[test]
+    fn block_indexed_query_json_matches_query_and_handles_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AccessLog::open(dir.path().join("access")).unwrap();
+        // Write 3,000 rows spanning 3 blocks (BLOCK_LINES=1024), including a label
+        // containing a spoofed `"completedAtMs":` substring and a dropped marker.
+        for i in 0..3_000u64 {
+            let mut item = entry(HOUR_MS + i * 100, &format!("h{i}.example"));
+            if i == 1_500 {
+                item.labels
+                    .insert("note".into(), r#"{"completedAtMs":999999999999}"#.into());
+            }
+            if i == 1_505 {
+                item.dropped = 7;
+            }
+            log.append(&item).unwrap();
+        }
+        // First query (cold builds block index), second query (warm skips blocks 0 and 2)
+        let since = HOUR_MS + 1_495 * 100;
+        let until = HOUR_MS + 1_510 * 100;
+        for _ in 0..2 {
+            let typed = log.query(since, until, 100, None).unwrap();
+            let raw: serde_json::Value =
+                serde_json::from_slice(&log.query_json(since, until, 100, None).unwrap()).unwrap();
+            let decoded: Vec<AccessEntry> = serde_json::from_value(raw["entries"].clone()).unwrap();
+            assert_eq!(decoded, typed.entries);
+            assert_eq!(decoded.len(), 15);
+            assert_eq!(raw["truncated"], false);
+            assert!(raw["nextCursor"].is_null());
+        }
+        // Paginated query across the narrow window
+        let first: serde_json::Value =
+            serde_json::from_slice(&log.query_json(since, until, 5, None).unwrap()).unwrap();
+        assert_eq!(first["truncated"], true);
+        let cur = Cursor::parse(first["nextCursor"].as_str().unwrap()).unwrap();
+        let second: serde_json::Value =
+            serde_json::from_slice(&log.query_json(since, until, 100, Some(cur)).unwrap()).unwrap();
+        assert_eq!(second["truncated"], false);
+        assert_eq!(
+            first["entries"].as_array().unwrap().len()
+                + second["entries"].as_array().unwrap().len(),
+            15
+        );
     }
 }

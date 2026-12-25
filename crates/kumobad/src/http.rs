@@ -56,14 +56,25 @@ pub(crate) fn full(bytes: impl Into<Bytes>) -> Body {
         .boxed()
 }
 
-#[allow(clippy::needless_pass_by_value)] // ergonomic builder for newly-constructed json!() values
-pub(crate) fn json_response(status: u16, value: Value) -> Response<Body> {
+pub(crate) fn json_bytes_response(status: u16, bytes: impl Into<Bytes>) -> Response<Body> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
         .header("cache-control", "no-store")
-        .body(full(value.to_string()))
+        .body(full(bytes))
         .expect("static response headers")
+}
+
+pub(crate) fn json_typed_response<T: serde::Serialize>(status: u16, value: &T) -> Response<Body> {
+    json_bytes_response(
+        status,
+        serde_json::to_vec(value).expect("response serializes"),
+    )
+}
+
+#[allow(clippy::needless_pass_by_value)] // ergonomic builder for newly-constructed json!() values
+pub(crate) fn json_response(status: u16, value: Value) -> Response<Body> {
+    json_bytes_response(status, value.to_string())
 }
 
 const CAPACITY_RETRY_SECONDS: &str = "5";
@@ -298,7 +309,10 @@ pub async fn handle(
         return Ok(closing(pair::pair(request, service, tokens, peer).await));
     }
     if request.uri().path() == "/healthz" {
-        return Ok(closing(json_response(200, json!({"ok": true}))));
+        return Ok(closing(json_bytes_response(
+            200,
+            Bytes::from_static(b"{\"ok\":true}"),
+        )));
     }
     if request.uri().path().starts_with("/v1/preview/") {
         let response = preview::preview(request, service, listener == Listener::Browser)
@@ -394,10 +408,7 @@ async fn handle_prune_stopped(
     let pruned = tokio::spawn(async move { service.prune_stopped(older_than_ms, dry_run).await })
         .await
         .map_err(|error| ApiError::Status(500, format!("the prune failed: {error}")))??;
-    Ok(json_response(
-        200,
-        serde_json::to_value(pruned).expect("pruned serializes"),
-    ))
+    Ok(json_typed_response(200, &pruned))
 }
 
 async fn handle_access_log(
@@ -419,17 +430,10 @@ async fn handle_access_log(
     let cursor = optional_param(&params, "cursor")
         .map(|value| crate::access_log::Cursor::parse(&value).ok_or_else(ApiError::invalid_cursor))
         .transpose()?;
-    let page = service
-        .access_entries(since_ms, until_ms, limit, cursor)
+    let bytes = service
+        .access_entries_json(since_ms, until_ms, limit, cursor)
         .await?;
-    Ok(json_response(
-        200,
-        json!({
-            "entries": page.entries,
-            "truncated": page.truncated,
-            "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
-        }),
-    ))
+    Ok(json_bytes_response(200, bytes))
 }
 
 async fn handle_events(
@@ -448,17 +452,8 @@ async fn handle_events(
     let cursor = optional_param(&params, "cursor")
         .map(|value| crate::events::EventCursor::parse(&value).ok_or_else(ApiError::invalid_cursor))
         .transpose()?;
-    let page = service.events_page(cursor, limit).await?;
-    Ok(json_response(
-        200,
-        json!({
-            "events": page.events,
-            "truncated": page.truncated,
-            "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
-            "reset": page.reset,
-            "gap": page.gap,
-        }),
-    ))
+    let bytes = service.events_page_json(cursor, limit).await?;
+    Ok(json_bytes_response(200, bytes))
 }
 
 async fn handle_create(
@@ -468,7 +463,7 @@ async fn handle_create(
     let body: CreateRequest = read_json(request.into_body()).await?;
     if body.start {
         return exec::launch(service, body, false, |_, summary| async move {
-            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+            Ok(json_typed_response(200, &summary))
         })
         .await;
     }
@@ -484,7 +479,18 @@ async fn handle_create(
     let summary = response
         .await
         .map_err(|error| ApiError::Io(std::io::Error::other(error)))??;
-    Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+    Ok(json_typed_response(200, &summary))
+}
+
+#[derive(serde::Serialize)]
+struct ListResponse {
+    sandboxes: Vec<crate::model::Summary>,
+    truncated: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ForkResponse {
+    sandboxes: Vec<crate::model::Summary>,
 }
 
 async fn handle_list(request: &Request<Incoming>, service: &Service) -> ApiResult<Response<Body>> {
@@ -521,9 +527,12 @@ async fn handle_list(request: &Request<Incoming>, service: &Service) -> ApiResul
     }
     let idle_ms = idle.then(|| idle_for_ms.unwrap_or(0));
     let (sandboxes, truncated) = service.list(&filter, idle_ms, limit).await?;
-    Ok(json_response(
+    Ok(json_typed_response(
         200,
-        json!({"sandboxes": sandboxes, "truncated": truncated}),
+        &ListResponse {
+            sandboxes,
+            truncated,
+        },
     ))
 }
 
@@ -555,7 +564,10 @@ async fn handle_delete(
         }
     })
     .await?;
-    Ok(json_response(200, json!({"deleted": true})))
+    Ok(json_bytes_response(
+        200,
+        Bytes::from_static(b"{\"deleted\":true}"),
+    ))
 }
 
 async fn handle_expose(
@@ -587,7 +599,7 @@ async fn dispatch_daemon(
     operation: Operation,
 ) -> ApiResult<Response<Body>> {
     match operation {
-        Operation::Commands => Ok(json_response(200, crate::catalog::catalog())),
+        Operation::Commands => Ok(json_bytes_response(200, crate::catalog::catalog_bytes())),
         Operation::Images => Ok(json_response(200, json!({"images": service.image_names()}))),
         Operation::Capacity => {
             let mut value = capacity(
@@ -624,10 +636,7 @@ async fn dispatch_daemon(
         Operation::Info => {
             let mut info = service.info();
             info.disk = service.disk().await;
-            Ok(json_response(
-                200,
-                serde_json::to_value(info).expect("info serializes"),
-            ))
+            Ok(json_typed_response(200, &info))
         }
         Operation::AccessLog => handle_access_log(&request, &service).await,
         Operation::Events => handle_events(&request, &service).await,
@@ -650,7 +659,7 @@ async fn dispatch_daemon(
             let moved_from = optional_param(&query(&request), "movedFrom");
             let (reader, draining) = files::body_reader(request.into_body());
             match service.import(reader, moved_from).await {
-                Ok(summary) => Ok(json_response(200, serde_json::to_value(summary).unwrap())),
+                Ok(summary) => Ok(json_typed_response(200, &summary)),
                 Err(error) => {
                     let _ = tokio::time::timeout(files::UPLOAD_IDLE, draining).await;
                     Ok(closing(error_response(error)))
@@ -670,17 +679,11 @@ async fn dispatch_lifecycle(
     match operation {
         Operation::Get => {
             let entry = service.entry(&id).await?;
-            Ok(json_response(
-                200,
-                serde_json::to_value(service.summary(&entry)?).unwrap(),
-            ))
+            Ok(json_typed_response(200, &service.summary(&entry)?))
         }
         Operation::Update => {
             let body: UpdateRequest = read_json(request.into_body()).await?;
-            Ok(json_response(
-                200,
-                serde_json::to_value(service.update(&id, body).await?).unwrap(),
-            ))
+            Ok(json_typed_response(200, &service.update(&id, body).await?))
         }
         Operation::Delete => handle_delete(&request, service, id).await,
         Operation::Start => {
@@ -689,7 +692,7 @@ async fn dispatch_lifecycle(
                 move |service| async move { service.start(&id).await },
             )
             .await?;
-            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+            Ok(json_typed_response(200, &summary))
         }
         Operation::Stop => {
             let idle_ms = millis_param(&query(&request), "ifIdleForMs")?;
@@ -700,7 +703,7 @@ async fn dispatch_lifecycle(
                 }
             })
             .await?;
-            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+            Ok(json_typed_response(200, &summary))
         }
         Operation::Pause => {
             let summary = detached(
@@ -708,7 +711,7 @@ async fn dispatch_lifecycle(
                 move |service| async move { service.pause(&id).await },
             )
             .await?;
-            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+            Ok(json_typed_response(200, &summary))
         }
         Operation::Resume => {
             let summary = detached(
@@ -716,7 +719,7 @@ async fn dispatch_lifecycle(
                 move |service| async move { service.resume(&id).await },
             )
             .await?;
-            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+            Ok(json_typed_response(200, &summary))
         }
         Operation::Hibernate => {
             let idle_ms = millis_param(&query(&request), "ifIdleForMs")?;
@@ -724,7 +727,7 @@ async fn dispatch_lifecycle(
                 service.hibernate(&id, idle_ms).await
             })
             .await?;
-            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+            Ok(json_typed_response(200, &summary))
         }
         Operation::Fork => {
             let body: crate::model::ForkRequest = read_json(request.into_body()).await?;
@@ -735,7 +738,7 @@ async fn dispatch_lifecycle(
                 service.fork(&id, body).await
             })
             .await?;
-            Ok(json_response(200, json!({"sandboxes": sandboxes})))
+            Ok(json_typed_response(200, &ForkResponse { sandboxes }))
         }
         _ => unreachable!("non-lifecycle operation routed to dispatch_lifecycle"),
     }

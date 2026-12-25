@@ -42,6 +42,7 @@ impl std::fmt::Display for Cursor {
     }
 }
 
+#[cfg(test)]
 pub struct Scan<T> {
     pub items: Vec<T>,
     pub truncated: bool,
@@ -119,7 +120,7 @@ impl HourlyLog {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn file_for(&self, hour: u64) -> PathBuf {
+    pub(crate) fn file_for(&self, hour: u64) -> PathBuf {
         self.dir.join(format!("{hour}.jsonl"))
     }
 
@@ -131,11 +132,7 @@ impl HourlyLog {
         self.write(|newest| hour_of(now_ms).max(newest), value)
     }
 
-    fn write<T: Serialize>(&self, hour: impl FnOnce(u64) -> u64, value: &T) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
-        line.push(b'\n');
-        let mut writer = self.lock();
-        let hour = hour(writer.newest);
+    fn open_hour<'a>(&self, writer: &'a mut Writer, hour: u64) -> std::io::Result<&'a mut File> {
         if writer.open.as_ref().is_none_or(|(open, _)| *open != hour) {
             writer.open = None;
             let file = OpenOptions::new()
@@ -151,6 +148,15 @@ impl HourlyLog {
         }
         writer.newest = writer.newest.max(hour);
         let (_, file) = writer.open.as_mut().expect("opened above");
+        Ok(file)
+    }
+
+    fn write<T: Serialize>(&self, hour: impl FnOnce(u64) -> u64, value: &T) -> std::io::Result<()> {
+        let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        let mut writer = self.lock();
+        let hour = hour(writer.newest);
+        let file = self.open_hour(&mut writer, hour)?;
         let written = file.write_all(&line).and_then(|()| match self.durability {
             Durability::Synced => file.sync_data(),
             Durability::Buffered => Ok(()),
@@ -159,6 +165,44 @@ impl HourlyLog {
             writer.open = None;
         }
         written
+    }
+
+    pub fn append_batch_in_order(&self, items: &[(u64, Vec<u8>)]) -> std::io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut writer = self.lock();
+        let mut index = 0;
+        let mut scratch = Vec::new();
+        while index < items.len() {
+            let hour = hour_of(items[index].0).max(writer.newest);
+            let mut end = index + 1;
+            while end < items.len() && hour_of(items[end].0).max(hour) == hour {
+                end += 1;
+            }
+            let file = self.open_hour(&mut writer, hour)?;
+            let slice = if end - index == 1 {
+                items[index].1.as_slice()
+            } else {
+                let total: usize = items[index..end].iter().map(|(_, line)| line.len()).sum();
+                scratch.clear();
+                scratch.reserve(total);
+                for (_, line) in &items[index..end] {
+                    scratch.extend_from_slice(line);
+                }
+                scratch.as_slice()
+            };
+            let written = file.write_all(slice).and_then(|()| match self.durability {
+                Durability::Synced => file.sync_data(),
+                Durability::Buffered => Ok(()),
+            });
+            if written.is_err() {
+                writer.open = None;
+                return written;
+            }
+            index = end;
+        }
+        Ok(())
     }
 
     pub fn hours(&self) -> std::io::Result<Vec<u64>> {
@@ -222,11 +266,11 @@ impl HourlyLog {
         });
     }
 
-    pub fn visit<T: DeserializeOwned>(
+    pub fn visit_raw(
         &self,
         cursor: Option<Cursor>,
         wanted_hour: impl Fn(u64) -> bool,
-        mut visit: impl FnMut(Cursor, Option<T>) -> ControlFlow<()>,
+        mut visit: impl FnMut(Cursor, &[u8]) -> ControlFlow<()>,
     ) -> std::io::Result<()> {
         for hour in self.hours()? {
             if !wanted_hour(hour) || cursor.is_some_and(|cursor| hour < cursor.hour) {
@@ -258,11 +302,8 @@ impl HourlyLog {
                 if line.last() != Some(&b'\n') {
                     break false;
                 }
-                if index >= target {
-                    let item = serde_json::from_slice::<T>(&line).ok();
-                    if visit(Cursor { hour, line: index }, item).is_break() {
-                        break true;
-                    }
+                if index >= target && visit(Cursor { hour, line: index }, &line).is_break() {
+                    break true;
                 }
                 offset += bytes;
                 index += 1;
@@ -280,6 +321,19 @@ impl HourlyLog {
         Ok(())
     }
 
+    pub fn visit<T: DeserializeOwned>(
+        &self,
+        cursor: Option<Cursor>,
+        wanted_hour: impl Fn(u64) -> bool,
+        mut visit: impl FnMut(Cursor, Option<T>) -> ControlFlow<()>,
+    ) -> std::io::Result<()> {
+        self.visit_raw(cursor, wanted_hour, |position, line| {
+            let item = serde_json::from_slice::<T>(line).ok();
+            visit(position, item)
+        })
+    }
+
+    #[cfg(test)]
     pub fn scan<T: DeserializeOwned>(
         &self,
         cursor: Option<Cursor>,
@@ -309,16 +363,29 @@ impl HourlyLog {
     }
 
     pub fn last_position(&self, hour: u64) -> std::io::Result<Option<Cursor>> {
-        let mut last = None;
-        self.visit::<serde::de::IgnoredAny>(
-            None,
-            |candidate| candidate == hour,
-            |position, _| {
-                last = Some(position);
-                ControlFlow::Continue(())
-            },
-        )?;
-        Ok(last)
+        let mut file = match File::open(self.file_for(hour)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let (mut lines, offset) = self.resume(&file, hour, u64::MAX)?;
+        if offset != 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let read = std::io::Read::read(&mut file, &mut buf)?;
+            if read == 0 {
+                break;
+            }
+            #[cfg(test)]
+            self.bytes_read
+                .fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+            lines += buf[..read]
+                .iter()
+                .fold(0u64, |acc, &byte| acc + u64::from(byte == b'\n'));
+        }
+        Ok(lines.checked_sub(1).map(|line| Cursor { hour, line }))
     }
 
     pub fn expired(&self, now_ms: u64, retention: Duration) -> std::io::Result<Vec<u64>> {
@@ -518,5 +585,38 @@ mod tests {
             1
         );
         assert_eq!(lines(&log, Some(first)).0, [2]);
+    }
+
+    #[test]
+    fn last_position_counts_complete_lines_with_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = HourlyLog::open(dir.path().join("log"), Durability::Buffered).unwrap();
+        assert_eq!(log.last_position(HOUR_MS).unwrap(), None);
+        let path = log.file_for(HOUR_MS);
+        std::fs::write(&path, b"partial-without-newline").unwrap();
+        assert_eq!(log.last_position(HOUR_MS).unwrap(), None);
+        let mut content = String::new();
+        for i in 0..2_500u64 {
+            let _ = std::fmt::Write::write_fmt(&mut content, format_args!("{i}\n"));
+        }
+        content.push_str("partial");
+        std::fs::write(&path, content).unwrap();
+        // Cold count without checkpoints
+        assert_eq!(
+            log.last_position(HOUR_MS).unwrap(),
+            Some(Cursor {
+                hour: HOUR_MS,
+                line: 2_499
+            })
+        );
+        // Warm count after scanning populates checkpoints
+        let _ = log.scan::<u64>(None, 1_500, |_| true, |_| true).unwrap();
+        assert_eq!(
+            log.last_position(HOUR_MS).unwrap(),
+            Some(Cursor {
+                hour: HOUR_MS,
+                line: 2_499
+            })
+        );
     }
 }

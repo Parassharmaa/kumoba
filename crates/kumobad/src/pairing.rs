@@ -670,11 +670,44 @@ proof fn one_key_per_slash64(left: Seq<u16>, right: Seq<u16>)
 
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CachedStore {
+    stamp: Option<FileStamp>,
+    tokens: Vec<Stored>,
+}
+
 pub struct Pairing {
     files: HostFiles,
     state_dir: PathBuf,
     tls: Arc<crate::tls::Tls>,
     failures: Mutex<Failures>,
+    store_cache: Mutex<CachedStore>,
 }
 
 impl Pairing {
@@ -684,6 +717,7 @@ impl Pairing {
             state_dir,
             tls,
             failures: Mutex::new(Failures::default()),
+            store_cache: Mutex::new(CachedStore::default()),
         }
     }
 
@@ -692,6 +726,56 @@ impl Pairing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .refuse(peer_key(peer), now)
+    }
+
+    fn token_matches(tokens: &[Stored], presented_token: &str, now_ms: u64) -> bool {
+        if !tokens.iter().any(|stored| stored.expires_at_ms > now_ms) {
+            return false;
+        }
+        let presented = token_hash(presented_token);
+        tokens.iter().any(|stored| {
+            stored.expires_at_ms > now_ms
+                && bool::from(stored.sha256.as_bytes().ct_eq(presented.as_bytes()))
+        })
+    }
+
+    // Fast path using a stat-validated cache of pairing-tokens.json so wrong
+    // tokens and locked-out floods never contend on flock or re-read disk.
+    // Returns None on I/O or parse errors so `redeem` handles error reporting.
+    fn may_have_token(&self, presented_token: &str, now_ms: u64) -> Option<bool> {
+        let path = self.state_dir.join(STORE_FILE);
+        let stamp = match std::fs::metadata(&path) {
+            Ok(meta) => FileStamp::from_metadata(&meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut cache = self
+                    .store_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                cache.stamp = None;
+                cache.tokens.clear();
+                return Some(false);
+            }
+            Err(_) => return None,
+        };
+        {
+            let cache = self
+                .store_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.stamp == Some(stamp) {
+                return Some(Self::token_matches(&cache.tokens, presented_token, now_ms));
+            }
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let store: Store = serde_json::from_slice(&bytes).ok()?;
+        let matched = Self::token_matches(&store.tokens, presented_token, now_ms);
+        let mut cache = self
+            .store_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.stamp = Some(stamp);
+        cache.tokens = store.tokens;
+        Some(matched)
     }
 
     pub fn pair(
@@ -711,6 +795,12 @@ impl Pairing {
         }
         let token = String::from_utf8(token.to_vec())
             .map_err(|_| Refusal::Internal("the bearer token is not text".into()))?;
+        if self.may_have_token(&request.pairing_token, now_ms) == Some(false) {
+            return match self.refuse(peer, now) {
+                Some(wait) => Err(Refusal::Locked(wait)),
+                None => Err(Refusal::Token),
+            };
+        }
         let loaded_ca = self.tls.acceptors().client_ca;
         match redeem(&self.state_dir, &request.pairing_token, now_ms, || {
             sign(&self.files, &loaded_ca, &request.csr, name)

@@ -17,8 +17,8 @@ pub use entry::{EntrySnapshot, UPLOAD_SLOTS};
 pub use error::{ApiError, ApiResult, Drain};
 
 use entry::{
-    MEMORY_HIBERNATED, MEMORY_LIVE, MEMORY_PAUSED, Pressure, Stale, idle_for, listed_idle,
-    settled_since, stopped_since,
+    ActiveCounters, MEMORY_HIBERNATED, MEMORY_LIVE, MEMORY_PAUSED, Pressure, Registry, Stale,
+    idle_for, listed_idle, settled_since, stopped_since,
 };
 use error::DRAINING;
 #[cfg(test)]
@@ -52,6 +52,7 @@ use tokio::sync::{Mutex, RwLock};
 
 const RESTART_DELETE_GRACE_MS: u64 = 60 * 60 * 1000;
 const SHUTDOWN_PARALLEL: usize = 16;
+const RECONCILE_PARALLEL: usize = 32;
 const SHUTDOWN_STOP: Duration = Duration::from_secs(15);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -65,7 +66,9 @@ pub struct Service {
     config: ServiceConfig,
     public_url: std::sync::RwLock<Option<String>>,
     pairing: std::sync::OnceLock<Arc<crate::pairing::Pairing>>,
-    entries: RwLock<HashMap<String, Arc<Entry>>>,
+    entries: RwLock<Registry>,
+    running_entries: std::sync::RwLock<HashMap<String, Arc<Entry>>>,
+    active_counters: Arc<ActiveCounters>,
     shutting_down: AtomicBool,
     disk_unreadable: AtomicBool,
     host_id: String,
@@ -158,7 +161,9 @@ impl Service {
             config,
             public_url: std::sync::RwLock::new(None),
             pairing: std::sync::OnceLock::new(),
-            entries: RwLock::new(HashMap::new()),
+            entries: RwLock::new(Registry::default()),
+            running_entries: std::sync::RwLock::new(HashMap::new()),
+            active_counters: Arc::new(ActiveCounters::default()),
             shutting_down: AtomicBool::new(false),
             disk_unreadable: AtomicBool::new(false),
             host_id,
@@ -212,12 +217,34 @@ impl Service {
         Ok(service)
     }
 
+    pub(super) fn new_entry(&self, meta: Meta, sandbox: Sandbox, stopped_at_ms: u64) -> Arc<Entry> {
+        Entry::with_counters(meta, sandbox, stopped_at_ms, self.active_counters.clone())
+    }
+
+    pub(super) fn mark_running(&self, entry: &Arc<Entry>) {
+        if !entry.in_running.swap(true, Ordering::SeqCst) {
+            self.running_entries
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(entry.id.clone(), entry.clone());
+        }
+    }
+
+    pub(super) fn unmark_running(&self, entry: &Entry) {
+        if entry.in_running.swap(false, Ordering::SeqCst) {
+            self.running_entries
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&entry.id);
+        }
+    }
+
     async fn exited(&self, id: &str) {
         let Ok(entry) = self.entry(id).await else {
             return;
         };
         let mut sandbox = entry.sandbox.lock().await;
-        if let Err(error) = self.observe(&entry, &mut sandbox) {
+        if let Err(error) = self.observe_async(&entry, &mut sandbox).await {
             log("exit_observe_failed", id, Some(error.into()));
         }
     }
@@ -227,28 +254,16 @@ impl Service {
         self.events.record(event, now_ms());
     }
 
-    fn observe(&self, entry: &Entry, sandbox: &mut Sandbox) -> kumoba::Result<State> {
-        let state = sandbox.state()?;
-        if state != State::Running && entry.meta.lock().expect("meta lock").running() {
-            let exit = sandbox.take_exit();
-            let intended = entry.intend(None).and_then(|(reason, since)| {
-                exit.as_ref()
-                    .is_none_or(|exit| exit.at >= since)
-                    .then_some(reason)
-            });
-            let reason = intended.unwrap_or_else(|| {
-                if exit.as_ref().is_some_and(kumoba::VmExit::clean) {
-                    StopReason::GuestExit
-                } else {
-                    StopReason::Crash
-                }
-            });
-            let at = exit.map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
-            self.record_stop(entry, at, reason);
-            entry.stopped_at_ms.store(at, Ordering::SeqCst);
-            entry.note_stopped_disk(sandbox);
+    pub(super) async fn record_async(&self, event: Event) {
+        self.metrics.record(&event);
+        self.events.record_async(event, now_ms()).await;
+    }
+
+    fn update_observed_state(&self, entry: &Entry, sandbox: &Sandbox, state: State) {
+        entry.set_last_state(state);
+        if state != State::Running {
+            self.unmark_running(entry);
         }
-        *entry.last_state.lock().expect("state lock") = state;
         let memory = if sandbox.is_paused() {
             MEMORY_PAUSED
         } else if sandbox.is_hibernated() {
@@ -257,6 +272,37 @@ impl Service {
             MEMORY_LIVE
         };
         entry.memory.store(memory, Ordering::SeqCst);
+    }
+
+    fn observe(&self, entry: &Entry, sandbox: &mut Sandbox) -> kumoba::Result<State> {
+        let state = sandbox.state()?;
+        if state != State::Running && entry.meta.lock().expect("meta lock").running() {
+            let (at, reason) = take_stop_details(entry, sandbox);
+            entry.stopped_at_ms.store(at, Ordering::SeqCst);
+            entry.note_stopped_disk(sandbox);
+            self.update_observed_state(entry, sandbox, state);
+            self.record_stop(entry, at, reason);
+        } else {
+            self.update_observed_state(entry, sandbox, state);
+        }
+        Ok(state)
+    }
+
+    pub(super) async fn observe_async(
+        &self,
+        entry: &Entry,
+        sandbox: &mut Sandbox,
+    ) -> kumoba::Result<State> {
+        let state = sandbox.state()?;
+        if state != State::Running && entry.meta.lock().expect("meta lock").running() {
+            let (at, reason) = take_stop_details(entry, sandbox);
+            entry.stopped_at_ms.store(at, Ordering::SeqCst);
+            entry.note_stopped_disk(sandbox);
+            self.update_observed_state(entry, sandbox, state);
+            self.record_stop_async(entry, at, reason).await;
+        } else {
+            self.update_observed_state(entry, sandbox, state);
+        }
         Ok(state)
     }
 
@@ -268,9 +314,9 @@ impl Service {
     ) -> kumoba::Result<State> {
         entry.intend(Some(reason));
         match sandbox.stop().await {
-            Ok(_) => self.stopped(entry, sandbox, reason),
+            Ok(_) => self.stopped_async(entry, sandbox, reason).await,
             Err(error) => {
-                if matches!(self.observe(entry, sandbox), Ok(State::Running)) {
+                if matches!(self.observe_async(entry, sandbox).await, Ok(State::Running)) {
                     entry.intend(None);
                 }
                 Err(error)
@@ -278,7 +324,7 @@ impl Service {
         }
     }
 
-    fn stopped(
+    async fn stopped_async(
         &self,
         entry: &Entry,
         sandbox: &mut Sandbox,
@@ -288,15 +334,35 @@ impl Service {
         let at = sandbox
             .take_exit()
             .map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
-        self.record_stop(entry, at, reason);
         entry.stopped_at_ms.store(at, Ordering::SeqCst);
         entry.note_stopped_disk(sandbox);
-        self.observe(entry, sandbox)
+        self.record_stop_async(entry, at, reason).await;
+        self.observe_async(entry, sandbox).await
     }
 
     fn record_stop(&self, entry: &Entry, at_ms: u64, reason: StopReason) {
         entry.desktop_epoch.fetch_add(1, Ordering::SeqCst);
         self.close_run(&mut entry.meta.lock().expect("meta lock"), at_ms, reason);
+    }
+
+    async fn record_stop_async(&self, entry: &Entry, at_ms: u64, reason: StopReason) {
+        entry.desktop_epoch.fetch_add(1, Ordering::SeqCst);
+        let updated = {
+            let mut meta = entry.meta.lock().expect("meta lock");
+            if meta.running() {
+                meta.stopped_at_ms = Some(at_ms);
+                Some(meta.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(meta) = updated {
+            if let Err(error) = self.persist_async(&meta).await {
+                log("meta_persist_failed", &meta.id, Some(error));
+            }
+            self.record_async(Event::stopped(&meta.id, meta.labels, at_ms, reason))
+                .await;
+        }
     }
 
     fn close_run(&self, meta: &mut Meta, at_ms: u64, reason: StopReason) {
@@ -310,36 +376,58 @@ impl Service {
         self.record(Event::stopped(&meta.id, meta.labels.clone(), at_ms, reason));
     }
 
-    fn record_start(&self, entry: &Entry) {
-        entry.intend(None);
-        entry.stopped_disk_bytes.store(0, Ordering::SeqCst);
-        let mut meta = entry.meta.lock().expect("meta lock");
-        let at_ms = now_ms();
-        meta.started_at_ms = Some(at_ms);
-        meta.stopped_at_ms = None;
-        if let Err(error) = self.persist(&meta) {
+    async fn close_run_async(&self, meta: &mut Meta, at_ms: u64, reason: StopReason) {
+        if !meta.running() {
+            return;
+        }
+        meta.stopped_at_ms = Some(at_ms);
+        if let Err(error) = self.persist_async(meta).await {
             log("meta_persist_failed", &meta.id, Some(error));
         }
-        let event = Event::new(EventKind::Started, &meta.id, meta.labels.clone(), at_ms);
-        drop(meta);
-        self.record(event);
+        self.record_async(Event::stopped(&meta.id, meta.labels.clone(), at_ms, reason))
+            .await;
     }
 
-    fn record_deleted(&self, entry: &Entry, reason: Option<DeleteReason>) {
+    async fn record_start_async(&self, entry: &Arc<Entry>) {
+        entry.intend(None);
+        entry.stopped_disk_bytes.store(0, Ordering::SeqCst);
+        self.mark_running(entry);
+        let (meta_snapshot, at_ms) = {
+            let mut meta = entry.meta.lock().expect("meta lock");
+            let at_ms = now_ms();
+            meta.started_at_ms = Some(at_ms);
+            meta.stopped_at_ms = None;
+            (meta.clone(), at_ms)
+        };
+        if let Err(error) = self.persist_async(&meta_snapshot).await {
+            log("meta_persist_failed", &meta_snapshot.id, Some(error));
+        }
+        let event = Event::new(
+            EventKind::Started,
+            &meta_snapshot.id,
+            meta_snapshot.labels,
+            at_ms,
+        );
+        self.record_async(event).await;
+    }
+
+    async fn record_deleted_async(&self, entry: &Entry, reason: Option<DeleteReason>) {
         if !entry.deleted.swap(true, Ordering::SeqCst) {
-            self.record_removed(&entry.meta(), reason);
+            self.record_removed_async(&entry.meta(), reason).await;
         }
     }
 
-    fn record_removed(&self, meta: &Meta, reason: Option<DeleteReason>) {
-        self.record(Event::deleted(
+    async fn record_removed_async(&self, meta: &Meta, reason: Option<DeleteReason>) {
+        self.record_async(Event::deleted(
             &meta.id,
             meta.labels.clone(),
             now_ms(),
             reason,
-        ));
+        ))
+        .await;
     }
 
+    #[cfg(test)]
     pub async fn events_page(
         &self,
         cursor: Option<crate::events::EventCursor>,
@@ -352,12 +440,24 @@ impl Service {
             .map_err(ApiError::from)
     }
 
+    pub async fn events_page_json(
+        &self,
+        cursor: Option<crate::events::EventCursor>,
+        limit: usize,
+    ) -> ApiResult<Vec<u8>> {
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || events.page_json(cursor, limit))
+            .await
+            .map_err(std::io::Error::other)?
+            .map_err(ApiError::from)
+    }
+
     async fn labels_of(&self, id: &str) -> BTreeMap<String, String> {
         self.entries
             .read()
             .await
             .get(id)
-            .map(|entry| entry.meta().labels)
+            .map(|entry| entry.meta.lock().expect("meta lock").labels.clone())
             .unwrap_or_default()
     }
 
@@ -376,18 +476,20 @@ impl Service {
         }
     }
 
-    pub async fn access_entries(
+    pub async fn access_entries_json(
         &self,
         since_ms: u64,
         until_ms: u64,
         limit: usize,
         cursor: Option<crate::access_log::Cursor>,
-    ) -> ApiResult<crate::access_log::Page> {
+    ) -> ApiResult<Vec<u8>> {
         let access_log = self.access_log.clone();
-        tokio::task::spawn_blocking(move || access_log.query(since_ms, until_ms, limit, cursor))
-            .await
-            .map_err(std::io::Error::other)?
-            .map_err(ApiError::from)
+        tokio::task::spawn_blocking(move || {
+            access_log.query_json(since_ms, until_ms, limit, cursor)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+        .map_err(ApiError::from)
     }
 
     fn meta_path(&self, id: &str) -> PathBuf {
@@ -397,35 +499,77 @@ impl Service {
             .join(format!("{id}.json"))
     }
 
-    fn persist(&self, meta: &Meta) -> ApiResult<()> {
-        #[cfg(test)]
-        let fault = self.persist_faults.lock().unwrap().pop_front().flatten();
+    fn persist_bytes(
+        path: &std::path::Path,
+        bytes: &[u8],
+        #[cfg(test)] fault: Option<PersistFault>,
+    ) -> ApiResult<()> {
         #[cfg(test)]
         if fault == Some(PersistFault::Before) {
             return Err(std::io::Error::other("injected failure before writing").into());
         }
-        let path = self.meta_path(&meta.id);
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("meta dir"))?;
-        serde_json::to_writer(&mut file, meta).map_err(std::io::Error::other)?;
+        let dir = path.parent().expect("meta dir");
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut file, bytes)?;
         file.as_file().sync_all()?;
-        file.persist(&path).map_err(|error| error.error)?;
+        file.persist(path).map_err(|error| error.error)?;
         #[cfg(test)]
         if fault == Some(PersistFault::After) {
             return Err(std::io::Error::other("injected failure after writing").into());
         }
-        std::fs::File::open(path.parent().expect("meta dir"))?.sync_all()?;
+        std::fs::File::open(dir)?.sync_all()?;
         Ok(())
     }
 
-    fn save_meta(&self, id: &str, next: &Meta, previous: &Meta) -> ApiResult<()> {
-        match self.persist(next).or_else(|_| self.persist(next)) {
+    fn persist(&self, meta: &Meta) -> ApiResult<()> {
+        #[cfg(test)]
+        let fault = self.persist_faults.lock().unwrap().pop_front().flatten();
+        let path = self.meta_path(&meta.id);
+        let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+        Self::persist_bytes(
+            &path,
+            &bytes,
+            #[cfg(test)]
+            fault,
+        )
+    }
+
+    pub(super) async fn persist_async(&self, meta: &Meta) -> ApiResult<()> {
+        #[cfg(test)]
+        let fault = self.persist_faults.lock().unwrap().pop_front().flatten();
+        let path = self.meta_path(&meta.id);
+        let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+        tokio::task::spawn_blocking(move || {
+            Self::persist_bytes(
+                &path,
+                &bytes,
+                #[cfg(test)]
+                fault,
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    pub(super) async fn save_meta_async(
+        &self,
+        id: &str,
+        next: &Meta,
+        previous: &Meta,
+    ) -> ApiResult<()> {
+        let first = self.persist_async(next).await;
+        let result = match first {
             Ok(()) => Ok(()),
-            Err(error) => Err(self.restore_meta(id, previous, error)),
+            Err(_) => self.persist_async(next).await,
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.restore_meta_async(id, previous, error).await),
         }
     }
 
-    fn restore_meta(&self, id: &str, previous: &Meta, error: ApiError) -> ApiError {
-        match self.persist(previous) {
+    async fn restore_meta_async(&self, id: &str, previous: &Meta, error: ApiError) -> ApiError {
+        match self.persist_async(previous).await {
             Ok(()) => error,
             Err(restore) => {
                 let unknown = ApiError::Sandbox(kumoba::Error::OutcomeUnknown(format!(
@@ -437,7 +581,7 @@ impl Service {
         }
     }
 
-    fn align_with_log(&self, meta: &mut Meta, kind: EventKind, at_ms: u64) {
+    async fn align_with_log_async(&self, meta: &mut Meta, kind: EventKind, at_ms: u64) {
         let recorded = match (meta.started_at_ms, meta.stopped_at_ms) {
             (Some(started), None) => started,
             (_, Some(stopped)) => stopped,
@@ -454,7 +598,7 @@ impl Service {
             EventKind::Stopped => meta.stopped_at_ms = Some(at_ms),
             _ => return,
         }
-        if let Err(error) = self.persist(meta) {
+        if let Err(error) = self.persist_async(meta).await {
             log("meta_persist_failed", &meta.id, Some(error));
         }
     }
@@ -475,98 +619,196 @@ impl Service {
         }
     }
 
+    pub(super) async fn beat_async(&self) {
+        let path = self.heartbeat_path();
+        let _ = tokio::task::spawn_blocking(move || {
+            let beat = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(SystemTime::now()));
+            if let Err(error) = beat {
+                log("heartbeat_failed", "", Some(ApiError::Io(error)));
+            }
+        })
+        .await;
+    }
+
+    async fn reconcile_load_all(&self, ids: Vec<kumoba::SandboxId>) -> ApiResult<Vec<Loaded>> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(RECONCILE_PARALLEL));
+        let mut tasks = tokio::task::JoinSet::new();
+        let meta_dir = Arc::new(self.config.state_dir.join("meta"));
+        for id in ids {
+            let runtime = self.runtime.clone();
+            let meta_dir = meta_dir.clone();
+            let slots = slots.clone();
+            tasks.spawn(async move {
+                let _permit = slots
+                    .acquire_owned()
+                    .await
+                    .expect("reconcile semaphore is never closed");
+                let handle = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || -> ApiResult<Loaded> {
+                    let key = id.to_string();
+                    let path = meta_dir.join(format!("{key}.json"));
+                    match std::fs::read(path) {
+                        Ok(bytes) => {
+                            let meta = serde_json::from_slice::<Meta>(&bytes)
+                                .map_err(std::io::Error::other)?;
+                            let sandbox = handle.block_on(runtime.get(id))?;
+                            let disk_bytes = sandbox.disk_bytes().unwrap_or(0);
+                            Ok(Loaded::Sandbox(Box::new(LoadedSandbox {
+                                key,
+                                meta,
+                                sandbox,
+                                disk_bytes,
+                            })))
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            let orphan = handle.block_on(runtime.get(id))?;
+                            Ok(Loaded::Orphan(Box::new(orphan)))
+                        }
+                        Err(error) => Err(error.into()),
+                    }
+                })
+                .await
+                .map_err(std::io::Error::other)?
+            });
+        }
+        let mut loaded = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            loaded.push(result.map_err(std::io::Error::other)??);
+        }
+        Ok(loaded)
+    }
+
+    async fn reconcile_sandbox(
+        &self,
+        item: LoadedSandbox,
+        logged: &HashMap<String, (EventKind, u64)>,
+        last_beat: Option<SystemTime>,
+        restart_grace: u64,
+    ) -> ApiResult<Option<(String, Arc<Entry>)>> {
+        let LoadedSandbox {
+            key,
+            mut meta,
+            mut sandbox,
+            disk_bytes,
+        } = item;
+        if let Some(&(kind, at_ms)) = logged.get(&key) {
+            self.align_with_log_async(&mut meta, kind, at_ms).await;
+        }
+        if meta.running() {
+            let seen = [sandbox.worker_log_modified(), last_beat]
+                .into_iter()
+                .flatten()
+                .map(crate::access_log::epoch_ms)
+                .chain(meta.started_at_ms)
+                .max();
+            let died = seen.map_or_else(now_ms, |seen| seen.min(now_ms()));
+            self.close_run_async(&mut meta, died, StopReason::Crash)
+                .await;
+        }
+        if meta.ephemeral {
+            sandbox.delete().await?;
+            match std::fs::remove_file(self.meta_path(&key)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+            self.record_removed_async(&meta, None).await;
+            log("run_deleted_after_restart", &key, None);
+            return Ok(None);
+        }
+        if !sandbox.config().secrets.is_empty() {
+            sandbox.update_secret_bindings(BTreeMap::new()).await?;
+        }
+        match network_policy(&meta.network) {
+            Ok(policy) if policy != sandbox.config().network => {
+                let from = network_mode(&sandbox.config().network);
+                match sandbox.set_network(policy) {
+                    Ok(revoked) => {
+                        crate::stderr::event(
+                            Level::Warn,
+                            "network_reconciled",
+                            serde_json::json!({
+                                "sandboxId": key,
+                                "from": from,
+                                "to": meta.network.mode,
+                            }),
+                        );
+                        let at_ms = now_ms();
+                        meta.network_changed_at_ms = Some(at_ms);
+                        if let Err(error) = self.persist_async(&meta).await {
+                            log("meta_persist_failed", &key, Some(error));
+                        }
+                        self.record_async(Event::network_changed(
+                            &key,
+                            meta.labels.clone(),
+                            at_ms,
+                            (from, meta.network.mode),
+                            revoked > 0,
+                        ))
+                        .await;
+                    }
+                    Err(error) => log_error("network_reconcile_failed", &key, error),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => log_error("network_reconcile_failed", &key, error),
+        }
+        Ok(Some((
+            key,
+            Entry::with_counters_and_disk(
+                meta,
+                sandbox,
+                restart_grace,
+                disk_bytes,
+                self.active_counters.clone(),
+            ),
+        )))
+    }
+
     async fn reconcile(&self) -> ApiResult<()> {
         let ids = self.runtime.list().await?;
         let names: std::collections::HashSet<String> =
             ids.iter().map(ToString::to_string).collect();
-        let logged = self.events.last_runs(&names).unwrap_or_else(|error| {
-            log("event_log_read_failed", "", Some(ApiError::Io(error)));
-            HashMap::new()
-        });
-        let last_beat = std::fs::metadata(self.heartbeat_path())
-            .and_then(|metadata| metadata.modified())
-            .ok();
+        let events = self.events.clone();
+        let heartbeat_path = self.heartbeat_path();
+        let (logged, last_beat) = tokio::task::spawn_blocking(move || {
+            let logged = events.last_runs(&names).unwrap_or_else(|error| {
+                log("event_log_read_failed", "", Some(ApiError::Io(error)));
+                HashMap::new()
+            });
+            let last_beat = std::fs::metadata(heartbeat_path)
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            (logged, last_beat)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+
+        let loaded = self.reconcile_load_all(ids).await?;
+        let mut ready = Vec::with_capacity(loaded.len());
+        let restart_grace = now_ms() + RESTART_DELETE_GRACE_MS;
+        for item in loaded {
+            match item {
+                Loaded::Orphan(mut orphan) => orphan.delete().await?,
+                Loaded::Sandbox(sandbox) => {
+                    if let Some(entry) = self
+                        .reconcile_sandbox(*sandbox, &logged, last_beat, restart_grace)
+                        .await?
+                    {
+                        ready.push(entry);
+                    }
+                }
+            }
+        }
         let mut entries = self.entries.write().await;
-        for id in ids {
-            let key = id.to_string();
-            let meta = match std::fs::read(self.meta_path(&key)) {
-                Ok(bytes) => {
-                    serde_json::from_slice::<Meta>(&bytes).map_err(std::io::Error::other)?
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    let mut orphan = self.runtime.get(id).await?;
-                    orphan.delete().await?;
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let mut meta = meta;
-            let mut sandbox = self.runtime.get(id).await?;
-            if let Some(&(kind, at_ms)) = logged.get(&key) {
-                self.align_with_log(&mut meta, kind, at_ms);
-            }
-            if meta.running() {
-                let seen = [sandbox.worker_log_modified(), last_beat]
-                    .into_iter()
-                    .flatten()
-                    .map(crate::access_log::epoch_ms)
-                    .chain(meta.started_at_ms)
-                    .max();
-                let died = seen.map_or_else(now_ms, |seen| seen.min(now_ms()));
-                self.close_run(&mut meta, died, StopReason::Crash);
-            }
-            if meta.ephemeral {
-                sandbox.delete().await?;
-                match std::fs::remove_file(self.meta_path(&key)) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(error.into());
-                    }
-                    _ => {}
-                }
-                self.record_removed(&meta, None);
-                log("run_deleted_after_restart", &key, None);
-                continue;
-            }
-            if !sandbox.config().secrets.is_empty() {
-                sandbox.update_secret_bindings(BTreeMap::new()).await?;
-            }
-            match network_policy(&meta.network) {
-                Ok(policy) if policy != sandbox.config().network => {
-                    let from = network_mode(&sandbox.config().network);
-                    match sandbox.set_network(policy) {
-                        Ok(revoked) => {
-                            crate::stderr::event(
-                                Level::Warn,
-                                "network_reconciled",
-                                serde_json::json!({
-                                    "sandboxId": key,
-                                    "from": from,
-                                    "to": meta.network.mode,
-                                }),
-                            );
-                            let at_ms = now_ms();
-                            meta.network_changed_at_ms = Some(at_ms);
-                            if let Err(error) = self.persist(&meta) {
-                                log("meta_persist_failed", &key, Some(error));
-                            }
-                            self.record(Event::network_changed(
-                                &key,
-                                meta.labels.clone(),
-                                at_ms,
-                                (from, meta.network.mode),
-                                revoked > 0,
-                            ));
-                        }
-                        Err(error) => log_error("network_reconcile_failed", &key, error),
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => log_error("network_reconcile_failed", &key, error),
-            }
-            entries.insert(
-                key,
-                Entry::new(meta, sandbox, now_ms() + RESTART_DELETE_GRACE_MS),
-            );
+        for (key, entry) in ready {
+            entries.insert(key, entry);
         }
         Ok(())
     }
@@ -679,29 +921,44 @@ impl Service {
     }
 
     pub async fn tally(&self) -> crate::metrics::Tally {
-        let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
-        let mut tally = crate::metrics::Tally::default();
-        for entry in entries {
+        let total = self.entries.read().await.len();
+        let running_candidates: Vec<Arc<Entry>> = self
+            .running_entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        let mut running = 0usize;
+        let mut deleted = 0usize;
+        for entry in running_candidates {
             let state = match self.try_observe(&entry) {
                 Ok(Some(state)) => state,
                 Ok(None) => entry.last_state(),
                 Err(_) => continue,
             };
             match state {
-                State::Running => tally.running += 1,
-                State::Stopped => tally.stopped += 1,
-                State::Deleted => continue,
+                State::Running => running += 1,
+                State::Stopped => {}
+                State::Deleted => deleted += 1,
             }
-            tally.operations += entry.operations.load(Ordering::SeqCst);
-            tally.previews += entry.previews.load(Ordering::SeqCst);
         }
-        tally
+        crate::metrics::Tally {
+            running,
+            stopped: total.saturating_sub(running + deleted),
+            operations: self.active_counters.operations.load(Ordering::SeqCst),
+            previews: self.active_counters.previews.load(Ordering::SeqCst),
+        }
     }
 
     pub fn summary(&self, entry: &Arc<Entry>) -> ApiResult<Summary> {
-        let state = match self.try_observe(entry)? {
-            Some(state) => state,
-            None => entry.last_state(),
+        let state = if entry.in_running.load(Ordering::SeqCst) {
+            match self.try_observe(entry)? {
+                Some(state) => state,
+                None => entry.last_state(),
+            }
+        } else {
+            entry.last_state()
         };
         let memory = entry.memory.load(Ordering::SeqCst);
         Ok(Summary {
@@ -772,19 +1029,36 @@ impl Service {
         idle_ms: Option<u64>,
         limit: usize,
     ) -> ApiResult<(Vec<Summary>, bool)> {
-        let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
-        let mut matched = Vec::new();
-        for entry in entries {
-            if !labels_match(&entry.meta().labels, filter) {
-                continue;
+        if let Some(idle_ms) = idle_ms {
+            let candidates: Vec<Arc<Entry>> = self
+                .running_entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            let now = now_ms();
+            let mut matched = Vec::new();
+            for entry in candidates {
+                if !filter.is_empty()
+                    && !labels_match(&entry.meta.lock().expect("meta lock").labels, filter)
+                {
+                    continue;
+                }
+                let summary = self.summary(&entry)?;
+                if !listed_idle(&summary, now, idle_ms) {
+                    continue;
+                }
+                matched.push(summary);
             }
-            let summary = self.summary(&entry)?;
-            if idle_ms.is_some_and(|idle_ms| !listed_idle(&summary, now_ms(), idle_ms)) {
-                continue;
-            }
-            matched.push(summary);
+            return Ok(newest_first(matched, limit));
         }
-        Ok(newest_first(matched, limit))
+        let (entries, truncated) = self.entries.read().await.list_page(filter, limit);
+        let mut summaries = Vec::with_capacity(entries.len());
+        for entry in entries {
+            summaries.push(self.summary(&entry)?);
+        }
+        Ok((summaries, truncated))
     }
 
     pub async fn update(&self, id: &str, request: UpdateRequest) -> ApiResult<Updated> {
@@ -807,82 +1081,149 @@ impl Service {
             return Err(ApiError::sandbox_not_found(id));
         }
         let Some(network) = &request.network else {
-            let mut meta = entry.meta.lock().expect("meta lock");
-            let mut next = meta.clone();
+            let previous = entry.meta();
+            let mut next = previous.clone();
             apply_update(&mut next, &request);
-            self.save_meta(id, &next, &meta)?;
-            *meta = next;
-            drop(meta);
+            self.save_meta_async(id, &next, &previous).await?;
+            let labels_changed = request.labels.is_some() && previous.labels != next.labels;
+            *entry.meta.lock().expect("meta lock") = next.clone();
+            if labels_changed {
+                self.entries.write().await.update_labels(
+                    id,
+                    entry.created_at_ms,
+                    &previous.labels,
+                    &next.labels,
+                );
+            }
+            drop(sandbox);
             return Ok(Updated {
                 summary: self.summary(&entry)?,
                 dropped_secrets: None,
             });
         };
         let policy = network_policy(network)?;
+        self.update_network(id, &entry, sandbox, &request, policy)
+            .await
+    }
+
+    async fn update_network(
+        &self,
+        id: &str,
+        entry: &Arc<Entry>,
+        mut sandbox: tokio::sync::MutexGuard<'_, Sandbox>,
+        request: &UpdateRequest,
+        policy: Network,
+    ) -> ApiResult<Updated> {
         if !request.drop_unreachable_secrets
             && (matches!(policy, Network::HttpConnect(_))
-                || self.observe(&entry, &mut sandbox)? != State::Running)
+                || self.observe_async(entry, &mut sandbox).await? != State::Running)
         {
-            self.refuse_unreachable(&entry, &policy)?;
+            self.refuse_unreachable(entry, &policy)?;
         }
         let previous_mode = network_mode(&sandbox.config().network);
         let changed = policy != sandbox.config().network;
         let at_ms = now_ms();
-        let (dropped_secrets, revoked, next) = {
-            let mut meta = entry.meta.lock().expect("meta lock");
-            let mut next = meta.clone();
-            apply_update(&mut next, &request);
-            if changed {
-                next.network_changed_at_ms = Some(at_ms);
-            }
-            self.save_meta(id, &next, &meta)?;
-            let switched = if request.drop_unreachable_secrets {
-                self.drop_unreachable(id, &entry, &mut sandbox, policy)
-                    .map(|(revoked, names)| (revoked, Some(names)))
-            } else {
-                sandbox
-                    .set_network(policy)
-                    .map(|revoked| (revoked, None))
-                    .map_err(ApiError::from)
-            };
-            match switched {
-                Ok((revoked, dropped)) => {
-                    *meta = next.clone();
-                    (dropped, revoked, next)
-                }
-                Err(error) => {
-                    if let ApiError::Sandbox(kumoba::Error::OutcomeUnknown(message)) = &error {
-                        log_error("network_rollback_failed", id, message.clone());
+        let previous = entry.meta();
+        let mut next = previous.clone();
+        apply_update(&mut next, request);
+        if changed {
+            next.network_changed_at_ms = Some(at_ms);
+        }
+        self.save_meta_async(id, &next, &previous).await?;
+        let switched = if request.drop_unreachable_secrets {
+            self.drop_unreachable(id, entry, &mut sandbox, policy)
+                .map(|(revoked, names)| (revoked, Some(names)))
+        } else {
+            sandbox
+                .set_network(policy)
+                .map(|revoked| (revoked, None))
+                .map_err(ApiError::from)
+        };
+        let (dropped_secrets, revoked) = match switched {
+            Ok((revoked, dropped)) => {
+                let labels_changed = request.labels.is_some() && previous.labels != next.labels;
+                *entry.meta.lock().expect("meta lock") = next.clone();
+                let dropped_nonempty = dropped.as_ref().is_some_and(|names| !names.is_empty());
+                if labels_changed || dropped_nonempty {
+                    let mut entries = self.entries.write().await;
+                    if labels_changed {
+                        entries.update_labels(
+                            id,
+                            entry.created_at_ms,
+                            &previous.labels,
+                            &next.labels,
+                        );
                     }
-                    return Err(self.restore_meta(id, &meta, error));
+                    if let Some(names) = dropped.as_ref().filter(|names| !names.is_empty()) {
+                        entries.remove_secret_names(id, names);
+                    }
                 }
+                (dropped, revoked)
+            }
+            Err(error) => {
+                if let ApiError::Sandbox(kumoba::Error::OutcomeUnknown(message)) = &error {
+                    log_error("network_rollback_failed", id, message.clone());
+                }
+                return Err(self.restore_meta_async(id, &previous, error).await);
             }
         };
         if changed {
-            self.record(Event::network_changed(
+            self.record_async(Event::network_changed(
                 id,
                 next.labels.clone(),
                 at_ms,
                 (previous_mode, next.network.mode),
                 revoked > 0,
-            ));
+            ))
+            .await;
         }
         if let Some(names) = dropped_secrets.as_ref().filter(|names| !names.is_empty()) {
-            self.record(Event {
+            self.record_async(Event {
                 secrets: names.clone(),
                 ..Event::new(EventKind::SecretsDropped, id, next.labels, now_ms())
-            });
+            })
+            .await;
             log("secrets_dropped", id, None);
         }
         let settled = sandbox.network_settled();
         drop(sandbox);
-        let summary = self.summary(&entry)?;
+        let summary = self.summary(entry)?;
         settled.await;
         Ok(Updated {
             summary,
             dropped_secrets,
         })
     }
+}
+
+struct LoadedSandbox {
+    key: String,
+    meta: Meta,
+    sandbox: Sandbox,
+    disk_bytes: u64,
+}
+
+enum Loaded {
+    Orphan(Box<Sandbox>),
+    Sandbox(Box<LoadedSandbox>),
+}
+
+fn take_stop_details(entry: &Entry, sandbox: &mut Sandbox) -> (u64, StopReason) {
+    let exit = sandbox.take_exit();
+    let intended = entry.intend(None).and_then(|(reason, since)| {
+        exit.as_ref()
+            .is_none_or(|exit| exit.at >= since)
+            .then_some(reason)
+    });
+    let reason = intended.unwrap_or_else(|| {
+        if exit.as_ref().is_some_and(kumoba::VmExit::clean) {
+            StopReason::GuestExit
+        } else {
+            StopReason::Crash
+        }
+    });
+    let at = exit.map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
+    (at, reason)
 }
 
 fn check_auto_hibernate(minutes: u32) -> ApiResult<()> {

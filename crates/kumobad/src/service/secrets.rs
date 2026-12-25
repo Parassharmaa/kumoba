@@ -4,9 +4,9 @@ use kumoba::{
     EgressEndpoint, HttpConnectPolicy, Network, Sandbox, SecretChange, SecretId, SecretStore,
     SecretValue,
 };
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::{collections::BTreeMap, sync::Arc};
 
 type StagedSecret = (String, HttpConnectPolicy, SecretValue, Vec<String>);
 
@@ -166,18 +166,19 @@ impl Service {
                 log("secret_delete_failed", id, Some(error.into()));
             }
         }
-        *entry.secrets.lock().expect("secrets lock") = next;
+        *entry.secrets.lock().expect("secrets lock") = next.clone();
+        self.entries
+            .write()
+            .await
+            .replace_secrets(id, &current, &next);
         Ok(bindings.into_keys().collect())
     }
 
     pub async fn delete_secrets(&self, names: &[String]) -> ApiResult<Vec<String>> {
-        let entries: Vec<(String, Arc<Entry>)> = self
-            .entries
-            .read()
-            .await
-            .iter()
-            .map(|(id, entry)| (id.clone(), entry.clone()))
-            .collect();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entries = self.entries.read().await.entries_with_secrets(names);
         let mut deleted = std::collections::BTreeSet::new();
         let holds = |entry: &Entry| {
             let secrets = entry.secrets.lock().expect("secrets lock");
@@ -212,12 +213,22 @@ impl Service {
                 .flat_map(|spec| spec.env_vars.iter().map(|name| (name.clone(), spec.secret)))
                 .collect();
             sandbox.update_secret_bindings(bindings).await?;
-            let mut secrets = entry.secrets.lock().expect("secrets lock");
-            for name in names {
-                if let Some((secret, _)) = secrets.remove(name) {
-                    self.store.delete(secret)?;
-                    deleted.insert(name.clone());
+            let mut removed_for_entry = Vec::new();
+            {
+                let mut secrets = entry.secrets.lock().expect("secrets lock");
+                for name in names {
+                    if let Some((secret, _)) = secrets.remove(name) {
+                        self.store.delete(secret)?;
+                        deleted.insert(name.clone());
+                        removed_for_entry.push(name.clone());
+                    }
                 }
+            }
+            if !removed_for_entry.is_empty() {
+                self.entries
+                    .write()
+                    .await
+                    .remove_secret_names(&id, &removed_for_entry);
             }
             log("secrets_deleted", &id, None);
         }
