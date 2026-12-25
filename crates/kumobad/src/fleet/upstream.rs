@@ -25,7 +25,8 @@ use tokio_rustls::TlsConnector;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IDLE_CONNECTIONS: usize = 16;
-const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(60);
+// Stay safely below kumobad's 30s server header_read_timeout.
+const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(20);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type PooledBody = UnsyncBoxBody<Bytes, BoxError>;
@@ -547,9 +548,15 @@ impl Upstream {
                 request.headers().clone(),
             )
         });
+        let can_reuse_idle = req_keep_alive && request.method().is_safe();
         let request = request.map(box_body);
 
-        let pooled = if req_keep_alive {
+        // RFC 9112 §9.8: only reuse idle pooled connections for safe methods
+        // that can be retried cleanly if the server asynchronously closed the
+        // socket, so non-idempotent calls (e.g. POST /v1/sandboxes) never
+        // falsely report `reached = true` (`mayExist` / `outcome_unknown`) on
+        // a dead or idle-closed peer.
+        let pooled = if can_reuse_idle {
             self.api.pool.checkout().await
         } else {
             None
@@ -875,16 +882,19 @@ mod tests {
             drop(s2);
             let _ = dropped_idle_2_tx.send(());
 
-            // Conn 3: serve POST #1, then accept POST #2 on the SAME reused connection and drop.
+            // Conn 3: serve POST /once on a fresh connection (never reuses idle s2).
             let (mut s3, _) = listener.accept().await.unwrap();
             assert!(read_http_head(&mut s3).await.starts_with("POST /once "));
             post_count_srv.fetch_add(1, Ordering::SeqCst);
             s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"step\": 3}")
                 .await
                 .unwrap();
-            assert!(read_http_head(&mut s3).await.starts_with("POST /drop "));
+
+            // Conn 4: accept POST /drop on a fresh connection and drop after reading.
+            let (mut s4, _) = listener.accept().await.unwrap();
+            assert!(read_http_head(&mut s4).await.starts_with("POST /drop "));
             post_count_srv.fetch_add(1, Ordering::SeqCst);
-            drop(s3);
+            drop(s4);
         });
 
         let upstream = Upstream::new(
@@ -911,9 +921,9 @@ mod tests {
             .unwrap();
         assert_eq!((st, val["step"].as_i64()), (200, Some(2)));
 
+        // Even with zero delay after the idle socket drops, POST dials fresh and succeeds once.
         drop_idle_2_tx.send(()).unwrap();
         dropped_idle_2_rx.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
         let (st, val) = upstream
             .json(hyper::Method::POST, "/once", None, Duration::from_secs(5))
             .await
@@ -931,6 +941,58 @@ mod tests {
         );
         assert_eq!(post_count.load(Ordering::SeqCst), 2);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_after_stopped_host_never_reports_reached_on_stale_pool_socket() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            assert!(read_http_head(&mut s1).await.starts_with("GET /health "));
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            // Keep the idle connection open until stop_tx fires, then drop both
+            // the idle socket and the listener simultaneously (no delay).
+            let _ = stop_rx.await;
+            drop(s1);
+            drop(listener);
+        });
+
+        let upstream = Upstream::new(
+            "stop-test",
+            &format!("http://127.0.0.1:{port}"),
+            None,
+            &Credentials {
+                token: "tok".into(),
+                ..Credentials::default()
+            },
+        )
+        .unwrap();
+
+        let (st, _) = upstream
+            .json(hyper::Method::GET, "/health", None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+
+        // Immediately issue a non-idempotent POST with zero sleep: must dial fresh,
+        // get connection refused, and report reached=false (never mayExist).
+        let req = Request::post("/v1/sandboxes")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap();
+        let failure = upstream.send_tracked(req).await.err().unwrap();
+        assert!(
+            !failure.reached,
+            "POST to a stopped host must not report reached=true via a stale idle socket"
+        );
     }
 
     #[tokio::test]

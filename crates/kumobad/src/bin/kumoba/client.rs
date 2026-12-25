@@ -161,7 +161,8 @@ fn request_body(payload: crate::args::Payload) -> Result<(RequestBody, Option<u6
 }
 
 const MAX_IDLE_CONNECTIONS: usize = 16;
-const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(60);
+// Stay safely below kumobad's 30s server header_read_timeout.
+const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(20);
 
 struct IdleConnection {
     host: String,
@@ -490,14 +491,14 @@ impl Connection {
         path: &str,
         body: Option<(&'static str, crate::args::Payload)>,
     ) -> Result<Response<Incoming>, Failure> {
+        let empty_get = method == "GET" && body.is_none();
         let (mut host, mut sender, reused) =
-            if let Some((host, sender)) = self.pool.checkout().await {
+            if empty_get && let Some((host, sender)) = self.pool.checkout().await {
                 (host, sender, true)
             } else {
                 let (host, sender) = self.connect().await?;
                 (host, sender, false)
             };
-        let empty_get = method == "GET" && body.is_none();
         let mut request = Request::builder()
             .method(method)
             .uri(path)
@@ -1334,16 +1335,19 @@ mod tests {
             drop(s2);
             let _ = dropped_2_tx.send(());
 
-            // Conn 3: serve POST /once, then read POST /drop on the reused socket and hang up.
+            // Conn 3: serve POST /once on a fresh connection (never reuses idle s2).
             let (mut s3, _) = listener.accept().await.unwrap();
             assert!(read_head(&mut s3).await.starts_with("POST /once "));
             post_count_srv.fetch_add(1, Ordering::SeqCst);
             s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .await
                 .unwrap();
-            assert!(read_head(&mut s3).await.starts_with("POST /drop "));
+
+            // Conn 4: read POST /drop on a fresh connection and hang up.
+            let (mut s4, _) = listener.accept().await.unwrap();
+            assert!(read_head(&mut s4).await.starts_with("POST /drop "));
             post_count_srv.fetch_add(1, Ordering::SeqCst);
-            drop(s3);
+            drop(s4);
         });
 
         let client = connection(&url, &[]).unwrap();
@@ -1362,16 +1366,14 @@ mod tests {
         let _ = super::read_all(r3, 1024).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
-        // Server drops idle Conn 2 and lets FIN settle before POST /once -> dials fresh, succeeds once.
+        // Even with zero delay after Conn 2 drops, POST /once dials fresh and succeeds once.
         drop_2_tx.send(()).unwrap();
         dropped_2_rx.await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let r4 = client.send("POST", "/once", None).await.unwrap();
         let _ = super::read_all(r4, 1024).await.unwrap();
         assert_eq!(post_count.load(Ordering::SeqCst), 1);
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
-        // POST /drop on reused Conn 3 where server drops after reading -> outcome_unknown, NO duplicate.
+        // POST /drop where server drops after reading -> outcome_unknown, NO duplicate.
         let err = client.send("POST", "/drop", None).await.unwrap_err();
         assert_eq!(err.reason.as_deref(), Some("outcome_unknown"));
         assert_eq!(post_count.load(Ordering::SeqCst), 2);
