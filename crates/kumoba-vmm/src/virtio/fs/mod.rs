@@ -11,7 +11,7 @@ use crate::{
     Result, VmmError,
     virtio::{
         VIRTIO_F_VERSION_1,
-        descriptor::append_guest_bytes,
+        descriptor::append_guest_descriptors,
         device_id,
         mmio::{InterruptTrigger, VirtioDevice},
         queue::DescriptorWalkBudget,
@@ -138,8 +138,8 @@ mod server {
         LINUX_O_WRONLY, MAX_READ_BYTES, MAX_WRITE_BYTES, MountIdentity, Path, PathBuf, Result,
         SavedHandle, SavedInode, VirtioFsSnapshot, VmmError, WorkerMsg, batch_forget_entries,
         confine::{
-            file_identity, open_pinned_root, openat2_beneath, restrict_thread_landlock_abi3,
-            statx_fd,
+            file_identity, file_identity_from_statx, open_pinned_root, openat2_beneath,
+            restrict_thread_landlock_abi3, statx_fd,
         },
         dirent_aligned_len, direntplus_aligned_len, encode_attr_out, encode_dirent,
         encode_entry_out, encode_init_out, encode_open_out, encode_reply, is_safe_relative_path,
@@ -148,10 +148,11 @@ mod server {
     };
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
+    const FUSE_GETATTR_FH: u32 = 1 << 0;
+
     struct InodeEntry {
         rel_path: String,
         identity: FileIdentity,
-        path_fd: OwnedFd,
         refcount: InodeRefCount,
         is_dir: bool,
     }
@@ -161,6 +162,7 @@ mod server {
         nodeid: u64,
         open_flags: u32,
         is_dir: bool,
+        dir_entries: Option<Vec<DirEntryInfo>>,
     }
 
     struct DirEntryInfo {
@@ -279,6 +281,66 @@ mod server {
             }
         }
 
+        #[cfg(test)]
+        pub(super) fn start_unconfined_for_test(
+            tag: String,
+            source: PathBuf,
+            mount_id: MountIdentity,
+            read_only: bool,
+        ) -> Result<StartShareResult> {
+            let (tx, rx) = mpsc::channel::<WorkerMsg>();
+            let (reply_tx, reply_rx) = mpsc::channel::<Option<Vec<u8>>>();
+            let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
+            let thread_name = format!("kumoba-fs-test-{tag}");
+            let handle = std::thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || {
+                    let init = || -> Result<Self> {
+                        let root_fd = open_pinned_root(&source, &mount_id)?;
+                        let root_identity = file_identity(root_fd.as_raw_fd())?;
+                        let mut server = Self {
+                            tag,
+                            read_only,
+                            root_fd,
+                            root_identity,
+                            inodes: HashMap::new(),
+                            path_to_nodeid: HashMap::new(),
+                            handles: HashMap::new(),
+                            next_nodeid: FUSE_ROOT_ID + 1,
+                            next_fh: 1,
+                        };
+                        server.reset_tables();
+                        Ok(server)
+                    };
+                    let server = match init() {
+                        Ok(s) => {
+                            let _ = init_tx.send(Ok(()));
+                            s
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    server.run_loop(&rx, &reply_tx);
+                })
+                .map_err(VmmError::Io)?;
+
+            match init_rx.recv() {
+                Ok(Ok(())) => Ok((tx, reply_rx, handle)),
+                Ok(Err(e)) => {
+                    let _ = handle.join();
+                    Err(e)
+                }
+                Err(_) => {
+                    let _ = handle.join();
+                    Err(VmmError::Hypervisor(
+                        "virtio-fs test worker exited during initialization".into(),
+                    ))
+                }
+            }
+        }
+
         fn init_confined(
             tag: String,
             source: &Path,
@@ -299,21 +361,19 @@ mod server {
                 next_nodeid: FUSE_ROOT_ID + 1,
                 next_fh: 1,
             };
-            server.reset_tables()?;
+            server.reset_tables();
             Ok(server)
         }
 
-        fn reset_tables(&mut self) -> Result<()> {
+        fn reset_tables(&mut self) {
             self.handles.clear();
             self.inodes.clear();
             self.path_to_nodeid.clear();
-            let root_dup = dup_fd(self.root_fd.as_raw_fd())?;
             self.inodes.insert(
                 FUSE_ROOT_ID,
                 InodeEntry {
                     rel_path: String::new(),
                     identity: self.root_identity,
-                    path_fd: root_dup,
                     refcount: InodeRefCount::new(FUSE_ROOT_ID),
                     is_dir: true,
                 },
@@ -321,7 +381,6 @@ mod server {
             self.path_to_nodeid.insert(String::new(), FUSE_ROOT_ID);
             self.next_nodeid = FUSE_ROOT_ID + 1;
             self.next_fh = 1;
-            Ok(())
         }
 
         fn run_loop(
@@ -342,7 +401,7 @@ mod server {
                         let _ = reply.send(self.restore_snapshot(&snap));
                     }
                     WorkerMsg::Reset { reply } => {
-                        let _ = self.reset_tables();
+                        self.reset_tables();
                         let _ = reply.send(());
                     }
                     WorkerMsg::Shutdown => break,
@@ -350,14 +409,15 @@ mod server {
             }
         }
 
-        fn open_path_fd(&self, rel_path: &str) -> std::io::Result<OwnedFd> {
-            if rel_path.is_empty() {
-                return dup_fd(self.root_fd.as_raw_fd());
-            }
+        /// Opens `rel_path` transiently beneath `dir_fd` using `openat2_beneath`
+        /// (`O_PATH | O_NOFOLLOW`), rejects symlinks with `ELOOP`, returns its
+        /// `statx`, and immediately closes the temporary descriptor so the FUSE
+        /// inode table never leaks per-inode file descriptors.
+        fn stat_beneath(dir_fd: RawFd, rel_path: &str) -> std::io::Result<libc::statx> {
             let cpath = CString::new(rel_path)
                 .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
             let flags = u64::try_from(libc::O_PATH | libc::O_NOFOLLOW).unwrap_or(0);
-            let fd = openat2_beneath(self.root_fd.as_raw_fd(), &cpath, flags, 0)?;
+            let fd = openat2_beneath(dir_fd, &cpath, flags, 0)?;
             // `openat2(O_PATH | O_NOFOLLOW)` opens a final-component symlink
             // itself without following it; explicitly reject symlinks so they
             // never enter the FUSE inode table or bypass confinement.
@@ -365,7 +425,14 @@ mod server {
             if (u32::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFLNK {
                 return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
             }
-            Ok(fd)
+            Ok(stx)
+        }
+
+        fn stat_rel_path(&self, rel_path: &str) -> std::io::Result<libc::statx> {
+            if rel_path.is_empty() {
+                return statx_fd(self.root_fd.as_raw_fd());
+            }
+            Self::stat_beneath(self.root_fd.as_raw_fd(), rel_path)
         }
 
         fn open_dir_fd(&self, rel_path: &str) -> std::io::Result<OwnedFd> {
@@ -379,13 +446,8 @@ mod server {
             openat2_beneath(self.root_fd.as_raw_fd(), &cpath, flags, 0)
         }
 
-        fn register_inode(
-            &mut self,
-            rel_path: String,
-            path_fd: OwnedFd,
-            stx: &libc::statx,
-        ) -> std::io::Result<(u64, FuseAttr)> {
-            let identity = file_identity(path_fd.as_raw_fd())?;
+        fn register_inode(&mut self, rel_path: String, stx: &libc::statx) -> (u64, FuseAttr) {
+            let identity = file_identity_from_statx(stx);
             let is_dir = (u32::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFDIR;
             let attr = FuseAttr::from_statx(stx);
 
@@ -394,8 +456,7 @@ mod server {
                 && entry.identity == identity
             {
                 entry.refcount.inc();
-                entry.path_fd = path_fd;
-                return Ok((existing_id, attr));
+                return (existing_id, attr);
             }
 
             let nodeid = self.next_nodeid;
@@ -406,12 +467,11 @@ mod server {
                 InodeEntry {
                     rel_path,
                     identity,
-                    path_fd,
                     refcount: InodeRefCount::new(nodeid),
                     is_dir,
                 },
             );
-            Ok((nodeid, attr))
+            (nodeid, attr)
         }
 
         fn capture_snapshot(&self) -> Result<VirtioFsSnapshot> {
@@ -420,13 +480,13 @@ mod server {
                 // Verify every live inode STILL resolves beneath root_fd to the
                 // exact same host identity before snapshotting (if moved/deleted
                 // outside the share, fail capture so rollback keeps live fds).
-                let check_fd = self.open_path_fd(&entry.rel_path).map_err(|e| {
+                let stx = self.stat_rel_path(&entry.rel_path).map_err(|e| {
                     VmmError::InvalidConfig(format!(
                         "virtio-fs {} cannot pin {:?} during snapshot: {e}",
                         self.tag, entry.rel_path
                     ))
                 })?;
-                let current_id = file_identity(check_fd.as_raw_fd())?;
+                let current_id = file_identity_from_statx(&stx);
                 if current_id != entry.identity {
                     return Err(VmmError::InvalidConfig(format!(
                         "virtio-fs {} file identity changed for {:?} during snapshot",
@@ -520,6 +580,7 @@ mod server {
                         nodeid: saved.nodeid,
                         open_flags: saved.open_flags,
                         is_dir: saved.is_dir,
+                        dir_entries: None,
                     },
                 );
             }
@@ -547,20 +608,19 @@ mod server {
                         "virtio-fs snapshot root inode must have empty relative path".into(),
                     ));
                 }
-                let fd = self.open_path_fd(&saved.rel_path).map_err(|e| {
+                let stx = self.stat_rel_path(&saved.rel_path).map_err(|e| {
                     VmmError::InvalidConfig(format!(
                         "virtio-fs {} cannot reopen saved inode {:?}: {e}",
                         self.tag, saved.rel_path
                     ))
                 })?;
-                let actual = file_identity(fd.as_raw_fd())?;
+                let actual = file_identity_from_statx(&stx);
                 if actual != saved.identity {
                     return Err(VmmError::InvalidConfig(format!(
                         "virtio-fs {} saved file identity changed for {:?}",
                         self.tag, saved.rel_path
                     )));
                 }
-                let stx = statx_fd(fd.as_raw_fd())?;
                 let is_dir = (u32::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFDIR;
                 if is_dir != saved.is_dir {
                     return Err(VmmError::InvalidConfig(format!(
@@ -574,7 +634,6 @@ mod server {
                     InodeEntry {
                         rel_path: saved.rel_path.clone(),
                         identity: saved.identity,
-                        path_fd: fd,
                         refcount: InodeRefCount {
                             nodeid: saved.nodeid,
                             lookups: saved.lookups.max(1),
@@ -630,7 +689,7 @@ mod server {
                 FUSE_INIT => Self::op_init(hdr.unique, body),
                 FUSE_DESTROY | FUSE_FLUSH => encode_reply(hdr.unique, 0, &[]),
                 FUSE_LOOKUP => self.op_lookup(hdr, body),
-                FUSE_GETATTR => self.op_getattr(hdr),
+                FUSE_GETATTR => self.op_getattr(hdr, body),
                 FUSE_SETATTR => self.op_setattr(hdr, body),
                 FUSE_OPEN => self.op_open(hdr, body),
                 FUSE_CREATE => self.op_create(hdr, body),
@@ -693,29 +752,41 @@ mod server {
                 return encode_reply(hdr.unique, -libc::ENOENT, &[]);
             };
             let child_rel = join_rel(&parent_rel, name);
-            let path_fd = match self.open_path_fd(&child_rel) {
-                Ok(fd) => fd,
-                Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
-            };
-            let stx = match statx_fd(path_fd.as_raw_fd()) {
+            let stx = match self.stat_rel_path(&child_rel) {
                 Ok(s) => s,
                 Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
             };
-            match self.register_inode(child_rel, path_fd, &stx) {
-                Ok((nodeid, attr)) => {
-                    let mut out = Vec::with_capacity(128);
-                    encode_entry_out(nodeid, 0, &attr, &mut out);
-                    encode_reply(hdr.unique, 0, &out)
-                }
-                Err(e) => encode_reply(hdr.unique, io_errno(&e), &[]),
-            }
+            let (nodeid, attr) = self.register_inode(child_rel, &stx);
+            let mut out = Vec::with_capacity(128);
+            encode_entry_out(nodeid, 0, &attr, &mut out);
+            encode_reply(hdr.unique, 0, &out)
         }
 
-        fn op_getattr(&self, hdr: FuseInHeader) -> Vec<u8> {
+        fn op_getattr(&self, hdr: FuseInHeader, body: &[u8]) -> Vec<u8> {
             let Some(entry) = self.inodes.get(&hdr.nodeid) else {
                 return encode_reply(hdr.unique, -libc::ENOENT, &[]);
             };
-            let stx = match statx_fd(entry.path_fd.as_raw_fd()) {
+            let getattr_flags = read_u32(body, 0).unwrap_or(0);
+            let stx = if (getattr_flags & FUSE_GETATTR_FH) != 0
+                && let Some(fh) = read_u64(body, 8)
+                && let Some(handle) = self.handles.get(&fh)
+            {
+                statx_fd(handle.fd.as_raw_fd())
+            } else {
+                match self.stat_rel_path(&entry.rel_path) {
+                    Ok(s) => Ok(s),
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                        if let Some(handle) = self.handles.values().find(|h| h.nodeid == hdr.nodeid)
+                        {
+                            statx_fd(handle.fd.as_raw_fd())
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            let stx = match stx {
                 Ok(s) => s,
                 Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
             };
@@ -879,6 +950,7 @@ mod server {
                     nodeid: hdr.nodeid,
                     open_flags: flags,
                     is_dir: false,
+                    dir_entries: None,
                 },
             );
             let mut out = Vec::with_capacity(16);
@@ -920,14 +992,7 @@ mod server {
                 Ok(s) => s,
                 Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
             };
-            let path_fd = match self.open_path_fd(&child_rel) {
-                Ok(pfd) => pfd,
-                Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
-            };
-            let (nodeid, attr) = match self.register_inode(child_rel, path_fd, &stx) {
-                Ok(v) => v,
-                Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
-            };
+            let (nodeid, attr) = self.register_inode(child_rel, &stx);
             let fh = self.next_fh;
             self.next_fh = self.next_fh.saturating_add(1);
             self.handles.insert(
@@ -937,6 +1002,7 @@ mod server {
                     nodeid,
                     open_flags: flags,
                     is_dir: false,
+                    dir_entries: None,
                 },
             );
             let mut out = Vec::with_capacity(144);
@@ -1055,6 +1121,7 @@ mod server {
                     nodeid: hdr.nodeid,
                     open_flags: flags,
                     is_dir: true,
+                    dir_entries: None,
                 },
             );
             let mut out = Vec::with_capacity(16);
@@ -1110,19 +1177,29 @@ mod server {
                 return encode_reply(hdr.unique, -libc::EINVAL, &[]);
             };
             let max_bytes = usize::try_from(size).unwrap_or(0).min(MAX_READ_BYTES);
-            let Some((dir_fd, parent_rel)) = self.handles.get(&fh).and_then(|h| {
-                self.inodes
-                    .get(&h.nodeid)
-                    .map(|i| (h.fd.as_raw_fd(), i.rel_path.clone()))
-            }) else {
+            let Some((dir_fd, parent_rel, cached_entries)) =
+                self.handles.get_mut(&fh).and_then(|h| {
+                    self.inodes.get(&h.nodeid).map(|i| {
+                        let cached = if offset == 0 {
+                            None
+                        } else {
+                            h.dir_entries.take()
+                        };
+                        (h.fd.as_raw_fd(), i.rel_path.clone(), cached)
+                    })
+                })
+            else {
                 return encode_reply(hdr.unique, -libc::EBADF, &[]);
             };
-            let entries = match Self::read_dir_entries(dir_fd) {
-                Ok(e) => e,
-                Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
+            let entries = match cached_entries {
+                Some(e) => e,
+                None => match Self::read_dir_entries(dir_fd) {
+                    Ok(e) => e,
+                    Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
+                },
             };
             let start = usize::try_from(offset).unwrap_or(entries.len());
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(max_bytes.min(16 * 1024));
             for (idx, item) in entries.iter().enumerate().skip(start) {
                 let next_off = u64::try_from(idx + 1).unwrap_or(u64::MAX);
                 if plus {
@@ -1141,11 +1218,9 @@ mod server {
                     } else if is_safe_single_component(&item.name)
                         && let Ok(name_str) = std::str::from_utf8(&item.name)
                     {
-                        let child_rel = join_rel(&parent_rel, name_str);
-                        if let Ok(pfd) = self.open_path_fd(&child_rel)
-                            && let Ok(stx) = statx_fd(pfd.as_raw_fd())
-                            && let Ok((nodeid, attr)) = self.register_inode(child_rel, pfd, &stx)
-                        {
+                        if let Ok(stx) = Self::stat_beneath(dir_fd, name_str) {
+                            let child_rel = join_rel(&parent_rel, name_str);
+                            let (nodeid, attr) = self.register_inode(child_rel, &stx);
                             encode_entry_out(nodeid, 0, &attr, &mut out);
                             encode_dirent(item.ino, next_off, item.typ, &item.name, &mut out);
                         } else {
@@ -1166,6 +1241,9 @@ mod server {
                     }
                     encode_dirent(item.ino, next_off, item.typ, &item.name, &mut out);
                 }
+            }
+            if let Some(h) = self.handles.get_mut(&fh) {
+                h.dir_entries = Some(entries);
             }
             encode_reply(hdr.unique, 0, &out)
         }
@@ -1195,23 +1273,15 @@ mod server {
             if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), cname.as_ptr(), mode & 0o7777) } < 0 {
                 return encode_reply(hdr.unique, io_errno(&std::io::Error::last_os_error()), &[]);
             }
-            let child_rel = join_rel(&parent_rel, name);
-            let path_fd = match self.open_path_fd(&child_rel) {
-                Ok(fd) => fd,
-                Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
-            };
-            let stx = match statx_fd(path_fd.as_raw_fd()) {
+            let stx = match Self::stat_beneath(parent_fd.as_raw_fd(), name) {
                 Ok(s) => s,
                 Err(e) => return encode_reply(hdr.unique, io_errno(&e), &[]),
             };
-            match self.register_inode(child_rel, path_fd, &stx) {
-                Ok((nodeid, attr)) => {
-                    let mut out = Vec::with_capacity(128);
-                    encode_entry_out(nodeid, 0, &attr, &mut out);
-                    encode_reply(hdr.unique, 0, &out)
-                }
-                Err(e) => encode_reply(hdr.unique, io_errno(&e), &[]),
-            }
+            let child_rel = join_rel(&parent_rel, name);
+            let (nodeid, attr) = self.register_inode(child_rel, &stx);
+            let mut out = Vec::with_capacity(128);
+            encode_entry_out(nodeid, 0, &attr, &mut out);
+            encode_reply(hdr.unique, 0, &out)
         }
 
         fn op_unlink(&mut self, hdr: FuseInHeader, body: &[u8], is_dir: bool) -> Vec<u8> {
@@ -1300,21 +1370,31 @@ mod server {
             // Update tracked relative paths so snapshots remain accurate after rename.
             let old_rel = join_rel(&old_parent_rel, old_name);
             let new_rel = join_rel(&new_parent_rel, new_name);
-            let old_prefix = format!("{old_rel}/");
-            let mut updated = Vec::new();
-            for (&nid, entry) in &mut self.inodes {
-                if entry.rel_path == old_rel {
-                    updated.push((entry.rel_path.clone(), new_rel.clone(), nid));
-                    entry.rel_path.clone_from(&new_rel);
-                } else if let Some(suffix) = entry.rel_path.strip_prefix(&old_prefix) {
-                    let next = format!("{new_rel}/{suffix}");
-                    updated.push((entry.rel_path.clone(), next.clone(), nid));
-                    entry.rel_path = next;
+            if let Some(&nid) = self.path_to_nodeid.get(&old_rel)
+                && let Some(entry) = self.inodes.get_mut(&nid)
+                && !entry.is_dir
+            {
+                // Non-directory entries cannot have descendant paths in `self.inodes`.
+                entry.rel_path.clone_from(&new_rel);
+                self.path_to_nodeid.remove(&old_rel);
+                self.path_to_nodeid.insert(new_rel, nid);
+            } else {
+                let old_prefix = format!("{old_rel}/");
+                let mut updated = Vec::new();
+                for (&nid, entry) in &mut self.inodes {
+                    if entry.rel_path == old_rel {
+                        updated.push((entry.rel_path.clone(), new_rel.clone(), nid));
+                        entry.rel_path.clone_from(&new_rel);
+                    } else if let Some(suffix) = entry.rel_path.strip_prefix(&old_prefix) {
+                        let next = format!("{new_rel}/{suffix}");
+                        updated.push((entry.rel_path.clone(), next.clone(), nid));
+                        entry.rel_path = next;
+                    }
                 }
-            }
-            for (old_p, new_p, nid) in updated {
-                self.path_to_nodeid.remove(&old_p);
-                self.path_to_nodeid.insert(new_p, nid);
+                for (old_p, new_p, nid) in updated {
+                    self.path_to_nodeid.remove(&old_p);
+                    self.path_to_nodeid.insert(new_p, nid);
+                }
             }
             encode_reply(hdr.unique, 0, &[])
         }
@@ -1458,6 +1538,35 @@ impl VirtioFs {
         })
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn open_for_test(
+        tag: String,
+        source: PathBuf,
+        mount_id: MountIdentity,
+        read_only: bool,
+    ) -> Result<Self> {
+        match Self::open_confined(tag.clone(), source.clone(), mount_id.clone(), read_only) {
+            Ok(fs) => Ok(fs),
+            Err(VmmError::Hypervisor(msg)) if msg.contains("landlock") => {
+                let (tx, fuse_reply, worker) = server::ShareServer::start_unconfined_for_test(
+                    tag.clone(),
+                    source,
+                    mount_id,
+                    read_only,
+                )?;
+                Ok(Self {
+                    tag,
+                    tx,
+                    fuse_reply,
+                    worker: Some(worker),
+                    paused: false,
+                    active: None,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn dispatch_fuse(&self, req: Vec<u8>) -> Option<Vec<u8>> {
         if self.tx.send(WorkerMsg::FuseRequest { req }).is_err() {
             return None;
@@ -1549,21 +1658,8 @@ impl VirtioDevice for VirtioFs {
         let interrupt = Arc::clone(&active.interrupt);
         for (head, descs) in chains {
             let mut req = Vec::new();
-            let mut valid = true;
-            for &(addr, len, write_only) in &descs {
-                if !write_only
-                    && !append_guest_bytes(
-                        mem.as_ref(),
-                        &mut req,
-                        addr,
-                        len,
-                        MAX_REQUEST_CHAIN_BYTES,
-                    )
-                {
-                    valid = false;
-                    break;
-                }
-            }
+            let valid =
+                append_guest_descriptors(mem.as_ref(), &mut req, &descs, MAX_REQUEST_CHAIN_BYTES);
             let mut written: u32 = 0;
             if let Some(resp) = valid.then(|| self.dispatch_fuse(req)).flatten() {
                 let mut rem = resp.as_slice();
@@ -1769,12 +1865,8 @@ mod tests {
         std::os::unix::fs::symlink(root.join("outside.txt"), share.join("escape")).unwrap();
 
         let id = dir_identity(&share);
-        let fs = match VirtioFs::open_confined("kumoba-0".into(), share.clone(), id.clone(), false)
-        {
-            Ok(fs) => fs,
-            Err(VmmError::Hypervisor(msg)) if msg.contains("landlock") => return,
-            Err(e) => panic!("open_confined failed: {e}"),
-        };
+        let fs = VirtioFs::open_for_test("kumoba-0".into(), share.clone(), id.clone(), false)
+            .expect("open_for_test failed");
 
         // Config space exposes tag at 0..36 and num_request_queues=1 at 36..40.
         let mut tag_buf = [0u8; 36];
@@ -1830,7 +1922,7 @@ mod tests {
         // Snapshot, restore into a fresh VirtioFs instance, and read using restored fh.
         let snap = fs.snapshot_device_state().unwrap();
         let mut restored =
-            VirtioFs::open_confined("kumoba-0".into(), share.clone(), id, false).unwrap();
+            VirtioFs::open_for_test("kumoba-0".into(), share.clone(), id, false).unwrap();
         restored.validate_and_stage_restore(&snap).unwrap();
 
         let mut read_body = Vec::new();
@@ -1851,10 +1943,177 @@ mod tests {
 
         // Read-only share rejects mutating opcodes with EROFS.
         let ro_id = dir_identity(&share);
-        let ro_fs = VirtioFs::open_confined("kumoba-0".into(), share, ro_id, true).unwrap();
+        let ro_fs = VirtioFs::open_for_test("kumoba-0".into(), share, ro_id, true).unwrap();
         let resp = ro_fs
             .dispatch_fuse(make_req(FUSE_UNLINK, 7, FUSE_ROOT_ID, b"hello.txt\0"))
             .unwrap();
         assert_eq!(parse_errno(&resp), -libc::EROFS);
+    }
+
+    fn drain_readdir(
+        fs: &VirtioFs,
+        fh: u64,
+        plus: bool,
+        page_size: u32,
+        unique: &mut u64,
+    ) -> (Vec<(u64, Vec<u8>)>, usize) {
+        let mut offset = 0u64;
+        let mut pages = 0usize;
+        let mut out = Vec::new();
+        loop {
+            let mut body = Vec::with_capacity(40);
+            body.extend_from_slice(&fh.to_le_bytes());
+            body.extend_from_slice(&offset.to_le_bytes());
+            body.extend_from_slice(&page_size.to_le_bytes());
+            body.extend_from_slice(&[0u8; 20]);
+            *unique += 1;
+            let resp = fs
+                .dispatch_fuse(make_req(
+                    if plus { FUSE_READDIRPLUS } else { FUSE_READDIR },
+                    *unique,
+                    FUSE_ROOT_ID,
+                    &body,
+                ))
+                .unwrap();
+            assert_eq!(parse_errno(&resp), 0);
+            let payload = &resp[16..];
+            if payload.is_empty() {
+                break;
+            }
+            pages += 1;
+            let mut pos = 0usize;
+            while pos < payload.len() {
+                let nodeid = if plus {
+                    let nid = read_u64(payload, pos).unwrap();
+                    pos += 128;
+                    nid
+                } else {
+                    0
+                };
+                let off = read_u64(payload, pos + 8).unwrap();
+                let namelen = usize::try_from(read_u32(payload, pos + 16).unwrap()).unwrap();
+                let name = payload[pos + 24..pos + 24 + namelen].to_vec();
+                pos += dirent_aligned_len(namelen);
+                offset = off;
+                out.push((nodeid, name));
+            }
+        }
+        (out, pages)
+    }
+
+    struct NofileGuard(libc::rlimit);
+    impl Drop for NofileGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restoring original process RLIMIT_NOFILE.
+            unsafe {
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &raw const self.0);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn readdir_caches_snapshot_refreshes_on_rewind_and_survives_low_nofile() {
+        const FILE_COUNT: usize = 1_500;
+        let unique = format!(
+            "kumoba-vmm-fs-nofile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&base).unwrap();
+        let _guard = TempDirGuard(base.clone());
+        let root = std::fs::canonicalize(&base).unwrap();
+        let share = root.join("share");
+        std::fs::create_dir(&share).unwrap();
+        for i in 0..FILE_COUNT {
+            std::fs::File::create(share.join(format!("entry_{i:04}.txt"))).unwrap();
+        }
+        std::fs::write(root.join("outside.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.txt"), share.join("escape")).unwrap();
+
+        let mut orig_rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: Querying process RLIMIT_NOFILE into valid struct.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut orig_rl) };
+        assert_eq!(rc, 0);
+        let _rl_guard = NofileGuard(orig_rl);
+        let low_rl = libc::rlimit {
+            rlim_cur: 1024.min(orig_rl.rlim_max),
+            rlim_max: orig_rl.rlim_max,
+        };
+        // SAFETY: Temporarily lowering soft RLIMIT_NOFILE to 1024 to catch per-inode FD leaks.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const low_rl) };
+        assert_eq!(rc, 0);
+
+        let id = dir_identity(&share);
+        let fs = VirtioFs::open_for_test("nofile".into(), share.clone(), id.clone(), false)
+            .expect("open_for_test");
+        let mut u = 1u64;
+
+        // Open directory and paginate READDIRPLUS across all 1,500 files under RLIMIT_NOFILE=1024.
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_OPENDIR, u, FUSE_ROOT_ID, &[0u8; 8]))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+        let fh = read_u64(&resp, 16).unwrap();
+
+        let (entries, pages) = drain_readdir(&fs, fh, true, 4096, &mut u);
+        assert!(pages > 10);
+        let valid_files = entries
+            .iter()
+            .filter(|(nid, name)| *nid != 0 && name.starts_with(b"entry_"))
+            .count();
+        assert_eq!(valid_files, FILE_COUNT);
+        // Symlink inside share must have nodeid == 0 in READDIRPLUS and -ELOOP on LOOKUP.
+        let escape_entry = entries
+            .iter()
+            .find(|(_, name)| name == b"escape")
+            .expect("escape symlink dirent present");
+        assert_eq!(escape_entry.0, 0);
+        u += 1;
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_LOOKUP, u, FUSE_ROOT_ID, b"escape\0"))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), -libc::ELOOP);
+
+        // Creating a new file after the initial scan becomes visible after rewind (offset == 0).
+        std::fs::File::create(share.join("added_after_open.txt")).unwrap();
+        let (rewound, _) = drain_readdir(&fs, fh, false, 4096, &mut u);
+        assert!(
+            rewound
+                .iter()
+                .any(|(_, name)| name == b"added_after_open.txt")
+        );
+
+        // Non-directory rename updates inode path tracking for snapshot/restore.
+        let mut rename_body = Vec::new();
+        rename_body.extend_from_slice(&FUSE_ROOT_ID.to_le_bytes());
+        rename_body.extend_from_slice(b"entry_0000.txt\0");
+        rename_body.extend_from_slice(b"renamed_0000.txt\0");
+        u += 1;
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_RENAME, u, FUSE_ROOT_ID, &rename_body))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+
+        let mut rel = Vec::new();
+        rel.extend_from_slice(&fh.to_le_bytes());
+        rel.extend_from_slice(&[0u8; 16]);
+        u += 1;
+        let resp = fs
+            .dispatch_fuse(make_req(FUSE_RELEASEDIR, u, FUSE_ROOT_ID, &rel))
+            .unwrap();
+        assert_eq!(parse_errno(&resp), 0);
+
+        // Snapshot and restore >1,500 live inodes under RLIMIT_NOFILE=1024 without -EMFILE.
+        let snap = fs.snapshot_device_state().unwrap();
+        let mut restored = VirtioFs::open_for_test("nofile".into(), share, id, false).unwrap();
+        restored.validate_and_stage_restore(&snap).unwrap();
     }
 }
