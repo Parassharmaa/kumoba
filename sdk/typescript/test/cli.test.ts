@@ -88,6 +88,40 @@ describe("terminal frames", () => {
   it("rejects unknown frames", () => {
     expect(() => new FrameParser().push(Buffer.from([9, 0, 0, 0, 0]))).toThrow(/invalid/);
   });
+
+  it("parses multiple frames in one chunk, empty chunks, and large fragmented payloads", () => {
+    const large = Buffer.alloc(128 * 1024, 0x5a);
+    for (let i = 0; i < large.length; i += 257) large[i] = i & 0xff;
+    const frames = [
+      { type: "data", data: Buffer.alloc(0) },
+      { type: "data", data: Buffer.from("first") },
+      { type: "resize", rows: 24, cols: 80 },
+      { type: "data", data: large },
+      { type: "eof" },
+      { type: "exit", code: 42 },
+    ] as const;
+
+    // All frames in a single chunk
+    const combined = Buffer.concat(frames.map((frame) => encodeFrame(frame)));
+    expect(new FrameParser().push(combined)).toEqual(frames);
+
+    // Fragmented into 512-byte chunks with empty chunks interspersed
+    const fragmented = new FrameParser();
+    const out = [];
+    for (let off = 0; off < combined.length; off += 512) {
+      out.push(...fragmented.push(Buffer.alloc(0)));
+      out.push(...fragmented.push(combined.subarray(off, Math.min(off + 512, combined.length))));
+    }
+    expect(out).toEqual(frames);
+
+    // Rejects oversize frame even when header is split byte-by-byte
+    const oversize = Buffer.alloc(5);
+    oversize.writeUInt8(1, 0);
+    oversize.writeUInt32BE(1024 * 1024 + 1, 1);
+    const guard = new FrameParser();
+    for (let i = 0; i < 4; i += 1) expect(guard.push(oversize.subarray(i, i + 1))).toEqual([]);
+    expect(() => guard.push(oversize.subarray(4, 5))).toThrow(/too large/);
+  });
 });
 
 describe("argument parsing", () => {

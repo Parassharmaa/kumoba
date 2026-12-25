@@ -1,11 +1,16 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{Request, Response, body::Incoming};
+use hyper::{Request, Response, StatusCode, Version, body::Incoming};
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
-use std::path::PathBuf;
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio_rustls::TlsConnector;
 
 pub struct Failure {
@@ -155,8 +160,136 @@ fn request_body(payload: crate::args::Payload) -> Result<(RequestBody, Option<u6
     })
 }
 
+const MAX_IDLE_CONNECTIONS: usize = 16;
+const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(60);
+
+struct IdleConnection {
+    host: String,
+    sender: Sender,
+    returned_at: Instant,
+}
+
+#[derive(Default)]
+struct Pool {
+    idle: Mutex<VecDeque<IdleConnection>>,
+}
+
+impl Pool {
+    fn pop(&self) -> Option<(String, Sender)> {
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        while idle.front().is_some_and(|entry| {
+            now.saturating_duration_since(entry.returned_at) >= IDLE_CONNECTION_TTL
+        }) {
+            idle.pop_front();
+        }
+        while let Some(entry) = idle.pop_back() {
+            if !entry.sender.is_closed() {
+                return Some((entry.host, entry.sender));
+            }
+        }
+        None
+    }
+
+    async fn checkout(&self) -> Option<(String, Sender)> {
+        while let Some((host, mut sender)) = self.pop() {
+            if sender.is_ready() || sender.ready().await.is_ok() {
+                return Some((host, sender));
+            }
+        }
+        None
+    }
+
+    fn put(&self, host: String, sender: Sender) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        while idle.front().is_some_and(|entry| {
+            now.saturating_duration_since(entry.returned_at) >= IDLE_CONNECTION_TTL
+        }) {
+            idle.pop_front();
+        }
+        while idle.len() >= MAX_IDLE_CONNECTIONS {
+            idle.pop_front();
+        }
+        idle.push_back(IdleConnection {
+            host,
+            sender,
+            returned_at: now,
+        });
+    }
+
+    fn release(pool: Arc<Self>, host: String, mut sender: Sender) {
+        if sender.is_closed() {
+            return;
+        }
+        if sender.is_ready() {
+            pool.put(host, sender);
+            return;
+        }
+        tokio::spawn(async move {
+            if sender.ready().await.is_ok() {
+                pool.put(host, sender);
+            }
+        });
+    }
+}
+
+fn has_connection_token(headers: &hyper::HeaderMap, token: &str) -> bool {
+    headers
+        .get_all(hyper::header::CONNECTION)
+        .iter()
+        .any(|value| {
+            value.to_str().is_ok_and(|text| {
+                text.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+            })
+        })
+}
+
+fn is_response_keep_alive(
+    status: StatusCode,
+    version: Version,
+    headers: &hyper::HeaderMap,
+) -> bool {
+    version == Version::HTTP_11
+        && status != StatusCode::SWITCHING_PROTOCOLS
+        && status.is_success()
+        && !has_connection_token(headers, "close")
+        && !has_connection_token(headers, "upgrade")
+}
+
+fn is_stale_connection_error(error: &hyper::Error) -> bool {
+    if crate::dial::refused_by_tls(error) {
+        return false;
+    }
+    if error.is_closed() || error.is_incomplete_message() || error.is_canceled() {
+        return true;
+    }
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        })
+}
+
 pub struct Connection {
     endpoint: Endpoint,
+    pool: Arc<Pool>,
     token: String,
     pub display: String,
     pub token_source: String,
@@ -241,6 +374,7 @@ impl Connection {
         Ok(Self {
             display: shown_url(&url),
             endpoint,
+            pool: Arc::new(Pool::default()),
             token,
             token_source,
             home,
@@ -288,6 +422,7 @@ impl Connection {
                 let stream = tokio::net::TcpStream::connect(address)
                     .await
                     .map_err(unreachable)?;
+                let _ = stream.set_nodelay(true);
                 Ok((address.clone(), handshake(stream).await?))
             }
             Endpoint::Tls {
@@ -298,6 +433,7 @@ impl Connection {
                 let stream = tokio::net::TcpStream::connect(address)
                     .await
                     .map_err(unreachable)?;
+                let _ = stream.set_nodelay(true);
                 let stream = connector
                     .connect(name.clone(), stream)
                     .await
@@ -333,17 +469,39 @@ impl Connection {
         }
     }
 
+    fn build_empty_request(
+        &self,
+        method: &str,
+        path: &str,
+        host: &str,
+    ) -> Result<Request<RequestBody>, Failure> {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", host)
+            .header("authorization", format!("Bearer {}", self.token))
+            .body(full(Bytes::new()))
+            .map_err(|error| Failure::usage(error.to_string()))
+    }
+
     async fn send_once(
         &self,
         method: &str,
         path: &str,
         body: Option<(&'static str, crate::args::Payload)>,
     ) -> Result<Response<Incoming>, Failure> {
-        let (host, mut sender) = self.connect().await?;
+        let (mut host, mut sender, reused) =
+            if let Some((host, sender)) = self.pool.checkout().await {
+                (host, sender, true)
+            } else {
+                let (host, sender) = self.connect().await?;
+                (host, sender, false)
+            };
+        let empty_get = method == "GET" && body.is_none();
         let mut request = Request::builder()
             .method(method)
             .uri(path)
-            .header("host", host)
+            .header("host", &host)
             .header("authorization", format!("Bearer {}", self.token));
         let payload = match body {
             Some((content_type, payload)) => {
@@ -359,11 +517,37 @@ impl Connection {
         let request = request
             .body(payload)
             .map_err(|error| Failure::usage(error.to_string()))?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|error| self.closed(method, &error))?;
+        let response = match sender.try_send_request(request).await {
+            Ok(response) => response,
+            Err(mut failed) if reused => {
+                let unsent = failed.take_message();
+                let error = failed.into_error();
+                let stale_get = empty_get && unsent.is_none() && is_stale_connection_error(&error);
+                let retry_request = if let Some(original) = unsent {
+                    Some(original)
+                } else if stale_get {
+                    Some(self.build_empty_request(method, path, &host)?)
+                } else {
+                    None
+                };
+                if let Some(retry_request) = retry_request {
+                    let (fresh_host, fresh_sender) = self.connect().await?;
+                    host = fresh_host;
+                    sender = fresh_sender;
+                    sender
+                        .try_send_request(retry_request)
+                        .await
+                        .map_err(|failed| self.closed(method, &failed.into_error()))?
+                } else {
+                    return Err(self.closed(method, &error));
+                }
+            }
+            Err(failed) => return Err(self.closed(method, &failed.into_error())),
+        };
         if response.status().is_success() {
+            if is_response_keep_alive(response.status(), response.version(), response.headers()) {
+                Pool::release(self.pool.clone(), host, sender);
+            }
             return Ok(response);
         }
         let status = response.status().as_u16();
@@ -579,7 +763,7 @@ impl Connection {
             .send_request(request)
             .await
             .map_err(|error| self.closed("POST", &error))?;
-        if response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             return hyper::upgrade::on(response).await.map_err(|error| {
                 maybe_ran(
                     "POST",
@@ -735,6 +919,7 @@ mod tests {
         let env: HashMap<&str, OsString> = files.iter().cloned().collect();
         Ok(Connection {
             endpoint: endpoint(url, &|name: &str| env.get(name).cloned())?,
+            pool: Arc::new(super::Pool::default()),
             token: "token".into(),
             display: super::shown_url(url),
             token_source: "KUMOBA_TOKEN".into(),
@@ -1102,5 +1287,95 @@ mod tests {
         assert!(
             usage("ftp://x", &[]).is_some_and(|(_, text)| text.starts_with("KUMOBA_URL must be"))
         );
+    }
+
+    #[tokio::test]
+    async fn connection_reuses_keepalive_and_recovers_from_dropped_idle_sockets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let post_count_srv = post_count.clone();
+        let (drop_1_tx, drop_1_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drop_2_tx, drop_2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_2_tx, dropped_2_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            async fn read_head(stream: &mut tokio::net::TcpStream) -> String {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                String::from_utf8(head).unwrap()
+            }
+
+            // Conn 1: serve two sequential GETs on the SAME socket, then drop while idle.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            assert!(read_head(&mut s1).await.starts_with("GET /one "));
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            assert!(read_head(&mut s1).await.starts_with("GET /two "));
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            drop_1_rx.await.unwrap();
+            drop(s1);
+
+            // Conn 2: serve retried GET /three, then drop while idle before POST.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            assert!(read_head(&mut s2).await.starts_with("GET /three "));
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            drop_2_rx.await.unwrap();
+            drop(s2);
+            let _ = dropped_2_tx.send(());
+
+            // Conn 3: serve POST /once, then read POST /drop on the reused socket and hang up.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            assert!(read_head(&mut s3).await.starts_with("POST /once "));
+            post_count_srv.fetch_add(1, Ordering::SeqCst);
+            s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            assert!(read_head(&mut s3).await.starts_with("POST /drop "));
+            post_count_srv.fetch_add(1, Ordering::SeqCst);
+            drop(s3);
+        });
+
+        let client = connection(&url, &[]).unwrap();
+
+        let r1 = client.send("GET", "/one", None).await.unwrap();
+        let _ = super::read_all(r1, 1024).await.unwrap();
+        // Let the hyper connection task transition back to idle so /two reuses Conn 1.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let r2 = client.send("GET", "/two", None).await.unwrap();
+        let _ = super::read_all(r2, 1024).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Server drops idle Conn 1 right before GET /three -> must recover cleanly.
+        drop_1_tx.send(()).unwrap();
+        let r3 = client.send("GET", "/three", None).await.unwrap();
+        let _ = super::read_all(r3, 1024).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Server drops idle Conn 2 and lets FIN settle before POST /once -> dials fresh, succeeds once.
+        drop_2_tx.send(()).unwrap();
+        dropped_2_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let r4 = client.send("POST", "/once", None).await.unwrap();
+        let _ = super::read_all(r4, 1024).await.unwrap();
+        assert_eq!(post_count.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // POST /drop on reused Conn 3 where server drops after reading -> outcome_unknown, NO duplicate.
+        let err = client.send("POST", "/drop", None).await.unwrap_err();
+        assert_eq!(err.reason.as_deref(), Some("outcome_unknown"));
+        assert_eq!(post_count.load(Ordering::SeqCst), 2);
+
+        server.await.unwrap();
     }
 }

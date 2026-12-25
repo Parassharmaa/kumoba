@@ -1,11 +1,12 @@
 import {
   type ClientRequest,
+  Agent as HttpAgent,
   request as httpRequest,
   type IncomingHttpHeaders,
   type IncomingMessage,
   type RequestOptions,
 } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { type Duplex, Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -259,12 +260,14 @@ async function* watched(body: Body, source: { error?: unknown }): AsyncGenerator
 export class Http {
   readonly endpoint: Endpoint;
   private readonly display: string;
+  private readonly agent: HttpAgent | HttpsAgent | false;
 
   constructor(
     url: string,
     private readonly token: string,
     private readonly tls: TlsOptions = {},
-    private readonly forCli = false
+    private readonly forCli = false,
+    keepAlive = !forCli
   ) {
     this.endpoint = parseEndpoint(url);
     this.display = shownUrl(url);
@@ -275,16 +278,35 @@ export class Http {
         { code: "config_invalid" }
       );
     }
+    if (!keepAlive) {
+      this.agent = false;
+    } else if (isSecure(this.endpoint)) {
+      const { ca, cert, key } = this.tls;
+      this.agent = new HttpsAgent({
+        keepAlive: true,
+        maxSockets: 16,
+        ...(ca === undefined ? {} : { ca }),
+        ...(cert === undefined ? {} : { cert }),
+        ...(key === undefined ? {} : { key }),
+      });
+    } else {
+      this.agent = new HttpAgent({ keepAlive: true, maxSockets: 16 });
+    }
   }
 
-  private request(options: RequestOptions): ClientRequest {
+  close(): void {
+    if (this.agent !== false) this.agent.destroy();
+  }
+
+  private request(options: RequestOptions, unpooled = false): ClientRequest {
     const endpoint = this.endpoint;
-    const fresh = this.forCli ? { agent: false } : {};
+    const agent = unpooled ? false : this.agent;
     if ("socketPath" in endpoint) {
-      return httpRequest({ ...options, ...fresh, socketPath: endpoint.socketPath });
+      return httpRequest({ ...options, agent, socketPath: endpoint.socketPath });
     }
-    const target = { ...options, ...fresh, host: endpoint.host, port: endpoint.port };
+    const target = { ...options, agent, host: endpoint.host, port: endpoint.port };
     if (!endpoint.secure) return httpRequest(target);
+    if (agent !== false) return httpsRequest(target);
     const { ca, cert, key } = this.tls;
     return httpsRequest({
       ...target,
@@ -327,7 +349,7 @@ export class Http {
     }
   }
 
-  private async openOnce(init: HttpInit): Promise<IncomingMessage> {
+  private async openOnce(init: HttpInit, allowStaleRetry = true): Promise<IncomingMessage> {
     if (init.signal?.aborted) throw abortedError(init.signal);
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
     const payload = init.json === undefined ? undefined : Buffer.from(JSON.stringify(init.json));
@@ -341,20 +363,36 @@ export class Http {
       headers,
       ...(init.signal ? { signal: init.signal } : {}),
     };
-    const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      const outgoing = this.request(options);
-      const connected = connection(outgoing);
-      const source: { error?: unknown } = {};
-      const fail = (cause: unknown) => {
-        if (init.signal?.aborted) reject(abortedError(init.signal));
-        else if ("error" in source && cause === source.error) reject(cause);
-        else reject(this.sendFailure(cause, connected(), init.method, init.signal));
-      };
-      outgoing.on("response", resolve);
-      outgoing.on("error", fail);
-      if (init.body) pipeline(Readable.from(watched(init.body, source)), outgoing).catch(fail);
-      else outgoing.end(payload);
-    });
+    const canRetryStale = allowStaleRetry && init.method === "GET" && init.body === undefined;
+    let staleReusedDrop = false;
+    let response: IncomingMessage;
+    try {
+      response = await new Promise<IncomingMessage>((resolve, reject) => {
+        const outgoing = this.request(options);
+        const connected = connection(outgoing);
+        const source: { error?: unknown } = {};
+        const fail = (cause: unknown) => {
+          if (init.signal?.aborted) reject(abortedError(init.signal));
+          else if ("error" in source && cause === source.error) reject(cause);
+          else {
+            const code = (cause as NodeJS.ErrnoException | undefined)?.code ?? "";
+            if (canRetryStale && outgoing.reusedSocket && !REFUSED_BY_TLS.test(code)) {
+              staleReusedDrop = true;
+            }
+            reject(this.sendFailure(cause, connected(), init.method, init.signal));
+          }
+        };
+        outgoing.on("response", resolve);
+        outgoing.on("error", fail);
+        if (init.body) pipeline(Readable.from(watched(init.body, source)), outgoing).catch(fail);
+        else outgoing.end(payload);
+      });
+    } catch (error) {
+      if (staleReusedDrop && !init.signal?.aborted) {
+        return this.openOnce(init, false);
+      }
+      throw error;
+    }
     const status = response.statusCode ?? 500;
     if (status < 400) return response;
     const body = await this.body(response, init.signal, init.method);
@@ -402,17 +440,20 @@ export class Http {
   ): Promise<{ socket: Duplex; head: Buffer }> {
     const payload = Buffer.from(JSON.stringify(json));
     return new Promise((resolve, reject) => {
-      const outgoing = this.request({
-        method: "POST",
-        path,
-        headers: {
-          authorization: `Bearer ${this.token}`,
-          "content-type": "application/json",
-          "content-length": String(payload.length),
-          connection: "Upgrade",
-          upgrade: protocol,
+      const outgoing = this.request(
+        {
+          method: "POST",
+          path,
+          headers: {
+            authorization: `Bearer ${this.token}`,
+            "content-type": "application/json",
+            "content-length": String(payload.length),
+            connection: "Upgrade",
+            upgrade: protocol,
+          },
         },
-      });
+        true
+      );
       const connected = connection(outgoing);
       outgoing.on("upgrade", (_response, socket, head) => resolve({ socket, head }));
       outgoing.on("response", (response) => {

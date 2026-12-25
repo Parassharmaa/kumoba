@@ -459,23 +459,36 @@ function parse(textLine: string): { message: unknown; rawIds: WeakMap<object, st
 
 export class McpServer {
   private catalog: Catalog | undefined;
+  private cached: { http: Http; url: string; tokenSource: string } | undefined;
 
   constructor(
     private readonly env: NodeJS.ProcessEnv,
     private readonly userHome?: () => string
   ) {}
 
+  close(): void {
+    this.cached?.http.close();
+    this.cached = undefined;
+  }
+
   private sandbox(): string | undefined {
     return this.env[SANDBOX_VARIABLE] || undefined;
   }
 
   private connect(context: Context): { http: Http; url: string } {
+    if (this.cached !== undefined) {
+      context.tokenSource = this.cached.tokenSource;
+      return { http: this.cached.http, url: this.cached.url };
+    }
     const resolved = connection(this.env, this.userHome);
     context.tokenSource = resolved.tokenSource;
-    return {
-      http: new Http(resolved.url, resolved.token, resolved.tls, true),
+    const entry = {
+      http: new Http(resolved.url, resolved.token, resolved.tls, true, true),
       url: shownUrl(resolved.url),
+      tokenSource: resolved.tokenSource,
     };
+    this.cached = entry;
+    return { http: entry.http, url: entry.url };
   }
 
   private async refresh(http: Http, url: string, signal?: AbortSignal): Promise<Catalog> {
@@ -672,42 +685,46 @@ export async function serve(
 ): Promise<void> {
   const running = new Map<string, AbortController>();
   const inFlight = new Set<{ task: Promise<void>; controller: AbortController }>();
-  for await (const textLine of createInterface({ input, crlfDelay: Number.POSITIVE_INFINITY })) {
-    if (textLine.trim() === "") continue;
-    let message: unknown;
-    try {
-      message = JSON.parse(textLine);
-    } catch {
-      message = undefined;
+  try {
+    for await (const textLine of createInterface({ input, crlfDelay: Number.POSITIVE_INFINITY })) {
+      if (textLine.trim() === "") continue;
+      let message: unknown;
+      try {
+        message = JSON.parse(textLine);
+      } catch {
+        message = undefined;
+      }
+      const cancelledId = cancelled(message);
+      if (cancelledId !== undefined) {
+        running.get(cancelledId)?.abort(new Error("the client cancelled the request"));
+        running.delete(cancelledId);
+        continue;
+      }
+      const key = requestKey(message);
+      const controller = new AbortController();
+      if (key !== undefined) running.set(key, controller);
+      const entry = {
+        controller,
+        task: server.answer(textLine, controller.signal).then((reply) => {
+          if (key !== undefined && running.get(key) === controller) running.delete(key);
+          if (!controller.signal.aborted && reply !== undefined) write(`${reply}\n`);
+        }),
+      };
+      inFlight.add(entry);
+      void entry.task.finally(() => inFlight.delete(entry));
     }
-    const cancelledId = cancelled(message);
-    if (cancelledId !== undefined) {
-      running.get(cancelledId)?.abort(new Error("the client cancelled the request"));
-      running.delete(cancelledId);
-      continue;
-    }
-    const key = requestKey(message);
-    const controller = new AbortController();
-    if (key !== undefined) running.set(key, controller);
-    const entry = {
-      controller,
-      task: server.answer(textLine, controller.signal).then((reply) => {
-        if (key !== undefined && running.get(key) === controller) running.delete(key);
-        if (!controller.signal.aborted && reply !== undefined) write(`${reply}\n`);
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.all([...inFlight].map((entry) => entry.task)),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, GRACE_MS);
       }),
-    };
-    inFlight.add(entry);
-    void entry.task.finally(() => inFlight.delete(entry));
+    ]);
+    clearTimeout(timer);
+    for (const entry of inFlight) entry.controller.abort(new Error("stdin closed"));
+  } finally {
+    server.close();
   }
-  let timer: NodeJS.Timeout | undefined;
-  await Promise.race([
-    Promise.all([...inFlight].map((entry) => entry.task)),
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, GRACE_MS);
-    }),
-  ]);
-  clearTimeout(timer);
-  for (const entry of inFlight) entry.controller.abort(new Error("stdin closed"));
 }
 
 export type McpIo = Pick<Io, "env" | "home" | "stdout" | "stderr"> & {

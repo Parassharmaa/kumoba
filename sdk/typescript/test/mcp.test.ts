@@ -1,10 +1,16 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import { type AddressInfo, createServer as createNetServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import type { CommandSpec } from "../src/cli-args.js";
 import { VERSION } from "../src/cli-errors.js";
+import { Http } from "../src/http.js";
 import {
   Capture,
   fileContent,
@@ -353,5 +359,183 @@ describe("kumoba mcp", () => {
     expect(err.join("")).toBe(
       "kumoba: mcp takes no arguments [usage]\nhint: run `kumoba mcp` alone; `kumoba mcp --help` shows the arguments\n"
     );
+  });
+
+  it("reuses a keep-alive mTLS connection across MCP tool calls and closes cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "kumoba-mcp-mtls-"));
+    try {
+      const caKey = join(dir, "ca.key");
+      const caCert = join(dir, "ca.pem");
+      execFileSync(
+        "openssl",
+        ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", caKey],
+        { stdio: "ignore" }
+      );
+      execFileSync(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-new",
+          "-key",
+          caKey,
+          "-sha256",
+          "-days",
+          "1",
+          "-subj",
+          "/CN=mcp-test-ca",
+          "-out",
+          caCert,
+        ],
+        { stdio: "ignore" }
+      );
+      const ext = join(dir, "ext.cnf");
+      writeFileSync(ext, "subjectAltName=DNS:localhost,IP:127.0.0.1\n");
+      const sign = (name: string) => {
+        const key = join(dir, `${name}.key`);
+        const csr = join(dir, `${name}.csr`);
+        const cert = join(dir, `${name}.pem`);
+        execFileSync(
+          "openssl",
+          ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key],
+          { stdio: "ignore" }
+        );
+        execFileSync(
+          "openssl",
+          ["req", "-new", "-key", key, "-subj", "/CN=localhost", "-out", csr],
+          {
+            stdio: "ignore",
+          }
+        );
+        execFileSync(
+          "openssl",
+          [
+            "x509",
+            "-req",
+            "-in",
+            csr,
+            "-CA",
+            caCert,
+            "-CAkey",
+            caKey,
+            "-CAcreateserial",
+            "-out",
+            cert,
+            "-days",
+            "1",
+            "-sha256",
+            "-extfile",
+            ext,
+          ],
+          { stdio: "ignore" }
+        );
+        return { key, cert };
+      };
+      const srv = sign("server");
+      const cli = sign("client");
+
+      let handshakes = 0;
+      const httpsServer = createHttpsServer(
+        {
+          ca: readFileSync(caCert),
+          cert: readFileSync(srv.cert),
+          key: readFileSync(srv.key),
+          requestCert: true,
+          rejectUnauthorized: true,
+        },
+        (req, res) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          if (req.url === "/v1/commands") {
+            res.end(JSON.stringify({ version: "fake", ...catalog }));
+          } else {
+            res.end(JSON.stringify({ images: ["default"] }));
+          }
+        }
+      );
+      httpsServer.on("secureConnection", (socket: Socket) => {
+        handshakes += 1;
+        sockets.add(socket);
+      });
+      servers.push(httpsServer);
+      await new Promise<void>((resolve) => httpsServer.listen(0, "127.0.0.1", resolve));
+      const port = (httpsServer.address() as AddressInfo).port;
+      const mcp = new McpServer(
+        {
+          KUMOBA_URL: `https://localhost:${String(port)}`,
+          KUMOBA_TOKEN: "t",
+          KUMOBA_CA_FILE: caCert,
+          KUMOBA_CERT_FILE: cli.cert,
+          KUMOBA_KEY_FILE: cli.key,
+        },
+        () => "/nonexistent-home"
+      );
+      try {
+        const call = JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "images", arguments: {} },
+        });
+        for (let i = 0; i < 10; i += 1) {
+          const reply = await mcp.answer(call);
+          expect(reply).toContain("default");
+        }
+        expect(handshakes).toBe(1);
+      } finally {
+        mcp.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers from a server-dropped idle keep-alive socket without duplicating POST", async () => {
+    const activeSockets: Socket[] = [];
+    let postCount = 0;
+    let dropOnPost = false;
+    const srv = createServer((req, res) => {
+      if (req.method === "POST") {
+        postCount += 1;
+        if (dropOnPost) {
+          req.socket.destroy();
+          return;
+        }
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    srv.on("connection", (socket: Socket) => {
+      activeSockets.push(socket);
+    });
+    const url = await listen(srv);
+    const http = new Http(url, "t", {}, true, true);
+    const schema = z.object({ ok: z.boolean() });
+    try {
+      // Prime keep-alive socket
+      expect(await http.json(schema, { method: "GET", path: "/healthz" })).toEqual({ ok: true });
+      expect(activeSockets.length).toBe(1);
+
+      // Server drops idle socket right before next GET (both immediate race and after tick)
+      activeSockets[0]?.destroy();
+      expect(await http.json(schema, { method: "GET", path: "/healthz" })).toEqual({ ok: true });
+      expect(activeSockets.length).toBe(2);
+
+      // Server drops idle socket and lets FIN settle before next POST -> dials fresh, executes once
+      activeSockets[1]?.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(await http.json(schema, { method: "POST", path: "/v1/action", json: {} })).toEqual({
+        ok: true,
+      });
+      expect(postCount).toBe(1);
+
+      // Server drops socket AFTER receiving a POST on a reused socket -> must NOT retry/duplicate
+      dropOnPost = true;
+      await expect(
+        http.json(schema, { method: "POST", path: "/v1/action", json: {} })
+      ).rejects.toMatchObject({ reason: "outcome_unknown" });
+      expect(postCount).toBe(2);
+    } finally {
+      http.close();
+    }
   });
 });
