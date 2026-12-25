@@ -419,3 +419,36 @@ fn damaged_frames_are_refused_without_panicking() {
         let _ = decoder.decode(&noise_bytes);
     }
 }
+
+#[test]
+fn large_lossy_frames_are_deterministic_and_exact_with_decoder() {
+    let (width, height) = (512, 320); // 32x20 = 640 blocks (>= 256 parallel threshold)
+    let mut random = Random(42);
+    let frames = drifting(width, height, 2.0, &mut random);
+    let mut enc_a = Encoder::new(width, height).unwrap();
+    let mut enc_b = Encoder::new(width, height).unwrap();
+    let mut dec = Decoder::new(width, height).unwrap();
+    let mut out_a = Vec::new();
+    let mut out_b = Vec::new();
+    for frame in &frames {
+        let stats = enc_a.encode(frame, FULL, &[], TIGHT, &mut out_a);
+        enc_b.encode(frame, FULL, &[], TIGHT, &mut out_b);
+        assert_eq!(
+            out_a, out_b,
+            "parallel lossy encoding must be deterministic"
+        );
+        assert!(stats.lossy_blocks >= 256 || stats.key);
+        dec.decode(&out_a).unwrap();
+        assert!(shows(&dec, enc_a.reference()));
+    }
+    let last = frames.last().unwrap();
+    let mut rounds = 0;
+    while enc_a.pending() {
+        if enc_a.encode(last, NOTHING, &[], TIGHT, &mut out_a).changed {
+            dec.decode(&out_a).unwrap();
+        }
+        rounds += 1;
+        assert!(rounds < 10_000);
+    }
+    assert!(shows(&dec, last));
+}

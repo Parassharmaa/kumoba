@@ -1,5 +1,5 @@
 use crate::bits::BitWriter;
-use crate::blocks::{self, Place, Predictor, Tables};
+use crate::blocks::{self, EncodeTables, Place, Predictor};
 use crate::dct::QUALITIES;
 use crate::motion::Finder;
 use crate::stream::{MAX_VARINT, put_signed, put_varint};
@@ -46,11 +46,15 @@ pub struct Encoder {
     reference: Vec<u32>,
     scratch: Vec<u32>,
     target: Vec<u32>,
+    source_green: Vec<u8>,
+    target_green: Vec<u8>,
     finder: Finder,
     moves: Vec<Move>,
     tokens: Vec<u8>,
     bits: BitWriter,
-    busy: Vec<(usize, usize)>,
+    busy: Vec<(usize, Option<u64>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    coded_strips: Vec<Vec<blocks::CodedBlock>>,
     lossy: Vec<bool>,
     origin: Vec<u64>,
     coded: Vec<u32>,
@@ -82,8 +86,47 @@ fn block_equal(left: &[u32], right: &[u32], stride: usize, at: Place) -> bool {
     })
 }
 
+fn rows_equal(
+    left: &[u32],
+    right: &[u32],
+    width: usize,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> bool {
+    if x0 == 0 && x1 == width {
+        return same(
+            &left[y0 * width..y1 * width],
+            &right[y0 * width..y1 * width],
+        );
+    }
+    (y0..y1).all(|y| {
+        let start = y * width + x0;
+        same(
+            &left[start..start + (x1 - x0)],
+            &right[start..start + (x1 - x0)],
+        )
+    })
+}
+
 fn new_pixels(current: &[u32], reference: &[u32], stride: usize, at: Place) -> usize {
     let mut count = 0;
+    if at.x > 0 && at.y > 0 {
+        for row in 0..at.height {
+            let start = (at.y + row) * stride + at.x;
+            let cur = &current[start..start + at.width];
+            let left = &current[start - 1..start - 1 + at.width];
+            let above = &current[start - stride..start - stride + at.width];
+            let old = &reference[start..start + at.width];
+            for col in 0..at.width {
+                let pixel = cur[col];
+                count +=
+                    usize::from(pixel != old[col] && left[col] != pixel && above[col] != pixel);
+            }
+        }
+        return count;
+    }
     for row in 0..at.height {
         let start = (at.y + row) * stride + at.x;
         for column in 0..at.width {
@@ -215,11 +258,15 @@ impl Encoder {
             reference: vec![0; width * height],
             scratch: Vec::new(),
             target: Vec::new(),
+            source_green: Vec::new(),
+            target_green: Vec::new(),
             finder: Finder::default(),
             moves: Vec::new(),
             tokens: Vec::new(),
             bits: BitWriter::default(),
             busy: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            coded_strips: Vec::new(),
             lossy: vec![false; cells],
             origin: vec![0; cells],
             coded: vec![0; cells],
@@ -320,6 +367,36 @@ impl Encoder {
         if empty && self.pending == 0 {
             return stats;
         }
+        let (left, right) = (area.x, area.x + area.width);
+        let bottom = area.y + area.height;
+        let cells = if empty {
+            (0..0, 0..0)
+        } else {
+            (
+                area.y / BLOCK..bottom.div_ceil(BLOCK),
+                area.x / BLOCK..right.div_ceil(BLOCK),
+            )
+        };
+        let (cell_left, cell_right) = (cells.1.start * BLOCK, (cells.1.end * BLOCK).min(width));
+        let (cell_top, cell_bottom) = (cells.0.start * BLOCK, (cells.0.end * BLOCK).min(height));
+        if !stats.key
+            && !empty
+            && self.pending == 0
+            && rows_equal(
+                current,
+                &self.reference,
+                width,
+                cell_left,
+                cell_right,
+                cell_top,
+                cell_bottom,
+            )
+        {
+            self.finder.clear_recent();
+            self.moves.clear();
+            self.fresh = false;
+            return stats;
+        }
         if stats.key || empty {
             self.moves.clear();
         } else {
@@ -349,66 +426,278 @@ impl Encoder {
         stats.moves = self.moves.len();
 
         let columns = width.div_ceil(BLOCK);
-        let (left, right) = (area.x, area.x + area.width);
-        let bottom = area.y + area.height;
-        let cells = if empty {
-            (0..0, 0..0)
-        } else {
-            (
-                area.y / BLOCK..bottom.div_ceil(BLOCK),
-                area.x / BLOCK..right.div_ceil(BLOCK),
-            )
-        };
         self.bits.clear();
         self.busy.clear();
         let mut masked = false;
         let mut cost = 0usize;
-        for row in cells.0.clone() {
-            for column in cells.1.clone() {
-                let index = row * columns + column;
-                let at = blocks::place(index, width, height);
-                if block_equal(current, &self.reference, width, at) {
-                    self.settle(index);
-                    continue;
+        let mut dirty_bands = 0u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        let parallel_scan = cells.0.len() * cells.1.len() >= 1024;
+        #[cfg(target_arch = "wasm32")]
+        let parallel_scan = false;
+
+        if parallel_scan {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                #[derive(Default)]
+                struct ScanPartition {
+                    busy: Vec<(usize, Option<u64>)>,
+                    settle: Vec<usize>,
+                    cost: usize,
+                    dirty_bands: u64,
+                    masked: bool,
                 }
-                if self.lossy[index] && block_hash(current, width, at) == self.origin[index] {
-                    masked = true;
-                    continue;
-                }
-                let fresh = new_pixels(current, &self.reference, width, at);
-                if fresh * 2 > at.width * at.height {
-                    self.busy.push((index, fresh));
-                    cost += fresh * BYTES_PER_NEW_PIXEL;
+
+                let threads = std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .clamp(1, 4)
+                    .min(cells.0.len());
+                if threads > 1 {
+                    let row_start = cells.0.start;
+                    let row_count = cells.0.len();
+                    let col_range = cells.1.clone();
+                    let reference = &self.reference;
+                    let lossy_flags = &self.lossy;
+                    let origin = &self.origin;
+                    let has_pending = self.pending > 0;
+                    let chunk = row_count.div_ceil(threads);
+                    let mut partials: Vec<ScanPartition> =
+                        (0..threads).map(|_| ScanPartition::default()).collect();
+                    std::thread::scope(|scope| {
+                        for (tid, slot) in partials.iter_mut().enumerate() {
+                            let r0 = row_start + tid * chunk;
+                            let r1 = (r0 + chunk).min(cells.0.end);
+                            let col_range = col_range.clone();
+                            scope.spawn(move || {
+                                for row in r0..r1 {
+                                    let row_y0 = row * BLOCK;
+                                    let row_y1 = (row_y0 + BLOCK).min(height);
+                                    if rows_equal(
+                                        current, reference, width, cell_left, cell_right, row_y0,
+                                        row_y1,
+                                    ) {
+                                        if has_pending {
+                                            for column in col_range.clone() {
+                                                let index = row * columns + column;
+                                                if lossy_flags[index] {
+                                                    slot.settle.push(index);
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    for column in col_range.clone() {
+                                        let index = row * columns + column;
+                                        let at = blocks::place(index, width, height);
+                                        if block_equal(current, reference, width, at) {
+                                            if lossy_flags[index] {
+                                                slot.settle.push(index);
+                                            }
+                                            continue;
+                                        }
+                                        let cached_hash = if lossy_flags[index] {
+                                            let h = block_hash(current, width, at);
+                                            if h == origin[index] {
+                                                slot.masked = true;
+                                                continue;
+                                            }
+                                            Some(h)
+                                        } else {
+                                            None
+                                        };
+                                        let fresh = new_pixels(current, reference, width, at);
+                                        if fresh * 2 > at.width * at.height {
+                                            slot.busy.push((index, cached_hash));
+                                            slot.cost += fresh * BYTES_PER_NEW_PIXEL;
+                                        } else {
+                                            if lossy_flags[index] {
+                                                slot.settle.push(index);
+                                            }
+                                            slot.dirty_bands |= 1u64 << (at.y / BAND);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    for part in partials {
+                        for index in part.settle {
+                            self.settle(index);
+                        }
+                        self.busy.extend(part.busy);
+                        cost += part.cost;
+                        dirty_bands |= part.dirty_bands;
+                        masked |= part.masked;
+                    }
                 } else {
-                    self.settle(index);
+                    for row in cells.0.clone() {
+                        let row_y0 = row * BLOCK;
+                        let row_y1 = (row_y0 + BLOCK).min(height);
+                        if rows_equal(
+                            current,
+                            &self.reference,
+                            width,
+                            cell_left,
+                            cell_right,
+                            row_y0,
+                            row_y1,
+                        ) {
+                            if self.pending > 0 {
+                                for column in cells.1.clone() {
+                                    self.settle(row * columns + column);
+                                }
+                            }
+                            continue;
+                        }
+                        for column in cells.1.clone() {
+                            let index = row * columns + column;
+                            let at = blocks::place(index, width, height);
+                            if block_equal(current, &self.reference, width, at) {
+                                self.settle(index);
+                                continue;
+                            }
+                            let cached_hash = if self.lossy[index] {
+                                let h = block_hash(current, width, at);
+                                if h == self.origin[index] {
+                                    masked = true;
+                                    continue;
+                                }
+                                Some(h)
+                            } else {
+                                None
+                            };
+                            let fresh = new_pixels(current, &self.reference, width, at);
+                            if fresh * 2 > at.width * at.height {
+                                self.busy.push((index, cached_hash));
+                                cost += fresh * BYTES_PER_NEW_PIXEL;
+                            } else {
+                                self.settle(index);
+                                dirty_bands |= 1u64 << (at.y / BAND);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for row in cells.0.clone() {
+                let row_y0 = row * BLOCK;
+                let row_y1 = (row_y0 + BLOCK).min(height);
+                if rows_equal(
+                    current,
+                    &self.reference,
+                    width,
+                    cell_left,
+                    cell_right,
+                    row_y0,
+                    row_y1,
+                ) {
+                    if self.pending > 0 {
+                        for column in cells.1.clone() {
+                            self.settle(row * columns + column);
+                        }
+                    }
+                    continue;
+                }
+                for column in cells.1.clone() {
+                    let index = row * columns + column;
+                    let at = blocks::place(index, width, height);
+                    if block_equal(current, &self.reference, width, at) {
+                        self.settle(index);
+                        continue;
+                    }
+                    let cached_hash = if self.lossy[index] {
+                        let h = block_hash(current, width, at);
+                        if h == self.origin[index] {
+                            masked = true;
+                            continue;
+                        }
+                        Some(h)
+                    } else {
+                        None
+                    };
+                    let fresh = new_pixels(current, &self.reference, width, at);
+                    if fresh * 2 > at.width * at.height {
+                        self.busy.push((index, cached_hash));
+                        cost += fresh * BYTES_PER_NEW_PIXEL;
+                    } else {
+                        self.settle(index);
+                        dirty_bands |= 1u64 << (at.y / BAND);
+                    }
                 }
             }
         }
         let mut previous = None;
         let lossy = cost > budget.now;
         if lossy {
-            let tables = Tables::new(self.quality);
+            let tables = EncodeTables::new(self.quality);
+            blocks::extract_green(current, &mut self.source_green);
+            blocks::extract_green(&self.reference, &mut self.target_green);
             let mut predictor = Predictor::default();
-            for at in 0..self.busy.len() {
-                let index = self.busy[at].0;
-                let place = blocks::place(index, width, height);
-                self.put_block(index, &mut previous, false);
-                let moved = blocks::encode_lossy(
-                    &mut self.bits,
-                    &tables,
-                    &mut predictor,
-                    current,
-                    &mut self.reference,
-                    width,
-                    place,
-                );
-                stats.moved_blocks += usize::from(moved);
-                if !self.lossy[index] {
-                    self.lossy[index] = true;
-                    self.pending += 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            let use_parallel = self.busy.len() >= 256
+                && std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) > 1;
+            #[cfg(target_arch = "wasm32")]
+            let use_parallel = false;
+
+            if use_parallel {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    blocks::encode_lossy_parallel(
+                        &self.busy,
+                        &tables,
+                        current,
+                        &self.source_green,
+                        &mut self.reference,
+                        &mut self.target_green,
+                        width,
+                        height,
+                        &mut self.coded_strips,
+                    );
+                    for strip_idx in 0..self.coded_strips.len() {
+                        for at in 0..self.coded_strips[strip_idx].len() {
+                            let index = self.coded_strips[strip_idx][at].index;
+                            let origin_hash = self.coded_strips[strip_idx][at].origin_hash;
+                            self.put_block(index, &mut previous, false);
+                            let moved = blocks::pack_coded_block(
+                                &mut self.bits,
+                                &mut predictor,
+                                &self.coded_strips[strip_idx][at],
+                            );
+                            stats.moved_blocks += usize::from(moved);
+                            if !self.lossy[index] {
+                                self.lossy[index] = true;
+                                self.pending += 1;
+                            }
+                            self.origin[index] = origin_hash;
+                            self.coded[index] = self.frame;
+                        }
+                    }
                 }
-                self.origin[index] = block_hash(current, width, place);
-                self.coded[index] = self.frame;
+            } else {
+                for at in 0..self.busy.len() {
+                    let (index, cached_hash) = self.busy[at];
+                    let place = blocks::place(index, width, height);
+                    self.put_block(index, &mut previous, false);
+                    let moved = blocks::encode_lossy(
+                        &mut self.bits,
+                        &tables,
+                        &mut predictor,
+                        current,
+                        &self.source_green,
+                        &mut self.reference,
+                        &mut self.target_green,
+                        width,
+                        place,
+                    );
+                    stats.moved_blocks += usize::from(moved);
+                    if !self.lossy[index] {
+                        self.lossy[index] = true;
+                        self.pending += 1;
+                    }
+                    self.origin[index] =
+                        cached_hash.unwrap_or_else(|| block_hash(current, width, place));
+                    self.coded[index] = self.frame;
+                }
             }
             stats.lossy_blocks = self.busy.len();
             masked = true;
@@ -421,7 +710,9 @@ impl Encoder {
             }
         } else {
             for at in 0..self.busy.len() {
-                self.settle(self.busy[at].0);
+                let index = self.busy[at].0;
+                self.settle(index);
+                dirty_bands |= 1u64 << ((index / columns) * BLOCK / BAND);
             }
             if self.pending > 0 {
                 let allowance = budget
@@ -467,72 +758,91 @@ impl Encoder {
             put_varint(out, 0);
         }
 
-        let source: &[u32] = if masked {
-            self.target.resize(width * height, 0);
-            for y in area.y..bottom {
-                self.target[y * width + left..y * width + right]
-                    .copy_from_slice(&current[y * width + left..y * width + right]);
-            }
-            for row in cells.0.clone() {
-                for column in cells.1.clone() {
-                    let index = row * columns + column;
-                    if !self.lossy[index] {
+        if !empty && dirty_bands != 0 {
+            let source: &[u32] = if masked {
+                self.target.resize(width * height, 0);
+                let mut band_top = area.y / BAND * BAND;
+                while band_top < bottom {
+                    let band_idx = band_top / BAND;
+                    let y0 = band_top.max(area.y);
+                    let y1 = (band_top + BAND).min(bottom);
+                    band_top += BAND;
+                    if (dirty_bands & (1u64 << band_idx)) == 0 {
                         continue;
                     }
-                    let at = blocks::place(index, width, height);
-                    let (x0, x1) = (at.x.max(left), (at.x + at.width).min(right));
-                    for y in at.y.max(area.y)..(at.y + at.height).min(bottom) {
-                        self.target[y * width + x0..y * width + x1]
-                            .copy_from_slice(&self.reference[y * width + x0..y * width + x1]);
+                    for y in y0..y1 {
+                        self.target[y * width + left..y * width + right]
+                            .copy_from_slice(&current[y * width + left..y * width + right]);
+                    }
+                    let row0 = (y0 / BLOCK).max(cells.0.start);
+                    let row1 = y1.div_ceil(BLOCK).min(cells.0.end);
+                    for row in row0..row1 {
+                        for column in cells.1.clone() {
+                            let index = row * columns + column;
+                            if !self.lossy[index] {
+                                continue;
+                            }
+                            let at = blocks::place(index, width, height);
+                            let (x0, x1) = (at.x.max(left), (at.x + at.width).min(right));
+                            for y in at.y.max(y0)..(at.y + at.height).min(y1) {
+                                self.target[y * width + x0..y * width + x1].copy_from_slice(
+                                    &self.reference[y * width + x0..y * width + x1],
+                                );
+                            }
+                        }
                     }
                 }
-            }
-            &self.target
-        } else {
-            current
-        };
-        let mut band_top = area.y / BAND * BAND;
-        while !empty && band_top < bottom {
-            let y0 = band_top.max(area.y);
-            let y1 = (band_top + BAND).min(bottom);
-            band_top += BAND;
-            let (mut x0, mut x1) = (right, left);
-            for y in y0..y1 {
-                let new = &source[y * width + left..y * width + right];
-                let old = &self.reference[y * width + left..y * width + right];
-                let first = common_prefix(new, old);
-                if first == new.len() {
+                &self.target
+            } else {
+                current
+            };
+            let mut band_top = area.y / BAND * BAND;
+            while band_top < bottom {
+                let band_idx = band_top / BAND;
+                let y0 = band_top.max(area.y);
+                let y1 = (band_top + BAND).min(bottom);
+                band_top += BAND;
+                if (dirty_bands & (1u64 << band_idx)) == 0 {
                     continue;
                 }
-                x0 = x0.min(left + first);
-                let mut last = new.len();
-                while new[last - 1] == old[last - 1] {
-                    last -= 1;
+                let (mut x0, mut x1) = (right, left);
+                for y in y0..y1 {
+                    let new = &source[y * width + left..y * width + right];
+                    let old = &self.reference[y * width + left..y * width + right];
+                    let first = common_prefix(new, old);
+                    if first == new.len() {
+                        continue;
+                    }
+                    x0 = x0.min(left + first);
+                    let mut last = new.len();
+                    while new[last - 1] == old[last - 1] {
+                        last -= 1;
+                    }
+                    x1 = x1.max(left + last);
                 }
-                x1 = x1.max(left + last);
+                if x1 <= x0 {
+                    continue;
+                }
+                let rect = Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                };
+                self.tokens.clear();
+                encode_band(&mut self.reference, source, width, rect, &mut self.tokens);
+                if !band_fits(rect, width, height) || self.tokens.len() > MAX_VARINT {
+                    return self.refuse(out);
+                }
+                put_varint(out, rect.y);
+                put_varint(out, rect.height);
+                put_varint(out, rect.x);
+                put_varint(out, rect.width);
+                put_varint(out, self.tokens.len());
+                out.extend_from_slice(&self.tokens);
+                stats.bands += 1;
+                stats.coded_pixels += rect.width * rect.height;
             }
-            if x1 <= x0 {
-                continue;
-            }
-            let rect = Rect {
-                x: x0,
-                y: y0,
-                width: x1 - x0,
-                height: y1 - y0,
-            };
-            self.tokens.clear();
-            encode_band(&mut self.reference, source, width, rect, &mut self.tokens);
-            if !band_fits(rect, width, height) || self.tokens.len() > MAX_VARINT {
-                return self.refuse(out);
-            }
-            put_varint(out, rect.y);
-            put_varint(out, rect.height);
-            put_varint(out, rect.x);
-            put_varint(out, rect.width);
-            put_varint(out, self.tokens.len());
-            out.extend_from_slice(&self.tokens);
-            stats.bands += 1;
-            stats.coded_pixels += rect.width * rect.height;
         }
         self.fresh = false;
         stats.pending_blocks = self.pending;
