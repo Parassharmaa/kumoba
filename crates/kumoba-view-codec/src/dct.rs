@@ -87,6 +87,7 @@ pub(crate) fn steps(quality: usize, chroma: bool) -> [i32; 64] {
     table
 }
 
+#[inline]
 fn cell(line: usize, step: usize, stride: usize, index: usize) -> (r: usize)
     requires
         line < 8,
@@ -161,6 +162,7 @@ fn inverse_odd(d7: i32, d5: i32, d3: i32, d1: i32) -> (r: (i32, i32, i32, i32))
     (t0 + z1 + z3, t1 + z2 + z4, t2 + z2 + z3, t3 + z1 + z4)
 }
 
+#[inline]
 fn inverse_pass(data: &mut [i32; 64], stride: usize, step: usize, first: bool)
     requires
         (step == 1 && stride == 8) || (step == 8 && stride == 1),
@@ -239,52 +241,118 @@ pub(crate) fn inverse(data: &mut [i32; 64])
 
 }
 
-fn forward_pass(data: &mut [i32; 64], stride: usize, step: usize, first: bool) {
+#[inline]
+fn forward_pass<const STRIDE: usize, const STEP: usize, const FIRST: bool>(data: &mut [i32; 64]) {
+    let even = if FIRST {
+        CONST_BITS - PASS_BITS
+    } else {
+        CONST_BITS + PASS_BITS
+    };
     for line in 0..8 {
-        let at = |index: usize| line * step + index * stride;
-        let (d0, d1, d2, d3) = (data[at(0)], data[at(1)], data[at(2)], data[at(3)]);
-        let (d4, d5, d6, d7) = (data[at(4)], data[at(5)], data[at(6)], data[at(7)]);
+        let base = line * STEP;
+        let (d0, d1, d2, d3) = (
+            data[base],
+            data[base + STRIDE],
+            data[base + 2 * STRIDE],
+            data[base + 3 * STRIDE],
+        );
+        let (d4, d5, d6, d7) = (
+            data[base + 4 * STRIDE],
+            data[base + 5 * STRIDE],
+            data[base + 6 * STRIDE],
+            data[base + 7 * STRIDE],
+        );
         let (t0, t7, t1, t6) = (d0 + d7, d0 - d7, d1 + d6, d1 - d6);
         let (t2, t5, t3, t4) = (d2 + d5, d2 - d5, d3 + d4, d3 - d4);
         let (t10, t13, t11, t12) = (t0 + t3, t0 - t3, t1 + t2, t1 - t2);
-        let even = if first {
-            CONST_BITS - PASS_BITS
+        if FIRST {
+            data[base] = (t10 + t11) << PASS_BITS;
+            data[base + 4 * STRIDE] = (t10 - t11) << PASS_BITS;
         } else {
-            CONST_BITS + PASS_BITS
-        };
-        if first {
-            data[at(0)] = (t10 + t11) << PASS_BITS;
-            data[at(4)] = (t10 - t11) << PASS_BITS;
-        } else {
-            data[at(0)] = descale(t10 + t11, PASS_BITS);
-            data[at(4)] = descale(t10 - t11, PASS_BITS);
+            data[base] = descale(t10 + t11, PASS_BITS);
+            data[base + 4 * STRIDE] = descale(t10 - t11, PASS_BITS);
         }
         let z1 = (t12 + t13) * C0_541;
-        data[at(2)] = descale(z1 + t13 * C0_765, even);
-        data[at(6)] = descale(z1 - t12 * C1_847, even);
+        data[base + 2 * STRIDE] = descale(z1 + t13 * C0_765, even);
+        data[base + 6 * STRIDE] = descale(z1 - t12 * C1_847, even);
         let (z1, z2, z3, z4) = (t4 + t7, t5 + t6, t4 + t6, t5 + t7);
         let z5 = (z3 + z4) * C1_175;
         let (t4, t5, t6, t7) = (t4 * C0_298, t5 * C2_053, t6 * C3_072, t7 * C1_501);
         let (z1, z2) = (-z1 * C0_899, -z2 * C2_562);
         let (z3, z4) = (-z3 * C1_961 + z5, -z4 * C0_390 + z5);
-        data[at(7)] = descale(t4 + z1 + z3, even);
-        data[at(5)] = descale(t5 + z2 + z4, even);
-        data[at(3)] = descale(t6 + z2 + z3, even);
-        data[at(1)] = descale(t7 + z1 + z4, even);
+        data[base + 7 * STRIDE] = descale(t4 + z1 + z3, even);
+        data[base + 5 * STRIDE] = descale(t5 + z2 + z4, even);
+        data[base + 3 * STRIDE] = descale(t6 + z2 + z3, even);
+        data[base + STRIDE] = descale(t7 + z1 + z4, even);
     }
 }
 
+#[inline]
 pub(crate) fn forward(data: &mut [i32; 64]) {
-    forward_pass(data, 1, 8, true);
-    forward_pass(data, 8, 1, false);
+    forward_pass::<1, 8, true>(data);
+    forward_pass::<8, 1, false>(data);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn quantise(value: i32, step: i32, coarse: bool) -> i32 {
     let divisor = step * 8;
     let rounding = if coarse { divisor / 3 } else { divisor / 2 };
     let magnitude = (value.abs() + rounding) / divisor;
     if value < 0 { -magnitude } else { magnitude }
+}
+
+pub(crate) struct QuantTable {
+    mult: [u32; 64],
+    shift: [u8; 64],
+    round_fine: [u32; 64],
+    round_coarse: [u32; 64],
+}
+
+impl QuantTable {
+    pub(crate) fn new(steps: &[i32; 64]) -> Self {
+        let mut mult = [0u32; 64];
+        let mut shift = [0u8; 64];
+        let mut round_fine = [0u32; 64];
+        let mut round_coarse = [0u32; 64];
+        for i in 0..64 {
+            let step = steps[i] as u32;
+            debug_assert!(step >= 1);
+            let divisor = step * 8;
+            round_fine[i] = divisor / 2;
+            round_coarse[i] = divisor / 3;
+            let s = 31 + step.ilog2();
+            shift[i] = s as u8;
+            mult[i] = (1u64 << s).div_ceil(u64::from(step)) as u32;
+        }
+        Self {
+            mult,
+            shift,
+            round_fine,
+            round_coarse,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn quantise_at(&self, value: i32, index: usize, coarse: bool) -> i32 {
+        let rounding = if coarse {
+            self.round_coarse[index]
+        } else {
+            self.round_fine[index]
+        };
+        let m = (value.unsigned_abs() + rounding) >> 3;
+        let magnitude = ((u64::from(m) * u64::from(self.mult[index])) >> self.shift[index]) as i32;
+        if value < 0 { -magnitude } else { magnitude }
+    }
+
+    #[inline]
+    pub(crate) fn quantise_plane(&self, plane: &mut [i32; 64], coarse: bool, max_level: i32) {
+        for (index, value) in plane.iter_mut().enumerate() {
+            *value = self
+                .quantise_at(*value, index, coarse)
+                .clamp(-max_level, max_level);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -338,6 +406,53 @@ mod tests {
             for quality in 1..QUALITIES {
                 let (fine, coarse) = (steps(quality - 1, chroma), steps(quality, chroma));
                 assert!(coarse.iter().zip(&fine).all(|(a, b)| a >= b));
+            }
+        }
+    }
+
+    #[test]
+    fn quant_table_matches_division_bit_for_bit() {
+        for chroma in [false, true] {
+            for quality in 0..QUALITIES {
+                let table_steps = steps(quality, chroma);
+                let qt = QuantTable::new(&table_steps);
+                for (index, &step) in table_steps.iter().enumerate() {
+                    let divisor = step * 8;
+                    for coarse in [false, true] {
+                        let max_valid = i32::MAX - divisor;
+                        // Exhaustively check DCT range plus extremes up to i32::MAX - divisor
+                        for v in (-4096..=4096).step_by(7) {
+                            assert_eq!(
+                                qt.quantise_at(v, index, coarse),
+                                quantise(v, step, coarse),
+                                "q={quality} chroma={chroma} i={index} step={step} coarse={coarse} v={v}"
+                            );
+                        }
+                        for &v in &[
+                            0,
+                            1,
+                            -1,
+                            divisor - 1,
+                            divisor,
+                            divisor + 1,
+                            -divisor,
+                            65_535,
+                            -65_535,
+                            1_000_000,
+                            -1_000_000,
+                            max_valid,
+                            -max_valid,
+                            max_valid - 1,
+                            -(max_valid - 1),
+                        ] {
+                            assert_eq!(
+                                qt.quantise_at(v, index, coarse),
+                                quantise(v, step, coarse),
+                                "extreme q={quality} chroma={chroma} i={index} step={step} coarse={coarse} v={v}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

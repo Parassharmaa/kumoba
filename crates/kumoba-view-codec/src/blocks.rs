@@ -229,6 +229,7 @@ fn blend(a: u32, b: u32) -> u32 {
     (a | b) - (((a ^ b) & 0xfefe_fefe) >> 1)
 }
 
+#[allow(clippy::too_many_lines)]
 fn predict<L: Layout>(target: &[u32], stride: usize, at: Place, vector: (i32, i32)) -> Option<[u32; AREA]> {
     if !fits_block(at, stride, target.len()) {
         return None;
@@ -289,24 +290,37 @@ fn predict<L: Layout>(target: &[u32], stride: usize, at: Place, vector: (i32, i3
         let top = &target[line..line + reach.width];
         let bottom = &target[line + below..line + below + reach.width];
         let mut column = 0;
-        while column < at.width
-            invariant
-                1 <= at.width <= BLOCK,
-                row < BLOCK,
-                half_x <= 1,
-                top@.len() == at.width + half_x,
-                bottom@.len() == at.width + half_x,
-            decreases at.width - column,
-        {
-            let mixed = blend(top[column], bottom[column]);
-            block[row * BLOCK + column] = L::unpack(
-                if half_x == 1 {
-                    blend(mixed, blend(top[column + 1], bottom[column + 1]))
-                } else {
-                    mixed
-                },
-            );
-            column += 1;
+        if half_x == 0 && half_y == 0 {
+            while column < at.width
+                invariant
+                    1 <= at.width <= BLOCK,
+                    row < BLOCK,
+                    top@.len() == at.width,
+                decreases at.width - column,
+            {
+                block[row * BLOCK + column] = L::unpack(top[column]);
+                column += 1;
+            }
+        } else {
+            while column < at.width
+                invariant
+                    1 <= at.width <= BLOCK,
+                    row < BLOCK,
+                    half_x <= 1,
+                    top@.len() == at.width + half_x,
+                    bottom@.len() == at.width + half_x,
+                decreases at.width - column,
+            {
+                let mixed = blend(top[column], bottom[column]);
+                block[row * BLOCK + column] = L::unpack(
+                    if half_x == 1 {
+                        blend(mixed, blend(top[column + 1], bottom[column + 1]))
+                    } else {
+                        mixed
+                    },
+                );
+                column += 1;
+            }
         }
         let last = block[row * BLOCK + at.width - 1];
         let mut column = at.width;
@@ -423,6 +437,43 @@ fn rebuild(levels: &mut [[i32; 64]; 6], tables: &Tables, base: Option<&[[i32; 64
             &tables.chroma
         };
         let mut plane = levels[index];
+        let mut ac_or = 0i32;
+        let mut at = 1usize;
+        while at < 64
+            decreases 64 - at,
+        {
+            ac_or |= plane[at];
+            at += 1;
+        }
+        if ac_or == 0 {
+            let dc = level(plane[0], steps[0]);
+            if dc == 0 {
+                if let Some(base) = base {
+                    levels[index] = base[index];
+                } else {
+                    levels[index] = [0i32; 64];
+                }
+            } else {
+                assert(-2047 <= dc <= 2047);
+                let value = (dc + 4) >> 3;
+                if let Some(base) = base {
+                    let mut at = 0usize;
+                    while at < 64
+                        invariant
+                            index < 6,
+                        decreases 64 - at,
+                    {
+                        plane[at] = value.wrapping_add(base[index][at]);
+                        at += 1;
+                    }
+                    levels[index] = plane;
+                } else {
+                    levels[index] = [value; 64];
+                }
+            }
+            index += 1;
+            continue;
+        }
         let mut at = 0;
         while at < 64
             invariant
@@ -664,6 +715,62 @@ const SEARCH_STEPS: usize = 8;
 const VECTOR_COST: u32 = 6;
 const SHARP_ENOUGH: u32 = 2 * AREA as u32;
 
+pub(crate) struct EncodeTables {
+    pub(crate) tables: Tables,
+    luma_quant: dct::QuantTable,
+    chroma_quant: dct::QuantTable,
+}
+
+impl EncodeTables {
+    pub(crate) fn new(quality: usize) -> Self {
+        let tables = Tables::new(quality);
+        let luma_quant = dct::QuantTable::new(&tables.luma);
+        let chroma_quant = dct::QuantTable::new(&tables.chroma);
+        Self {
+            tables,
+            luma_quant,
+            chroma_quant,
+        }
+    }
+}
+
+pub(crate) fn extract_green(pixels: &[u32], out: &mut Vec<u8>) {
+    out.resize(pixels.len(), 0);
+    #[cfg(not(target_arch = "wasm32"))]
+    if pixels.len() >= 256 * 256 {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, 4);
+        if threads > 1 {
+            let chunk = pixels.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                for (src_chunk, dst_chunk) in pixels.chunks(chunk).zip(out.chunks_mut(chunk)) {
+                    scope.spawn(move || {
+                        for (dst, &pixel) in dst_chunk.iter_mut().zip(src_chunk) {
+                            *dst = (pixel >> 8) as u8;
+                        }
+                    });
+                }
+            });
+            return;
+        }
+    }
+    for (dst, &pixel) in out.iter_mut().zip(pixels) {
+        *dst = (pixel >> 8) as u8;
+    }
+}
+
+#[inline]
+fn update_green(green: &mut [u8], stride: usize, at: Place, block: &[u32; AREA]) {
+    for row in 0..at.height {
+        let dst = &mut green[(at.y + row) * stride + at.x..(at.y + row) * stride + at.x + at.width];
+        let src = &block[row * BLOCK..row * BLOCK + at.width];
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = (s >> 8) as u8;
+        }
+    }
+}
+
 fn distance(source: &[u32; AREA], candidate: &[u32; AREA]) -> u32 {
     let mut total = 0u32;
     for (a, b) in source.iter().zip(candidate) {
@@ -672,9 +779,252 @@ fn distance(source: &[u32; AREA], candidate: &[u32; AREA]) -> u32 {
     total
 }
 
-fn whole_distance(
-    source: &[u32],
-    target: &[u32],
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn sad_16x16(src: &[u8], src_off: usize, tgt: &[u8], tgt_off: usize, stride: usize) -> u32 {
+    use std::arch::x86_64::{
+        _mm_add_epi64, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128,
+        _mm_srli_si128,
+    };
+    debug_assert!(src_off + (BLOCK - 1) * stride + BLOCK <= src.len());
+    debug_assert!(tgt_off + (BLOCK - 1) * stride + BLOCK <= tgt.len());
+    // SAFETY: SSE2 is guaranteed on x86_64; callers verify via `shifted` and block placement
+    // that all 16 rows of 16 bytes starting at `src_off` and `tgt_off` lie within `src` and `tgt`.
+    unsafe {
+        let mut acc = _mm_setzero_si128();
+        let mut s = src.as_ptr().add(src_off);
+        let mut t = tgt.as_ptr().add(tgt_off);
+        for _ in 0..BLOCK {
+            let a = _mm_loadu_si128(s.cast());
+            let b = _mm_loadu_si128(t.cast());
+            acc = _mm_add_epi64(acc, _mm_sad_epu8(a, b));
+            s = s.add(stride);
+            t = t.add(stride);
+        }
+        let hi = _mm_srli_si128::<8>(acc);
+        _mm_cvtsi128_si64(_mm_add_epi64(acc, hi)) as u32
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn half_sad_16x16(
+    src: &[u8],
+    src_off: usize,
+    tgt: &[u8],
+    tgt_off: usize,
+    stride: usize,
+    half_x: usize,
+    half_y: usize,
+) -> u32 {
+    use std::arch::x86_64::{
+        _mm_add_epi64, _mm_avg_epu8, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_sad_epu8,
+        _mm_setzero_si128, _mm_srli_si128,
+    };
+    let below = half_y * stride;
+    debug_assert!(src_off + (BLOCK - 1) * stride + BLOCK <= src.len());
+    debug_assert!(tgt_off + (BLOCK - 1) * stride + below + BLOCK + half_x <= tgt.len());
+    // SAFETY: SSE2 is guaranteed on x86_64; callers verify via `shifted` with `reach`
+    // (`width = 16 + half_x`, `height = 16 + half_y`) that all loads stay in bounds.
+    unsafe {
+        let mut acc = _mm_setzero_si128();
+        let mut s = src.as_ptr().add(src_off);
+        let mut t = tgt.as_ptr().add(tgt_off);
+        match (half_x, half_y) {
+            (1, 0) => {
+                for _ in 0..BLOCK {
+                    let a = _mm_loadu_si128(s.cast());
+                    let t0 = _mm_loadu_si128(t.cast());
+                    let t1 = _mm_loadu_si128(t.add(1).cast());
+                    let cand = _mm_avg_epu8(t0, t1);
+                    acc = _mm_add_epi64(acc, _mm_sad_epu8(a, cand));
+                    s = s.add(stride);
+                    t = t.add(stride);
+                }
+            }
+            (0, 1) => {
+                for _ in 0..BLOCK {
+                    let a = _mm_loadu_si128(s.cast());
+                    let t0 = _mm_loadu_si128(t.cast());
+                    let b0 = _mm_loadu_si128(t.add(stride).cast());
+                    let cand = _mm_avg_epu8(t0, b0);
+                    acc = _mm_add_epi64(acc, _mm_sad_epu8(a, cand));
+                    s = s.add(stride);
+                    t = t.add(stride);
+                }
+            }
+            (1, 1) => {
+                for _ in 0..BLOCK {
+                    let a = _mm_loadu_si128(s.cast());
+                    let t0 = _mm_loadu_si128(t.cast());
+                    let t1 = _mm_loadu_si128(t.add(1).cast());
+                    let b0 = _mm_loadu_si128(t.add(stride).cast());
+                    let b1 = _mm_loadu_si128(t.add(stride + 1).cast());
+                    let m0 = _mm_avg_epu8(t0, b0);
+                    let m1 = _mm_avg_epu8(t1, b1);
+                    let cand = _mm_avg_epu8(m0, m1);
+                    acc = _mm_add_epi64(acc, _mm_sad_epu8(a, cand));
+                    s = s.add(stride);
+                    t = t.add(stride);
+                }
+            }
+            _ => {
+                for _ in 0..BLOCK {
+                    let a = _mm_loadu_si128(s.cast());
+                    let b = _mm_loadu_si128(t.cast());
+                    acc = _mm_add_epi64(acc, _mm_sad_epu8(a, b));
+                    s = s.add(stride);
+                    t = t.add(stride);
+                }
+            }
+        }
+        let hi = _mm_srli_si128::<8>(acc);
+        _mm_cvtsi128_si64(_mm_add_epi64(acc, hi)) as u32
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn sad_16x16(src: &[u8], src_off: usize, tgt: &[u8], tgt_off: usize, stride: usize) -> u32 {
+    use std::arch::aarch64::{
+        vabdq_u8, vaddvq_u32, vdupq_n_u32, vld1q_u8, vpadalq_u16, vpaddlq_u8,
+    };
+    debug_assert!(src_off + (BLOCK - 1) * stride + BLOCK <= src.len());
+    debug_assert!(tgt_off + (BLOCK - 1) * stride + BLOCK <= tgt.len());
+    // SAFETY: NEON is guaranteed on aarch64; callers verify all 16 rows of 16 bytes lie within bounds.
+    unsafe {
+        let mut acc = vdupq_n_u32(0);
+        let mut s = src.as_ptr().add(src_off);
+        let mut t = tgt.as_ptr().add(tgt_off);
+        for _ in 0..BLOCK {
+            let a = vld1q_u8(s);
+            let b = vld1q_u8(t);
+            acc = vpadalq_u16(acc, vpaddlq_u8(vabdq_u8(a, b)));
+            s = s.add(stride);
+            t = t.add(stride);
+        }
+        vaddvq_u32(acc)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn half_sad_16x16(
+    src: &[u8],
+    src_off: usize,
+    tgt: &[u8],
+    tgt_off: usize,
+    stride: usize,
+    half_x: usize,
+    half_y: usize,
+) -> u32 {
+    use std::arch::aarch64::{
+        vabdq_u8, vaddvq_u32, vdupq_n_u32, vld1q_u8, vpadalq_u16, vpaddlq_u8, vrhaddq_u8,
+    };
+    let below = half_y * stride;
+    debug_assert!(src_off + (BLOCK - 1) * stride + BLOCK <= src.len());
+    debug_assert!(tgt_off + (BLOCK - 1) * stride + below + BLOCK + half_x <= tgt.len());
+    // SAFETY: NEON is guaranteed on aarch64; callers verify via `shifted` with `reach` that all loads stay in bounds.
+    unsafe {
+        let mut acc = vdupq_n_u32(0);
+        let mut s = src.as_ptr().add(src_off);
+        let mut t = tgt.as_ptr().add(tgt_off);
+        match (half_x, half_y) {
+            (1, 0) => {
+                for _ in 0..BLOCK {
+                    let a = vld1q_u8(s);
+                    let cand = vrhaddq_u8(vld1q_u8(t), vld1q_u8(t.add(1)));
+                    acc = vpadalq_u16(acc, vpaddlq_u8(vabdq_u8(a, cand)));
+                    s = s.add(stride);
+                    t = t.add(stride);
+                }
+            }
+            (0, 1) => {
+                for _ in 0..BLOCK {
+                    let a = vld1q_u8(s);
+                    let cand = vrhaddq_u8(vld1q_u8(t), vld1q_u8(t.add(stride)));
+                    acc = vpadalq_u16(acc, vpaddlq_u8(vabdq_u8(a, cand)));
+                    s = s.add(stride);
+                    t = t.add(stride);
+                }
+            }
+            (1, 1) => {
+                for _ in 0..BLOCK {
+                    let a = vld1q_u8(s);
+                    let m0 = vrhaddq_u8(vld1q_u8(t), vld1q_u8(t.add(stride)));
+                    let m1 = vrhaddq_u8(vld1q_u8(t.add(1)), vld1q_u8(t.add(stride + 1)));
+                    let cand = vrhaddq_u8(m0, m1);
+                    acc = vpadalq_u16(acc, vpaddlq_u8(vabdq_u8(a, cand)));
+                    s = s.add(stride);
+                    t = t.add(stride);
+                }
+            }
+            _ => {
+                for _ in 0..BLOCK {
+                    let a = vld1q_u8(s);
+                    let b = vld1q_u8(t);
+                    acc = vpadalq_u16(acc, vpaddlq_u8(vabdq_u8(a, b)));
+                    s = s.add(stride);
+                    t = t.add(stride);
+                }
+            }
+        }
+        vaddvq_u32(acc)
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+fn sad_16x16(src: &[u8], src_off: usize, tgt: &[u8], tgt_off: usize, stride: usize) -> u32 {
+    let mut total = 0u32;
+    for row in 0..BLOCK {
+        let s = &src[src_off + row * stride..src_off + row * stride + BLOCK];
+        let t = &tgt[tgt_off + row * stride..tgt_off + row * stride + BLOCK];
+        for (&a, &b) in s.iter().zip(t) {
+            total += u32::from(a.abs_diff(b));
+        }
+    }
+    total
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+fn half_sad_16x16(
+    src: &[u8],
+    src_off: usize,
+    tgt: &[u8],
+    tgt_off: usize,
+    stride: usize,
+    half_x: usize,
+    half_y: usize,
+) -> u32 {
+    #[inline]
+    fn avg(a: u8, b: u8) -> u8 {
+        ((u16::from(a) + u16::from(b) + 1) >> 1) as u8
+    }
+    let below = half_y * stride;
+    let mut total = 0u32;
+    for row in 0..BLOCK {
+        let s = &src[src_off + row * stride..src_off + row * stride + BLOCK];
+        let t_off = tgt_off + row * stride;
+        let top = &tgt[t_off..t_off + BLOCK + half_x];
+        let bot = &tgt[t_off + below..t_off + below + BLOCK + half_x];
+        for col in 0..BLOCK {
+            let m0 = avg(top[col], bot[col]);
+            let cand = if half_x == 1 {
+                avg(m0, avg(top[col + 1], bot[col + 1]))
+            } else {
+                m0
+            };
+            total += u32::from(s[col].abs_diff(cand));
+        }
+    }
+    total
+}
+
+fn whole_distance_green(
+    src_green: &[u8],
+    tgt_green: &[u8],
     stride: usize,
     at: Place,
     vector: (i32, i32),
@@ -683,25 +1033,73 @@ fn whole_distance(
         at,
         (vector.0 >> 1, vector.1 >> 1),
         stride,
-        target.len() / stride,
+        tgt_green.len() / stride,
     )?;
+    if at.width == BLOCK && at.height == BLOCK {
+        return Some(sad_16x16(
+            src_green,
+            at.y * stride + at.x,
+            tgt_green,
+            from.y * stride + from.x,
+            stride,
+        ));
+    }
     let mut total = 0u32;
     for row in 0..at.height {
         let new = (at.y + row) * stride + at.x;
         let old = (from.y + row) * stride + from.x;
-        let pairs = source[new..new + at.width]
+        for (&a, &b) in src_green[new..new + at.width]
             .iter()
-            .zip(&target[old..old + at.width]);
-        for (a, b) in pairs {
-            total += ((a >> 8) & 0xff).abs_diff((b >> 8) & 0xff);
+            .zip(&tgt_green[old..old + at.width])
+        {
+            total += u32::from(a.abs_diff(b));
         }
     }
     Some(total * (AREA / (at.width * at.height)) as u32)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn half_distance_green(
+    block: &[u32; AREA],
+    src_green: &[u8],
+    tgt_green: &[u8],
+    target: &[u32],
+    stride: usize,
+    at: Place,
+    vector: (i32, i32),
+) -> Option<u32> {
+    if at.width == BLOCK && at.height == BLOCK {
+        let (half_x, half_y) = ((vector.0 & 1) as usize, (vector.1 & 1) as usize);
+        let reach = Place {
+            width: BLOCK + half_x,
+            height: BLOCK + half_y,
+            ..at
+        };
+        let from = shifted(
+            reach,
+            (vector.0 >> 1, vector.1 >> 1),
+            stride,
+            tgt_green.len() / stride,
+        )?;
+        return Some(half_sad_16x16(
+            src_green,
+            at.y * stride + at.x,
+            tgt_green,
+            from.y * stride + from.x,
+            stride,
+            half_x,
+            half_y,
+        ));
+    }
+    let candidate = predict::<Native>(target, stride, at, vector)?;
+    Some(distance(block, &candidate))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn search(
     block: &[u32; AREA],
-    source: &[u32],
+    src_green: &[u8],
+    tgt_green: &[u8],
     target: &[u32],
     stride: usize,
     at: Place,
@@ -718,7 +1116,7 @@ fn search(
         if !reachable(vector) {
             return None;
         }
-        Some(whole_distance(source, target, stride, at, vector)? + bits(vector))
+        Some(whole_distance_green(src_green, tgt_green, stride, at, vector)? + bits(vector))
     };
     let mut best = ((0, 0), whole((0, 0)).unwrap_or(u32::MAX));
     if best.1 < AREA as u32 {
@@ -747,10 +1145,12 @@ fn search(
     let mut tried = best;
     for step in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
         let vector = (centre.0 + step.0, centre.1 + step.1);
-        let Some(candidate) = predict::<Native>(target, stride, at, vector) else {
+        let Some(dist) =
+            half_distance_green(block, src_green, tgt_green, target, stride, at, vector)
+        else {
             continue;
         };
-        let value = distance(block, &candidate) + bits(vector);
+        let value = dist + bits(vector);
         if value < tried.1 {
             tried = (vector, value);
         }
@@ -763,10 +1163,12 @@ fn search(
             } else {
                 (centre.0 + other, tried.0.1)
             };
-            let Some(candidate) = predict::<Native>(target, stride, at, vector) else {
+            let Some(dist) =
+                half_distance_green(block, src_green, tgt_green, target, stride, at, vector)
+            else {
                 continue;
             };
-            let value = distance(block, &candidate) + bits(vector);
+            let value = dist + bits(vector);
             if value < tried.1 {
                 tried = (vector, value);
             }
@@ -803,8 +1205,60 @@ fn put_plane(writer: &mut BitWriter, plane: &[i32; 64], dc: i32) {
     writer.put(1, 2);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn put_plane_i16(writer: &mut BitWriter, plane: &[i16; 64], dc: i32) {
+    writer.signed(dc);
+    let mut run = 0u32;
+    for &position in &ZIGZAG[1..] {
+        let level = i32::from(plane[usize::from(position)]);
+        if level == 0 {
+            run += 1;
+            continue;
+        }
+        if run == 0 {
+            writer.put(1, 1);
+        } else {
+            writer.put(0, 2);
+            writer.unsigned(run - 1);
+        }
+        if level.unsigned_abs() == 1 {
+            writer.put(1, 1);
+        } else {
+            writer.put(0, 1);
+            writer.unsigned(level.unsigned_abs() - 2);
+        }
+        writer.put(u32::from(level < 0), 1);
+        run = 0;
+    }
+    writer.put(1, 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn block_hash(pixels: &[u32], stride: usize, at: Place) -> u64 {
+    let mut hash = 0x9e37_79b9_7f4a_7c15u64;
+    for row in 0..at.height {
+        let start = (at.y + row) * stride + at.x;
+        for &pixel in &pixels[start..start + at.width] {
+            hash = (hash ^ u64::from(pixel)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            hash ^= hash >> 29;
+        }
+    }
+    hash
+}
+
 fn load<L: Layout>(pixels: &[u32], stride: usize, at: Place) -> [u32; AREA] {
     let mut block = [0u32; AREA];
+    if at.width == BLOCK && at.height == BLOCK {
+        for row in 0..BLOCK {
+            let start = (at.y + row) * stride + at.x;
+            let line = &pixels[start..start + BLOCK];
+            let dst = &mut block[row * BLOCK..row * BLOCK + BLOCK];
+            for column in 0..BLOCK {
+                dst[column] = L::unpack(line[column]);
+            }
+        }
+        return block;
+    }
     for row in 0..BLOCK {
         let y = at.y + row.min(at.height - 1);
         let line = &pixels[y * stride + at.x..y * stride + at.x + at.width];
@@ -832,18 +1286,29 @@ fn spread(planes: &[[i32; 64]; 6], base: Option<&[[i32; 64]; 6]>) -> u32 {
     total
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_lossy(
     writer: &mut BitWriter,
-    tables: &Tables,
+    tables: &EncodeTables,
     predictor: &mut Predictor,
     source: &[u32],
+    source_green: &[u8],
     target: &mut [u32],
+    target_green: &mut [u8],
     stride: usize,
     at: Place,
 ) -> bool {
     let block = load::<Native>(source, stride, at);
     let mut planes = split(&block);
-    let vector = search(&block, source, target, stride, at, predictor.vector);
+    let vector = search(
+        &block,
+        source_green,
+        target_green,
+        target,
+        stride,
+        at,
+        predictor.vector,
+    );
     let base = split(&predict::<Native>(target, stride, at, vector).unwrap_or(block));
     let inter = spread(&planes, Some(&base)) < spread(&planes, None);
     writer.put(u32::from(inter), 1);
@@ -860,16 +1325,13 @@ pub(crate) fn encode_lossy(
     let mut pattern = 0u32;
     let mut first = [0i32; 6];
     for (index, plane) in planes.iter_mut().enumerate() {
-        let steps = if index < 4 {
-            &tables.luma
+        let quant = if index < 4 {
+            &tables.luma_quant
         } else {
-            &tables.chroma
+            &tables.chroma_quant
         };
         dct::forward(plane);
-        for (value, step) in plane.iter_mut().zip(steps) {
-            *value =
-                dct::quantise(*value, *step, inter).clamp(-(MAX_LEVEL as i32), MAX_LEVEL as i32);
-        }
+        quant.quantise_plane(plane, inter, MAX_LEVEL as i32);
         let slot = index.saturating_sub(3);
         first[index] = if inter {
             plane[0]
@@ -889,9 +1351,211 @@ pub(crate) fn encode_lossy(
             put_plane(writer, plane, first[index]);
         }
     }
-    let block = rebuild(&mut planes, tables, inter.then_some(&base));
+    let block = rebuild(&mut planes, &tables.tables, inter.then_some(&base));
     store::<Native>(target, stride, at, &block);
+    update_green(target_green, stride, at, &block);
     inter && vector != (0, 0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct CodedBlock {
+    pub(crate) index: usize,
+    pub(crate) inter: bool,
+    pub(crate) vector: (i32, i32),
+    pub(crate) planes: [[i16; 64]; 6],
+    pub(crate) origin_hash: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn encode_lossy_block(
+    tables: &EncodeTables,
+    source: &[u32],
+    source_green: &[u8],
+    target: &mut [u32],
+    target_green: &mut [u8],
+    stride: usize,
+    at: Place,
+    index: usize,
+    guess: (i32, i32),
+    cached_hash: Option<u64>,
+) -> CodedBlock {
+    let block = load::<Native>(source, stride, at);
+    let mut planes = split(&block);
+    let vector = search(
+        &block,
+        source_green,
+        target_green,
+        target,
+        stride,
+        at,
+        guess,
+    );
+    let base = split(&predict::<Native>(target, stride, at, vector).unwrap_or(block));
+    let inter = spread(&planes, Some(&base)) < spread(&planes, None);
+    if inter {
+        for (plane, old) in planes.iter_mut().zip(&base) {
+            for (value, old) in plane.iter_mut().zip(old) {
+                *value -= old;
+            }
+        }
+    }
+    let mut packed_planes = [[0i16; 64]; 6];
+    for (plane_idx, plane) in planes.iter_mut().enumerate() {
+        let quant = if plane_idx < 4 {
+            &tables.luma_quant
+        } else {
+            &tables.chroma_quant
+        };
+        dct::forward(plane);
+        quant.quantise_plane(plane, inter, MAX_LEVEL as i32);
+        for (dst, &src) in packed_planes[plane_idx].iter_mut().zip(plane.iter()) {
+            *dst = src as i16;
+        }
+    }
+    let rebuilt = rebuild(&mut planes, &tables.tables, inter.then_some(&base));
+    store::<Native>(target, stride, at, &rebuilt);
+    update_green(target_green, stride, at, &rebuilt);
+    let origin_hash = cached_hash.unwrap_or_else(|| block_hash(source, stride, at));
+    CodedBlock {
+        index,
+        inter,
+        vector,
+        planes: packed_planes,
+        origin_hash,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_lossy_parallel(
+    busy: &[(usize, Option<u64>)],
+    tables: &EncodeTables,
+    source: &[u32],
+    source_green: &[u8],
+    target: &mut [u32],
+    target_green: &mut [u8],
+    width: usize,
+    height: usize,
+    strips_out: &mut Vec<Vec<CodedBlock>>,
+) {
+    struct StripInput<'a> {
+        y0: usize,
+        y1: usize,
+        busy: &'a [(usize, Option<u64>)],
+        target: &'a mut [u32],
+        green: &'a mut [u8],
+    }
+    let columns = width.div_ceil(BLOCK);
+    let block_rows = height.div_ceil(BLOCK);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, 8)
+        .min(block_rows);
+    let rows_per_strip = block_rows.div_ceil(threads);
+    strips_out.resize_with(threads, Vec::new);
+
+    // Split busy, target, and target_green into disjoint horizontal row-strips so each
+    // worker runs completely independently with zero synchronization and guarantees every
+    // motion vector stays within its own strip (100% encoder/decoder parity).
+    let mut strip_inputs: Vec<StripInput<'_>> = Vec::with_capacity(threads);
+    let mut busy_rest = busy;
+    let mut target_rest = target;
+    let mut green_rest = target_green;
+    for t in 0..threads {
+        let r0 = (t * rows_per_strip).min(block_rows);
+        let r1 = ((t + 1) * rows_per_strip).min(block_rows);
+        let y0 = r0 * BLOCK;
+        let y1 = (r1 * BLOCK).min(height);
+        let strip_pixels = (y1 - y0) * width;
+        let (t_slice, t_tail) = target_rest.split_at_mut(strip_pixels);
+        let (g_slice, g_tail) = green_rest.split_at_mut(strip_pixels);
+        target_rest = t_tail;
+        green_rest = g_tail;
+        let split_at = busy_rest.partition_point(|&(index, _)| index / columns < r1);
+        let (b_slice, b_tail) = busy_rest.split_at(split_at);
+        busy_rest = b_tail;
+        strip_inputs.push(StripInput {
+            y0,
+            y1,
+            busy: b_slice,
+            target: t_slice,
+            green: g_slice,
+        });
+    }
+
+    std::thread::scope(|scope| {
+        for (strip, out_vec) in strip_inputs.into_iter().zip(strips_out.iter_mut()) {
+            let src_slice = &source[strip.y0 * width..strip.y1 * width];
+            let src_g_slice = &source_green[strip.y0 * width..strip.y1 * width];
+            scope.spawn(move || {
+                out_vec.clear();
+                out_vec.reserve(strip.busy.len());
+                let mut guess = (0, 0);
+                for &(index, cached_hash) in strip.busy {
+                    let full_place = place(index, width, height);
+                    let local_place = Place {
+                        y: full_place.y - strip.y0,
+                        ..full_place
+                    };
+                    let coded = encode_lossy_block(
+                        tables,
+                        src_slice,
+                        src_g_slice,
+                        strip.target,
+                        strip.green,
+                        width,
+                        local_place,
+                        index,
+                        guess,
+                        cached_hash,
+                    );
+                    if coded.inter {
+                        guess = coded.vector;
+                    }
+                    out_vec.push(coded);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn pack_coded_block(
+    writer: &mut BitWriter,
+    predictor: &mut Predictor,
+    coded: &CodedBlock,
+) -> bool {
+    writer.put(u32::from(coded.inter), 1);
+    if coded.inter {
+        writer.signed(coded.vector.0 - predictor.vector.0);
+        writer.signed(coded.vector.1 - predictor.vector.1);
+        predictor.vector = coded.vector;
+    }
+    let mut pattern = 0u32;
+    let mut first = [0i32; 6];
+    for (plane_idx, plane) in coded.planes.iter().enumerate() {
+        let dc = i32::from(plane[0]);
+        let slot = plane_idx.saturating_sub(3);
+        first[plane_idx] = if coded.inter {
+            dc
+        } else {
+            dc - predictor.dc[slot]
+        };
+        if first[plane_idx] != 0 || plane[1..].iter().any(|&level| level != 0) {
+            pattern |= 1 << plane_idx;
+            if !coded.inter {
+                predictor.dc[slot] = dc;
+            }
+        }
+    }
+    writer.put(pattern, 6);
+    for (plane_idx, plane) in coded.planes.iter().enumerate() {
+        if pattern & (1 << plane_idx) != 0 {
+            put_plane_i16(writer, plane, first[plane_idx]);
+        }
+    }
+    coded.inter && coded.vector != (0, 0)
 }
 
 pub(crate) fn encode_exact(
@@ -926,6 +1590,150 @@ pub(crate) fn encode_exact(
                 writer.rice(delta, shift);
             }
             target[line + column] = new;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_zero_and_dc_fast_paths_match_full_idct_bit_for_bit() {
+        for quality in 0..dct::QUALITIES {
+            let tables = Tables::new(quality);
+            for dc in (-256..=256).step_by(13) {
+                let mut fast_levels = [[0i32; 64]; 6];
+                fast_levels[0][0] = dc;
+                fast_levels[1][0] = -dc;
+                fast_levels[2][0] = 0;
+                fast_levels[3][0] = dc / 2;
+                fast_levels[4][0] = dc / 3;
+                fast_levels[5][0] = 0;
+
+                let mut slow_levels = fast_levels;
+                for (index, plane) in slow_levels.iter_mut().enumerate() {
+                    let steps = if index < 4 {
+                        &tables.luma
+                    } else {
+                        &tables.chroma
+                    };
+                    for at in 0..64 {
+                        plane[at] = level(plane[at], steps[at]);
+                    }
+                    dct::inverse(plane);
+                }
+
+                let fast_intra = rebuild(&mut fast_levels.clone(), &tables, None);
+                let slow_intra = join(&slow_levels);
+                assert_eq!(fast_intra, slow_intra, "intra mismatch q={quality} dc={dc}");
+
+                let mut base = [[0i32; 64]; 6];
+                for (p, plane) in base.iter_mut().enumerate() {
+                    for (i, slot) in plane.iter_mut().enumerate() {
+                        *slot = ((p * 37 + i * 11) as i32 % 200) - 100;
+                    }
+                }
+                let mut slow_inter = slow_levels;
+                for (p, plane) in slow_inter.iter_mut().enumerate() {
+                    for i in 0..64 {
+                        plane[i] = plane[i].wrapping_add(base[p][i]);
+                    }
+                }
+                let fast_inter = rebuild(&mut fast_levels, &tables, Some(&base));
+                assert_eq!(
+                    fast_inter,
+                    join(&slow_inter),
+                    "inter mismatch q={quality} dc={dc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn green_plane_distances_match_pixel_distances_bit_for_bit() {
+        let (width, height) = (73, 55);
+        let mut seed = 0x1234_5678u32;
+        let mut next_pixel = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed & 0x00ff_ffff
+        };
+        let source: Vec<u32> = (0..width * height).map(|_| next_pixel()).collect();
+        let target: Vec<u32> = (0..width * height).map(|_| next_pixel()).collect();
+        let mut src_g = Vec::new();
+        let mut tgt_g = Vec::new();
+        extract_green(&source, &mut src_g);
+        extract_green(&target, &mut tgt_g);
+
+        let places = [
+            Place {
+                x: 16,
+                y: 16,
+                width: 16,
+                height: 16,
+            },
+            Place {
+                x: 32,
+                y: 16,
+                width: 16,
+                height: 16,
+            },
+            Place {
+                x: 64,
+                y: 16,
+                width: 9,
+                height: 16,
+            },
+            Place {
+                x: 16,
+                y: 48,
+                width: 16,
+                height: 7,
+            },
+        ];
+        for at in places {
+            let block = load::<Native>(&source, width, at);
+            for dy in -5..=5 {
+                for dx in -5..=5 {
+                    let vector = (dx, dy);
+                    if (dx & 1) == 0 && (dy & 1) == 0 {
+                        let expected = shifted(at, (dx >> 1, dy >> 1), width, height).map(|from| {
+                            let mut total = 0u32;
+                            for row in 0..at.height {
+                                let new = (at.y + row) * width + at.x;
+                                let old = (from.y + row) * width + from.x;
+                                for (a, b) in source[new..new + at.width]
+                                    .iter()
+                                    .zip(&target[old..old + at.width])
+                                {
+                                    total += ((a >> 8) & 0xff).abs_diff((b >> 8) & 0xff);
+                                }
+                            }
+                            total * (AREA / (at.width * at.height)) as u32
+                        });
+                        assert_eq!(
+                            whole_distance_green(&src_g, &tgt_g, width, at, vector),
+                            expected,
+                            "whole mismatch at ({},{}) {}x{} vec={vector:?}",
+                            at.x,
+                            at.y,
+                            at.width,
+                            at.height
+                        );
+                    }
+                    let expected_half =
+                        predict::<Native>(&target, width, at, vector).map(|c| distance(&block, &c));
+                    assert_eq!(
+                        half_distance_green(&block, &src_g, &tgt_g, &target, width, at, vector),
+                        expected_half,
+                        "half mismatch at ({},{}) {}x{} vec={vector:?}",
+                        at.x,
+                        at.y,
+                        at.width,
+                        at.height
+                    );
+                }
+            }
         }
     }
 }

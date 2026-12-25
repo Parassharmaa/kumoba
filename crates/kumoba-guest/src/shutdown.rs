@@ -11,22 +11,22 @@ fn parse(pid: i32, stat: &str) -> io::Result<Process> {
         .rsplit_once(')')
         .ok_or_else(|| io::Error::other("invalid process stat"))?
         .1;
-    let fields: Vec<_> = fields.split_whitespace().collect();
+    let mut fields = fields.split_whitespace();
     let state = fields
-        .first()
+        .next()
         .ok_or_else(|| io::Error::other("missing process state"))?;
     let flags = fields
-        .get(6)
+        .nth(5)
         .and_then(|f| f.parse::<u64>().ok())
         .ok_or_else(|| io::Error::other("missing process flags"))?;
     let start_time = fields
-        .get(19)
+        .nth(12)
         .and_then(|f| f.parse::<u64>().ok())
         .ok_or_else(|| io::Error::other("missing process start time"))?;
     Ok(Process {
         pid,
         start: start_time,
-        live: !matches!(*state, "Z" | "X") && flags & PF_KTHREAD == 0,
+        live: !matches!(state, "Z" | "X") && flags & PF_KTHREAD == 0,
     })
 }
 #[cfg(target_os = "linux")]
@@ -54,8 +54,44 @@ fn processes() -> io::Result<Vec<Process>> {
     Ok(result)
 }
 #[cfg(target_os = "linux")]
+const PIDFD_NONBLOCK: libc::c_uint = libc::O_NONBLOCK as libc::c_uint;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Exited,
+    TimedOut,
+    FallbackPoll,
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_pidfds(
+    pidfds: Vec<std::os::fd::OwnedFd>,
+    deadline: tokio::time::Instant,
+) -> WaitOutcome {
+    let wait = async {
+        for fd in pidfds {
+            // SAFETY: `fd` is a uniquely owned, open `OwnedFd` (`PIDFD_NONBLOCK`) whose lifetime is
+            // transferred to `AsyncFd`, so it stays open for the entire duration of epoll registration.
+            let Ok(async_fd) = (unsafe {
+                tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
+            }) else {
+                return WaitOutcome::FallbackPoll;
+            };
+            if async_fd.readable().await.is_err() {
+                return WaitOutcome::FallbackPoll;
+            }
+        }
+        WaitOutcome::Exited
+    };
+    tokio::time::timeout_at(deadline, wait)
+        .await
+        .unwrap_or(WaitOutcome::TimedOut)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) enum Scope {
-    Workloads(Vec<(i32, u64)>),
+    Workloads(std::collections::HashSet<(i32, u64)>),
     BrowserHome(Vec<u8>),
 }
 #[cfg(target_os = "linux")]
@@ -100,16 +136,97 @@ impl Scope {
         }
         Ok(selected)
     }
-    fn signal(&self, signal: i32) -> io::Result<()> {
+    fn signal_one_fallback(process: &Process, signal: i32) -> io::Result<()> {
         use std::os::fd::{AsRawFd, FromRawFd};
-        for process in self.workloads()? {
-            // SAFETY: `SYS_pidfd_open` takes a PID and integer flags (`0`) with no pointer
-            // arguments; errors are checked immediately below.
-            let fd = i32::try_from(unsafe { libc::syscall(libc::SYS_pidfd_open, process.pid, 0) })
-                .unwrap_or(-1);
+        // SAFETY: `SYS_pidfd_open` takes a PID and integer flags (`0`) with no pointer
+        // arguments; errors are checked immediately below.
+        let fd = i32::try_from(unsafe { libc::syscall(libc::SYS_pidfd_open, process.pid, 0) })
+            .unwrap_or(-1);
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            if error.raw_os_error() == Some(libc::ENOSYS) {
+                let current = match std::fs::read_to_string(format!("/proc/{}/stat", process.pid)) {
+                    Ok(stat) => parse(process.pid, &stat)?,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(err) => return Err(err),
+                };
+                if current.start != process.start {
+                    return Ok(());
+                }
+                // SAFETY: `process.pid` was verified to match `process.start` immediately above
+                // and `kill` takes only integer PID and signal values.
+                if unsafe { libc::kill(process.pid, signal) } < 0 {
+                    let kill_err = io::Error::last_os_error();
+                    if kill_err.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(kill_err);
+                    }
+                }
+                return Ok(());
+            }
+            return Err(error);
+        }
+        // SAFETY: `fd` was checked to be `>= 0` and is a newly opened, uniquely owned pidfd.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let current = match std::fs::read_to_string(format!("/proc/{}/stat", process.pid)) {
+            Ok(stat) => parse(process.pid, &stat)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if current.start != process.start {
+            return Ok(());
+        }
+        // SAFETY: `fd` is a valid open pidfd verified to match `process.start`, and a null
+        // `siginfo_t` pointer with flags `0` is valid for `pidfd_send_signal`.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        } < 0
+        {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+    fn signal_workloads(
+        workloads: &[Process],
+        signal: i32,
+    ) -> io::Result<(Vec<std::os::fd::OwnedFd>, bool)> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let mut pidfds = Vec::with_capacity(workloads.len());
+        let mut fallback_poll = false;
+        for process in workloads {
+            if fallback_poll {
+                Self::signal_one_fallback(process, signal)?;
+                continue;
+            }
+            // SAFETY: `SYS_pidfd_open` takes a PID and integer flags (`PIDFD_NONBLOCK`) with no
+            // pointer arguments; errors are checked immediately below.
+            let fd = i32::try_from(unsafe {
+                libc::syscall(libc::SYS_pidfd_open, process.pid, PIDFD_NONBLOCK)
+            })
+            .unwrap_or(-1);
             if fd < 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() == Some(libc::ESRCH) {
+                    continue;
+                }
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::EMFILE | libc::ENFILE)
+                ) {
+                    pidfds.clear();
+                    fallback_poll = true;
+                    Self::signal_one_fallback(process, signal)?;
                     continue;
                 }
                 return Err(error);
@@ -140,31 +257,64 @@ impl Scope {
                 if error.raw_os_error() != Some(libc::ESRCH) {
                     return Err(error);
                 }
+                continue;
             }
+            pidfds.push(fd);
         }
-        Ok(())
+        Ok((pidfds, fallback_poll))
     }
-    async fn wait_for_exit(&self, budget: std::time::Duration) -> io::Result<bool> {
-        let deadline = tokio::time::Instant::now() + budget;
+    async fn poll_until_exit(&self, deadline: tokio::time::Instant) -> io::Result<Vec<Process>> {
         loop {
-            if self.workloads()?.is_empty() {
-                return Ok(true);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(false);
+            let remaining = self.workloads()?;
+            if remaining.is_empty() || tokio::time::Instant::now() >= deadline {
+                return Ok(remaining);
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
+    async fn quiesce_phase(
+        &self,
+        mut workloads: Vec<Process>,
+        signal: i32,
+        budget: std::time::Duration,
+    ) -> io::Result<Vec<Process>> {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let (pidfds, fallback_poll) = Self::signal_workloads(&workloads, signal)?;
+            if fallback_poll {
+                return self.poll_until_exit(deadline).await;
+            }
+            match wait_pidfds(pidfds, deadline).await {
+                WaitOutcome::Exited => {
+                    workloads = self.workloads()?;
+                    if workloads.is_empty() || tokio::time::Instant::now() >= deadline {
+                        return Ok(workloads);
+                    }
+                }
+                WaitOutcome::TimedOut => return self.workloads(),
+                WaitOutcome::FallbackPoll => return self.poll_until_exit(deadline).await,
+            }
+        }
+    }
     pub(crate) async fn quiesce(&self) -> io::Result<()> {
-        self.signal(libc::SIGTERM)?;
-        self.wait_for_exit(std::time::Duration::from_millis(500))
+        let workloads = self.workloads()?;
+        if workloads.is_empty() {
+            return Ok(());
+        }
+        let remaining = self
+            .quiesce_phase(
+                workloads,
+                libc::SIGTERM,
+                std::time::Duration::from_millis(500),
+            )
             .await?;
-        self.signal(libc::SIGKILL)?;
-        if !self
-            .wait_for_exit(std::time::Duration::from_secs(1))
-            .await?
-        {
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        let remaining = self
+            .quiesce_phase(remaining, libc::SIGKILL, std::time::Duration::from_secs(1))
+            .await?;
+        if !remaining.is_empty() {
             return Err(io::Error::other("guest processes did not exit before sync"));
         }
         Ok(())
@@ -185,5 +335,53 @@ mod tests {
         assert!(!parse(42, &stat("kernel", "I", PF_KTHREAD)).unwrap().live);
         assert!(parse(42, &stat("io wait", "D", 0)).unwrap().live);
         assert!(parse(42, "bad stat").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wait_pidfds_wakes_immediately_on_child_exit_and_respects_deadline() {
+        use std::os::fd::FromRawFd;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        // SAFETY: `SYS_pidfd_open` takes a PID and integer flags with no pointer arguments.
+        let raw =
+            i32::try_from(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, PIDFD_NONBLOCK) })
+                .unwrap_or(-1);
+        if raw < 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        // SAFETY: `raw` is a newly opened valid pidfd (`>= 0`).
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+        let short_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(30);
+        // SAFETY: `raw` is duplicated into a separate wait or checked via a second pidfd.
+        let raw2 =
+            i32::try_from(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, PIDFD_NONBLOCK) })
+                .unwrap_or(-1);
+        assert!(raw2 >= 0);
+        // SAFETY: `raw2` is a newly opened valid pidfd (`>= 0`).
+        let fd2 = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw2) };
+        assert_eq!(
+            wait_pidfds(vec![fd2], short_deadline).await,
+            WaitOutcome::TimedOut
+        );
+
+        let _ = child.kill();
+        let long_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            wait_pidfds(vec![fd], long_deadline).await,
+            WaitOutcome::Exited
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        let _ = child.wait();
     }
 }

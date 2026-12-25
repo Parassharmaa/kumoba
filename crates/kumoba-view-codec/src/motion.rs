@@ -29,6 +29,8 @@ fn hash_row(row: &[u32]) -> (u64, bool) {
 #[derive(Default)]
 pub(crate) struct Finder {
     table: Vec<(u64, u32)>,
+    changed: Vec<(u64, u32)>,
+    changed_rows: Vec<u32>,
     votes: Vec<u32>,
     cells: Vec<u8>,
     runs: Vec<(u16, u16, u8)>,
@@ -36,7 +38,118 @@ pub(crate) struct Finder {
     recent: Vec<i32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepeatOutcome {
+    Matched,
+    Unchanged,
+    Fallback,
+}
+
+fn repeat_strip(
+    reference: &[u32],
+    current: &[u32],
+    width: usize,
+    changed_rows: &[u32],
+    strip: &Range<usize>,
+    recent: &[i32],
+    votes: &mut [u32],
+) -> RepeatOutcome {
+    if recent.is_empty() {
+        return RepeatOutcome::Fallback;
+    }
+    let height = reference.len() / width;
+    let mut changed = 0u32;
+    let mut found = [0u32; MAX_CANDIDATES];
+    for &y_u32 in changed_rows {
+        let y = y_u32 as usize;
+        let row = &current[y * width + strip.start..y * width + strip.end];
+        if same(
+            row,
+            &reference[y * width + strip.start..y * width + strip.end],
+        ) {
+            continue;
+        }
+        changed += 1;
+        let hit = recent.iter().position(|&dy| {
+            let from = y as i64 - i64::from(dy);
+            (0..height as i64).contains(&from) && {
+                let base = from as usize * width;
+                same(row, &reference[base + strip.start..base + strip.end])
+            }
+        });
+        if let Some(index) = hit {
+            found[index] += 1;
+        }
+    }
+    if changed == 0 {
+        return RepeatOutcome::Unchanged;
+    }
+    let matched: u32 = found.iter().sum();
+    if matched < MIN_VOTES || matched * REPEAT_SHARE.1 < changed * REPEAT_SHARE.0 {
+        return RepeatOutcome::Fallback;
+    }
+    for (&dy, &count) in recent.iter().zip(&found) {
+        votes[(i64::from(dy) + height as i64) as usize] += count;
+    }
+    RepeatOutcome::Matched
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vote_strip(
+    reference: &[u32],
+    current: &[u32],
+    width: usize,
+    rows: Range<usize>,
+    changed_rows: &[u32],
+    strip: Range<usize>,
+    changed_buf: &mut Vec<(u64, u32)>,
+    table_buf: &mut Vec<(u64, u32)>,
+    votes: &mut [u32],
+) {
+    let (top, bottom, left, right) = (rows.start, rows.end, strip.start, strip.end);
+    changed_buf.clear();
+    for &y_u32 in changed_rows {
+        let y = y_u32 as usize;
+        let row = &current[y * width + left..y * width + right];
+        if same(row, &reference[y * width + left..y * width + right]) {
+            continue;
+        }
+        let (hash, flat) = hash_row(row);
+        if !flat {
+            changed_buf.push((hash, y_u32));
+        }
+    }
+    if changed_buf.is_empty() {
+        return;
+    }
+    table_buf.clear();
+    for y in top..bottom {
+        let (hash, flat) = hash_row(&reference[y * width + left..y * width + right]);
+        if !flat {
+            table_buf.push((hash, y as u32));
+        }
+    }
+    if table_buf.len() < MIN_VOTES as usize {
+        return;
+    }
+    table_buf.sort_unstable();
+    let height = reference.len() / width;
+    for &(hash, y) in changed_buf.iter() {
+        let start = table_buf.partition_point(|&(other, _)| other < hash);
+        for &(other, from) in table_buf[start..].iter().take(4) {
+            if other != hash {
+                break;
+            }
+            votes[y as usize + height - from as usize] += 1;
+        }
+    }
+}
+
 impl Finder {
+    pub(crate) fn clear_recent(&mut self) {
+        self.recent.clear();
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn find(
         &mut self,
@@ -56,6 +169,18 @@ impl Finder {
         let left = area.x / BLOCK * BLOCK;
         let right = (area.x + area.width).div_ceil(BLOCK) * BLOCK;
         let right = right.min(width);
+        let height = reference.len() / width;
+        self.changed_rows.clear();
+        for y in top..bottom {
+            let start = y * width + left;
+            let end = y * width + right;
+            if !same(&current[start..end], &reference[start..end]) {
+                self.changed_rows.push(y as u32);
+            }
+        }
+        if self.changed_rows.is_empty() {
+            return;
+        }
         let mut candidates: Vec<(i32, i32)> = Vec::new();
         for &hint in hints {
             if hint != (0, 0) && !candidates.contains(&hint) {
@@ -63,19 +188,130 @@ impl Finder {
             }
         }
         let strip_width = ((right - left) / STRIPS).max(BLOCK * 2);
-        let height = reference.len() / width;
-        self.votes.clear();
-        self.votes.resize(height * 2 + 1, 0);
+        let mut strips: [Range<usize>; STRIPS + 1] = std::array::from_fn(|_| 0..0);
+        let mut strip_count = 0usize;
         let mut strip_left = left;
         while strip_left < right {
             let strip_right = (strip_left + strip_width).min(right);
             if strip_right - strip_left >= BLOCK {
-                let (strip, rows) = (strip_left..strip_right, top..bottom);
-                if !self.repeat(reference, current, width, &rows, &strip, &recent) {
-                    self.vote(reference, current, width, rows, strip);
-                }
+                strips[strip_count] = strip_left..strip_right;
+                strip_count += 1;
             }
             strip_left = strip_right;
+        }
+        let vote_len = height * 2 + 1;
+        self.votes.clear();
+        self.votes.resize(vote_len, 0);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let parallel = strip_count > 1 && self.changed_rows.len() * (right - left) >= 512 * 512;
+        #[cfg(target_arch = "wasm32")]
+        let parallel = false;
+
+        if parallel {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let threads = std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .clamp(1, strip_count.min(4));
+                if threads > 1 {
+                    let active = &strips[..strip_count];
+                    let changed_rows = &self.changed_rows;
+                    let recent_ref = &recent;
+                    let mut locals: Vec<Vec<u32>> =
+                        (0..threads).map(|_| vec![0u32; vote_len]).collect();
+                    let chunk = strip_count.div_ceil(threads);
+                    std::thread::scope(|scope| {
+                        for (strip_chunk, local_votes) in
+                            active.chunks(chunk).zip(locals.iter_mut())
+                        {
+                            scope.spawn(move || {
+                                let mut changed_buf = Vec::new();
+                                let mut table_buf = Vec::new();
+                                for strip in strip_chunk {
+                                    if repeat_strip(
+                                        reference,
+                                        current,
+                                        width,
+                                        changed_rows,
+                                        strip,
+                                        recent_ref,
+                                        local_votes,
+                                    ) == RepeatOutcome::Fallback
+                                    {
+                                        vote_strip(
+                                            reference,
+                                            current,
+                                            width,
+                                            top..bottom,
+                                            changed_rows,
+                                            strip.clone(),
+                                            &mut changed_buf,
+                                            &mut table_buf,
+                                            local_votes,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    for local in &locals {
+                        for (dst, &src) in self.votes.iter_mut().zip(local) {
+                            *dst += src;
+                        }
+                    }
+                } else {
+                    for strip in &strips[..strip_count] {
+                        if repeat_strip(
+                            reference,
+                            current,
+                            width,
+                            &self.changed_rows,
+                            strip,
+                            &recent,
+                            &mut self.votes,
+                        ) == RepeatOutcome::Fallback
+                        {
+                            vote_strip(
+                                reference,
+                                current,
+                                width,
+                                top..bottom,
+                                &self.changed_rows,
+                                strip.clone(),
+                                &mut self.changed,
+                                &mut self.table,
+                                &mut self.votes,
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            for strip in &strips[..strip_count] {
+                if repeat_strip(
+                    reference,
+                    current,
+                    width,
+                    &self.changed_rows,
+                    strip,
+                    &recent,
+                    &mut self.votes,
+                ) == RepeatOutcome::Fallback
+                {
+                    vote_strip(
+                        reference,
+                        current,
+                        width,
+                        top..bottom,
+                        &self.changed_rows,
+                        strip.clone(),
+                        &mut self.changed,
+                        &mut self.table,
+                        &mut self.votes,
+                    );
+                }
+            }
         }
         for _ in 0..MAX_CANDIDATES {
             let Some((index, &count)) = self
@@ -194,90 +430,5 @@ impl Finder {
             }
         }
         self.recent.truncate(MAX_CANDIDATES);
-    }
-
-    fn repeat(
-        &mut self,
-        reference: &[u32],
-        current: &[u32],
-        width: usize,
-        rows: &Range<usize>,
-        strip: &Range<usize>,
-        recent: &[i32],
-    ) -> bool {
-        if recent.is_empty() {
-            return false;
-        }
-        let height = reference.len() / width;
-        let mut changed = 0u32;
-        let mut found = [0u32; MAX_CANDIDATES];
-        for y in rows.clone() {
-            let row = &current[y * width + strip.start..y * width + strip.end];
-            if same(
-                row,
-                &reference[y * width + strip.start..y * width + strip.end],
-            ) {
-                continue;
-            }
-            changed += 1;
-            let hit = recent.iter().position(|&dy| {
-                let from = y as i64 - i64::from(dy);
-                (0..height as i64).contains(&from) && {
-                    let base = from as usize * width;
-                    same(row, &reference[base + strip.start..base + strip.end])
-                }
-            });
-            if let Some(index) = hit {
-                found[index] += 1;
-            }
-        }
-        let matched: u32 = found.iter().sum();
-        if matched < MIN_VOTES || matched * REPEAT_SHARE.1 < changed * REPEAT_SHARE.0 {
-            return false;
-        }
-        for (&dy, &count) in recent.iter().zip(&found) {
-            self.votes[(i64::from(dy) + height as i64) as usize] += count;
-        }
-        true
-    }
-
-    fn vote(
-        &mut self,
-        reference: &[u32],
-        current: &[u32],
-        width: usize,
-        rows: Range<usize>,
-        strip: Range<usize>,
-    ) {
-        let (top, bottom, left, right) = (rows.start, rows.end, strip.start, strip.end);
-        self.table.clear();
-        for y in top..bottom {
-            let (hash, flat) = hash_row(&reference[y * width + left..y * width + right]);
-            if !flat {
-                self.table.push((hash, y as u32));
-            }
-        }
-        if self.table.len() < MIN_VOTES as usize {
-            return;
-        }
-        self.table.sort_unstable();
-        let height = reference.len() / width;
-        for y in top..bottom {
-            let row = &current[y * width + left..y * width + right];
-            if same(row, &reference[y * width + left..y * width + right]) {
-                continue;
-            }
-            let (hash, flat) = hash_row(row);
-            if flat {
-                continue;
-            }
-            let start = self.table.partition_point(|&(other, _)| other < hash);
-            for &(other, from) in self.table[start..].iter().take(4) {
-                if other != hash {
-                    break;
-                }
-                self.votes[y + height - from as usize] += 1;
-            }
-        }
     }
 }

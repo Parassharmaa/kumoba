@@ -278,6 +278,7 @@ pub(crate) fn cache_slot(pixel: u32) -> (r: usize)
     slot as usize
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn apply_moves(pixels: &mut [u32], scratch: &mut Vec<u32>, width: usize, moves: &[Move])
     ensures
         final(pixels)@.len() == old(pixels)@.len(),
@@ -288,6 +289,72 @@ pub(crate) fn apply_moves(pixels: &mut [u32], scratch: &mut Vec<u32>, width: usi
     let height = pixels.len() / width;
     let ghost total = pixels@.len();
     assert(total <= usize::MAX);
+    if moves.len() == 1 {
+        let step = moves[0];
+        if !step.readable(width, height) || (step.dx == 0 && step.dy == 0) {
+            return;
+        }
+        if step.x == 0 && step.width == width && step.dx == 0 {
+            proof {
+                assert(height * width <= total) by (nonlinear_arith)
+                    requires
+                        height == total / (width as nat),
+                        width > 0,
+                ;
+                assert((step.y + step.height) * width <= height * width) by (nonlinear_arith)
+                    requires
+                        step.y + step.height <= height,
+                        width > 0,
+                ;
+                assert((step.y - step.dy + step.height) * width <= height * width) by (nonlinear_arith)
+                    requires
+                        step.y - step.dy + step.height <= height,
+                        width > 0,
+                ;
+                assert(step.y * width + step.height * width == (step.y + step.height) * width) by (nonlinear_arith);
+                assert((step.y - step.dy) * width + step.height * width == (step.y - step.dy + step.height) * width) by (nonlinear_arith);
+            }
+            let from_y = step.y.wrapping_add_signed(-(step.dy as isize));
+            let from = from_y * width;
+            let to = step.y * width;
+            let len = step.height * width;
+            pixels.copy_within(from..from + len, to);
+            return;
+        }
+        let mut index = 0;
+        while index < step.height
+            invariant
+                width > 0,
+                1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
+                height == total / (width as nat),
+                total <= usize::MAX,
+                readable_spec(step, width, height),
+                pixels@.len() == total,
+            decreases step.height - index,
+        {
+            let row = if step.dy > 0 {
+                step.height - 1 - index
+            } else {
+                index
+            };
+            proof {
+                assert(height * width <= total) by (nonlinear_arith)
+                    requires
+                        height == total / (width as nat),
+                        width > 0,
+                ;
+                a_row_fits_the_frame((step.y + row) as int, step.x as int, step.width as int, width as int, height as int);
+                a_row_fits_the_frame((step.y - step.dy + row) as int, (step.x - step.dx) as int, step.width as int, width as int, height as int);
+            }
+            let to = (step.y + row) * width + step.x;
+            let from_y = (step.y + row).wrapping_add_signed(-(step.dy as isize));
+            let from_x = step.x.wrapping_add_signed(-(step.dx as isize));
+            let from = from_y * width + from_x;
+            pixels.copy_within(from..from + step.width, to);
+            index += 1;
+        }
+        return;
+    }
     scratch.clear();
     scratch.extend_from_slice(pixels);
     let mut index = 0;
@@ -364,7 +431,7 @@ pub(crate) fn common_prefix(left: &[u32], right: &[u32]) -> usize {
 
 #[inline]
 pub(crate) fn same(left: &[u32], right: &[u32]) -> bool {
-    left.len() == right.len() && common_prefix(left, right) == left.len()
+    left == right
 }
 
 #[cfg(test)]
@@ -478,5 +545,61 @@ mod tests {
         assert_eq!(common_prefix(&left[..0], &left), 0);
         assert!(!same(&left, &left[..39]));
         assert!(same(&left[3..35], &left[3..35]));
+    }
+
+    #[test]
+    fn single_move_in_place_matches_scratch_reference_in_every_direction() {
+        let (width, height) = (96, 64);
+        let original: Vec<u32> = (0..(width * height) as u32)
+            .map(|i| i.wrapping_mul(0x9e37_79b1) & 0x00ff_ffff)
+            .collect();
+        let mut cases = vec![
+            Move {
+                x: 0,
+                y: 0,
+                width,
+                height: height - 13,
+                dx: 0,
+                dy: -13,
+            },
+            Move {
+                x: 0,
+                y: 13,
+                width,
+                height: height - 13,
+                dx: 0,
+                dy: 13,
+            },
+        ];
+        for dy in [-7, 0, 7] {
+            for dx in [-11, 0, 11] {
+                cases.push(Move {
+                    x: 20,
+                    y: 15,
+                    width: 48,
+                    height: 30,
+                    dx,
+                    dy,
+                });
+            }
+        }
+        for step in cases {
+            let mut in_place = original.clone();
+            let mut scratch = Vec::new();
+            apply_moves(&mut in_place, &mut scratch, width, &[step]);
+            assert!(
+                scratch.is_empty(),
+                "single-move fast path should not allocate scratch for {step:?}"
+            );
+            let mut expected = original.clone();
+            for row in 0..step.height {
+                let to = (step.y + row) * width + step.x;
+                let from_y = (step.y + row).wrapping_add_signed(-(step.dy as isize));
+                let from_x = step.x.wrapping_add_signed(-(step.dx as isize));
+                let from = from_y * width + from_x;
+                expected[to..to + step.width].copy_from_slice(&original[from..from + step.width]);
+            }
+            assert_eq!(in_place, expected, "mismatch for {step:?}");
+        }
     }
 }
