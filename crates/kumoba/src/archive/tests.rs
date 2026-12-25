@@ -212,8 +212,8 @@ impl Forge {
             .unwrap_or_else(|| (self.info["diskBytes"].as_u64().unwrap(), 0));
         bytes.extend_from_slice(&offset.to_be_bytes());
         bytes.extend_from_slice(&length.to_be_bytes());
-        let digest = Sha256::digest(&bytes);
-        bytes.extend_from_slice(&digest);
+        let digest = ring::digest::digest(&SHA256, &bytes);
+        bytes.extend_from_slice(digest.as_ref());
         bytes
     }
 }
@@ -339,4 +339,45 @@ async fn settings_too_large_to_export_are_refused_before_any_byte() {
         Err(Error::InvalidInput(_))
     ));
     assert!(sandbox.export(host_meta()).await.is_ok());
+}
+
+#[tokio::test]
+async fn fragmented_archive_imports_correctly_and_cleans_up_on_corruption() {
+    let host = host();
+    let target = runtime(&host, "b", DiskMode::Copy).await;
+    let runtime_dir = host.root.path().join("b");
+    let count = 2048u64;
+    let disk_bytes = count * 8192;
+    let mut forge = Forge::new();
+    forge.info["diskBytes"] = serde_json::json!(disk_bytes);
+    forge.info["dataBytes"] = serde_json::json!(count * 4096);
+    forge.records = (0..count)
+        .map(|i| {
+            let tag = u8::try_from(i % 251).unwrap() ^ 0x5a;
+            (i * 8192, vec![tag; 4096])
+        })
+        .collect();
+    let good = forge.bytes();
+
+    let mut sb = import(&target, &good).await.unwrap();
+    let disk = guest_disk(&mut sb).await;
+    assert_eq!(disk.len() as u64, disk_bytes);
+    for i in [0u64, 1, 511, 1024, count - 1] {
+        let tag = u8::try_from(i % 251).unwrap() ^ 0x5a;
+        let off = at(i * 8192);
+        assert!(disk[off..off + 4096].iter().all(|&b| b == tag));
+        assert!(disk[off + 4096..off + 8192].iter().all(|&b| b == 0));
+    }
+    sb.delete().await.unwrap();
+    let before = sandboxes(&runtime_dir);
+
+    let mut corrupted = good.clone();
+    corrupted[good.len() / 2] ^= 1;
+    for bad in [&good[..good.len() - 10], corrupted.as_slice()] {
+        assert!(matches!(
+            import(&target, bad).await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(sandboxes(&runtime_dir), before);
+    }
 }

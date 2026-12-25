@@ -153,7 +153,7 @@ impl Origin {
             return Err(Error::Integrity);
         }
         let manifest: VmmManifest =
-            serde_json::from_reader(File::open(memory.join("manifest.json"))?)?;
+            serde_json::from_slice(&fs::read(memory.join("manifest.json"))?)?;
         manifest.check(
             &self.profile,
             shape,
@@ -344,7 +344,7 @@ impl Runtime {
             origin.verify(profile, &memory, &shape)?;
             let local_base = match (disk, base) {
                 (Disk::Layer, Some(digest))
-                    if hash_file(&path.join(layer::BASE_FILE))? == digest =>
+                    if inner.hash_file_cached(&path.join(layer::BASE_FILE))? == digest =>
                 {
                     Some(digest)
                 }
@@ -435,7 +435,7 @@ fn encode(
 
 /// Read only the bounded metadata first, for policy and capacity checks.
 pub struct Incoming<R> {
-    reader: R,
+    reader: tokio::io::BufReader<R>,
     header: Header,
 }
 impl<R: AsyncRead + Unpin> Incoming<R> {
@@ -445,7 +445,9 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
     ///
     /// Returns an error if the magic header is invalid, the header exceeds the size limit,
     /// deserialization fails, or reading fails.
-    pub async fn read(mut reader: R) -> Result<Self> {
+    pub async fn read(reader: R) -> Result<Self> {
+        let mut reader =
+            tokio::io::BufReader::with_capacity(super::ARCHIVE_READ_BUFFER_BYTES, reader);
         let mut magic = [0; MAGIC.len()];
         reader.read_exact(&mut magic).await?;
         if magic != MAGIC {

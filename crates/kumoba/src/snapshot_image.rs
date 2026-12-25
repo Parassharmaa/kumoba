@@ -99,14 +99,22 @@ impl Snapshot {
     /// Returns an error if the destination already exists, the snapshot manifest or disk fails
     /// integrity checks, or copying the disk fails.
     pub async fn export(&self, destination: impl AsRef<Path>) -> Result<SnapshotImage> {
-        self.export_with_copy(destination, crate::disk_copy::copy_disk)
-            .await
+        self.export_impl(destination, None).await
     }
 
+    #[cfg(test)]
     async fn export_with_copy(
         &self,
         destination: impl AsRef<Path>,
         copy: crate::disk_copy::CopyHook,
+    ) -> Result<SnapshotImage> {
+        self.export_impl(destination, Some(copy)).await
+    }
+
+    async fn export_impl(
+        &self,
+        destination: impl AsRef<Path>,
+        copy: Option<crate::disk_copy::CopyHook>,
     ) -> Result<SnapshotImage> {
         let source = self.directory.clone();
         let destination = destination.as_ref().to_path_buf();
@@ -130,8 +138,15 @@ impl Snapshot {
             let source_disk = source.join("root.raw");
             let disk_bytes = regular_file(&source_disk)?.metadata()?.len();
             let target = staging.path().join("root.raw");
-            copy(&source_disk, &target, &mut || Ok(()))?;
-            if crate::runtime::hash_file(&target)? != manifest.sha256 || std::fs::metadata(&target)?.len() != disk_bytes {
+            let actual_sha256 = if let Some(copy) = copy {
+                copy(&source_disk, &target, &mut || Ok(()))?;
+                crate::runtime::hash_file(&target)?
+            } else if crate::disk_copy::try_clone_file(&source_disk, &target) {
+                crate::runtime::hash_file(&target)?
+            } else {
+                copy_and_hash_disk(&source_disk, &target, disk_bytes)?
+            };
+            if actual_sha256 != manifest.sha256 || std::fs::metadata(&target)?.len() != disk_bytes {
                 return Err(Error::Integrity);
             }
             let info = SnapshotImageInfo {
@@ -148,8 +163,9 @@ impl Snapshot {
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400))?;
             File::open(&target)?.sync_all()?;
             let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400).open(staging.path().join("image.json"))?;
-            serde_json::to_writer_pretty(&mut file, &info)?;
-            file.write_all(b"\n")?;
+            let mut manifest_bytes = serde_json::to_vec_pretty(&info)?;
+            manifest_bytes.push(b'\n');
+            file.write_all(&manifest_bytes)?;
             file.sync_all()?;
             File::open(staging.path())?.sync_all()?;
             publish(staging.path(), &destination)?;
@@ -158,6 +174,127 @@ impl Snapshot {
             Ok(SnapshotImage { directory: destination, info })
         }).await?
     }
+}
+
+fn copy_and_hash_disk(source_path: &Path, target_path: &Path, expected_len: u64) -> Result<String> {
+    const BUFFER_BYTES: usize = 256 * 1024;
+
+    let mut source = regular_file(source_path)?;
+    let mut target = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(target_path)?;
+    #[cfg(target_os = "linux")]
+    if let Some(digest) = copy_and_hash_sparse(&source, &target, expected_len)? {
+        return Ok(digest);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Seek as _;
+        source.seek(std::io::SeekFrom::Start(0))?;
+        target.set_len(0)?;
+        target.seek(std::io::SeekFrom::Start(0))?;
+    }
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; BUFFER_BYTES];
+    let mut copied = 0u64;
+    loop {
+        let n = source.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        target.write_all(&buf[..n])?;
+        copied += n as u64;
+    }
+    if copied != expected_len {
+        return Err(Error::Integrity);
+    }
+    Ok(crate::runtime::format_digest(&hash.finish()))
+}
+
+#[cfg(target_os = "linux")]
+fn copy_and_hash_sparse(source: &File, target: &File, expected_len: u64) -> Result<Option<String>> {
+    use std::os::{fd::AsRawFd, unix::fs::FileExt as _};
+
+    const BUFFER_BYTES: usize = 256 * 1024;
+    static ZEROES: [u8; BUFFER_BYTES] = [0u8; BUFFER_BYTES];
+
+    let seek = |offset: u64, whence: libc::c_int| -> std::io::Result<Option<u64>> {
+        let at = libc::off_t::try_from(offset).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset exceeds off_t")
+        })?;
+        // SAFETY: `source` is a valid open file descriptor and `at`/`whence` are valid `lseek` arguments.
+        let position = unsafe { libc::lseek(source.as_raw_fd(), at, whence) };
+        if let Ok(position) = u64::try_from(position) {
+            return Ok(Some(position));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENXIO) {
+            return Ok(None);
+        }
+        Err(error)
+    };
+
+    let update_zeroes = |hash: &mut ring::digest::Context, mut remaining: u64| {
+        while remaining > 0 {
+            let step = usize::try_from(remaining.min(BUFFER_BYTES as u64)).expect("chunk fits");
+            hash.update(&ZEROES[..step]);
+            remaining -= step as u64;
+        }
+    };
+
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; BUFFER_BYTES];
+    let mut offset = 0u64;
+    while offset < expected_len {
+        let data_start = match seek(offset, libc::SEEK_DATA) {
+            Ok(Some(pos)) => pos.min(expected_len),
+            Ok(None) => {
+                update_zeroes(&mut hash, expected_len - offset);
+                break;
+            }
+            Err(error)
+                if offset == 0
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ESPIPE)
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if data_start > offset {
+            update_zeroes(&mut hash, data_start - offset);
+        }
+        if data_start >= expected_len {
+            break;
+        }
+        let data_end = seek(data_start, libc::SEEK_HOLE)?
+            .unwrap_or(expected_len)
+            .min(expected_len);
+        let mut cursor = data_start;
+        while cursor < data_end {
+            let want =
+                usize::try_from((data_end - cursor).min(BUFFER_BYTES as u64)).expect("chunk fits");
+            let read = source.read_at(&mut buf[..want], cursor)?;
+            if read == 0 {
+                return Err(Error::Integrity);
+            }
+            hash.update(&buf[..read]);
+            target.write_all_at(&buf[..read], cursor)?;
+            cursor += read as u64;
+        }
+        offset = data_end;
+    }
+    target.set_len(expected_len)?;
+    if source.metadata()?.len() != expected_len {
+        return Err(Error::Integrity);
+    }
+    Ok(Some(crate::runtime::format_digest(&hash.finish())))
 }
 
 impl Runtime {

@@ -42,7 +42,12 @@ fn clone_file(source: &Path, target: &Path) -> bool {
         return false;
     };
     // SAFETY: `output` and `input` are valid open file descriptors; `FICLONE` takes an `int` source fd.
-    unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) == 0 }
+    let cloned = unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) == 0 };
+    if !cloned {
+        drop(output);
+        let _ = std::fs::remove_file(target);
+    }
+    cloned
 }
 
 #[cfg(target_os = "macos")]
@@ -53,6 +58,10 @@ fn clone_file(source: &Path, target: &Path) -> bool {
     };
     // SAFETY: `source` and `target` are valid NUL-terminated C strings.
     unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), 0) == 0 }
+}
+
+pub(crate) fn try_clone_file(source: &Path, target: &Path) -> bool {
+    clone_file(source, target)
 }
 
 pub fn copy_disk(
