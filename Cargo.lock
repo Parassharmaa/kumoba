@@ -796,6 +796,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "vstd",
+ "x11rb",
 ]
 
 [[package]]
