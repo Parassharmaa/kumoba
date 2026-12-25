@@ -6,11 +6,12 @@ use crate::{
 use kumoba::{Sandbox, SecretId, State};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -22,7 +23,319 @@ pub fn now_ms() -> u64 {
     crate::access_log::epoch_ms(SystemTime::now())
 }
 
+#[derive(Default)]
+pub(super) struct ActiveCounters {
+    pub(super) operations: AtomicUsize,
+    pub(super) previews: AtomicUsize,
+}
+
+const STATE_STOPPED: u8 = 0;
+const STATE_RUNNING: u8 = 1;
+const STATE_DELETED: u8 = 2;
+
+fn encode_state(state: State) -> u8 {
+    match state {
+        State::Stopped => STATE_STOPPED,
+        State::Running => STATE_RUNNING,
+        State::Deleted => STATE_DELETED,
+    }
+}
+
+fn decode_state(raw: u8) -> State {
+    match raw {
+        STATE_RUNNING => State::Running,
+        STATE_DELETED => State::Deleted,
+        _ => State::Stopped,
+    }
+}
+
+type OrderKey = (Reverse<u64>, String);
+
+#[derive(Default)]
+pub(super) struct Registry {
+    entries: HashMap<String, Arc<Entry>>,
+    created: BTreeSet<OrderKey>,
+    labels: HashMap<(String, String), BTreeSet<OrderKey>>,
+    secrets: HashMap<String, HashSet<String>>,
+}
+
+impl Registry {
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<&Arc<Entry>> {
+        self.entries.get(id)
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Arc<Entry>> {
+        self.entries.values()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Arc<Entry>)> {
+        self.entries.iter()
+    }
+
+    fn remove_label_key(&mut self, label: &(String, String), key: &OrderKey) {
+        let empty = if let Some(set) = self.labels.get_mut(label) {
+            set.remove(key);
+            set.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.labels.remove(label);
+        }
+    }
+
+    pub(super) fn insert(&mut self, id: String, entry: Arc<Entry>) {
+        if self.entries.contains_key(&id) {
+            self.remove(&id);
+        }
+        let key = (Reverse(entry.created_at_ms), id.clone());
+        self.created.insert(key.clone());
+        {
+            let meta = entry.meta.lock().expect("meta lock");
+            for (k, v) in &meta.labels {
+                self.labels
+                    .entry((k.clone(), v.clone()))
+                    .or_default()
+                    .insert(key.clone());
+            }
+        }
+        {
+            let secrets = entry.secrets.lock().expect("secrets lock");
+            for name in secrets.keys() {
+                self.secrets
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+        self.entries.insert(id, entry);
+    }
+
+    pub(super) fn remove(&mut self, id: &str) -> Option<Arc<Entry>> {
+        let entry = self.entries.remove(id)?;
+        let key = (Reverse(entry.created_at_ms), id.to_string());
+        self.created.remove(&key);
+        let labels: Vec<(String, String)> = {
+            let meta = entry.meta.lock().expect("meta lock");
+            meta.labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        for pair in &labels {
+            self.remove_label_key(pair, &key);
+        }
+        let secret_names: Vec<String> = {
+            let secrets = entry.secrets.lock().expect("secrets lock");
+            secrets.keys().cloned().collect()
+        };
+        if !secret_names.is_empty() {
+            self.remove_secret_names(id, &secret_names);
+        }
+        Some(entry)
+    }
+
+    pub(super) fn update_labels(
+        &mut self,
+        id: &str,
+        created_at_ms: u64,
+        old: &BTreeMap<String, String>,
+        new: &BTreeMap<String, String>,
+    ) {
+        if !self.entries.contains_key(id) {
+            return;
+        }
+        let key = (Reverse(created_at_ms), id.to_string());
+        for (k, v) in old {
+            if new.get(k) != Some(v) {
+                self.remove_label_key(&(k.clone(), v.clone()), &key);
+            }
+        }
+        for (k, v) in new {
+            if old.get(k) != Some(v) {
+                self.labels
+                    .entry((k.clone(), v.clone()))
+                    .or_default()
+                    .insert(key.clone());
+            }
+        }
+    }
+
+    pub(super) fn remove_secret_names<S: AsRef<str>>(&mut self, id: &str, names: &[S]) {
+        for name in names {
+            let name = name.as_ref();
+            let empty = if let Some(ids) = self.secrets.get_mut(name) {
+                ids.remove(id);
+                ids.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.secrets.remove(name);
+            }
+        }
+    }
+
+    pub(super) fn replace_secrets(
+        &mut self,
+        id: &str,
+        old: &BTreeMap<String, (SecretId, Vec<String>)>,
+        new: &BTreeMap<String, (SecretId, Vec<String>)>,
+    ) {
+        for name in old.keys() {
+            if !new.contains_key(name) {
+                let empty = if let Some(ids) = self.secrets.get_mut(name) {
+                    ids.remove(id);
+                    ids.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.secrets.remove(name);
+                }
+            }
+        }
+        if !self.entries.contains_key(id) {
+            return;
+        }
+        for name in new.keys() {
+            if !old.contains_key(name) {
+                self.secrets
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(id.to_string());
+            }
+        }
+    }
+
+    pub(super) fn entries_with_secrets(&self, names: &[String]) -> Vec<(String, Arc<Entry>)> {
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        for name in names {
+            if let Some(ids) = self.secrets.get(name) {
+                for id in ids {
+                    if seen.insert(id.as_str())
+                        && let Some(entry) = self.entries.get(id)
+                    {
+                        result.push((id.clone(), entry.clone()));
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    pub(super) fn list_page(
+        &self,
+        filter: &[(String, String)],
+        limit: usize,
+    ) -> (Vec<Arc<Entry>>, bool) {
+        if filter.is_empty() {
+            let truncated = self.created.len() > limit;
+            let entries = self
+                .created
+                .iter()
+                .take(limit)
+                .filter_map(|(_, id)| self.entries.get(id).cloned())
+                .collect();
+            return (entries, truncated);
+        }
+        let mut sets = Vec::with_capacity(filter.len());
+        for pair in filter {
+            let Some(set) = self.labels.get(pair) else {
+                return (Vec::new(), false);
+            };
+            sets.push(set);
+        }
+        let smallest_idx = sets
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, set)| set.len())
+            .map_or(0, |(idx, _)| idx);
+        let smallest = sets[smallest_idx];
+        let mut result = Vec::with_capacity(limit.min(smallest.len()));
+        for key in smallest {
+            let matches_all = sets
+                .iter()
+                .enumerate()
+                .all(|(idx, set)| idx == smallest_idx || set.contains(key));
+            if !matches_all {
+                continue;
+            }
+            if result.len() >= limit {
+                return (result, true);
+            }
+            if let Some(entry) = self.entries.get(&key.1) {
+                result.push(entry.clone());
+            }
+        }
+        (result, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_consistent(&self) {
+        assert_eq!(
+            self.created.len(),
+            self.entries.len(),
+            "created index length drifted from entries"
+        );
+        let mut expected_labels: HashMap<(String, String), BTreeSet<OrderKey>> = HashMap::new();
+        let mut expected_secrets: HashMap<String, HashSet<String>> = HashMap::new();
+        for (id, entry) in &self.entries {
+            assert_eq!(id, &entry.id, "entry key mismatch");
+            let key = (Reverse(entry.created_at_ms), id.clone());
+            assert!(
+                self.created.contains(&key),
+                "missing entry {id} from created index"
+            );
+            {
+                let meta = entry.meta.lock().expect("meta lock");
+                assert_eq!(
+                    entry.created_at_ms, meta.created_at_ms,
+                    "created_at_ms drifted for {id}"
+                );
+                for (k, v) in &meta.labels {
+                    expected_labels
+                        .entry((k.clone(), v.clone()))
+                        .or_default()
+                        .insert(key.clone());
+                }
+            }
+            {
+                let secrets = entry.secrets.lock().expect("secrets lock");
+                for name in secrets.keys() {
+                    expected_secrets
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(id.clone());
+                }
+            }
+        }
+        for (Reverse(ts), id) in &self.created {
+            let entry = self
+                .entries
+                .get(id)
+                .unwrap_or_else(|| panic!("orphan {id} in created index"));
+            assert_eq!(entry.created_at_ms, *ts, "created index timestamp mismatch");
+        }
+        assert_eq!(
+            self.labels, expected_labels,
+            "label secondary index drifted from entries"
+        );
+        assert_eq!(
+            self.secrets, expected_secrets,
+            "secret secondary index drifted from entries"
+        );
+    }
+}
+
 pub struct Entry {
+    pub(super) id: String,
+    pub(super) created_at_ms: u64,
     pub meta: std::sync::Mutex<Meta>,
     pub desktop: Mutex<Option<crate::desktop::Observation>>,
     pub desktop_epoch: AtomicU64,
@@ -32,13 +345,15 @@ pub struct Entry {
     pub(super) stopped_at_ms: AtomicU64,
     pub(super) operations: AtomicUsize,
     pub(super) previews: AtomicUsize,
-    pub(super) last_state: std::sync::Mutex<State>,
+    pub(super) active_counters: Arc<ActiveCounters>,
+    pub(super) last_state: AtomicU8,
+    pub(super) in_running: AtomicBool,
     pub(super) secrets: std::sync::Mutex<BTreeMap<String, (SecretId, Vec<String>)>>,
     pub(super) uploads: Semaphore,
     pub(super) deleted: AtomicBool,
     pub(super) stop_intent: std::sync::Mutex<Option<(StopReason, SystemTime)>>,
     pub(super) stopped_disk_bytes: AtomicU64,
-    pub(super) memory: std::sync::atomic::AtomicU8,
+    pub(super) memory: AtomicU8,
 }
 
 pub(super) const MEMORY_LIVE: u8 = 0;
@@ -104,8 +419,16 @@ impl Drop for OperationGuard {
         self.entry.touch();
         if self.preview {
             self.entry.previews.fetch_sub(1, Ordering::SeqCst);
+            self.entry
+                .active_counters
+                .previews
+                .fetch_sub(1, Ordering::SeqCst);
         }
         self.entry.operations.fetch_sub(1, Ordering::SeqCst);
+        self.entry
+            .active_counters
+            .operations
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -123,14 +446,50 @@ pub(super) fn listed_idle(summary: &Summary, now_ms: u64, idle_ms: u64) -> bool 
 }
 
 impl Entry {
+    #[cfg(test)]
     pub(super) fn new(meta: Meta, sandbox: Sandbox, stopped_at_ms: u64) -> Arc<Self> {
+        Self::with_counters(
+            meta,
+            sandbox,
+            stopped_at_ms,
+            Arc::new(ActiveCounters::default()),
+        )
+    }
+
+    pub(super) fn with_counters(
+        meta: Meta,
+        sandbox: Sandbox,
+        stopped_at_ms: u64,
+        active_counters: Arc<ActiveCounters>,
+    ) -> Arc<Self> {
+        let stopped_disk_bytes = sandbox.disk_bytes().unwrap_or(0);
+        Self::with_counters_and_disk(
+            meta,
+            sandbox,
+            stopped_at_ms,
+            stopped_disk_bytes,
+            active_counters,
+        )
+    }
+
+    pub(super) fn with_counters_and_disk(
+        meta: Meta,
+        sandbox: Sandbox,
+        stopped_at_ms: u64,
+        stopped_disk_bytes: u64,
+        active_counters: Arc<ActiveCounters>,
+    ) -> Arc<Self> {
         let memory = if sandbox.is_hibernated() {
             MEMORY_HIBERNATED
         } else {
             MEMORY_LIVE
         };
-        let stopped_disk_bytes = AtomicU64::new(sandbox.disk_bytes().unwrap_or(0));
+        let stopped_disk_bytes = AtomicU64::new(stopped_disk_bytes);
+        let id = meta.id.clone();
+        let created_at_ms = meta.created_at_ms;
         Arc::new(Self {
+            id,
+            created_at_ms,
             meta: std::sync::Mutex::new(meta),
             desktop: Mutex::new(None),
             desktop_epoch: AtomicU64::new(0),
@@ -140,13 +499,15 @@ impl Entry {
             stopped_at_ms: AtomicU64::new(stopped_at_ms),
             operations: AtomicUsize::new(0),
             previews: AtomicUsize::new(0),
-            last_state: std::sync::Mutex::new(State::Stopped),
+            active_counters,
+            last_state: AtomicU8::new(STATE_STOPPED),
+            in_running: AtomicBool::new(false),
             secrets: std::sync::Mutex::new(BTreeMap::new()),
             uploads: Semaphore::new(UPLOAD_SLOTS),
             deleted: AtomicBool::new(false),
             stop_intent: std::sync::Mutex::new(None),
             stopped_disk_bytes,
-            memory: std::sync::atomic::AtomicU8::new(memory),
+            memory: AtomicU8::new(memory),
         })
     }
 
@@ -236,7 +597,11 @@ impl Entry {
     }
 
     pub(super) fn last_state(&self) -> State {
-        *self.last_state.lock().expect("state lock")
+        decode_state(self.last_state.load(Ordering::SeqCst))
+    }
+
+    pub(super) fn set_last_state(&self, state: State) {
+        self.last_state.store(encode_state(state), Ordering::SeqCst);
     }
 
     pub fn touch(&self) {
@@ -246,8 +611,12 @@ impl Entry {
     pub(super) fn begin(self: &Arc<Self>, preview: bool) -> OperationGuard {
         if preview {
             self.previews.fetch_add(1, Ordering::SeqCst);
+            self.active_counters.previews.fetch_add(1, Ordering::SeqCst);
         }
         self.operations.fetch_add(1, Ordering::SeqCst);
+        self.active_counters
+            .operations
+            .fetch_add(1, Ordering::SeqCst);
         self.touch();
         OperationGuard {
             entry: self.clone(),
@@ -257,7 +626,7 @@ impl Entry {
 
     pub(super) fn admit(&self, state: State) -> ApiResult<()> {
         if state != State::Running {
-            return Err(ApiError::not_started(&self.meta().id));
+            return Err(ApiError::not_started(&self.id));
         }
         self.touch();
         Ok(())

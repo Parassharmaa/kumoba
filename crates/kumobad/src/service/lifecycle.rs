@@ -41,20 +41,21 @@ impl Service {
             network_changed_at_ms: None,
             forked_from: None,
         };
-        if let Err(error) = self.persist(&meta) {
+        if let Err(error) = self.persist_async(&meta).await {
             return Err(self.abandon(sandbox, &meta.id, error).await);
         }
-        let entry = Entry::new(meta.clone(), sandbox, 0);
+        let entry = self.new_entry(meta.clone(), sandbox, 0);
         self.entries
             .write()
             .await
             .insert(meta.id.clone(), entry.clone());
-        self.record(Event::new(
+        self.record_async(Event::new(
             EventKind::Created,
             &meta.id,
             meta.labels,
             meta.created_at_ms,
-        ));
+        ))
+        .await;
         self.summary(&entry)
     }
 
@@ -62,7 +63,7 @@ impl Service {
         self.admit_lifecycle()?;
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
-        if self.observe(&entry, &mut sandbox)? != State::Stopped {
+        if self.observe_async(&entry, &mut sandbox).await? != State::Stopped {
             return Err(ApiError::Status(
                 409,
                 "stop the sandbox before exporting it".into(),
@@ -147,30 +148,32 @@ impl Service {
             network_changed_at_ms: None,
             forked_from: None,
         };
-        if let Err(error) = self.persist(&meta) {
+        if let Err(error) = self.persist_async(&meta).await {
             return Err(self.abandon(sandbox, &meta.id, error).await);
         }
-        let entry = Entry::new(meta.clone(), sandbox, stopped_at_ms.unwrap_or(0));
+        let entry = self.new_entry(meta.clone(), sandbox, stopped_at_ms.unwrap_or(0));
         self.entries
             .write()
             .await
             .insert(meta.id.clone(), entry.clone());
-        self.record(Event::new(
+        self.record_async(Event::new(
             EventKind::Created,
             &meta.id,
             meta.labels,
             meta.created_at_ms,
-        ));
+        ))
+        .await;
         self.summary(&entry)
     }
 
     pub async fn keep(&self, id: &str) -> ApiResult<()> {
         let entry = self.entry(id).await?;
-        let mut meta = entry.meta.lock().expect("meta lock");
-        let mut next = meta.clone();
+        let _sandbox = entry.sandbox.lock().await;
+        let previous = entry.meta();
+        let mut next = previous.clone();
         next.ephemeral = false;
-        self.save_meta(id, &next, &meta)?;
-        *meta = next;
+        self.save_meta_async(id, &next, &previous).await?;
+        *entry.meta.lock().expect("meta lock") = next;
         Ok(())
     }
 
@@ -209,13 +212,13 @@ impl Service {
     pub(super) async fn boot_locked(
         &self,
         id: &str,
-        entry: &Entry,
+        entry: &Arc<Entry>,
         sandbox: &mut Sandbox,
         reservation: Option<Reservation>,
         resume_reason: Option<ResumeReason>,
     ) -> ApiResult<()> {
         let mut restored = false;
-        if self.observe(entry, sandbox)? != State::Running {
+        if self.observe_async(entry, sandbox).await? != State::Running {
             let hibernated = sandbox.is_hibernated();
             self.admit_lifecycle()?;
             if reservation.is_none() && self.drain().is_strict() {
@@ -242,18 +245,19 @@ impl Service {
             }
             booted?;
         }
+        self.mark_running(entry);
         if !entry.meta.lock().expect("meta lock").running() {
-            self.record_start(entry);
+            self.record_start_async(entry).await;
         }
         entry.stopped_at_ms.store(0, Ordering::SeqCst);
         entry.touch();
-        self.observe(entry, sandbox)?;
+        self.observe_async(entry, sandbox).await?;
         if self.shutting_down.load(Ordering::SeqCst) {
             let _ = self.halt(entry, sandbox, StopReason::Shutdown).await;
             self.admit_lifecycle()?;
         }
         if restored {
-            self.record_restore(entry, resume_reason);
+            self.record_restore_async(entry, resume_reason).await;
         }
         Ok(())
     }
@@ -262,32 +266,34 @@ impl Service {
         self.stop_when(id, None).await
     }
 
-    pub(super) fn record_memory(&self, entry: &Entry, kind: EventKind) {
+    pub(super) async fn record_memory_async(&self, entry: &Entry, kind: EventKind) {
         let meta = entry.meta();
-        self.record(Event::new(kind, &meta.id, meta.labels, now_ms()));
+        self.record_async(Event::new(kind, &meta.id, meta.labels, now_ms()))
+            .await;
     }
 
-    pub(super) fn record_restore(&self, entry: &Entry, reason: Option<ResumeReason>) {
-        self.record_resumed(entry, reason);
+    pub(super) async fn record_restore_async(&self, entry: &Entry, reason: Option<ResumeReason>) {
+        self.record_resumed_async(entry, reason).await;
         entry.restored.send_replace(());
     }
 
-    pub(super) fn record_resumed(&self, entry: &Entry, reason: Option<ResumeReason>) {
+    pub(super) async fn record_resumed_async(&self, entry: &Entry, reason: Option<ResumeReason>) {
         let meta = entry.meta();
-        self.record(Event::resumed(&meta.id, meta.labels, now_ms(), reason));
+        self.record_async(Event::resumed(&meta.id, meta.labels, now_ms(), reason))
+            .await;
     }
 
     pub async fn pause(&self, id: &str) -> ApiResult<Summary> {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            if self.observe(&entry, &mut sandbox)? != State::Running {
+            if self.observe_async(&entry, &mut sandbox).await? != State::Running {
                 return Err(ApiError::not_started(id));
             }
             if !sandbox.is_paused() {
                 sandbox.pause().await?;
-                self.observe(&entry, &mut sandbox)?;
-                self.record_memory(&entry, EventKind::Paused);
+                self.observe_async(&entry, &mut sandbox).await?;
+                self.record_memory_async(&entry, EventKind::Paused).await;
             }
         }
         self.summary(&entry)
@@ -297,7 +303,7 @@ impl Service {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            let state = self.observe(&entry, &mut sandbox)?;
+            let state = self.observe_async(&entry, &mut sandbox).await?;
             if state == State::Stopped && sandbox.is_hibernated() {
                 drop(sandbox);
                 return self.boot(id, None).await;
@@ -307,8 +313,8 @@ impl Service {
             }
             if sandbox.needs_resume() {
                 sandbox.resume().await?;
-                self.observe(&entry, &mut sandbox)?;
-                self.record_memory(&entry, EventKind::Resumed);
+                self.observe_async(&entry, &mut sandbox).await?;
+                self.record_memory_async(&entry, EventKind::Resumed).await;
             }
             entry.touch();
         }
@@ -319,7 +325,7 @@ impl Service {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            if self.observe(&entry, &mut sandbox)? != State::Running {
+            if self.observe_async(&entry, &mut sandbox).await? != State::Running {
                 return Err(ApiError::not_started(id));
             }
             if let Some(ms) = idle_ms
@@ -339,12 +345,13 @@ impl Service {
     ) -> ApiResult<()> {
         entry.intend(Some(StopReason::Hibernated));
         if let Err(error) = sandbox.hibernate().await {
-            if matches!(self.observe(entry, sandbox), Ok(State::Running)) {
+            if matches!(self.observe_async(entry, sandbox).await, Ok(State::Running)) {
                 entry.intend(None);
             }
             return Err(error.into());
         }
-        self.stopped(entry, sandbox, StopReason::Hibernated)?;
+        self.stopped_async(entry, sandbox, StopReason::Hibernated)
+            .await?;
         Ok(())
     }
 
@@ -360,20 +367,20 @@ impl Service {
         let parent = entry.meta();
         let children = {
             let mut sandbox = entry.sandbox.lock().await;
-            if self.observe(&entry, &mut sandbox)? != State::Running {
+            if self.observe_async(&entry, &mut sandbox).await? != State::Running {
                 return Err(ApiError::not_started(id));
             }
             sandbox.check_fork_support()?;
             if sandbox.is_paused() {
                 sandbox.resume().await?;
-                self.record_memory(&entry, EventKind::Resumed);
+                self.record_memory_async(&entry, EventKind::Resumed).await;
             }
             entry.touch();
             let children = self
                 .runtime
                 .fork(&mut sandbox, request.count.into())
                 .await?;
-            self.observe(&entry, &mut sandbox)?;
+            self.observe_async(&entry, &mut sandbox).await?;
             children
         };
         let mut labels = parent.labels.clone();
@@ -401,27 +408,28 @@ impl Service {
                 network_changed_at_ms: None,
                 forked_from: Some(id.to_string()),
             };
-            if let Err(error) = self.persist(&meta) {
+            if let Err(error) = self.persist_async(&meta).await {
                 for mut rest in children {
                     let _ = rest.delete().await;
                 }
                 return Err(self.abandon(child, &meta.id, error).await);
             }
-            let child_entry = Entry::new(meta.clone(), child, 0);
+            let child_entry = self.new_entry(meta.clone(), child, 0);
             self.entries
                 .write()
                 .await
                 .insert(meta.id.clone(), child_entry.clone());
-            self.record(Event::new(
+            self.record_async(Event::new(
                 EventKind::Created,
                 &meta.id,
                 meta.labels.clone(),
                 meta.created_at_ms,
-            ));
-            self.record_start(&child_entry);
+            ))
+            .await;
+            self.record_start_async(&child_entry).await;
             {
                 let mut child = child_entry.sandbox.lock().await;
-                self.observe(&child_entry, &mut child)?;
+                self.observe_async(&child_entry, &mut child).await?;
             }
             summaries.push(self.summary(&child_entry)?);
         }
@@ -436,7 +444,7 @@ impl Service {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            let state = self.observe(&entry, &mut sandbox)?;
+            let state = self.observe_async(&entry, &mut sandbox).await?;
             if let Some(idle_ms) = idle_ms
                 && state == State::Running
                 && !idle_for(entry.snapshot(), now_ms(), idle_ms)
@@ -449,12 +457,22 @@ impl Service {
     }
 
     pub(super) async fn forget(&self, id: &str, entry: &Entry, reason: Option<DeleteReason>) {
-        self.record_deleted(entry, reason);
-        let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
+        entry.set_last_state(State::Deleted);
+        self.unmark_running(entry);
+        self.record_deleted_async(entry, reason).await;
+        let secrets = {
+            let mut entries = self.entries.write().await;
+            let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
+            let secret_names: Vec<&str> = secrets.keys().map(String::as_str).collect();
+            if !secret_names.is_empty() {
+                entries.remove_secret_names(id, &secret_names);
+            }
+            entries.remove(id);
+            secrets
+        };
         for (secret, _) in secrets.into_values() {
             let _ = self.store.delete(secret);
         }
-        self.entries.write().await.remove(id);
         let _ = std::fs::remove_file(self.meta_path(id));
     }
 
@@ -467,7 +485,7 @@ impl Service {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            let state = self.observe(&entry, &mut sandbox)?;
+            let state = self.observe_async(&entry, &mut sandbox).await?;
             if state == State::Deleted {
                 return Err(ApiError::sandbox_not_found(id));
             }
@@ -484,6 +502,8 @@ impl Service {
                 ));
             }
             sandbox.delete().await?;
+            entry.set_last_state(State::Deleted);
+            self.unmark_running(&entry);
         }
         self.forget(id, &entry, None).await;
         Ok(())
@@ -493,13 +513,23 @@ impl Service {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            if self.observe(&entry, &mut sandbox)? == State::Running {
+            if self.observe_async(&entry, &mut sandbox).await? == State::Running {
                 self.halt(&entry, &mut sandbox, StopReason::Api).await?;
             }
             sandbox.delete().await?;
+            entry.set_last_state(State::Deleted);
+            self.unmark_running(&entry);
         }
-        self.record_deleted(&entry, None);
-        let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
+        self.record_deleted_async(&entry, None).await;
+        let secrets = {
+            let mut entries = self.entries.write().await;
+            let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
+            let secret_names: Vec<&str> = secrets.keys().map(String::as_str).collect();
+            if !secret_names.is_empty() {
+                entries.remove_secret_names(id, &secret_names);
+            }
+            secrets
+        };
         for (secret, _) in secrets.into_values() {
             self.store.delete(secret)?;
         }
@@ -612,11 +642,11 @@ impl Service {
         }
     }
 
-    fn give_up(&self, entry: &Entry) {
+    async fn give_up_async(&self, entry: &Entry) {
         let reason = entry
             .intend(None)
             .map_or(StopReason::Shutdown, |(reason, _)| reason);
-        self.record_stop(entry, now_ms(), reason);
+        self.record_stop_async(entry, now_ms(), reason).await;
     }
 
     pub async fn stop_all(self: &Arc<Self>) {
@@ -638,14 +668,17 @@ impl Service {
                 let _slot = slots.acquire_owned().await;
                 let _ = tokio::time::timeout(SHUTDOWN_STOP, async {
                     let mut sandbox = entry.sandbox.lock().await;
-                    if matches!(service.observe(&entry, &mut sandbox), Ok(State::Running)) {
+                    if matches!(
+                        service.observe_async(&entry, &mut sandbox).await,
+                        Ok(State::Running)
+                    ) {
                         let _ = service
                             .halt(&entry, &mut sandbox, StopReason::Shutdown)
                             .await;
                     }
                 })
                 .await;
-                service.give_up(&entry);
+                service.give_up_async(&entry).await;
             });
         }
         let finished = tokio::time::timeout(deadline, async {
@@ -660,7 +693,7 @@ impl Service {
                 serde_json::json!({"sandboxId": "", "error": null}),
             );
             for entry in &entries {
-                self.give_up(entry);
+                self.give_up_async(entry).await;
             }
         }
     }

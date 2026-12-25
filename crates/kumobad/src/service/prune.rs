@@ -9,18 +9,24 @@ use crate::{
 use kumoba::State;
 use std::sync::{Arc, atomic::Ordering};
 
+const REAP_PARALLEL: usize = 16;
+
 impl Service {
-    pub async fn reap(&self) {
-        self.beat();
+    pub async fn reap(self: &Arc<Self>) {
+        self.beat_async().await;
         self.flush_dropped_markers().await;
-        if let Err(error) = self
-            .access_log
-            .prune(now_ms(), crate::access_log::RETENTION)
+        let access_log = self.access_log.clone();
+        let now = now_ms();
+        if let Ok(Err(error)) =
+            tokio::task::spawn_blocking(move || access_log.prune(now, crate::access_log::RETENTION))
+                .await
         {
             log("access_log_prune_failed", "", Some(ApiError::Io(error)));
         }
-        self.events.flush_dropped(now_ms());
-        if let Err(error) = self.events.prune(now_ms()) {
+        self.events.flush_dropped_async(now_ms()).await;
+        let events = self.events.clone();
+        let now = now_ms();
+        if let Ok(Err(error)) = tokio::task::spawn_blocking(move || events.prune(now)).await {
             log("event_log_prune_failed", "", Some(ApiError::Io(error)));
         }
         let entries: Vec<(String, Arc<Entry>)> = self
@@ -28,43 +34,65 @@ impl Service {
             .read()
             .await
             .iter()
+            .filter(|(_, entry)| {
+                entry.in_running.load(Ordering::SeqCst)
+                    || entry
+                        .meta
+                        .lock()
+                        .expect("meta lock")
+                        .auto_delete_minutes
+                        .is_some()
+            })
             .map(|(id, entry)| (id.clone(), entry.clone()))
             .collect();
         let now = now_ms();
+        let slots = Arc::new(tokio::sync::Semaphore::new(REAP_PARALLEL));
+        let mut tasks = tokio::task::JoinSet::new();
         for (id, entry) in entries {
-            let Ok(mut sandbox) = entry.sandbox.try_lock() else {
-                continue;
-            };
-            let Ok(state) = self.observe(&entry, &mut sandbox) else {
-                continue;
-            };
-            match reap_action(state, &entry.meta(), entry.snapshot(), now) {
-                Some(ReapAction::Stop) => {
-                    let result = self.halt(&entry, &mut sandbox, StopReason::AutoStop).await;
-                    log("auto_stop", &id, result.err().map(ApiError::from));
-                    continue;
+            let service = self.clone();
+            let slots = slots.clone();
+            tasks.spawn(async move {
+                let _permit = slots
+                    .acquire_owned()
+                    .await
+                    .expect("reap semaphore is never closed");
+                let Ok(mut sandbox) = entry.sandbox.try_lock() else {
+                    return;
+                };
+                let Ok(state) = service.observe_async(&entry, &mut sandbox).await else {
+                    return;
+                };
+                match reap_action(state, &entry.meta(), entry.snapshot(), now) {
+                    Some(ReapAction::Stop) => {
+                        let result = service
+                            .halt(&entry, &mut sandbox, StopReason::AutoStop)
+                            .await;
+                        log("auto_stop", &id, result.err().map(ApiError::from));
+                        return;
+                    }
+                    Some(ReapAction::Hibernate) => {
+                        let result = service.hibernate_locked(&entry, &mut sandbox).await;
+                        log("auto_hibernate", &id, result.err());
+                        return;
+                    }
+                    Some(ReapAction::Delete) => {}
+                    None => return,
                 }
-                Some(ReapAction::Hibernate) => {
-                    let result = self.hibernate_locked(&entry, &mut sandbox).await;
-                    log("auto_hibernate", &id, result.err());
-                    continue;
+                let stopped_at = entry.stopped_at_ms.load(Ordering::SeqCst);
+                drop(sandbox);
+                if let Some(result) = service
+                    .delete_if_stopped(&id, &entry, None, |entry| {
+                        entry.stopped_at_ms.load(Ordering::SeqCst) == stopped_at
+                            && reap_action(State::Stopped, &entry.meta(), entry.snapshot(), now)
+                                == Some(ReapAction::Delete)
+                    })
+                    .await
+                {
+                    log("auto_delete", &id, result.err());
                 }
-                Some(ReapAction::Delete) => {}
-                None => continue,
-            }
-            let stopped_at = entry.stopped_at_ms.load(Ordering::SeqCst);
-            drop(sandbox);
-            if let Some(result) = self
-                .delete_if_stopped(&id, &entry, None, |entry| {
-                    entry.stopped_at_ms.load(Ordering::SeqCst) == stopped_at
-                        && reap_action(State::Stopped, &entry.meta(), entry.snapshot(), now)
-                            == Some(ReapAction::Delete)
-                })
-                .await
-            {
-                log("auto_delete", &id, result.err());
-            }
+            });
         }
+        while tasks.join_next().await.is_some() {}
     }
 
     async fn delete_if_stopped(
@@ -84,6 +112,10 @@ impl Service {
             return None;
         }
         let result = sandbox.delete().await;
+        if result.is_ok() {
+            entry.set_last_state(State::Deleted);
+            self.unmark_running(entry);
+        }
         drop(sandbox);
         #[cfg(test)]
         let _gate = self.delete_gate.read().await;

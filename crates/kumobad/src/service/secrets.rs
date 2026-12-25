@@ -4,9 +4,9 @@ use kumoba::{
     EgressEndpoint, HttpConnectPolicy, Network, Sandbox, SecretChange, SecretId, SecretStore,
     SecretValue,
 };
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::{collections::BTreeMap, sync::Arc};
 
 type StagedSecret = (String, HttpConnectPolicy, SecretValue, Vec<String>);
 
@@ -28,7 +28,7 @@ impl Service {
         )))
     }
 
-    pub(super) fn drop_unreachable(
+    pub(super) async fn drop_unreachable(
         &self,
         id: &str,
         entry: &Entry,
@@ -45,13 +45,20 @@ impl Service {
             .flat_map(|(secret, env_vars)| env_vars.iter().map(move |name| (name.clone(), *secret)))
             .collect();
         let revoked = sandbox.set_network_and_secrets(policy, bindings)?;
-        *entry.secrets.lock().expect("secrets lock") = kept;
+        let gone_names: Vec<String> = gone.keys().cloned().collect();
+        {
+            let mut entries = self.entries.write().await;
+            *entry.secrets.lock().expect("secrets lock") = kept;
+            if !gone_names.is_empty() {
+                entries.remove_secret_names(id, &gone_names);
+            }
+        }
         for (secret, _) in gone.values() {
             if let Err(error) = self.store.delete(*secret) {
                 log("secret_delete_failed", id, Some(error.into()));
             }
         }
-        Ok((revoked, gone.into_keys().collect()))
+        Ok((revoked, gone_names))
     }
 
     fn stage_secrets(specs: Vec<SecretSpec>) -> ApiResult<Vec<StagedSecret>> {
@@ -166,18 +173,19 @@ impl Service {
                 log("secret_delete_failed", id, Some(error.into()));
             }
         }
-        *entry.secrets.lock().expect("secrets lock") = next;
+        {
+            let mut entries = self.entries.write().await;
+            *entry.secrets.lock().expect("secrets lock") = next.clone();
+            entries.replace_secrets(id, &current, &next);
+        }
         Ok(bindings.into_keys().collect())
     }
 
     pub async fn delete_secrets(&self, names: &[String]) -> ApiResult<Vec<String>> {
-        let entries: Vec<(String, Arc<Entry>)> = self
-            .entries
-            .read()
-            .await
-            .iter()
-            .map(|(id, entry)| (id.clone(), entry.clone()))
-            .collect();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entries = self.entries.read().await.entries_with_secrets(names);
         let mut deleted = std::collections::BTreeSet::new();
         let holds = |entry: &Entry| {
             let secrets = entry.secrets.lock().expect("secrets lock");
@@ -212,12 +220,27 @@ impl Service {
                 .flat_map(|spec| spec.env_vars.iter().map(|name| (name.clone(), spec.secret)))
                 .collect();
             sandbox.update_secret_bindings(bindings).await?;
-            let mut secrets = entry.secrets.lock().expect("secrets lock");
-            for name in names {
-                if let Some((secret, _)) = secrets.remove(name) {
-                    self.store.delete(secret)?;
-                    deleted.insert(name.clone());
+            let removed_secrets: Vec<(String, SecretId)> = {
+                let mut registry = self.entries.write().await;
+                let mut removed = Vec::new();
+                {
+                    let mut secrets = entry.secrets.lock().expect("secrets lock");
+                    for name in names {
+                        if let Some((secret, _)) = secrets.remove(name) {
+                            removed.push((name.clone(), secret));
+                        }
+                    }
                 }
+                if !removed.is_empty() {
+                    let removed_names: Vec<&str> =
+                        removed.iter().map(|(name, _)| name.as_str()).collect();
+                    registry.remove_secret_names(&id, &removed_names);
+                }
+                removed
+            };
+            for (name, secret) in removed_secrets {
+                self.store.delete(secret)?;
+                deleted.insert(name);
             }
             log("secrets_deleted", &id, None);
         }

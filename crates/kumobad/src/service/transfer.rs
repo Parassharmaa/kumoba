@@ -1,4 +1,4 @@
-use super::{ApiError, ApiResult, Entry, Service, network_policy, now_ms};
+use super::{ApiError, ApiResult, Service, network_policy, now_ms};
 use crate::{
     events::{Event, EventKind},
     model::{ForkRequest, Meta, Summary, check_label_keys},
@@ -74,7 +74,7 @@ impl Service {
         self.admit_lifecycle()?;
         let entry = self.entry(&request.id).await?;
         let mut sandbox = entry.sandbox.lock().await;
-        let state = self.observe(&entry, &mut sandbox)?;
+        let state = self.observe_async(&entry, &mut sandbox).await?;
         let mut parent = entry.meta();
         let revision = revision(&parent);
         let fork = request.fork.is_some();
@@ -119,7 +119,7 @@ impl Service {
                 serde_json::to_value(settings).unwrap(),
             )
             .await;
-        self.observe(&entry, &mut sandbox)?;
+        self.observe_async(&entry, &mut sandbox).await?;
         Ok((outgoing?, revision))
     }
 
@@ -138,6 +138,8 @@ impl Service {
                 ));
             }
             sandbox.delete().await?;
+            entry.set_last_state(State::Deleted);
+            self.unmark_running(&entry);
         }
         self.forget(&request.id, &entry, None).await;
         Ok(())
@@ -183,7 +185,7 @@ impl Service {
             .await?;
         let now = now_ms();
         let mut metas = Vec::new();
-        let prepare = (|| {
+        let prepare = async {
             self.admit_new()?;
             self.admit_lifecycle()?;
             for child in &mut children {
@@ -208,11 +210,12 @@ impl Service {
                     meta.imported_at_ms = Some(now);
                     meta.moved_from = Some(format!("memory:{from}@{}", revision(&parent)));
                 }
-                self.persist(&meta)?;
+                self.persist_async(&meta).await?;
                 metas.push(meta);
             }
             Ok::<_, ApiError>(())
-        })();
+        }
+        .await;
         if let Err(error) = prepare {
             for mut child in children {
                 let _ = std::fs::remove_file(self.meta_path(&child.id().to_string()));
@@ -220,20 +223,47 @@ impl Service {
             }
             return Err(error);
         }
-        let mut summaries = Vec::new();
-        let mut entries = self.entries.write().await;
+        self.register_received(metas, children, fork, now).await
+    }
+
+    async fn register_received(
+        &self,
+        metas: Vec<Meta>,
+        children: Vec<kumoba::Sandbox>,
+        fork: bool,
+        now: u64,
+    ) -> ApiResult<Vec<Summary>> {
+        let mut summaries = Vec::with_capacity(metas.len());
+        let mut created_entries = Vec::with_capacity(metas.len());
         for (meta, child) in metas.into_iter().zip(children) {
-            let entry = Entry::new(meta.clone(), child, meta.stopped_at_ms.unwrap_or(0));
+            let entry = self.new_entry(meta.clone(), child, meta.stopped_at_ms.unwrap_or(0));
+            {
+                let mut sandbox = entry.sandbox.lock().await;
+                self.observe_async(&entry, &mut sandbox).await?;
+            }
             let summary = self.summary(&entry)?;
-            entries.insert(meta.id.clone(), entry);
-            self.record(Event::new(
+            created_entries.push((meta, entry, summary));
+        }
+        {
+            let mut entries = self.entries.write().await;
+            for (meta, entry, _) in &created_entries {
+                entries.insert(meta.id.clone(), entry.clone());
+                if entry.last_state() == State::Running {
+                    self.mark_running(entry);
+                }
+            }
+        }
+        for (meta, _, summary) in created_entries {
+            self.record_async(Event::new(
                 EventKind::Created,
                 &meta.id,
                 meta.labels.clone(),
                 now,
-            ));
+            ))
+            .await;
             if fork {
-                self.record(Event::new(EventKind::Started, &meta.id, meta.labels, now));
+                self.record_async(Event::new(EventKind::Started, &meta.id, meta.labels, now))
+                    .await;
             }
             summaries.push(summary);
         }

@@ -139,13 +139,22 @@ fn delete_timer<'de, D: serde::Deserializer<'de>>(
     Option::<u32>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Updated {
-    #[serde(flatten)]
     pub summary: Summary,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub dropped_secrets: Option<Vec<String>>,
+}
+
+impl Serialize for Updated {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("Updated", 24)?;
+        serialize_summary_fields(&self.summary, &mut state)?;
+        if let Some(dropped_secrets) = &self.dropped_secrets {
+            state.serialize_field("droppedSecrets", dropped_secrets)?;
+        }
+        state.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,19 +242,73 @@ pub fn stop_marker(meta: &Meta) -> u64 {
     meta.stopped_at_ms.unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Summary {
-    #[serde(flatten)]
     pub meta: Meta,
     pub state: &'static str,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hibernated: bool,
     pub last_activity_at_ms: u64,
     pub active_operations: usize,
     pub open_previews: usize,
+}
+
+fn serialize_summary_fields<S: serde::ser::SerializeStruct>(
+    summary: &Summary,
+    state: &mut S,
+) -> Result<(), S::Error> {
+    let meta = &summary.meta;
+    state.serialize_field("id", &meta.id)?;
+    state.serialize_field("image", &meta.image)?;
+    state.serialize_field("labels", &meta.labels)?;
+    state.serialize_field("cpu", &meta.cpu)?;
+    state.serialize_field("memoryMib", &meta.memory_mib)?;
+    state.serialize_field("autoStopMinutes", &meta.auto_stop_minutes)?;
+    state.serialize_field("autoHibernateMinutes", &meta.auto_hibernate_minutes)?;
+    state.serialize_field("autoDeleteMinutes", &meta.auto_delete_minutes)?;
+    state.serialize_field("network", &meta.network)?;
+    state.serialize_field("createdAtMs", &meta.created_at_ms)?;
+    if let Some(started_at_ms) = &meta.started_at_ms {
+        state.serialize_field("startedAtMs", started_at_ms)?;
+    }
+    if let Some(stopped_at_ms) = &meta.stopped_at_ms {
+        state.serialize_field("stoppedAtMs", stopped_at_ms)?;
+    }
+    if meta.ephemeral {
+        state.serialize_field("ephemeral", &meta.ephemeral)?;
+    }
+    if let Some(moved_from) = &meta.moved_from {
+        state.serialize_field("movedFrom", moved_from)?;
+    }
+    if let Some(imported_at_ms) = &meta.imported_at_ms {
+        state.serialize_field("importedAtMs", imported_at_ms)?;
+    }
+    if let Some(network_changed_at_ms) = &meta.network_changed_at_ms {
+        state.serialize_field("networkChangedAtMs", network_changed_at_ms)?;
+    }
+    if let Some(forked_from) = &meta.forked_from {
+        state.serialize_field("forkedFrom", forked_from)?;
+    }
+    state.serialize_field("state", summary.state)?;
+    if summary.paused {
+        state.serialize_field("paused", &summary.paused)?;
+    }
+    if summary.hibernated {
+        state.serialize_field("hibernated", &summary.hibernated)?;
+    }
+    state.serialize_field("lastActivityAtMs", &summary.last_activity_at_ms)?;
+    state.serialize_field("activeOperations", &summary.active_operations)?;
+    state.serialize_field("openPreviews", &summary.open_previews)?;
+    Ok(())
+}
+
+impl Serialize for Summary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("Summary", 23)?;
+        serialize_summary_fields(self, &mut state)?;
+        state.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -705,5 +768,62 @@ mod tests {
         assert_eq!(create.image, "default");
         assert_eq!(exec.argv, ["true"]);
         assert_eq!(exec.timeout_ms, 600_000);
+    }
+
+    #[test]
+    fn summary_and_updated_serialize_expected_wire_fields() {
+        let meta = Meta {
+            id: "sbx-1".into(),
+            image: "default".into(),
+            labels: BTreeMap::from([("team".into(), "core".into())]),
+            cpu: 2,
+            memory_mib: 4096,
+            auto_stop_minutes: 15,
+            auto_hibernate_minutes: 0,
+            auto_delete_minutes: None,
+            network: NetworkSpec::default(),
+            created_at_ms: 100,
+            started_at_ms: Some(101),
+            stopped_at_ms: None,
+            ephemeral: true,
+            moved_from: Some("h0.old".into()),
+            imported_at_ms: Some(102),
+            network_changed_at_ms: Some(103),
+            forked_from: Some("parent".into()),
+        };
+        let summary = Summary {
+            meta,
+            state: "started",
+            paused: true,
+            hibernated: false,
+            last_activity_at_ms: 104,
+            active_operations: 2,
+            open_previews: 1,
+        };
+        let summary_json: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&summary).unwrap()).unwrap();
+        assert_eq!(summary_json["id"], "sbx-1");
+        assert_eq!(summary_json["autoDeleteMinutes"], serde_json::Value::Null);
+        assert_eq!(summary_json["ephemeral"], true);
+        assert_eq!(summary_json["paused"], true);
+        assert!(summary_json.get("hibernated").is_none());
+        assert!(summary_json.get("stoppedAtMs").is_none());
+        assert_eq!(summary_json["movedFrom"], "h0.old");
+        assert_eq!(summary_json["importedAtMs"], 102);
+        assert_eq!(summary_json["networkChangedAtMs"], 103);
+        assert_eq!(summary_json["forkedFrom"], "parent");
+        assert_eq!(summary_json["state"], "started");
+        assert_eq!(summary_json["lastActivityAtMs"], 104);
+        assert_eq!(summary_json["activeOperations"], 2);
+        assert_eq!(summary_json["openPreviews"], 1);
+
+        let updated = Updated {
+            summary,
+            dropped_secrets: Some(vec!["api".into()]),
+        };
+        let updated_json: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&updated).unwrap()).unwrap();
+        assert_eq!(updated_json["id"], "sbx-1");
+        assert_eq!(updated_json["droppedSecrets"], serde_json::json!(["api"]));
     }
 }
