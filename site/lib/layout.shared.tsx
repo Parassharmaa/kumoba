@@ -7,7 +7,7 @@ import { release, repoUrl } from "./repo";
 export const translations = i18n
   .translations()
   .extend(uiTranslations())
-  .add("display names", {
+  .add({
     en: { displayName: "English" },
     ja: {
       displayName: "日本語",
@@ -27,11 +27,11 @@ export const translations = i18n
       "Edit on GitHub(edit page)": "GitHubで編集",
       "Choose a language(language switcher)": "言語",
       "Toggle Theme(theme switcher)(aria-label)": "表示モードを切り替える",
-      "Toggle Menu(mobile menu)(aria-label)": "メニュー",
+      "Toggle Menu(home layout header)(aria-label)": "メニュー",
       "Open Search(search trigger)(aria-label)": "検索を開く",
       "Skip to Content(skip link)": "本文へ移動",
-      "Page Not Found(404 page)": "ページが見つかりません",
-      "Back to Home(404 page)": "ホームに戻る",
+      "Page Not Found(404 not found page)": "ページが見つかりません",
+      "Back to Home(404 not found page)": "ホームに戻る",
     },
   });
 
@@ -50,7 +50,6 @@ const copy = {
 export function baseOptions(lang: Lang): BaseLayoutProps {
   const t = copy[lang];
   return {
-    i18n: true,
     nav: {
       url: localePath(lang, "/"),
       title: (
