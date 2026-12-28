@@ -26,6 +26,79 @@ pub struct NetworkSpec {
     pub hosts: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressRouteActionSpec {
+    Direct,
+    Proxy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RouteAuthSpec {
+    #[serde(rename = "type")]
+    #[schemars(description = "Proxy authentication scheme (currently \"basic\")")]
+    pub scheme: String,
+    #[schemars(description = "Proxy authentication username")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Write-only proxy password; held in host memory only")]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EgressRouteSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Optional route label recorded in access logs")]
+    pub name: Option<String>,
+    #[schemars(description = "Host patterns: exact host, *.domain, or * (first match wins)")]
+    pub hosts: Vec<String>,
+    #[schemars(
+        description = "direct falls through to normal host egress; proxy tunnels by name through proxy"
+    )]
+    pub action: EgressRouteActionSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Canonical http:// or https:// proxy URL when action is proxy")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Optional proxy authentication credentials when action is proxy")]
+    pub auth: Option<RouteAuthSpec>,
+}
+
+impl EgressRouteSpec {
+    pub fn to_input(&self) -> Result<kumoba::EgressRouteInput, String> {
+        let auth = match &self.auth {
+            Some(auth) => {
+                let scheme = match auth.scheme.to_ascii_lowercase().as_str() {
+                    "basic" => kumoba::RouteAuthScheme::Basic,
+                    other => {
+                        return Err(format!(
+                            "unsupported proxy auth type {other:?}; supported types: basic"
+                        ));
+                    }
+                };
+                Some(kumoba::RouteAuthInput {
+                    scheme,
+                    username: auth.username.clone(),
+                    password: auth.password.clone(),
+                })
+            }
+            None => None,
+        };
+        Ok(kumoba::EgressRouteInput {
+            name: self.name.clone(),
+            hosts: self.hosts.clone(),
+            action: match self.action {
+                EgressRouteActionSpec::Direct => kumoba::EgressRouteAction::Direct,
+                EgressRouteActionSpec::Proxy => kumoba::EgressRouteAction::Proxy,
+            },
+            proxy: self.proxy.clone(),
+            auth,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateRequest {
@@ -57,6 +130,11 @@ pub struct CreateRequest {
     #[serde(default)]
     #[schemars(description = "Outbound network policy")]
     pub network: NetworkSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Optional ordered per-sandbox upstream proxy routes (first match wins)"
+    )]
+    pub egress_routes: Vec<EgressRouteSpec>,
     #[serde(default)]
     #[schemars(
         description = "Also boot it; at the running limit this fails with capacity before any disk is copied"
@@ -129,6 +207,16 @@ pub struct UpdateRequest {
     )]
     #[allow(clippy::option_option)] // PATCH tri-state: omitted vs explicit null vs value
     pub auto_delete_minutes: Option<Option<u32>>,
+    #[serde(
+        default,
+        deserialize_with = "egress_routes_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        description = "Replace per-sandbox egress proxy routes. Omit to keep existing routes, pass [] or null to clear them"
+    )]
+    #[allow(clippy::option_option)] // PATCH tri-state: omitted vs explicit null vs value
+    pub egress_routes: Option<Option<Vec<EgressRouteSpec>>>,
 }
 
 // Serde supplies None for an omitted PATCH field. A present null clears the timer.
@@ -137,6 +225,13 @@ fn delete_timer<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<u32>>, D::Error> {
     Option::<u32>::deserialize(deserializer).map(Some)
+}
+
+#[allow(clippy::option_option)]
+fn egress_routes_patch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<EgressRouteSpec>>>, D::Error> {
+    Option::<Vec<EgressRouteSpec>>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +265,8 @@ pub struct Meta {
     pub auto_hibernate_minutes: u32,
     pub auto_delete_minutes: Option<u32>,
     pub network: NetworkSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_routes: Vec<kumoba::EgressRouteMeta>,
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
@@ -209,6 +306,8 @@ pub struct Archived {
     pub auto_delete_minutes: Option<u32>,
     #[serde(default)]
     pub network: NetworkSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_routes: Vec<kumoba::EgressRouteMeta>,
     #[serde(default)]
     pub created_at_ms: Option<u64>,
     #[serde(default)]
@@ -231,6 +330,7 @@ impl Archived {
             auto_hibernate_minutes: meta.auto_hibernate_minutes,
             auto_delete_minutes: meta.auto_delete_minutes,
             network: meta.network.clone(),
+            egress_routes: meta.egress_routes.clone(),
             created_at_ms: Some(meta.created_at_ms),
             started_at_ms: meta.started_at_ms,
             stopped_at_ms: meta.stopped_at_ms,
@@ -248,6 +348,7 @@ pub struct Summary {
     pub state: &'static str,
     pub paused: bool,
     pub hibernated: bool,
+    pub egress_route_credentials: Option<kumoba::RouteCredentialsStatus>,
     pub last_activity_at_ms: u64,
     pub active_operations: usize,
     pub open_previews: usize,
@@ -267,6 +368,12 @@ fn serialize_summary_fields<S: serde::ser::SerializeStruct>(
     state.serialize_field("autoHibernateMinutes", &meta.auto_hibernate_minutes)?;
     state.serialize_field("autoDeleteMinutes", &meta.auto_delete_minutes)?;
     state.serialize_field("network", &meta.network)?;
+    if !meta.egress_routes.is_empty() {
+        state.serialize_field("egressRoutes", &meta.egress_routes)?;
+    }
+    if let Some(credentials) = &summary.egress_route_credentials {
+        state.serialize_field("egressRouteCredentials", credentials)?;
+    }
     state.serialize_field("createdAtMs", &meta.created_at_ms)?;
     if let Some(started_at_ms) = &meta.started_at_ms {
         state.serialize_field("startedAtMs", started_at_ms)?;
@@ -363,6 +470,11 @@ pub struct RunRequest {
     #[serde(default)]
     #[schemars(description = "Outbound network policy")]
     pub network: NetworkSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Optional ordered per-sandbox upstream proxy routes (first match wins)"
+    )]
+    pub egress_routes: Vec<EgressRouteSpec>,
     #[serde(default)]
     #[schemars(
         description = "Free-form key=value labels for the temporary sandbox; a key is not empty and has no `:`",
@@ -394,6 +506,7 @@ impl RunRequest {
                 auto_hibernate_minutes: 0,
                 auto_delete_minutes: None,
                 network: self.network,
+                egress_routes: self.egress_routes,
                 start: true,
                 wait_ms: self.wait_ms,
                 placement: self.placement,
@@ -782,6 +895,7 @@ mod tests {
             auto_hibernate_minutes: 0,
             auto_delete_minutes: None,
             network: NetworkSpec::default(),
+            egress_routes: Vec::new(),
             created_at_ms: 100,
             started_at_ms: Some(101),
             stopped_at_ms: None,
@@ -796,6 +910,7 @@ mod tests {
             state: "started",
             paused: true,
             hibernated: false,
+            egress_route_credentials: None,
             last_activity_at_ms: 104,
             active_operations: 2,
             open_previews: 1,

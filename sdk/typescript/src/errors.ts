@@ -13,6 +13,7 @@ export type KumobaErrorCode =
   | "upgrade_required"
   | "capacity"
   | "exceeds_host_memory"
+  | "proxy_not_allowed"
   | "disk_full"
   | "host_unavailable"
   | "draining"

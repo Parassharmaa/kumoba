@@ -69,6 +69,7 @@ pub struct Sandbox {
     phase: Phase,
     copying: Arc<AtomicBool>,
     bindings: crate::secrets::LiveBindings,
+    routes: Arc<crate::RouteTable>,
     last_exit: Option<crate::VmExit>,
     restore_error: Option<String>,
 }
@@ -188,12 +189,42 @@ impl Sandbox {
             directory,
             manifest,
             bindings,
+            routes: Arc::new(crate::RouteTable::default()),
             lock,
             phase: Phase::Stopped,
             copying: Arc::new(AtomicBool::new(false)),
             last_exit: None,
             restore_error: None,
         }
+    }
+    #[must_use]
+    pub fn egress_routes(&self) -> &crate::RouteTable {
+        &self.routes
+    }
+    #[must_use]
+    pub fn route_credentials_status(&self) -> Option<crate::RouteCredentialsStatus> {
+        self.routes.credentials_status()
+    }
+    /// Replaces this sandbox's in-memory egress proxy route table, revoking open tunnels whose
+    /// effective route changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Deleted`] if the sandbox has been deleted or [`Error::Busy`] during a
+    /// lifecycle transition.
+    pub fn set_egress_routes(&mut self, routes: crate::RouteTable) -> Result<usize> {
+        self.available()?;
+        let live = match (self.state()?, &self.phase) {
+            (State::Stopped, _) => None,
+            (State::Running, Phase::Running(vm)) => Some(vm.egress.clone()),
+            _ => return Err(Error::Busy),
+        };
+        let routes = Arc::new(routes);
+        self.routes = Arc::clone(&routes);
+        Ok(live.map_or(0, |live| live.set_routes(routes)))
+    }
+    pub(crate) fn init_egress_routes(&mut self, routes: crate::RouteTable) {
+        self.routes = Arc::new(routes);
     }
     #[must_use]
     pub fn id(&self) -> SandboxId {
@@ -837,9 +868,10 @@ impl Sandbox {
             .access_sink
             .as_ref()
             .map(|sink| sink.for_sandbox(self.id()));
-        let mut broker = crate::egress::Broker::bind(
+        let mut broker = crate::egress::Broker::bind_with_routes(
             &egress_socket,
             self.manifest.config.network.policy(),
+            self.routes.clone(),
             inspection,
             sink,
             self.inner.config.egress.clone(),

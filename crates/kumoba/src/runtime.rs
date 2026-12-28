@@ -1053,14 +1053,17 @@ impl Runtime {
         let (disk, _) = parent.disk_files();
         let mut config = parent.config().clone();
         config.secrets.clear();
-        // Local forks keep the parent's access modes and pinned root identities.
-        self.restore_forks(
+        let routes = parent.egress_routes().without_secrets();
+        // Local forks keep the parent's access modes and pinned root identities,
+        // and inherit route structure without in-memory proxy credentials.
+        self.restore_forks_with_routes(
             checkpoint.path(),
             disk,
             config,
             (0..count).map(|_| None).collect(),
             None,
             mount_ids,
+            routes,
         )
         .await
     }
@@ -1073,6 +1076,29 @@ impl Runtime {
         slots: Vec<Option<Reservation>>,
         expected: Option<&transfer::Producer>,
         mount_ids: Vec<kumoba_protocol::MountIdentity>,
+    ) -> Result<Vec<Sandbox>> {
+        self.restore_forks_with_routes(
+            source,
+            disk,
+            config,
+            slots,
+            expected,
+            mount_ids,
+            crate::RouteTable::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn restore_forks_with_routes(
+        &self,
+        source: &Path,
+        disk: Disk,
+        config: SandboxConfig,
+        slots: Vec<Option<Reservation>>,
+        expected: Option<&transfer::Producer>,
+        mount_ids: Vec<kumoba_protocol::MountIdentity>,
+        routes: crate::RouteTable,
     ) -> Result<Vec<Sandbox>> {
         let count = slots.len();
         let mut created = Vec::with_capacity(count);
@@ -1094,7 +1120,12 @@ impl Runtime {
             .map_err(|e| Error::Memory(e.to_string()))
             .and_then(|res| res);
             match child {
-                Ok(child) => created.push(child),
+                Ok(mut child) => {
+                    if !routes.is_empty() {
+                        child.init_egress_routes(routes.clone());
+                    }
+                    created.push(child);
+                }
                 Err(error) => {
                     for mut prior in created {
                         let _ = prior.delete().await;

@@ -287,6 +287,61 @@ impl Host {
         })
     }
 
+    pub fn permits_egress_routes(
+        &self,
+        required: &[(kumoba::ProxyEndpoint, Vec<kumoba::RoutePattern>)],
+    ) -> Result<(), String> {
+        if required.is_empty() {
+            return Ok(());
+        }
+        let status = self.status();
+        let Some(info) = status.info.as_ref() else {
+            return Err(format!("host {} has no info", self.record.host_id));
+        };
+        let Some(egress) = info.get("egress") else {
+            return Err(format!(
+                "host {} runs an older kumobad without egressRoutes support",
+                self.record.host_id
+            ));
+        };
+        if egress["routes"] != true {
+            return Err(format!(
+                "host {} has no proxy routes policy configured",
+                self.record.host_id
+            ));
+        }
+        let allowed: Vec<kumoba::AllowedProxyInfo> = egress
+            .get("allowedProxies")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        for (proxy, patterns) in required {
+            let Some(entry) = allowed.iter().find(|entry| entry.url == *proxy) else {
+                return Err(format!(
+                    "host {} does not allow proxy {proxy}",
+                    self.record.host_id
+                ));
+            };
+            for pattern in patterns {
+                if pattern.is_any() && !entry.allow_wildcard {
+                    return Err(format!(
+                        "host {} does not allow catch-all \"*\" on proxy {proxy}",
+                        self.record.host_id
+                    ));
+                }
+                if !pattern.is_any()
+                    && !entry.allow_wildcard
+                    && !entry.allow_by_name.iter().any(|rule| rule.covers(pattern))
+                {
+                    return Err(format!(
+                        "host {} does not allow pattern \"{pattern}\" on proxy {proxy}",
+                        self.record.host_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn platform(&self) -> Option<(String, u64)> {
         let status = self.status();
         let info = status.info.as_ref()?;

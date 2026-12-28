@@ -770,6 +770,18 @@ impl Service {
         if !sandbox.config().secrets.is_empty() {
             sandbox.update_secret_bindings(BTreeMap::new()).await?;
         }
+        if !meta.egress_routes.is_empty() {
+            match kumoba::RouteTable::from_persisted(&meta.egress_routes) {
+                Ok(table) => {
+                    if let Err(error) = sandbox.set_egress_routes(table) {
+                        log("routes_reconcile_failed", &key, Some(error.into()));
+                    }
+                }
+                Err(error) => {
+                    log("routes_reconcile_failed", &key, Some(error.into()));
+                }
+            }
+        }
         match network_policy(&meta.network) {
             Ok(policy) if policy != sandbox.config().network => {
                 let from = network_mode(&sandbox.config().network);
@@ -937,6 +949,16 @@ impl Service {
             labels: self.config.labels.clone(),
             draining: self.drain().is_on(),
             drain_strict: self.drain().is_strict(),
+            egress: {
+                let policy = self.config.proxy_policy.current();
+                crate::host::EgressInfo {
+                    routes: !policy.is_empty(),
+                    max_routes: kumoba::MAX_EGRESS_ROUTES,
+                    max_patterns: kumoba::MAX_EGRESS_ROUTE_PATTERNS,
+                    auth_schemes: vec!["basic"],
+                    allowed_proxies: policy.info_entries(),
+                }
+            },
             disk: None,
         }
     }
@@ -1011,15 +1033,103 @@ impl Service {
             state: state_name(state),
             paused: state == State::Running && memory == MEMORY_PAUSED,
             hibernated: state == State::Stopped && memory == MEMORY_HIBERNATED,
+            egress_route_credentials: entry.route_credentials(),
             last_activity_at_ms: entry.activity_ms.load(Ordering::SeqCst),
             active_operations: entry.operations.load(Ordering::SeqCst),
             open_previews: entry.previews.load(Ordering::SeqCst),
         })
     }
 
+    pub(super) fn compile_egress_routes(
+        &self,
+        specs: &[crate::model::EgressRouteSpec],
+        sandbox_id: Option<&str>,
+    ) -> ApiResult<(kumoba::RouteTable, Vec<kumoba::EgressRouteMeta>)> {
+        if specs.is_empty() {
+            return Ok((kumoba::RouteTable::default(), Vec::new()));
+        }
+        let inputs: Vec<kumoba::EgressRouteInput> = specs
+            .iter()
+            .map(crate::model::EgressRouteSpec::to_input)
+            .collect::<Result<_, _>>()
+            .map_err(ApiError::bad_request)?;
+        let (table, persisted) = kumoba::RouteTable::compile_input(&inputs)?;
+        let policy = self.config.proxy_policy.current();
+        if let Err(error) = table.validate_against(&policy) {
+            let message = error.to_string();
+            crate::stderr::event(
+                Level::Warn,
+                "routes_refused",
+                serde_json::json!({
+                    "sandboxId": sandbox_id,
+                    "hostId": self.host_id,
+                    "reason": message,
+                }),
+            );
+            return Err(ApiError::Coded {
+                status: 422,
+                code: "proxy_not_allowed",
+                message: format!("host {}: {message}", self.host_id),
+            });
+        }
+        Ok((table, persisted))
+    }
+
+    pub(super) fn validate_persisted_routes(
+        &self,
+        metas: &[kumoba::EgressRouteMeta],
+        sandbox_id: Option<&str>,
+    ) -> ApiResult<kumoba::RouteTable> {
+        if metas.is_empty() {
+            return Ok(kumoba::RouteTable::default());
+        }
+        let table = kumoba::RouteTable::from_persisted(metas)?;
+        let policy = self.config.proxy_policy.current();
+        if let Err(error) = table.validate_against(&policy) {
+            let message = error.to_string();
+            crate::stderr::event(
+                Level::Warn,
+                "routes_refused",
+                serde_json::json!({
+                    "sandboxId": sandbox_id,
+                    "hostId": self.host_id,
+                    "reason": message,
+                }),
+            );
+            return Err(ApiError::Coded {
+                status: 422,
+                code: "proxy_not_allowed",
+                message: format!("host {}: {message}", self.host_id),
+            });
+        }
+        Ok(table)
+    }
+
+    pub(super) fn log_routes_applied(sandbox_id: &str, table: &kumoba::RouteTable) {
+        if table.is_empty() {
+            crate::stderr::event(
+                Level::Info,
+                "routes_cleared",
+                serde_json::json!({ "sandboxId": sandbox_id }),
+            );
+        } else {
+            crate::stderr::event(
+                Level::Info,
+                "routes_applied",
+                serde_json::json!({
+                    "sandboxId": sandbox_id,
+                    "routeCount": table.len(),
+                    "proxyCount": table.proxy_count(),
+                    "hasWildcard": table.has_wildcard(),
+                }),
+            );
+        }
+    }
+
     fn sandbox_config(&self, request: &CreateRequest) -> ApiResult<SandboxConfig> {
         check_label_keys(&request.labels).map_err(ApiError::bad_request)?;
         check_auto_hibernate(request.auto_hibernate_minutes)?;
+        let _ = self.compile_egress_routes(&request.egress_routes, None)?;
         let mut config = SandboxConfig::new(self.image_path(&request.image)?);
         config.vcpus = request.cpu;
         config.memory_mib = request.memory_mib;
@@ -1119,6 +1229,11 @@ impl Service {
         if let Some(minutes) = request.auto_hibernate_minutes {
             check_auto_hibernate(minutes)?;
         }
+        let route_update = match &request.egress_routes {
+            None => None,
+            Some(None) => Some((kumoba::RouteTable::default(), Vec::new())),
+            Some(Some(specs)) => Some(self.compile_egress_routes(specs, Some(id))?),
+        };
         // The source revision check and deletion hold this same lock. A PATCH
         // queued behind deletion must never recreate the removed metadata.
         let mut sandbox = entry.sandbox.lock().await;
@@ -1129,7 +1244,23 @@ impl Service {
             let previous = entry.meta();
             let mut next = previous.clone();
             apply_update(&mut next, &request);
+            if let Some((_, persisted)) = &route_update {
+                next.egress_routes = persisted.clone();
+            }
             self.save_meta_async(id, &next, &previous).await?;
+            let mut revoked_routes = 0usize;
+            if let Some((table, _)) = route_update {
+                match sandbox.set_egress_routes(table.clone()) {
+                    Ok(revoked) => {
+                        revoked_routes = revoked;
+                        entry.set_route_credentials(sandbox.route_credentials_status());
+                        Self::log_routes_applied(id, &table);
+                    }
+                    Err(error) => {
+                        return Err(self.restore_meta_async(id, &previous, error.into()).await);
+                    }
+                }
+            }
             let labels_changed = request.labels.is_some() && previous.labels != next.labels;
             if labels_changed {
                 let mut entries = self.entries.write().await;
@@ -1138,14 +1269,19 @@ impl Service {
             } else {
                 *entry.meta.lock().expect("meta lock") = next.clone();
             }
+            let settled = (revoked_routes > 0).then(|| sandbox.network_settled());
             drop(sandbox);
+            let summary = self.summary(&entry)?;
+            if let Some(settled) = settled {
+                settled.await;
+            }
             return Ok(Updated {
-                summary: self.summary(&entry)?,
+                summary,
                 dropped_secrets: None,
             });
         };
         let policy = network_policy(network)?;
-        self.update_network(id, &entry, sandbox, &request, policy)
+        self.update_network(id, &entry, sandbox, &request, policy, route_update)
             .await
     }
 
@@ -1156,6 +1292,7 @@ impl Service {
         mut sandbox: tokio::sync::MutexGuard<'_, Sandbox>,
         request: &UpdateRequest,
         policy: Network,
+        route_update: Option<(kumoba::RouteTable, Vec<kumoba::EgressRouteMeta>)>,
     ) -> ApiResult<Updated> {
         if !request.drop_unreachable_secrets
             && (matches!(policy, Network::HttpConnect(_))
@@ -1169,6 +1306,9 @@ impl Service {
         let previous = entry.meta();
         let mut next = previous.clone();
         apply_update(&mut next, request);
+        if let Some((_, persisted)) = &route_update {
+            next.egress_routes = persisted.clone();
+        }
         if changed {
             next.network_changed_at_ms = Some(at_ms);
         }
@@ -1183,17 +1323,22 @@ impl Service {
                 .map(|revoked| (revoked, None))
                 .map_err(ApiError::from)
         };
-        let (dropped_secrets, revoked) = match switched {
+        let (dropped_secrets, mut revoked) = match switched {
             Ok((revoked, dropped)) => {
-                let labels_changed = request.labels.is_some() && previous.labels != next.labels;
-                if labels_changed {
-                    let mut entries = self.entries.write().await;
-                    *entry.meta.lock().expect("meta lock") = next.clone();
-                    entries.update_labels(id, entry.created_at_ms, &previous.labels, &next.labels);
+                if let Some((table, _)) = route_update {
+                    match sandbox.set_egress_routes(table.clone()) {
+                        Ok(route_revoked) => {
+                            entry.set_route_credentials(sandbox.route_credentials_status());
+                            Self::log_routes_applied(id, &table);
+                            (dropped, revoked + route_revoked)
+                        }
+                        Err(error) => {
+                            return Err(self.restore_meta_async(id, &previous, error.into()).await);
+                        }
+                    }
                 } else {
-                    *entry.meta.lock().expect("meta lock") = next.clone();
+                    (dropped, revoked)
                 }
-                (dropped, revoked)
             }
             Err(error) => {
                 if let ApiError::Sandbox(kumoba::Error::OutcomeUnknown(message)) = &error {
@@ -1202,6 +1347,15 @@ impl Service {
                 return Err(self.restore_meta_async(id, &previous, error).await);
             }
         };
+        let labels_changed = request.labels.is_some() && previous.labels != next.labels;
+        if labels_changed {
+            let mut entries = self.entries.write().await;
+            *entry.meta.lock().expect("meta lock") = next.clone();
+            entries.update_labels(id, entry.created_at_ms, &previous.labels, &next.labels);
+        } else {
+            *entry.meta.lock().expect("meta lock") = next.clone();
+        }
+        let _ = &mut revoked;
         if changed {
             self.record_async(Event::network_changed(
                 id,

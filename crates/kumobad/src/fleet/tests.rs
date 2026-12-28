@@ -86,6 +86,37 @@ impl TestHost {
         (host, budget)
     }
 
+    async fn with_proxy_policy(policy_json: &[u8]) -> Self {
+        let daemon = Daemon::new();
+        let policy =
+            kumoba::ProxyPolicyHandle::new(kumoba::ProxyPolicy::from_json(policy_json).unwrap());
+        let policy_for_runtime = policy.clone();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_millis(300), |config| {
+                let mut egress = (*config.egress).clone();
+                egress.proxy_policy = policy_for_runtime;
+                config.egress = Arc::new(egress);
+            })
+            .await;
+        let service = daemon
+            .open_service_configured(runtime.clone(), kumoba::SecretStore::new(), |cfg| {
+                cfg.proxy_policy = policy;
+            })
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let serving = serve_api(&socket, &service);
+        Self {
+            id: service.info().host_id,
+            daemon,
+            runtime,
+            service,
+            socket,
+            serving,
+            _dir: dir,
+        }
+    }
+
     async fn with_secrets() -> Self {
         let daemon = Daemon::new();
         let store = kumoba::SecretStore::new();
@@ -4776,4 +4807,122 @@ async fn memory_placement_checks_the_whole_fork_and_a_move_can_wait_for_a_slot()
         .set_drain(crate::service::Drain::On { strict: false });
     fleet.poll().await;
     assert_eq!(plan.check(&to).unwrap_err().code(), "draining");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fleet_places_and_moves_routed_sandboxes_only_on_compatible_hosts() {
+    let plain_host = TestHost::new(2, &[]).await;
+    let route_host_1 = TestHost::with_proxy_policy(
+        br#"{"proxies":[{"url":"http://proxy1.corp.example:3128","allowByName":["stg.example.com","*.stg.example.com"]}]}"#,
+    )
+    .await;
+    let route_host_2 = TestHost::with_proxy_policy(
+        br#"{"proxies":[{"url":"http://proxy1.corp.example:3128","allowByName":["stg.example.com","*.stg.example.com"]}]}"#,
+    )
+    .await;
+
+    let mut fleet = TestFleet::new(&[
+        plain_host.new_host(None),
+        route_host_1.new_host(None),
+        route_host_2.new_host(None),
+    ])
+    .await;
+
+    // 1. Disallowed proxy refuses with 422 proxy_not_allowed naming incompatible hosts
+    let (status, _, refused) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({
+                "image": "default",
+                "egressRoutes": [{
+                    "name": "unknown",
+                    "hosts": ["stg.example.com"],
+                    "action": "proxy",
+                    "proxy": "http://unknown.corp.example:3128"
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"], "proxy_not_allowed");
+    let message = refused["message"].as_str().unwrap_or("");
+    assert!(message.contains(&plain_host.id), "{message}");
+
+    // 2. Allowed proxy with Basic credentials places on a route-capable host (never plain_host)
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({
+                "image": "default",
+                "egressRoutes": [{
+                    "name": "stg1",
+                    "hosts": ["stg.example.com"],
+                    "action": "proxy",
+                    "proxy": "http://proxy1.corp.example:3128",
+                    "auth": { "type": "basic", "username": "stg1", "password": "secret-move-password" }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let full_id = created["id"].as_str().unwrap().to_string();
+    let (placed_host, sandbox_id) = super::route::split(&full_id).unwrap();
+    assert_ne!(placed_host, plain_host.id);
+    assert_eq!(created["egressRouteCredentials"], "loaded");
+    assert!(!created.to_string().contains("secret-move-password"));
+
+    // 3. Moving a stopped routed sandbox with credentials succeeds onto the other route-capable host
+    //    (skipping plain_host) and arrives with persisted routes and egressRouteCredentials = "missing"
+    let moved = super::relocate(
+        &fleet.fleet.registry,
+        placed_host,
+        sandbox_id,
+        None,
+        &mut BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    let dest_id = moved["to"].as_str().unwrap();
+    let (dest_host, _) = super::route::split(dest_id).unwrap();
+    assert_ne!(dest_host, plain_host.id);
+    assert_ne!(dest_host, placed_host);
+    let (status, _, fetched) = fleet
+        .call("GET", &format!("/v1/sandboxes/{dest_id}"), Value::Null)
+        .await;
+    assert_eq!(status, 200, "{fetched}");
+    assert_eq!(fetched["egressRoutes"].as_array().unwrap().len(), 1);
+    assert_eq!(fetched["egressRouteCredentials"], "missing");
+}
+
+#[test]
+fn same_disk_settings_compares_persisted_routes_and_ignores_runtime_credential_status() {
+    let source = json!({
+        "image": "default",
+        "cpu": 2,
+        "memoryMib": 4096,
+        "network": { "mode": "open", "hosts": [] },
+        "egressRoutes": [{
+            "name": "stg1",
+            "hosts": ["stg.example.com"],
+            "action": "proxy",
+            "proxy": "http://proxy1.corp.example:3128",
+            "auth": { "type": "basic", "username": "stg1", "passwordRequired": true }
+        }],
+        "egressRouteCredentials": "loaded",
+        "labels": {},
+        "autoStopMinutes": 15,
+        "autoDeleteMinutes": null
+    });
+    let mut moved = source.clone();
+    moved["egressRouteCredentials"] = json!("missing");
+    assert!(super::same_disk_settings(&source, &moved));
+
+    let mut dropped_routes = moved.clone();
+    dropped_routes
+        .as_object_mut()
+        .unwrap()
+        .remove("egressRoutes");
+    assert!(!super::same_disk_settings(&source, &dropped_routes));
 }

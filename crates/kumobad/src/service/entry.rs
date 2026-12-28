@@ -354,11 +354,32 @@ pub struct Entry {
     pub(super) stop_intent: std::sync::Mutex<Option<(StopReason, SystemTime)>>,
     pub(super) stopped_disk_bytes: AtomicU64,
     pub(super) memory: AtomicU8,
+    pub(super) route_credentials: AtomicU8,
 }
 
 pub(super) const MEMORY_LIVE: u8 = 0;
 pub(super) const MEMORY_PAUSED: u8 = 1;
 pub(super) const MEMORY_HIBERNATED: u8 = 2;
+
+const ROUTE_CREDS_NONE: u8 = 0;
+const ROUTE_CREDS_LOADED: u8 = 1;
+const ROUTE_CREDS_MISSING: u8 = 2;
+
+fn encode_route_credentials(status: Option<kumoba::RouteCredentialsStatus>) -> u8 {
+    match status {
+        None => ROUTE_CREDS_NONE,
+        Some(kumoba::RouteCredentialsStatus::Loaded) => ROUTE_CREDS_LOADED,
+        Some(kumoba::RouteCredentialsStatus::Missing) => ROUTE_CREDS_MISSING,
+    }
+}
+
+fn decode_route_credentials(raw: u8) -> Option<kumoba::RouteCredentialsStatus> {
+    match raw {
+        ROUTE_CREDS_LOADED => Some(kumoba::RouteCredentialsStatus::Loaded),
+        ROUTE_CREDS_MISSING => Some(kumoba::RouteCredentialsStatus::Missing),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntrySnapshot {
@@ -484,6 +505,7 @@ impl Entry {
         } else {
             MEMORY_LIVE
         };
+        let route_credentials = encode_route_credentials(sandbox.route_credentials_status());
         let stopped_disk_bytes = AtomicU64::new(stopped_disk_bytes);
         let id = meta.id.clone();
         let created_at_ms = meta.created_at_ms;
@@ -508,7 +530,17 @@ impl Entry {
             stop_intent: std::sync::Mutex::new(None),
             stopped_disk_bytes,
             memory: AtomicU8::new(memory),
+            route_credentials: AtomicU8::new(route_credentials),
         })
+    }
+
+    pub(super) fn route_credentials(&self) -> Option<kumoba::RouteCredentialsStatus> {
+        decode_route_credentials(self.route_credentials.load(Ordering::SeqCst))
+    }
+
+    pub(super) fn set_route_credentials(&self, status: Option<kumoba::RouteCredentialsStatus>) {
+        self.route_credentials
+            .store(encode_route_credentials(status), Ordering::SeqCst);
     }
 
     pub(super) fn note_stopped_disk(&self, sandbox: &Sandbox) {
@@ -696,6 +728,7 @@ pub struct ServiceConfig {
     pub drain: Drain,
     pub warm_spare_bytes: u64,
     pub prune_stopped_on_disk_pressure_ms: Option<u64>,
+    pub proxy_policy: kumoba::ProxyPolicyHandle,
 }
 
 #[derive(Clone, Default)]

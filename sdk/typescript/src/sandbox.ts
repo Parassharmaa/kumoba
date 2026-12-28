@@ -203,6 +203,7 @@ export class Sandbox implements AsyncDisposable {
       autoDeleteMinutes,
       network,
       dropUnreachableSecrets,
+      egressRoutes,
     } = options;
     const patch = {
       ...(labels === undefined ? {} : { labels }),
@@ -211,6 +212,7 @@ export class Sandbox implements AsyncDisposable {
       ...(autoDeleteMinutes === undefined ? {} : { autoDeleteMinutes }),
       ...(network === undefined ? {} : { network: toNetwork(network) }),
       ...(dropUnreachableSecrets === undefined ? {} : { dropUnreachableSecrets }),
+      ...(egressRoutes === undefined ? {} : { egressRoutes }),
     };
     const { droppedSecrets, ...summary } = await withDeadline(options, (signal) =>
       this.context.api.update(this.id, patch, signal)

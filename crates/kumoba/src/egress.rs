@@ -1,12 +1,17 @@
 mod address;
+mod auth;
 mod broker;
 mod connect;
 mod name;
 mod network;
 mod policy;
+mod route;
+mod route_match;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub use auth::AccessReason;
+pub(crate) use auth::{AuthLatch, ProxyAuthenticator};
 pub(crate) use broker::{Broker, raw_target};
 #[cfg(test)]
 use broker::{accept_pause, parse_headers, read_request};
@@ -18,11 +23,19 @@ use connect::{
 };
 #[cfg(test)]
 pub(crate) use connect::{TEST_DNS, TEST_DNS_CHANGED};
-pub(crate) use connect::{connect, idle};
+pub(crate) use connect::{connect, dial_proxy_transport, idle};
 pub(crate) use policy::Target;
 pub use policy::{
     EgressConfig, EgressEndpoint, HttpConnectPolicy, PrivateAllow, PrivatePorts, UpstreamProxy,
 };
+pub use route::{
+    AllowedProxy, AllowedProxyInfo, DEFAULT_PROXY_CONNECT_TIMEOUT, EgressRouteAction,
+    EgressRouteInput, EgressRouteMeta, MAX_EGRESS_ROUTE_PATTERNS, MAX_EGRESS_ROUTES,
+    MAX_PROXY_CONNECT_TIMEOUT, MAX_ROUTE_NAME_LEN, MIN_PROXY_CONNECT_TIMEOUT, ProxyEndpoint,
+    ProxyHost, ProxyPolicy, ProxyPolicyHandle, ProxyScheme, RouteAuthInput, RouteAuthMeta,
+    RouteAuthScheme, RouteCredentialsStatus, RoutePattern, RouteTable,
+};
+pub(crate) use route::{RouteKey, RouteMatch};
 
 use std::{
     io,
@@ -69,6 +82,8 @@ pub struct AccessRecord {
     pub bytes_out: u64,
     pub started: SystemTime,
     pub completed: SystemTime,
+    pub route: Option<String>,
+    pub reason: Option<String>,
 }
 
 pub(crate) type AccessSink = Arc<dyn Fn(AccessRecord) + Send + Sync>;
@@ -164,15 +179,28 @@ impl AccessScope {
         self.revoked.clone()
     }
     pub(crate) fn record(&self, host: &str, port: u16, decision: AccessDecision) {
+        self.record_with(host, port, decision, None, None);
+    }
+    pub(crate) fn record_with(
+        &self,
+        host: &str,
+        port: u16,
+        decision: AccessDecision,
+        route: Option<&str>,
+        reason: Option<AccessReason>,
+    ) {
         let Some(sink) = &self.sink else { return };
-        let decision = match decision {
+        let (decision, reason) = match decision {
             AccessDecision::Allowed => match self.stage.swap(RECORDED, Ordering::SeqCst) {
-                RESET => AccessDecision::Reset,
-                REVOKED => AccessDecision::Revoked,
-                _ if self.revoked.load(Ordering::SeqCst) => AccessDecision::Revoked,
-                _ => AccessDecision::Allowed,
+                RESET => (AccessDecision::Reset, None),
+                REVOKED => (AccessDecision::Revoked, None),
+                _ if self.revoked.load(Ordering::SeqCst) => (AccessDecision::Revoked, None),
+                _ => (AccessDecision::Allowed, reason),
             },
-            decision => decision,
+            decision => {
+                self.stage.store(RECORDED, Ordering::SeqCst);
+                (decision, reason)
+            }
         };
         sink(AccessRecord {
             host: host.chars().take(253).collect(),
@@ -182,14 +210,17 @@ impl AccessScope {
             bytes_out: self.counters.from_guest.load(Ordering::Relaxed),
             started: self.started,
             completed: SystemTime::now(),
+            route: route.map(str::to_string),
+            reason: reason.map(|entry| entry.as_str().to_string()),
         });
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct Egress {
-    config: Arc<EgressConfig>,
-    lookups: Arc<Semaphore>,
+    pub(crate) config: Arc<EgressConfig>,
+    pub(crate) lookups: Arc<Semaphore>,
+    pub(crate) auth_latch: AuthLatch,
 }
 
 impl Egress {
@@ -197,6 +228,7 @@ impl Egress {
         Self {
             config,
             lookups: Arc::new(Semaphore::new(DNS_LOOKUPS)),
+            auth_latch: AuthLatch::new(),
         }
     }
 }
@@ -208,8 +240,10 @@ impl Default for Egress {
 }
 
 type Policies = watch::Receiver<Option<Arc<HttpConnectPolicy>>>;
+type Routes = watch::Receiver<Arc<RouteTable>>;
 
-type Keep = Box<dyn Fn(Option<&HttpConnectPolicy>) -> bool + Send + Sync>;
+type Keep =
+    Box<dyn Fn(Option<&HttpConnectPolicy>, &RouteTable, &ProxyPolicy) -> bool + Send + Sync>;
 
 struct Open {
     keep: Keep,
@@ -280,6 +314,9 @@ impl Drop for Tunnel {
 #[derive(Clone)]
 pub(crate) struct PolicySwitch {
     policies: Arc<watch::Sender<Option<Arc<HttpConnectPolicy>>>>,
+    routes: Arc<watch::Sender<Arc<RouteTable>>>,
+    proxy_policy: ProxyPolicyHandle,
+    auth_latch: AuthLatch,
     tunnels: Arc<Tunnels>,
 }
 
@@ -294,14 +331,18 @@ impl PolicySwitch {
         }
     }
 
-    pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) -> usize {
-        let policy = policy.map(Arc::new);
+    fn evaluate(
+        &self,
+        policy: Option<&HttpConnectPolicy>,
+        routes: &RouteTable,
+        proxy_policy: &ProxyPolicy,
+    ) -> usize {
         let mut registry = self.tunnels.registry();
         registry.switches += 1;
         let switch = registry.switches;
         let mut revoked = 0;
         for open in registry.open.values() {
-            if open.doom.borrow().is_none() && !(open.keep)(policy.as_deref()) {
+            if open.doom.borrow().is_none() && !(open.keep)(policy, routes, proxy_policy) {
                 open.doom.send_replace(Some(switch));
                 if open
                     .stage
@@ -312,8 +353,32 @@ impl PolicySwitch {
                 }
             }
         }
+        revoked
+    }
+
+    pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) -> usize {
+        let policy = policy.map(Arc::new);
+        let routes = self.routes.borrow().clone();
+        let proxy_policy = self.proxy_policy.current();
+        let revoked = self.evaluate(policy.as_deref(), &routes, &proxy_policy);
         self.policies.send_replace(policy);
         revoked
+    }
+
+    pub(crate) fn set_routes(&self, routes: Arc<RouteTable>) -> usize {
+        self.auth_latch.retain_keys(&routes.active_auth_keys());
+        let policy = self.policies.borrow().clone();
+        let proxy_policy = self.proxy_policy.current();
+        let revoked = self.evaluate(policy.as_deref(), &routes, &proxy_policy);
+        self.routes.send_replace(routes);
+        revoked
+    }
+
+    pub(crate) fn recheck_proxy_policy(&self) -> usize {
+        let policy = self.policies.borrow().clone();
+        let routes = self.routes.borrow().clone();
+        let proxy_policy = self.proxy_policy.current();
+        self.evaluate(policy.as_deref(), &routes, &proxy_policy)
     }
 
     pub(crate) fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -338,6 +403,9 @@ impl PolicySwitch {
     pub(crate) fn detached() -> Self {
         Self {
             policies: Arc::new(watch::channel(None).0),
+            routes: Arc::new(watch::channel(Arc::new(RouteTable::default())).0),
+            proxy_policy: ProxyPolicyHandle::default(),
+            auth_latch: AuthLatch::new(),
             tunnels: Arc::default(),
         }
     }

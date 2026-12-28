@@ -26,9 +26,10 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(test)]
+use tokio::net::TcpStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
     sync::Mutex,
     time::timeout,
 };
@@ -204,15 +205,16 @@ impl Inspection {
         self.authority.test_routes.get(endpoint).copied()
     }
 
-    pub(crate) async fn serve<S>(
+    pub(crate) async fn serve<S, R>(
         &self,
         client: S,
         pending: Vec<u8>,
-        remote: TcpStream,
+        remote: R,
         endpoint: EgressEndpoint,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         timeout(
             SESSION_TIMEOUT,
@@ -222,15 +224,16 @@ impl Inspection {
         .map_err(|_| failure())?
     }
 
-    async fn exchange<S>(
+    async fn exchange<S, R>(
         &self,
         client: S,
         pending: Vec<u8>,
-        remote: TcpStream,
+        remote: R,
         endpoint: EgressEndpoint,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let config = self.authority.server_config(endpoint.host())?;
         let client = Prefix::new(client, pending);
@@ -289,12 +292,15 @@ impl Inspection {
     }
 }
 
-async fn process(
+async fn process<R>(
     request: Request<Incoming>,
     endpoint: &EgressEndpoint,
     session: &SecretSession,
-    remote: tokio_rustls::client::TlsStream<TcpStream>,
-) -> io::Result<Response<ResponseBody>> {
+    remote: tokio_rustls::client::TlsStream<R>,
+) -> io::Result<Response<ResponseBody>>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     validate_request(&request, endpoint)?;
     let secrets = session.request(endpoint).map_err(|_| failure())?;
     let (mut parts, body) = request.into_parts();

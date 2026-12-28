@@ -435,11 +435,16 @@ async fn reply_value(
 }
 
 fn same_disk_settings(source: &Value, copy: &Value) -> bool {
-    // Previous daemons omit the disabled timer. Never delete a source if
-    // the destination dropped a positive timer or changed its value.
+    // Previous daemons omit the disabled timer and empty route lists. Never delete
+    // a source if the destination dropped a positive timer or changed persisted routes.
+    // Runtime `egressRouteCredentials` status is intentionally excluded: credentials live
+    // in host memory only and are not part of disk archives.
     let disabled = json!(0);
+    let empty_routes = json!([]);
     source.get("autoHibernateMinutes").unwrap_or(&disabled)
         == copy.get("autoHibernateMinutes").unwrap_or(&disabled)
+        && source.get("egressRoutes").unwrap_or(&empty_routes)
+            == copy.get("egressRoutes").unwrap_or(&empty_routes)
         && [
             "image",
             "cpu",
@@ -706,18 +711,21 @@ async fn relocate(
     let marker = summary["stoppedAtMs"].as_u64().unwrap_or(0);
     let revision = meta_revision(&summary)?;
     let key = format!("disk:{from}@{revision}");
+    let required_routes =
+        place::parse_required_proxy_routes(&summary).map_err(|error| error.to_string())?;
     let candidates = match target {
         Some(target) => vec![
             registry
                 .host(target)
                 .ok_or_else(|| format!("no host {target} in this fleet"))?,
         ],
-        None => place::import_targets(
+        None => place::import_targets_with_routes(
             &registry.hosts(),
             MOVE_UNHEALTHY_AFTER,
             Some(source.as_ref()),
             assigned,
             0,
+            &required_routes,
         )
         .map_err(|error| error.to_string())?,
     };
@@ -1246,7 +1254,7 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
     let prepared = listen::prepare(network)?;
     let tls = prepared.tls();
     tokio::spawn(crate::reload_on_hangup(hangup, move || {
-        crate::reload(tls.as_deref(), &tokens);
+        crate::reload(tls.as_deref(), &tokens, None);
     }));
     let listening = prepared.bind().await?;
     fleet

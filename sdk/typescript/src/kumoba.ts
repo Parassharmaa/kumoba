@@ -35,7 +35,10 @@ import type {
 } from "./types.js";
 
 export type OneShotOptions = RunOptions &
-  Pick<CreateOptions, "image" | "cpu" | "memoryMib" | "labels" | "network" | "waitMs">;
+  Pick<
+    CreateOptions,
+    "image" | "cpu" | "memoryMib" | "labels" | "network" | "egressRoutes" | "waitMs"
+  >;
 
 export type ListPage = {
   sandboxes: Sandbox[];
@@ -208,6 +211,7 @@ export class Kumoba {
       ...(options.memoryMib !== undefined ? { memoryMib: options.memoryMib } : {}),
       ...(options.labels !== undefined ? { labels: options.labels } : {}),
       ...(options.network !== undefined ? { network: toNetwork(options.network) } : {}),
+      ...(options.egressRoutes !== undefined ? { egressRoutes: options.egressRoutes } : {}),
       ...(options.waitMs !== undefined ? { waitMs: options.waitMs } : {}),
     };
     return collectRun((onEvent) => this.api.run(request, onEvent, options.signal), options);
@@ -287,6 +291,7 @@ export class Kumoba {
         autoDeleteMinutes:
           options.autoDeleteMinutes === undefined ? null : options.autoDeleteMinutes,
         network: toNetwork(options.network),
+        ...(options.egressRoutes !== undefined ? { egressRoutes: options.egressRoutes } : {}),
       };
       const waitMs = options.waitMs !== undefined ? { waitMs: options.waitMs } : {};
       const start = options.start ?? true;
@@ -416,12 +421,16 @@ export class Kumoba {
     );
     return {
       ...page,
-      entries: page.entries.map(({ startedAtMs, completedAtMs, dropped, ...rest }) => ({
-        ...rest,
-        startedAt: new Date(startedAtMs),
-        completedAt: new Date(completedAtMs),
-        ...(dropped === undefined ? {} : { dropped }),
-      })),
+      entries: page.entries.map(
+        ({ startedAtMs, completedAtMs, dropped, route, reason, ...rest }) => ({
+          ...rest,
+          startedAt: new Date(startedAtMs),
+          completedAt: new Date(completedAtMs),
+          ...(dropped === undefined ? {} : { dropped }),
+          ...(route === undefined ? {} : { route }),
+          ...(reason === undefined ? {} : { reason }),
+        })
+      ),
       nextCursor: page.nextCursor ?? null,
       since: new Date(sinceMs),
       until: new Date(untilMs),

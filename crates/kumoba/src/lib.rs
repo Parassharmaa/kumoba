@@ -19,7 +19,12 @@ pub use disk_space::{DiskClaim, DiskSpace, disk_space};
 mod egress;
 mod layer;
 pub use egress::{
-    AccessDecision, AccessRecord, EgressConfig, PrivateAllow, PrivatePorts, UpstreamProxy,
+    AccessDecision, AccessReason, AccessRecord, AllowedProxy, AllowedProxyInfo,
+    DEFAULT_PROXY_CONNECT_TIMEOUT, EgressConfig, EgressRouteAction, EgressRouteInput,
+    EgressRouteMeta, MAX_EGRESS_ROUTE_PATTERNS, MAX_EGRESS_ROUTES, MAX_PROXY_CONNECT_TIMEOUT,
+    MAX_ROUTE_NAME_LEN, MIN_PROXY_CONNECT_TIMEOUT, PrivateAllow, PrivatePorts, ProxyEndpoint,
+    ProxyHost, ProxyPolicy, ProxyPolicyHandle, ProxyScheme, RouteAuthInput, RouteAuthMeta,
+    RouteAuthScheme, RouteCredentialsStatus, RoutePattern, RouteTable, UpstreamProxy,
 };
 mod execution;
 mod public_http;

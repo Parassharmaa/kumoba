@@ -18,10 +18,18 @@ impl Service {
     pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
         self.admit_lifecycle()?;
         self.admit_new()?;
+        let (routes_table, egress_routes) =
+            self.compile_egress_routes(&request.egress_routes, None)?;
         let config = self.sandbox_config(&request)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
-        let sandbox = self.create_sandbox(config).await?;
+        let mut sandbox = self.create_sandbox(config).await?;
+        if !routes_table.is_empty()
+            && let Err(error) = sandbox.set_egress_routes(routes_table.clone())
+        {
+            let id = sandbox.id().to_string();
+            return Err(self.abandon(sandbox, &id, error.into()).await);
+        }
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: request.image,
@@ -32,6 +40,7 @@ impl Service {
             auto_hibernate_minutes: request.auto_hibernate_minutes,
             auto_delete_minutes: request.auto_delete_minutes,
             network: request.network,
+            egress_routes,
             created_at_ms: now_ms(),
             started_at_ms: None,
             stopped_at_ms: None,
@@ -43,6 +52,9 @@ impl Service {
         };
         if let Err(error) = self.persist_async(&meta).await {
             return Err(self.abandon(sandbox, &meta.id, error).await);
+        }
+        if !routes_table.is_empty() {
+            Self::log_routes_applied(&meta.id, &routes_table);
         }
         let entry = self.new_entry(meta.clone(), sandbox, 0);
         self.entries
@@ -124,9 +136,16 @@ impl Service {
         {
             return Err(ApiError::bad_request("the archive names an invalid image"));
         }
+        let routes_table = self.validate_persisted_routes(&archived.egress_routes, None)?;
         let mut config = SandboxConfig::new(self.config.state_dir.join("imported"));
         config.network = network_policy(&archived.network)?;
-        let sandbox = importing.finish(config).await?;
+        let mut sandbox = importing.finish(config).await?;
+        if !routes_table.is_empty()
+            && let Err(error) = sandbox.set_egress_routes(routes_table)
+        {
+            let id = sandbox.id().to_string();
+            return Err(self.abandon(sandbox, &id, error.into()).await);
+        }
         let now = now_ms();
         let stopped_at_ms = archived.stopped_at_ms.map(|at| at.min(now));
         let meta = Meta {
@@ -139,6 +158,7 @@ impl Service {
             auto_hibernate_minutes: archived.auto_hibernate_minutes,
             auto_delete_minutes: archived.auto_delete_minutes,
             network: archived.network,
+            egress_routes: archived.egress_routes,
             created_at_ms: archived.created_at_ms.unwrap_or(now).min(now),
             started_at_ms: stopped_at_ms.and_then(|_| archived.started_at_ms.map(|at| at.min(now))),
             stopped_at_ms,
@@ -399,6 +419,7 @@ impl Service {
                 auto_hibernate_minutes: parent.auto_hibernate_minutes,
                 auto_delete_minutes: parent.auto_delete_minutes,
                 network: parent.network.clone(),
+                egress_routes: parent.egress_routes.clone(),
                 created_at_ms: now_ms(),
                 started_at_ms: None,
                 stopped_at_ms: None,

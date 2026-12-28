@@ -17,6 +17,46 @@ use std::{
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(2);
 
+pub type RequiredProxyRoute = (kumoba::ProxyEndpoint, Vec<kumoba::RoutePattern>);
+
+pub fn parse_required_proxy_routes(body: &Value) -> ApiResult<Vec<RequiredProxyRoute>> {
+    let Some(routes) = body.get("egressRoutes") else {
+        return Ok(Vec::new());
+    };
+    if routes.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = routes.as_array() else {
+        return Err(ApiError::bad_request("egressRoutes must be an array"));
+    };
+    let mut required = Vec::new();
+    for item in items {
+        let Some(action) = item.get("action").and_then(Value::as_str) else {
+            continue;
+        };
+        if !action.eq_ignore_ascii_case("proxy") {
+            continue;
+        }
+        let Some(raw_proxy) = item.get("proxy").and_then(Value::as_str) else {
+            continue;
+        };
+        let proxy = kumoba::ProxyEndpoint::parse(raw_proxy).map_err(ApiError::from)?;
+        let Some(hosts) = item.get("hosts").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut patterns = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            if let Some(raw_host) = host.as_str() {
+                patterns.push(kumoba::RoutePattern::parse(raw_host).map_err(ApiError::from)?);
+            }
+        }
+        if !patterns.is_empty() {
+            required.push((proxy, patterns));
+        }
+    }
+    Ok(required)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     NoHost,
@@ -24,6 +64,7 @@ pub enum Refusal {
     NoImage(String, Vec<String>),
     NoMatch(BTreeMap<String, String>),
     NoHibernationHost,
+    NoRouteCapableHost(Vec<String>),
     AllDraining,
     ExceedsHostMemory(u64),
 }
@@ -69,6 +110,14 @@ impl Refusal {
                 reason: "no_matching_host",
                 message: "autoHibernateMinutes needs an x86_64 Linux host matching the image and placement".into(),
             },
+            Self::NoRouteCapableHost(reasons) => ApiError::Coded {
+                status: 422,
+                code: "proxy_not_allowed",
+                message: format!(
+                    "no host in this fleet permits the requested egressRoutes: {}",
+                    reasons.join("; ")
+                ),
+            },
             Self::AllDraining => ApiError::draining(
                 "every host in this fleet that could take the sandbox is draining",
             ),
@@ -87,6 +136,7 @@ fn exceeds_host_memory(memory_mib: u64) -> ApiError {
     }
 }
 
+#[cfg(test)]
 pub fn candidates(
     hosts: &[Arc<Host>],
     unhealthy_after: u32,
@@ -94,6 +144,26 @@ pub fn candidates(
     placement: &BTreeMap<String, String>,
     memory_mib: u64,
     auto_hibernate: bool,
+) -> Result<Vec<Arc<Host>>, Refusal> {
+    candidates_with_routes(
+        hosts,
+        unhealthy_after,
+        image,
+        placement,
+        memory_mib,
+        auto_hibernate,
+        &[],
+    )
+}
+
+pub fn candidates_with_routes(
+    hosts: &[Arc<Host>],
+    unhealthy_after: u32,
+    image: &str,
+    placement: &BTreeMap<String, String>,
+    memory_mib: u64,
+    auto_hibernate: bool,
+    required_routes: &[RequiredProxyRoute],
 ) -> Result<Vec<Arc<Host>>, Refusal> {
     let healthy: Vec<&Arc<Host>> = hosts
         .iter()
@@ -132,6 +202,20 @@ pub fn candidates(
         if matching.is_empty() {
             return Err(Refusal::NoHibernationHost);
         }
+    }
+    if !required_routes.is_empty() {
+        let mut route_reasons = Vec::new();
+        let mut route_ok = Vec::new();
+        for host in matching {
+            match host.permits_egress_routes(required_routes) {
+                Ok(()) => route_ok.push(host),
+                Err(reason) => route_reasons.push(reason),
+            }
+        }
+        if route_ok.is_empty() {
+            return Err(Refusal::NoRouteCapableHost(route_reasons));
+        }
+        matching = route_ok;
     }
     let mut active: Vec<Arc<Host>> = matching
         .into_iter()
@@ -193,6 +277,7 @@ enum Tried {
     TooSmall,
     DiskFull,
     Draining,
+    ProxyNotAllowed(String),
     Unavailable(ApiError),
 }
 
@@ -264,6 +349,21 @@ async fn try_host(
         if code.as_deref() == Some("draining") {
             return Ok(Tried::Draining);
         }
+        if code.as_deref() == Some("proxy_not_allowed") {
+            let message = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| value["message"].as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("host {} refused egressRoutes", host.record.host_id));
+            crate::stderr::event(
+                crate::stderr::Level::Warn,
+                "routes_refused",
+                serde_json::json!({
+                    "hostId": host.record.host_id,
+                    "reason": message,
+                }),
+            );
+            return Ok(Tried::ProxyNotAllowed(message));
+        }
         return Ok(Tried::Placed(Response::from_parts(
             parts,
             crate::http::full(bytes),
@@ -296,6 +396,35 @@ fn may_exist(error: ApiError) -> Response<Body> {
     )
 }
 
+fn disk_full_response(disk_full: &[String]) -> Response<Body> {
+    crate::http::json_response(
+        507,
+        serde_json::json!({
+            "error": "disk_full",
+            "message": format!(
+                "every host in this fleet that could take the sandbox is short of disk: {}; prune their stopped sandboxes or free space on them",
+                disk_full.join(", ")
+            ),
+            "diskFullHosts": disk_full,
+        }),
+    )
+}
+
+fn parse_wait_ms(body: &Value) -> ApiResult<u64> {
+    let wait_ms = match &body["waitMs"] {
+        Value::Null => 0,
+        value => value.as_u64().ok_or_else(|| {
+            ApiError::bad_request("waitMs must be a whole number of milliseconds")
+        })?,
+    };
+    if wait_ms > MAX_WAIT_MS {
+        return Err(ApiError::bad_request(format!(
+            "waitMs is at most {MAX_WAIT_MS}"
+        )));
+    }
+    Ok(wait_ms)
+}
+
 pub async fn create(
     fleet: &Arc<Fleet>,
     request: Request<Incoming>,
@@ -311,30 +440,22 @@ pub async fn create(
         && body["autoHibernateMinutes"]
             .as_u64()
             .is_some_and(|minutes| minutes > 0);
+    let required_routes = parse_required_proxy_routes(&body)?;
     let start = run || body["start"] == true;
-    let wait_ms = match &body["waitMs"] {
-        Value::Null => 0,
-        value => value.as_u64().ok_or_else(|| {
-            ApiError::bad_request("waitMs must be a whole number of milliseconds")
-        })?,
-    };
-    if wait_ms > MAX_WAIT_MS {
-        return Err(ApiError::bad_request(format!(
-            "waitMs is at most {MAX_WAIT_MS}"
-        )));
-    }
+    let wait_ms = parse_wait_ms(&body)?;
     let path = if run { "/v1/run" } else { "/v1/sandboxes" };
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let mut retry = FIRST_RETRY;
     loop {
         let hosts = fleet.registry.hosts();
-        let candidates = candidates(
+        let candidates = candidates_with_routes(
             &hosts,
             fleet.unhealthy_after,
             &image,
             &placement,
             memory_mib,
             auto_hibernate,
+            &required_routes,
         )
         .map_err(Refusal::error)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -350,6 +471,7 @@ pub async fn create(
         let mut full = candidates.is_empty();
         let mut too_small = 0;
         let mut disk_full = Vec::new();
+        let mut proxy_refused = Vec::new();
         let mut unavailable = false;
         for host in &candidates {
             match try_host(host, fleet.unhealthy_after, path, &body, run, start).await? {
@@ -358,27 +480,21 @@ pub async fn create(
                 Tried::TooSmall => too_small += 1,
                 Tried::DiskFull => disk_full.push(host.record.host_id.clone()),
                 Tried::Draining => {}
+                Tried::ProxyNotAllowed(message) => proxy_refused.push(message),
                 Tried::Unavailable(error) => {
                     unavailable = true;
                     outcome = error;
                 }
             }
         }
+        if !proxy_refused.is_empty() && !full && !unavailable && disk_full.is_empty() {
+            return Err(Refusal::NoRouteCapableHost(proxy_refused).error());
+        }
         if too_small > 0 && too_small == candidates.len() {
             return Err(exceeds_host_memory(memory_mib));
         }
         if !disk_full.is_empty() && !full && !unavailable {
-            return Ok(crate::http::json_response(
-                507,
-                serde_json::json!({
-                    "error": "disk_full",
-                    "message": format!(
-                        "every host in this fleet that could take the sandbox is short of disk: {}; prune their stopped sandboxes or free space on them",
-                        disk_full.join(", ")
-                    ),
-                    "diskFullHosts": disk_full,
-                }),
-            ));
+            return Ok(disk_full_response(&disk_full));
         }
         if full {
             outcome = ApiError::Status(
@@ -414,6 +530,17 @@ pub fn import_targets(
     assigned: &BTreeMap<String, u64>,
     needed: u64,
 ) -> Result<Vec<Arc<Host>>, ApiError> {
+    import_targets_with_routes(hosts, unhealthy_after, source, assigned, needed, &[])
+}
+
+pub fn import_targets_with_routes(
+    hosts: &[Arc<Host>],
+    unhealthy_after: u32,
+    source: Option<&Host>,
+    assigned: &BTreeMap<String, u64>,
+    needed: u64,
+    required_routes: &[RequiredProxyRoute],
+) -> Result<Vec<Arc<Host>>, ApiError> {
     let excluded = source.map(|source| source.record.host_id.as_str());
     let others: Vec<&Arc<Host>> = hosts
         .iter()
@@ -435,6 +562,20 @@ pub fn import_targets(
         } else {
             Refusal::NoHost.error()
         });
+    }
+    if !required_routes.is_empty() {
+        let mut reasons = Vec::new();
+        let mut compatible = Vec::new();
+        for host in active {
+            match host.permits_egress_routes(required_routes) {
+                Ok(()) => compatible.push(host),
+                Err(reason) => reasons.push(reason),
+            }
+        }
+        if compatible.is_empty() {
+            return Err(Refusal::NoRouteCapableHost(reasons).error());
+        }
+        active = compatible;
     }
     active.retain(|host| room_for(host, assigned, needed));
     if active.is_empty() {

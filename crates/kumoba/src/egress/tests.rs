@@ -2276,7 +2276,9 @@ async fn settled_waits_only_for_tunnels_its_own_or_an_earlier_switch_closed() {
         let scope = AccessScope::new(None);
         scope.established();
         switch.tunnels.open(
-            Box::new(move |policy| policy.is_some_and(|policy| policy.allows_target(&target))),
+            Box::new(move |policy, _, _| {
+                policy.is_some_and(|policy| policy.allows_target(&target))
+            }),
             &scope,
         )
     };
@@ -2328,7 +2330,7 @@ fn a_switch_counts_only_connections_it_closes_that_the_access_log_records_as_rev
             records.lock().unwrap().push((record.host, record.decision));
         })))
     };
-    let open = |scope: &AccessScope| switch.tunnels.open(Box::new(|_| false), scope);
+    let open = |scope: &AccessScope| switch.tunnels.open(Box::new(|_, _, _| false), scope);
     let pending = scope();
     let established = scope();
     established.established();
@@ -2518,4 +2520,803 @@ async fn hibernation_records_the_established_tunnel_once_even_when_the_broker_is
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].decision, AccessDecision::Reset);
     assert_eq!((records[0].bytes_in, records[0].bytes_out), (4, 4));
+}
+
+fn route_proxy_input(
+    name: &str,
+    hosts: &[&str],
+    proxy: &str,
+    auth: Option<(&str, Option<&str>)>,
+) -> EgressRouteInput {
+    EgressRouteInput {
+        name: Some(name.into()),
+        hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
+        action: EgressRouteAction::Proxy,
+        proxy: Some(proxy.into()),
+        auth: auth.map(|(user, pass)| RouteAuthInput {
+            scheme: RouteAuthScheme::Basic,
+            username: user.into(),
+            password: pass.map(str::to_string),
+        }),
+    }
+}
+
+fn route_direct_input(name: &str, hosts: &[&str]) -> EgressRouteInput {
+    EgressRouteInput {
+        name: Some(name.into()),
+        hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
+        action: EgressRouteAction::Direct,
+        proxy: None,
+        auth: None,
+    }
+}
+
+async fn mock_connect_proxy(
+    expected_auth: Option<&'static str>,
+    response_banner: &'static [u8],
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hits_bg = hits.clone();
+    let targets_bg = targets.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = hits_bg.clone();
+            let targets = targets_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let head = String::from_utf8_lossy(&buf);
+                let first_line = head.lines().next().unwrap_or("");
+                if let Some(target) = first_line.split_whitespace().nth(1) {
+                    targets.lock().unwrap().push(target.to_string());
+                }
+                if let Some(expected) = expected_auth {
+                    let expected_header = format!("proxy-authorization: basic {expected}");
+                    let authed = head
+                        .lines()
+                        .any(|line| line.trim().eq_ignore_ascii_case(&expected_header));
+                    if !authed {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"corp\"\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = sock.write_all(response_banner).await;
+                let mut sink = [0u8; 64];
+                while let Ok(n) = sock.read(&mut sink).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if sock.write_all(&sink[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, hits, targets, handle)
+}
+
+#[tokio::test]
+async fn two_brokers_route_same_hostname_to_distinct_proxies_with_own_credentials() {
+    use base64::Engine as _;
+    let auth1: &'static str = Box::leak(
+        base64::engine::general_purpose::STANDARD
+            .encode("stg1:pass1")
+            .into_boxed_str(),
+    );
+    let auth2: &'static str = Box::leak(
+        base64::engine::general_purpose::STANDARD
+            .encode("stg2:pass2")
+            .into_boxed_str(),
+    );
+    let (addr1, _, targets1, h1) = mock_connect_proxy(Some(auth1), b"STG1").await;
+    let (addr2, _, targets2, h2) = mock_connect_proxy(Some(auth2), b"STG2").await;
+    let url1 = format!("http://{addr1}");
+    let url2 = format!("http://{addr2}");
+    let policy_json = format!(
+        r#"{{"proxies":[
+            {{"url":"{url1}","allowByName":["stg.corp.example","*.stg.corp.example"]}},
+            {{"url":"{url2}","allowByName":["stg.corp.example","*.stg.corp.example"]}}
+        ]}}"#
+    );
+    let proxy_policy =
+        ProxyPolicyHandle::new(ProxyPolicy::from_json(policy_json.as_bytes()).unwrap());
+    let egress = EgressConfig {
+        proxy_policy,
+        ..EgressConfig::default()
+    };
+
+    let (routes1, meta1) = RouteTable::compile_input(&[route_proxy_input(
+        "env-stg1",
+        &["stg.corp.example"],
+        &url1,
+        Some(("stg1", Some("pass1"))),
+    )])
+    .unwrap();
+    let (routes2, _) = RouteTable::compile_input(&[route_proxy_input(
+        "env-stg2",
+        &["stg.corp.example"],
+        &url2,
+        Some(("stg2", Some("pass2"))),
+    )])
+    .unwrap();
+    assert_eq!(meta1[0].auth.as_ref().unwrap().username, "stg1");
+    assert!(meta1[0].auth.as_ref().unwrap().password_required);
+    assert_eq!(
+        routes1.credentials_status(),
+        Some(RouteCredentialsStatus::Loaded)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = dir.path().join("s1.sock");
+    let p2 = dir.path().join("s2.sock");
+    let recs1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink1: AccessSink = {
+        let recs1 = recs1.clone();
+        Arc::new(move |r| recs1.lock().unwrap().push(r))
+    };
+    let mut b1 = Broker::bind_with_routes(
+        &p1,
+        HttpConnectPolicy::public_web(),
+        Arc::new(routes1),
+        None,
+        Some(sink1),
+        Arc::new(egress.clone()),
+    )
+    .await
+    .unwrap();
+    let mut b2 = Broker::bind_with_routes(
+        &p2,
+        HttpConnectPolicy::public_web(),
+        Arc::new(routes2),
+        None,
+        None,
+        Arc::new(egress),
+    )
+    .await
+    .unwrap();
+
+    let mut c1 = open_tunnel(&p1, "stg.corp.example:443").await.unwrap();
+    let mut c2 = open_tunnel(&p2, "stg.corp.example:443").await.unwrap();
+    let mut got1 = [0u8; 4];
+    let mut got2 = [0u8; 4];
+    c1.read_exact(&mut got1).await.unwrap();
+    c2.read_exact(&mut got2).await.unwrap();
+    assert_eq!(&got1, b"STG1");
+    assert_eq!(&got2, b"STG2");
+    assert_eq!(*targets1.lock().unwrap(), vec!["stg.corp.example:443"]);
+    assert_eq!(*targets2.lock().unwrap(), vec!["stg.corp.example:443"]);
+    drop(c1);
+    drop(c2);
+    b1.shutdown().await.unwrap();
+    b2.shutdown().await.unwrap();
+    h1.abort();
+    h2.abort();
+    let r = recs1.lock().unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].decision, AccessDecision::Allowed);
+    assert_eq!(r[0].route.as_deref(), Some("env-stg1"));
+    assert_eq!(r[0].reason, None);
+}
+
+#[tokio::test]
+async fn single_flight_auth_latch_sends_at_most_one_bad_login_under_parallel_burst() {
+    let (addr, hits, _, handle) = mock_connect_proxy(Some("bm90LW1hdGNo"), b"NO").await;
+    let url = format!("http://{addr}");
+    let policy_json = format!(r#"{{"proxies":[{{"url":"{url}","allowWildcard":true}}]}}"#);
+    let egress = EgressConfig {
+        proxy_policy: ProxyPolicyHandle::new(
+            ProxyPolicy::from_json(policy_json.as_bytes()).unwrap(),
+        ),
+        ..EgressConfig::default()
+    };
+    let (routes, _) = RouteTable::compile_input(&[route_proxy_input(
+        "stg-bad-pass",
+        &["stg.example.com"],
+        &url,
+        Some(("user", Some("wrong"))),
+    )])
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("egress.sock");
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink: AccessSink = {
+        let records = records.clone();
+        Arc::new(move |r| records.lock().unwrap().push(r))
+    };
+    let mut broker = Broker::bind_with_routes(
+        &sock,
+        HttpConnectPolicy::public_web(),
+        Arc::new(routes),
+        None,
+        Some(sink),
+        Arc::new(egress),
+    )
+    .await
+    .unwrap();
+
+    let mut tasks = JoinSet::new();
+    for _ in 0..6 {
+        let sock = sock.clone();
+        tasks.spawn(async move {
+            let mut client = UnixStream::connect(&sock).await.unwrap();
+            client
+                .write_all(
+                    b"CONNECT stg.example.com:443 HTTP/1.1\r\nHost: stg.example.com:443\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).await.unwrap();
+            resp
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        let resp = res.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+        assert!(
+            !resp.contains(&addr.to_string()),
+            "must never leak proxy address: {resp}"
+        );
+    }
+    broker.shutdown().await.unwrap();
+    handle.abort();
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "auth latch must cap bad logins at 1"
+    );
+    let recs = records.lock().unwrap();
+    assert_eq!(recs.len(), 6);
+    for rec in recs.iter() {
+        assert_eq!(rec.decision, AccessDecision::Failed);
+        assert_eq!(rec.route.as_deref(), Some("stg-bad-pass"));
+        assert_eq!(rec.reason.as_deref(), Some("proxy_auth_rejected"));
+    }
+}
+
+#[tokio::test]
+async fn unsupported_auth_scheme_and_missing_credentials_report_distinct_reasons() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: NTLM\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    let url = format!("http://{addr}");
+    let policy_json = format!(r#"{{"proxies":[{{"url":"{url}","allowWildcard":true}}]}}"#);
+    let egress = EgressConfig {
+        proxy_policy: ProxyPolicyHandle::new(
+            ProxyPolicy::from_json(policy_json.as_bytes()).unwrap(),
+        ),
+        ..EgressConfig::default()
+    };
+
+    // 1. Unsupported auth scheme (NTLM/Negotiate only)
+    let (routes, meta) = RouteTable::compile_input(&[route_proxy_input(
+        "ntlm-route",
+        &["stg.example.com"],
+        &url,
+        Some(("user", Some("pass"))),
+    )])
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("egress.sock");
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink: AccessSink = {
+        let records = records.clone();
+        Arc::new(move |r| records.lock().unwrap().push(r))
+    };
+    let mut broker = Broker::bind_with_routes(
+        &sock,
+        HttpConnectPolicy::public_web(),
+        Arc::new(routes),
+        None,
+        Some(sink),
+        Arc::new(egress.clone()),
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..2 {
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        client
+            .write_all(b"CONNECT stg.example.com:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 502"));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2. Persisted route table after restart (credentials missing) -> fails without dialing proxy
+    let persisted_table = RouteTable::from_persisted(&meta).unwrap();
+    assert_eq!(
+        persisted_table.credentials_status(),
+        Some(RouteCredentialsStatus::Missing)
+    );
+    broker.policy().set_routes(Arc::new(persisted_table));
+    let mut client = UnixStream::connect(&sock).await.unwrap();
+    client
+        .write_all(b"CONNECT stg.example.com:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 502"));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "missing credentials must not dial proxy"
+    );
+
+    broker.shutdown().await.unwrap();
+    proxy_task.abort();
+    let recs = records.lock().unwrap();
+    assert_eq!(recs.len(), 3);
+    assert_eq!(
+        recs[0].reason.as_deref(),
+        Some("proxy_auth_unsupported_scheme")
+    );
+    assert_eq!(
+        recs[1].reason.as_deref(),
+        Some("proxy_auth_unsupported_scheme")
+    );
+    assert_eq!(recs[2].reason.as_deref(), Some("proxy_credentials_missing"));
+}
+
+#[tokio::test]
+async fn sighup_policy_removal_and_route_swap_immediately_revoke_open_tunnels() {
+    let (addr, _, _, h1) = mock_connect_proxy(None, b"LIVE").await;
+    let url = format!("http://{addr}");
+    let policy_json =
+        format!(r#"{{"proxies":[{{"url":"{url}","allowByName":["stg.example.com"]}}]}}"#);
+    let handle = ProxyPolicyHandle::new(ProxyPolicy::from_json(policy_json.as_bytes()).unwrap());
+    let egress = EgressConfig {
+        proxy_policy: handle.clone(),
+        ..EgressConfig::default()
+    };
+
+    let (routes, _) =
+        RouteTable::compile_input(&[route_proxy_input("stg", &["stg.example.com"], &url, None)])
+            .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("egress.sock");
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink: AccessSink = {
+        let records = records.clone();
+        Arc::new(move |r| records.lock().unwrap().push(r))
+    };
+    let mut broker = Broker::bind_with_routes(
+        &sock,
+        HttpConnectPolicy::public_web(),
+        Arc::new(routes),
+        None,
+        Some(sink),
+        Arc::new(egress),
+    )
+    .await
+    .unwrap();
+
+    let mut client = open_tunnel(&sock, "stg.example.com:443").await.unwrap();
+    let mut banner = [0u8; 4];
+    client.read_exact(&mut banner).await.unwrap();
+    assert_eq!(&banner, b"LIVE");
+
+    // Simulate SIGHUP removing all proxies from the operator policy
+    handle.replace(ProxyPolicy::default());
+    let mut tail = [0u8; 8];
+    let closed = timeout(Duration::from_secs(2), client.read(&mut tail))
+        .await
+        .expect("tunnel must be closed after proxy policy removal");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+
+    // Subsequent attempt fails closed with proxy_not_allowed
+    let mut next = UnixStream::connect(&sock).await.unwrap();
+    next.write_all(b"CONNECT stg.example.com:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    next.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 502"));
+
+    broker.shutdown().await.unwrap();
+    h1.abort();
+    let recs = records.lock().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].decision, AccessDecision::Revoked);
+    assert_eq!(recs[1].decision, AccessDecision::Denied);
+    assert_eq!(recs[1].reason.as_deref(), Some("proxy_not_allowed"));
+}
+
+#[tokio::test]
+async fn wildcard_route_respects_allowlist_direct_and_hard_blocked_hosts() {
+    let (addr, hits, _, h1) = mock_connect_proxy(None, b"PROX").await;
+    let url = format!("http://{addr}");
+    let policy_json = format!(r#"{{"proxies":[{{"url":"{url}","allowWildcard":true}}]}}"#);
+    let egress = EgressConfig {
+        proxy_policy: ProxyPolicyHandle::new(
+            ProxyPolicy::from_json(policy_json.as_bytes()).unwrap(),
+        ),
+        ..EgressConfig::default()
+    };
+    let (routes, _) = RouteTable::compile_input(&[
+        route_direct_input("direct-ok", &["direct.example.com"]),
+        route_proxy_input("catch-all", &["*"], &url, None),
+    ])
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("egress.sock");
+    let allowlist =
+        HttpConnectPolicy::allowlist(["allowed.example.com", "direct.example.com"]).unwrap();
+    let mut broker = Broker::bind_with_routes(
+        &sock,
+        allowlist,
+        Arc::new(routes.clone()),
+        None,
+        None,
+        Arc::new(egress.clone()),
+    )
+    .await
+    .unwrap();
+
+    // Unlisted host is denied by NetworkSpec before proxy is ever contacted
+    let mut denied = UnixStream::connect(&sock).await.unwrap();
+    denied
+        .write_all(b"CONNECT unlisted.example.com:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    denied.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 403"));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Hard-blocked names never match `*` even in open mode
+    broker.policy().set(Some(HttpConnectPolicy::public_web()));
+    for blocked in [
+        "localhost",
+        "sub.localhost",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+    ] {
+        assert!(
+            matches!(routes.resolve(blocked), RouteMatch::Unrouted),
+            "{blocked}"
+        );
+    }
+    assert!(matches!(
+        routes.resolve("direct.example.com"),
+        RouteMatch::Direct { .. }
+    ));
+    assert!(matches!(
+        routes.resolve("allowed.example.com"),
+        RouteMatch::Proxy { .. }
+    ));
+
+    broker.shutdown().await.unwrap();
+    h1.abort();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn routed_plain_http_works_in_allowlist_and_classifies_proxy_failures() {
+    use base64::Engine as _;
+    let expected = base64::engine::general_purpose::STANDARD.encode("httpuser:httppass");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let expected = expected.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let first = head.lines().next().unwrap_or("");
+                let authed = head.lines().any(|l| {
+                    l.trim()
+                        .eq_ignore_ascii_case(&format!("proxy-authorization: basic {expected}"))
+                });
+                if !authed {
+                    let _ = sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"corp\"\r\nContent-Length: 0\r\n\r\n").await;
+                    return;
+                }
+                if first.contains("/acl-denied") {
+                    let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\nX-Squid-Error: ERR_ACCESS_DENIED 0\r\nContent-Length: 0\r\n\r\n").await;
+                    return;
+                }
+                let body = format!("routed:{first}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = format!("http://{addr}");
+    let policy_json =
+        format!(r#"{{"proxies":[{{"url":"{url}","allowByName":["stg.corp.example"]}}]}}"#);
+    let egress = EgressConfig {
+        proxy_policy: ProxyPolicyHandle::new(
+            ProxyPolicy::from_json(policy_json.as_bytes()).unwrap(),
+        ),
+        ..EgressConfig::default()
+    };
+    let (routes, _) = RouteTable::compile_input(&[route_proxy_input(
+        "plain-stg",
+        &["stg.corp.example"],
+        &url,
+        Some(("httpuser", Some("httppass"))),
+    )])
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("egress.sock");
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink: AccessSink = {
+        let records = records.clone();
+        Arc::new(move |r| records.lock().unwrap().push(r))
+    };
+    let allowlist = HttpConnectPolicy::allowlist(["stg.corp.example:8080"]).unwrap();
+    let mut broker = Broker::bind_with_routes(
+        &sock,
+        allowlist,
+        Arc::new(routes),
+        None,
+        Some(sink),
+        Arc::new(egress),
+    )
+    .await
+    .unwrap();
+
+    // 1. Plain HTTP on non-80 port (8080) in allowlist mode goes via forward-proxy absolute-form
+    let mut c1 = UnixStream::connect(&sock).await.unwrap();
+    c1.write_all(
+        b"GET http://stg.corp.example:8080/hello HTTP/1.1\r\nHost: stg.corp.example:8080\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut r1 = String::new();
+    c1.read_to_string(&mut r1).await.unwrap();
+    assert!(
+        r1.contains("routed:GET http://stg.corp.example:8080/hello"),
+        "{r1}"
+    );
+
+    // 2. Proxy ACL 403 (X-Squid-Error) recorded as Denied with proxy_refused
+    let mut c2 = UnixStream::connect(&sock).await.unwrap();
+    c2.write_all(b"GET http://stg.corp.example:8080/acl-denied HTTP/1.1\r\nHost: stg.corp.example:8080\r\n\r\n")
+        .await
+        .unwrap();
+    let mut r2 = String::new();
+    c2.read_to_string(&mut r2).await.unwrap();
+    assert!(r2.starts_with("HTTP/1.1 502"), "{r2}");
+
+    broker.shutdown().await.unwrap();
+    proxy_task.abort();
+    let recs = records.lock().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].decision, AccessDecision::Allowed);
+    assert_eq!(recs[0].route.as_deref(), Some("plain-stg"));
+    assert_eq!(recs[1].decision, AccessDecision::Denied);
+    assert_eq!(recs[1].route.as_deref(), Some("plain-stg"));
+    assert_eq!(recs[1].reason.as_deref(), Some("proxy_refused"));
+}
+
+#[tokio::test]
+async fn https_proxy_with_custom_ca_file_tunnels_by_name() {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use tokio_rustls::TlsAcceptor;
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Test Proxy CA");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+    let server_key = KeyPair::generate().unwrap();
+    let mut server_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    server_params
+        .distinguished_name
+        .push(DnType::CommonName, "127.0.0.1");
+    let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_file = dir.path().join("proxy-ca.pem");
+    std::fs::write(&ca_file, ca_cert.pem()).unwrap();
+
+    let cert_der = CertificateDer::from_pem_slice(server_cert.pem().as_bytes()).unwrap();
+    let key_der = PrivateKeyDer::from_pem_slice(server_key.serialize_pem().as_bytes()).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_server = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap(),
+    );
+    let acceptor = TlsAcceptor::from(tls_server);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = tls.read(&mut buf).await.unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap()
+                .starts_with("CONNECT tls.stg.example:443 ")
+        );
+        tls.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nTLSOK")
+            .await
+            .unwrap();
+    });
+
+    let url = format!("https://{addr}");
+    let policy_json = serde_json::json!({
+        "proxies": [{
+            "url": url,
+            "allowByName": ["tls.stg.example"],
+            "caFile": ca_file,
+        }]
+    });
+    let policy = ProxyPolicy::from_json(policy_json.to_string().as_bytes()).unwrap();
+    let egress = EgressConfig {
+        proxy_policy: ProxyPolicyHandle::new(policy),
+        ..EgressConfig::default()
+    };
+    let (routes, _) = RouteTable::compile_input(&[route_proxy_input(
+        "tls-proxy",
+        &["tls.stg.example"],
+        &url,
+        None,
+    )])
+    .unwrap();
+    let sock = dir.path().join("egress.sock");
+    let mut broker = Broker::bind_with_routes(
+        &sock,
+        HttpConnectPolicy::public_web(),
+        Arc::new(routes),
+        None,
+        None,
+        Arc::new(egress),
+    )
+    .await
+    .unwrap();
+    let mut client = open_tunnel(&sock, "tls.stg.example:443").await.unwrap();
+    let mut got = [0u8; 5];
+    client.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"TLSOK");
+    broker.shutdown().await.unwrap();
+    proxy_task.await.unwrap();
+}
+
+#[test]
+fn proxy_policy_canonicalizes_urls_and_enforces_scoping_and_limits() {
+    // Canonicalizes uppercase, default ports, trailing slash, IPv6
+    assert_eq!(
+        ProxyEndpoint::parse("http://PROXY.CORP.EXAMPLE/")
+            .unwrap()
+            .to_string(),
+        "http://proxy.corp.example:3128"
+    );
+    assert_eq!(
+        ProxyEndpoint::parse("https://PROXY.CORP.EXAMPLE")
+            .unwrap()
+            .to_string(),
+        "https://proxy.corp.example:443"
+    );
+    assert_eq!(
+        ProxyEndpoint::parse("http://[::1]:3128/")
+            .unwrap()
+            .to_string(),
+        "http://[::1]:3128"
+    );
+    assert!(ProxyEndpoint::parse("http://user:pass@proxy.corp:3128").is_err());
+
+    // Policy scoping rejects * without allowWildcard: true
+    let policy = ProxyPolicy::from_json(
+        br#"{"proxies":[{"url":"http://proxy.corp.example:3128","allowByName":["*.stg.example.com"]}]}"#,
+    )
+    .unwrap();
+    let (ok_routes, _) = RouteTable::compile_input(&[route_proxy_input(
+        "sub",
+        &["a.stg.example.com", "*.sub.stg.example.com"],
+        "http://PROXY.CORP.EXAMPLE:3128/",
+        None,
+    )])
+    .unwrap();
+    assert!(ok_routes.validate_against(&policy).is_ok());
+
+    let (bad_wildcard, _) = RouteTable::compile_input(&[route_proxy_input(
+        "any",
+        &["*"],
+        "http://proxy.corp.example:3128",
+        None,
+    )])
+    .unwrap();
+    assert!(bad_wildcard.validate_against(&policy).is_err());
+
+    let (outside_scope, _) = RouteTable::compile_input(&[route_proxy_input(
+        "other",
+        &["other.example.com"],
+        "http://proxy.corp.example:3128",
+        None,
+    )])
+    .unwrap();
+    assert!(outside_scope.validate_against(&policy).is_err());
+
+    // 200 routes fits cleanly within the 256-route cap
+    let many: Vec<_> = (0..200)
+        .map(|i| route_direct_input("r", &[&format!("h{i}.example.com")]))
+        .collect();
+    assert!(RouteTable::compile_input(&many).is_ok());
+    let too_many: Vec<_> = (0..257)
+        .map(|i| route_direct_input("r", &[&format!("h{i}.example.com")]))
+        .collect();
+    assert!(RouteTable::compile_input(&too_many).is_err());
 }

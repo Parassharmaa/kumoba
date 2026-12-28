@@ -2229,3 +2229,82 @@ it("targets Chromium tabs and sends only browser options to the guest", async ()
     { method: "DELETE", path: "tabs/A", body: null },
   ]);
 });
+
+describe("egress proxy routes", () => {
+  it("creates, preserves on network-only update, clears routes, and reads info and access log fields", async () => {
+    fake.maxRunning = 4;
+    const info = await kumoba.info();
+    expect(info.egress).toEqual({
+      routes: true,
+      maxRoutes: 256,
+      maxPatterns: 512,
+      authSchemes: ["basic"],
+      allowedProxies: [
+        {
+          url: "http://proxy1.corp.example:3128",
+          allowByName: ["stg.example.com"],
+          allowWildcard: false,
+          connectTimeoutMs: 30000,
+        },
+      ],
+    });
+
+    const sandbox = await kumoba.create({
+      egressRoutes: [
+        {
+          name: "stg1",
+          hosts: ["stg.example.com"],
+          action: "proxy",
+          proxy: "http://proxy1.corp.example:3128",
+          auth: { type: "basic", username: "stg1", password: "secret" },
+        },
+      ],
+    });
+    expect(sandbox.info.egressRoutes).toEqual([
+      {
+        name: "stg1",
+        hosts: ["stg.example.com"],
+        action: "proxy",
+        proxy: "http://proxy1.corp.example:3128",
+        auth: { type: "basic", username: "stg1", passwordRequired: true },
+      },
+    ]);
+    expect(sandbox.info.egressRouteCredentials).toBe("loaded");
+
+    // Updating network alone preserves egressRoutes
+    await sandbox.update({ network: { allow: ["stg.example.com"] } });
+    expect(sandbox.info.egressRoutes).toHaveLength(1);
+    expect(sandbox.info.egressRouteCredentials).toBe("loaded");
+
+    // Passing [] clears egressRoutes
+    await sandbox.update({ egressRoutes: [] });
+    expect(sandbox.info.egressRoutes).toBeUndefined();
+    expect(sandbox.info.egressRouteCredentials).toBeUndefined();
+
+    // Access log preserves optional route and reason fields
+    const now = Date.now();
+    fake.accessEntries.push({
+      sandboxId: sandbox.id,
+      labels: {},
+      host: "stg.example.com",
+      port: 443,
+      decision: "failed",
+      bytesIn: 0,
+      bytesOut: 0,
+      startedAtMs: now - 10,
+      completedAtMs: now - 5,
+      route: "stg1",
+      reason: "proxy_auth_rejected",
+    });
+    const page = await kumoba.accessLogPage({
+      since: new Date(now - 60_000),
+      until: new Date(now + 60_000),
+    });
+    expect(page.entries.at(-1)).toMatchObject({
+      host: "stg.example.com",
+      decision: "failed",
+      route: "stg1",
+      reason: "proxy_auth_rejected",
+    });
+  });
+});

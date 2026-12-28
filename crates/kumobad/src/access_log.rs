@@ -37,6 +37,10 @@ pub struct AccessEntry {
     pub completed_at_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl AccessEntry {
@@ -57,6 +61,8 @@ impl AccessEntry {
             started_at_ms: now_ms,
             completed_at_ms: now_ms,
             dropped,
+            route: None,
+            reason: None,
         }
     }
 
@@ -83,6 +89,8 @@ impl AccessEntry {
             started_at_ms: epoch_ms(record.started),
             completed_at_ms: epoch_ms(record.completed),
             dropped: 0,
+            route: record.route,
+            reason: record.reason,
         }
     }
 }
@@ -616,6 +624,8 @@ mod tests {
             started_at_ms: completed_at_ms - 5,
             completed_at_ms,
             dropped: 0,
+            route: None,
+            reason: None,
         }
     }
 
@@ -747,6 +757,8 @@ mod tests {
             bytes_out: 0,
             started,
             completed: started + Duration::from_millis(7),
+            route: None,
+            reason: None,
         };
         for (decision, expected) in [
             (kumoba::AccessDecision::Allowed, "allowed"),

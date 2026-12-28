@@ -39,7 +39,8 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 or IPv6 CIDRs sandboxes may reach, on ports 80 and 443 unless an entry adds `:port` or `:*` (`10.20.0.0/16:5432`, `[2600:1f18:abcd::/56]:*`). IPv6 entries always go in brackets. IPv6 destinations are reachable only through an entry here. A range does not bypass the upstream proxy |
 | `KUMOBAD_UPSTREAM_PROXY` | none | `http://[user:pass@]host[:port]` proxy for outbound traffic |
 | `KUMOBAD_NO_PROXY` | none | Host names, and IP addresses for connections to an address, reached directly instead of through the proxy |
-| `KUMOBAD_UPSTREAM_PROXY_CONNECT` | `address` | Only `address` is accepted: the proxy `CONNECT` names the checked IP. `host` stops kumobad at startup because the proxy could resolve that name to a different address. Configure proxy rules for IP targets or use `KUMOBAD_NO_PROXY` for destinations that must connect directly |
+| `KUMOBAD_UPSTREAM_PROXY_CONNECT` | `address` | Only `address` is accepted: the proxy `CONNECT` names the checked IP. `host` stops kumobad at startup because the proxy could resolve that name to a different address. Configure proxy rules for IP targets, use `KUMOBAD_NO_PROXY` for direct destinations, or opt into per-sandbox routes with `KUMOBAD_PROXY_ROUTES_FILE` |
+| `KUMOBAD_PROXY_ROUTES_FILE` | none | JSON policy file listing trusted corporate proxies (`url`, `allowByName`, `allowWildcard`, optional `connectTimeoutMs` and `caFile`) that per-sandbox `egressRoutes` may use. Reloaded on `SIGHUP` without stopping sandboxes; removing or narrowing a proxy revokes open tunnels using it |
 | `KUMOBAD_LIBKRUNFW` | `../lib` next to `kumobad`, then the system | Path to the guest Linux kernel payload (`libkrunfw` ABI 6). |
 
 ### Automatic concurrency (`KUMOBAD_MAX_RUNNING=auto`)
@@ -85,7 +86,7 @@ When `KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS` is set, a create that would cro
 
 ### Reloading, pairing, and connection limits
 
-- **Live reload (`SIGHUP`).** Reloads TLS certificates, keys, client CAs, and both token files without stopping sandboxes or open connections, logging `tls_reloaded` and `token_reloaded`. Invalid files leave previous credentials active. See [Rotate certificates and tokens](/guide/remote-daemon#rotate-certificates-and-tokens).
+- **Live reload (`SIGHUP`).** Reloads TLS certificates, keys, client CAs, both token files, and `KUMOBAD_PROXY_ROUTES_FILE` without stopping sandboxes or open connections, logging `tls_reloaded`, `token_reloaded`, and `proxy_routes_reloaded`. Invalid files leave previous credentials and proxy policies active. See [Rotate certificates and tokens](/guide/remote-daemon#rotate-certificates-and-tokens).
 - **Fleet pairing.** `kumobad host init [--address <name-or-ip>]... [--force]` writes `$KUMOBA_HOME/tls/` and prints a pairing code (`kumobad host pair-code` prints more). When explicit TLS env vars are unset and `host.json` exists, kumobad serves mutual TLS and accepts `POST /v1/pair`. See [Set up a host for a fleet](/guide/remote-daemon#set-up-a-host-for-a-fleet).
 - **Listener limits.** Each listener (Unix socket, API, preview) caps concurrent connections (including shells, live views, and WebSockets) at `clamp(open_file_limit / 8, 8, 1024)` and logs `connections_full` when full. TCP connections send keepalives after 60 s (closing after 4 unanswered probes 15 s apart), require headers within 30 s, close idle connections after 30 s, and enforce a 10 s TLS handshake timeout. Raise the hard open-file limit (`ulimit -Hn` or systemd `LimitNOFILE=`) for higher concurrency.
 

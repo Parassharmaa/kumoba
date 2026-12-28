@@ -665,12 +665,23 @@ impl UpstreamProxy {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct EgressConfig {
     pub private_allow: Vec<PrivateAllow>,
     pub upstream_proxy: Option<UpstreamProxy>,
     pub no_proxy: Vec<String>,
+    pub proxy_policy: super::ProxyPolicyHandle,
 }
+
+impl PartialEq for EgressConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.private_allow == other.private_allow
+            && self.upstream_proxy == other.upstream_proxy
+            && self.no_proxy == other.no_proxy
+    }
+}
+
+impl Eq for EgressConfig {}
 
 pub(super) fn host_matches(pattern: &str, host: &str) -> bool {
     let pattern = pattern.trim_start_matches('.');
@@ -711,6 +722,7 @@ impl EgressConfig {
                 .map(|item| item.trim_start_matches('.').to_ascii_lowercase())
                 .filter(|item| !item.is_empty())
                 .collect(),
+            proxy_policy: super::ProxyPolicyHandle::default(),
         })
     }
 
