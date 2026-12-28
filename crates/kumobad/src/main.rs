@@ -37,6 +37,7 @@ use stderr::Level;
 struct Options {
     home: PathBuf,
     egress: kumoba::EgressConfig,
+    proxy_routes_file: Option<PathBuf>,
     state_dir: PathBuf,
     worker: PathBuf,
     view: PathBuf,
@@ -282,12 +283,20 @@ fn options() -> Result<Options, String> {
         ));
     }
     let network = listen::network(&listen::KUMOBAD, |name| std::env::var_os(name), &home)?;
-    let egress = kumoba::EgressConfig::parse(
+    let mut egress = kumoba::EgressConfig::parse(
         &std::env::var("KUMOBAD_ALLOW_PRIVATE_HOSTS").unwrap_or_default(),
         std::env::var("KUMOBAD_UPSTREAM_PROXY").ok().as_deref(),
         &std::env::var("KUMOBAD_NO_PROXY").unwrap_or_default(),
     )
     .map_err(|error| format!("invalid egress configuration: {error}"))?;
+    let proxy_routes_file = std::env::var_os("KUMOBAD_PROXY_ROUTES_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if let Some(path) = &proxy_routes_file {
+        let policy = kumoba::ProxyPolicy::from_file(path)
+            .map_err(|error| format!("invalid KUMOBAD_PROXY_ROUTES_FILE: {error}"))?;
+        egress.proxy_policy = kumoba::ProxyPolicyHandle::new(policy);
+    }
     let connect_by = std::env::var("KUMOBAD_UPSTREAM_PROXY_CONNECT").unwrap_or_default();
     match connect_by.as_str() {
         "" | "address" => {}
@@ -302,6 +311,7 @@ fn options() -> Result<Options, String> {
     Ok(Options {
         home: home.clone(),
         egress,
+        proxy_routes_file,
         state_dir: env_path_or("KUMOBAD_STATE_DIR", || home.join("state")),
         worker,
         view: env_path_or("KUMOBAD_VIEW", || beside_executable("kumoba-view-host")),
@@ -439,6 +449,8 @@ Environment, all optional:
   KUMOBAD_NO_PROXY      host names, and IP addresses for connections to an address, reached
                         directly instead of through the upstream proxy
   KUMOBAD_UPSTREAM_PROXY_CONNECT  address (the checked IP, default); host is rejected
+  KUMOBAD_PROXY_ROUTES_FILE  JSON policy file listing trusted corporate proxies per-sandbox
+                        egressRoutes may use; reloaded on SIGHUP without stopping sandboxes
   KUMOBAD_DISK_MODE     auto (default) gives each sandbox a copy-on-write layer over one
                         shared copy of its image on macOS and on Linux filesystems that can't
                         clone files, and a clone of that copy on XFS and Btrfs; copy makes a
@@ -519,7 +531,11 @@ fn warn_readable_tokens(tokens: &tokens::Tokens) {
     }
 }
 
-fn reload(tls: Option<&tls::Tls>, tokens: &tokens::Tokens) {
+fn reload(
+    tls: Option<&tls::Tls>,
+    tokens: &tokens::Tokens,
+    proxy_routes: Option<(&Path, &kumoba::ProxyPolicyHandle)>,
+) {
     if let Some(tls) = tls {
         log_reload("tls_reloaded", tls.reload().map(|()| serde_json::json!({})));
     }
@@ -530,6 +546,16 @@ fn reload(tls: Option<&tls::Tls>, tokens: &tokens::Tokens) {
             .map(|reloaded| serde_json::json!({"next": reloaded.next})),
     );
     warn_readable_tokens(tokens);
+    if let Some((path, handle)) = proxy_routes {
+        let outcome = kumoba::ProxyPolicy::from_file(path)
+            .map(|next| {
+                let count = next.len();
+                handle.replace(next);
+                serde_json::json!({"proxies": count})
+            })
+            .map_err(|error| error.to_string());
+        log_reload("proxy_routes_reloaded", outcome);
+    }
 }
 
 async fn reload_on_hangup(mut hangup: tokio::signal::unix::Signal, reload: impl Fn()) {
@@ -642,6 +668,8 @@ async fn run() -> Result<(), String> {
     let prepared = listen::prepare(options.network)?;
     let tls = prepared.tls();
     let image_names: Vec<String> = options.images.keys().cloned().collect();
+    let proxy_policy = options.egress.proxy_policy.clone();
+    let proxy_routes_file = options.proxy_routes_file.clone();
     let service = Service::open(
         runtime,
         store,
@@ -654,6 +682,7 @@ async fn run() -> Result<(), String> {
             drain: options.drain,
             warm_spare_bytes: warm::SPARE_BYTES,
             prune_stopped_on_disk_pressure_ms: options.prune_stopped_on_disk_pressure_ms,
+            proxy_policy: proxy_policy.clone(),
         },
         access_rx,
         exit_rx,
@@ -672,7 +701,13 @@ async fn run() -> Result<(), String> {
     warn_readable_tokens(&tokens);
     let reloading = tokens.clone();
     tokio::spawn(reload_on_hangup(hangup, move || {
-        reload(tls.as_deref(), &reloading);
+        reload(
+            tls.as_deref(),
+            &reloading,
+            proxy_routes_file
+                .as_deref()
+                .map(|path| (path, &proxy_policy)),
+        );
     }));
 
     let listening = prepared.bind().await?;
@@ -1300,6 +1335,7 @@ mod tests {
         super::reload(
             daemon.tls.as_deref(),
             &crate::tokens::Tokens::fixed(b"token"),
+            None,
         );
         for address in [daemon.api, daemon.preview] {
             let refused = get(address, old.clone(), "/healthz", None)
@@ -1402,7 +1438,7 @@ mod tests {
         assert_eq!(images(old).await, 200);
         std::fs::write(&current, new).unwrap();
         std::fs::remove_file(&next).unwrap();
-        super::reload(None, &tokens);
+        super::reload(None, &tokens, None);
         assert_eq!(status(new).await, 200);
         assert_eq!(status(old).await, 401);
         assert_eq!(images(old).await, 401);
@@ -1598,5 +1634,36 @@ mod tests {
             ["default", "macos"]
         );
         assert_eq!(images["macos"], root.path().join("macos"));
+    }
+
+    #[test]
+    fn reload_updates_proxy_policy_file_and_keeps_previous_on_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("proxies.json");
+        std::fs::write(
+            &file,
+            r#"{"proxies":[{"url":"http://proxy1.corp.example:3128","allowByName":["stg.example.com"]}]}"#,
+        )
+        .unwrap();
+        let handle = kumoba::ProxyPolicyHandle::new(kumoba::ProxyPolicy::from_file(&file).unwrap());
+        let tokens = crate::tokens::Tokens::fixed(b"token");
+        assert_eq!(handle.current().len(), 1);
+
+        // Valid reload adds a second proxy
+        std::fs::write(
+            &file,
+            r#"{"proxies":[
+                {"url":"http://proxy1.corp.example:3128","allowByName":["stg.example.com"]},
+                {"url":"http://proxy2.corp.example:3128","allowWildcard":true}
+            ]}"#,
+        )
+        .unwrap();
+        super::reload(None, &tokens, Some((&file, &handle)));
+        assert_eq!(handle.current().len(), 2);
+
+        // Invalid JSON leaves previous 2-proxy policy active
+        std::fs::write(&file, b"{not valid json").unwrap();
+        super::reload(None, &tokens, Some((&file, &handle)));
+        assert_eq!(handle.current().len(), 2);
     }
 }

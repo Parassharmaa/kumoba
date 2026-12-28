@@ -66,5 +66,6 @@ These are daemon settings, set in kumobad's environment:
 
 - `KUMOBAD_ALLOW_PRIVATE_HOSTS=gitlab.corp.example,10.20.0.0/16,10.30.0.0/16:5432` lets sandboxes reach those private hosts and ranges, on ports 80 and 443 unless an entry adds `:port` or `:*`. IPv6 ranges, always in brackets (`[2600:1f18:abcd::/56]:443`), are reachable only when listed here. The [always blocked](/http-api#always-blocked) addresses stay blocked.
 - `KUMOBAD_UPSTREAM_PROXY=http://proxy.corp.example:3128` sends outbound traffic through your proxy, except hosts in `KUMOBAD_NO_PROXY`. A host name in `KUMOBAD_ALLOW_PRIVATE_HOSTS` is reached directly, but a range there is not: connections to its addresses still go through the proxy unless `KUMOBAD_NO_PROXY` lists each exact address, since `KUMOBAD_NO_PROXY` takes names and single addresses, not ranges.
+- `KUMOBAD_PROXY_ROUTES_FILE=/etc/kumobad/proxies.json` opts into per-sandbox `egressRoutes` (first match wins, mapping host patterns to `"direct"` or a listed `http://`/`https://` proxy with write-only Basic auth). Reload the file at any time with `SIGHUP` without stopping sandboxes. In a fleet, `GET /v1/info` advertises each host's allowed proxy policy so creates and moves land only on compatible hosts.
 
 See [Configuration](/configuration) for every setting.

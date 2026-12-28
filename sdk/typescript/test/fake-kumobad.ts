@@ -22,6 +22,14 @@ export type FakeSandbox = {
   hibernated?: boolean;
   autoDeleteMinutes: number | null;
   network: { mode: string; hosts: string[] };
+  egressRoutes?: {
+    name?: string;
+    hosts: string[];
+    action: "direct" | "proxy";
+    proxy?: string;
+    auth?: { type: string; username: string; passwordRequired?: boolean };
+  }[];
+  egressRouteCredentials?: "loaded" | "missing";
   createdAtMs: number;
   lastActivityAtMs: number;
   activeOperations?: number;
@@ -65,6 +73,8 @@ export type FakeAccessEntry = {
   startedAtMs: number;
   completedAtMs: number;
   dropped?: number;
+  route?: string;
+  reason?: string;
 };
 
 export type FakeEvent = {
@@ -404,6 +414,20 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           labels: { zone: "a" },
           draining: fake.draining !== undefined,
           drainStrict: fake.draining?.strict === true,
+          egress: {
+            routes: true,
+            maxRoutes: 256,
+            maxPatterns: 512,
+            authSchemes: ["basic"],
+            allowedProxies: [
+              {
+                url: "http://proxy1.corp.example:3128",
+                allowByName: ["stg.example.com"],
+                allowWildcard: false,
+                connectTimeoutMs: 30000,
+              },
+            ],
+          },
         });
         return;
       }
@@ -520,6 +544,42 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           return;
         }
         counter += 1;
+        const toRouteMeta = (routes: unknown) => {
+          if (!Array.isArray(routes) || routes.length === 0)
+            return { routes: undefined, creds: undefined };
+          let anyPw = false;
+          const mapped = routes.map((route) => {
+            const r = route as {
+              name?: string;
+              hosts: string[];
+              action: "direct" | "proxy";
+              proxy?: string;
+              auth?: { type: string; username: string; password?: string };
+            };
+            const passwordRequired = Boolean(r.auth?.password);
+            if (passwordRequired) anyPw = true;
+            return {
+              ...(r.name === undefined ? {} : { name: r.name }),
+              hosts: r.hosts,
+              action: r.action,
+              ...(r.proxy === undefined ? {} : { proxy: r.proxy }),
+              ...(r.auth === undefined
+                ? {}
+                : {
+                    auth: {
+                      type: r.auth.type,
+                      username: r.auth.username,
+                      ...(passwordRequired ? { passwordRequired: true } : {}),
+                    },
+                  }),
+            };
+          });
+          return {
+            routes: mapped,
+            creds: anyPw ? ("loaded" as const) : undefined,
+          };
+        };
+        const routeInit = toRouteMeta(raw.egressRoutes);
         const created: FakeSandbox = {
           id: `sbx-${counter}`,
           image: input.image ?? "default",
@@ -530,6 +590,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           autoHibernateMinutes: input.autoHibernateMinutes ?? 0,
           autoDeleteMinutes: input.autoDeleteMinutes ?? null,
           network: input.network ?? { mode: "open", hosts: [] },
+          ...(routeInit.routes === undefined ? {} : { egressRoutes: routeInit.routes }),
+          ...(routeInit.creds === undefined ? {} : { egressRouteCredentials: routeInit.creds }),
           createdAtMs: Date.now() + counter,
           lastActivityAtMs: Date.now(),
           state: raw.start === true ? "started" : "stopped",
@@ -624,6 +686,43 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         if (patch.autoHibernateMinutes !== undefined)
           sandbox.autoHibernateMinutes = patch.autoHibernateMinutes;
         if (patch.autoStopMinutes !== undefined) sandbox.autoStopMinutes = patch.autoStopMinutes;
+        if ("egressRoutes" in patch) {
+          const rawRoutes = (patch as { egressRoutes?: unknown }).egressRoutes;
+          if (rawRoutes === null || (Array.isArray(rawRoutes) && rawRoutes.length === 0)) {
+            delete sandbox.egressRoutes;
+            delete sandbox.egressRouteCredentials;
+          } else if (Array.isArray(rawRoutes)) {
+            let anyPw = false;
+            sandbox.egressRoutes = rawRoutes.map((route) => {
+              const r = route as {
+                name?: string;
+                hosts: string[];
+                action: "direct" | "proxy";
+                proxy?: string;
+                auth?: { type: string; username: string; password?: string };
+              };
+              const passwordRequired = Boolean(r.auth?.password);
+              if (passwordRequired) anyPw = true;
+              return {
+                ...(r.name === undefined ? {} : { name: r.name }),
+                hosts: r.hosts,
+                action: r.action,
+                ...(r.proxy === undefined ? {} : { proxy: r.proxy }),
+                ...(r.auth === undefined
+                  ? {}
+                  : {
+                      auth: {
+                        type: r.auth.type,
+                        username: r.auth.username,
+                        ...(passwordRequired ? { passwordRequired: true } : {}),
+                      },
+                    }),
+              };
+            });
+            if (anyPw) sandbox.egressRouteCredentials = "loaded";
+            else delete sandbox.egressRouteCredentials;
+          }
+        }
         if (patch.network) {
           const network = patch.network;
           const reaches = (host: string) =>

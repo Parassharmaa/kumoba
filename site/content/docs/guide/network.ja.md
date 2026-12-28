@@ -66,5 +66,6 @@ kumoba access-log
 
 - `KUMOBAD_ALLOW_PRIVATE_HOSTS=gitlab.corp.example,10.20.0.0/16,10.30.0.0/16:5432`を設定すると、指定したプライベートホストと範囲への接続を許可します。エントリに`:port`または`:*`を付けない限り、ポートは80と443になります。IPv6範囲は常に角括弧付き（`[2600:1f18:abcd::/56]:443`）で書き、ここに列挙された場合のみ接続できます。[Always blocked](/http-api#always-blocked)のアドレスは引き続きブロックされます。
 - `KUMOBAD_UPSTREAM_PROXY=http://proxy.corp.example:3128`を設定すると、`KUMOBAD_NO_PROXY`に含まれるホストを除き、外向きの通信をすべて指定したプロキシ経由で送ります。`KUMOBAD_ALLOW_PRIVATE_HOSTS`のホスト名エントリは直接接続されますが、範囲エントリは対象外です。`KUMOBAD_NO_PROXY`は範囲ではなくホスト名と単一アドレスを受け取るため、その範囲内のアドレスも直接接続したい場合は各アドレスを`KUMOBAD_NO_PROXY`に列挙してください。
+- `KUMOBAD_PROXY_ROUTES_FILE=/etc/kumobad/proxies.json`を設定すると、サンドボックスごとの`egressRoutes`（先頭一致でホストパターンを`"direct"`または許可された`http://`/`https://`プロキシと書き込み専用Basic認証にルーティング）が有効になります。設定ファイルはサンドボックスを止めずに`SIGHUP`で再読み込みできます。フリート構成では各ホストの`GET /v1/info`が許可プロキシ情報を公開し、対応ホストへ自動配置されます。
 
 すべての設定項目は[Configuration](/configuration)を参照してください。

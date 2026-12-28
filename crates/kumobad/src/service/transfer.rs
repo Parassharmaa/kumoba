@@ -102,6 +102,12 @@ impl Service {
                     "remove host secrets before moving a hibernated sandbox".into(),
                 ));
             }
+            if sandbox.egress_routes().has_loaded_secrets() {
+                return Err(ApiError::Status(
+                    409,
+                    "clear egress route credentials before moving a hibernated sandbox".into(),
+                ));
+            }
             1
         };
         let settings = Settings {
@@ -170,6 +176,7 @@ impl Service {
             .map(|m| m.len())
             .max()
             .unwrap_or(0);
+        let routes_table = self.validate_persisted_routes(&parent.egress_routes, None)?;
         let mut config = SandboxConfig::new(
             self.config
                 .images
@@ -194,6 +201,9 @@ impl Service {
                         500,
                         "memory transfer did not complete".into(),
                     ));
+                }
+                if !routes_table.is_empty() {
+                    child.set_egress_routes(routes_table.clone())?;
                 }
                 let mut meta = parent.clone();
                 meta.id = child.id().to_string();

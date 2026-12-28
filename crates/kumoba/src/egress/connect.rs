@@ -1,23 +1,31 @@
 use super::{
     CONNECT_STAGGER, Egress, EgressConfig, EgressEndpoint, IDLE_TIMEOUT, MAX_ADDRESSES,
-    SETUP_TIMEOUT, TUNNEL_TIMEOUT, UpstreamProxy, address, broker::invalid, policy::canonical_ip,
+    SETUP_TIMEOUT, TUNNEL_TIMEOUT, UpstreamProxy, address,
+    auth::{AccessReason, AuthLatch, ProxyAuthenticator, ProxyError},
+    broker::invalid,
+    policy::canonical_ip,
+    route::{AllowedProxy, CompiledAuth, ProxyHost, ProxyScheme},
 };
 use address::Reach;
+use rustls::pki_types::ServerName;
 use std::{
     collections::BTreeSet,
     ffi::CString,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     sync::watch,
     task::JoinSet,
     time::{Instant, timeout},
 };
+use tokio_rustls::TlsConnector;
 
 pub(super) async fn lookup(
     endpoint: &EgressEndpoint,
@@ -227,6 +235,367 @@ async fn connect_via_proxy(proxy: &UpstreamProxy, target: SocketAddr) -> io::Res
             "upstream proxy refused the destination",
         )),
         _ => Err(io::Error::other("upstream proxy rejected CONNECT")),
+    }
+}
+
+pub(crate) enum RawProxyStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for RawProxyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RawProxyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, data),
+            Self::Tls(stream) => Pin::new(stream).poll_write(cx, data),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Outbound stream to a destination or upstream proxy (plain TCP or TLS), with optional
+/// unread bytes buffered after a proxy `CONNECT` response head.
+pub(crate) struct ProxyStream {
+    inner: RawProxyStream,
+    buffered: Vec<u8>,
+    offset: usize,
+}
+
+impl ProxyStream {
+    pub(crate) fn plain(stream: TcpStream) -> Self {
+        Self {
+            inner: RawProxyStream::Plain(stream),
+            buffered: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    fn with_buffered(inner: RawProxyStream, buffered: Vec<u8>) -> Self {
+        Self {
+            inner,
+            buffered,
+            offset: 0,
+        }
+    }
+}
+
+impl AsyncRead for ProxyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.offset < this.buffered.len() {
+            let remaining = &this.buffered[this.offset..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            this.offset += take;
+            if this.offset == this.buffered.len() {
+                this.buffered = Vec::new();
+                this.offset = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ProxyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+pub(crate) async fn dial_proxy_transport(
+    allowed: &AllowedProxy,
+) -> Result<RawProxyStream, ProxyError> {
+    let dial_host = allowed.url.dial_host();
+    let tcp = match timeout(
+        SETUP_TIMEOUT,
+        TcpStream::connect((dial_host.as_str(), allowed.url.port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            return Err(ProxyError::new(
+                AccessReason::ProxyUnreachable,
+                error.kind(),
+                format!("could not reach proxy: {error}"),
+            ));
+        }
+        Err(_) => {
+            return Err(ProxyError::new(
+                AccessReason::ProxyConnectTimeout,
+                io::ErrorKind::TimedOut,
+                "timed out connecting to proxy",
+            ));
+        }
+    };
+    match allowed.url.scheme {
+        ProxyScheme::Http => Ok(RawProxyStream::Plain(tcp)),
+        ProxyScheme::Https => {
+            let Some(tls_config) = &allowed.tls_config else {
+                return Err(ProxyError::new(
+                    AccessReason::ProxyTlsFailed,
+                    io::ErrorKind::Other,
+                    "missing TLS configuration for https proxy",
+                ));
+            };
+            let server_name = match &allowed.url.host {
+                ProxyHost::Dns(name) => ServerName::try_from(name.clone()),
+                ProxyHost::Ip(ip) => Ok(ServerName::IpAddress((*ip).into())),
+            }
+            .map_err(|_| {
+                ProxyError::new(
+                    AccessReason::ProxyTlsFailed,
+                    io::ErrorKind::InvalidInput,
+                    "invalid TLS server name for proxy",
+                )
+            })?;
+            match timeout(
+                SETUP_TIMEOUT,
+                TlsConnector::from(Arc::clone(tls_config)).connect(server_name, tcp),
+            )
+            .await
+            {
+                Ok(Ok(tls)) => Ok(RawProxyStream::Tls(Box::new(tls))),
+                Ok(Err(error)) => Err(ProxyError::new(
+                    AccessReason::ProxyTlsFailed,
+                    error.kind(),
+                    format!("TLS handshake to proxy failed: {error}"),
+                )),
+                Err(_) => Err(ProxyError::new(
+                    AccessReason::ProxyConnectTimeout,
+                    io::ErrorKind::TimedOut,
+                    "timed out during TLS handshake to proxy",
+                )),
+            }
+        }
+    }
+}
+
+async fn read_routed_proxy_head(
+    stream: &mut RawProxyStream,
+) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
+    let mut bytes = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if bytes.len() >= MAX_PROXY_HEAD {
+            return Err(ProxyError::new(
+                AccessReason::ProxyBadResponse,
+                io::ErrorKind::InvalidData,
+                "proxy response headers exceeded limit",
+            ));
+        }
+        let max_read = (MAX_PROXY_HEAD - bytes.len()).min(chunk.len());
+        let count = stream.read(&mut chunk[..max_read]).await.map_err(|error| {
+            ProxyError::new(
+                AccessReason::ProxyClosed,
+                error.kind(),
+                format!("proxy read failed before answering CONNECT: {error}"),
+            )
+        })?;
+        if count == 0 {
+            return Err(ProxyError::new(
+                AccessReason::ProxyClosed,
+                io::ErrorKind::UnexpectedEof,
+                "proxy closed before answering CONNECT",
+            ));
+        }
+        let search_start = bytes.len().saturating_sub(3);
+        bytes.extend_from_slice(&chunk[..count]);
+        if let Some(pos) = bytes[search_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let end = search_start + pos + 4;
+            let leftover = bytes.split_off(end);
+            return Ok((bytes, leftover));
+        }
+    }
+}
+
+fn parse_proxy_response(head: &[u8]) -> Result<(u16, Vec<String>), ProxyError> {
+    let text = std::str::from_utf8(head).map_err(|_| {
+        ProxyError::new(
+            AccessReason::ProxyBadResponse,
+            io::ErrorKind::InvalidData,
+            "proxy returned non-UTF-8 CONNECT response",
+        )
+    })?;
+    let trimmed = text.strip_suffix("\r\n\r\n").unwrap_or(text);
+    let mut lines = trimmed.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.split_ascii_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(ProxyError::new(
+            AccessReason::ProxyBadResponse,
+            io::ErrorKind::InvalidData,
+            "proxy returned malformed HTTP status line",
+        ));
+    }
+    let status = parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            ProxyError::new(
+                AccessReason::ProxyBadResponse,
+                io::ErrorKind::InvalidData,
+                "proxy returned malformed HTTP status code",
+            )
+        })?;
+    let mut authenticate = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("proxy-authenticate")
+        {
+            authenticate.push(value.trim().to_string());
+        }
+    }
+    Ok((status, authenticate))
+}
+
+/// Connects to `endpoint` by DNS name through an operator-allowed upstream proxy.
+pub(crate) async fn connect_routed_proxy(
+    endpoint: &EgressEndpoint,
+    allowed: &AllowedProxy,
+    auth: Option<&CompiledAuth>,
+    latch: &AuthLatch,
+) -> Result<ProxyStream, ProxyError> {
+    use std::fmt::Write as _;
+
+    let authenticator = ProxyAuthenticator::new(auth);
+    let auth_header = authenticator.initial_header()?;
+    let auth_key = (
+        allowed.url.clone(),
+        auth.map_or([0u8; 32], |entry| entry.fingerprint),
+    );
+    let permit = latch.acquire(auth_key, allowed.connect_timeout).await?;
+
+    let mut stream = dial_proxy_transport(allowed).await?;
+    let target = format!("{}:{}", endpoint.host(), endpoint.port());
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if let Some(header) = &auth_header {
+        let _ = write!(request, "Proxy-Authorization: {header}\r\n");
+    }
+    request.push_str("\r\n");
+
+    match timeout(SETUP_TIMEOUT, stream.write_all(request.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err(ProxyError::new(
+                AccessReason::ProxyClosed,
+                error.kind(),
+                format!("proxy write failed during CONNECT: {error}"),
+            ));
+        }
+        Err(_) => {
+            return Err(ProxyError::new(
+                AccessReason::ProxyConnectTimeout,
+                io::ErrorKind::TimedOut,
+                "timed out sending CONNECT request to proxy",
+            ));
+        }
+    }
+
+    let (head, leftover) =
+        match timeout(allowed.connect_timeout, read_routed_proxy_head(&mut stream)).await {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(ProxyError::new(
+                    AccessReason::ProxyTunnelTimeout,
+                    io::ErrorKind::TimedOut,
+                    "proxy did not answer CONNECT before timeout",
+                ));
+            }
+        };
+
+    let (status, authenticate) = parse_proxy_response(&head)?;
+    match status {
+        200 => {
+            permit.verify();
+            Ok(ProxyStream::with_buffered(stream, leftover))
+        }
+        407 => {
+            let error = authenticator.classify_407(authenticate.iter().map(String::as_str));
+            permit.trip(error.reason);
+            Err(error)
+        }
+        403 => {
+            permit.verify();
+            Err(ProxyError::new(
+                AccessReason::ProxyRefused,
+                io::ErrorKind::PermissionDenied,
+                "upstream proxy refused CONNECT by rule (403)",
+            ))
+        }
+        502 | 503 => {
+            permit.verify();
+            Err(ProxyError::new(
+                AccessReason::ProxyUpstreamFailed,
+                io::ErrorKind::Other,
+                format!("upstream proxy failed reaching destination ({status})"),
+            ))
+        }
+        504 => {
+            permit.verify();
+            Err(ProxyError::new(
+                AccessReason::ProxyUpstreamTimeout,
+                io::ErrorKind::TimedOut,
+                "upstream proxy timed out reaching destination (504)",
+            ))
+        }
+        other => Err(ProxyError::new(
+            AccessReason::ProxyRejected,
+            io::ErrorKind::Other,
+            format!("upstream proxy rejected CONNECT ({other})"),
+        )),
     }
 }
 
@@ -588,23 +957,68 @@ pub(super) fn checked_addresses(
         .collect())
 }
 
-async fn copy_active<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+#[derive(Clone, Copy)]
+pub(super) enum ClientLifetime {
+    HalfClose,
+    Web,
+}
+
+#[derive(Debug)]
+pub(super) enum RelayError {
+    Client(io::Error),
+    Remote(io::Error),
+    Timeout(io::Error),
+}
+
+impl RelayError {
+    pub(super) fn into_io(self) -> io::Error {
+        match self {
+            Self::Client(err) | Self::Remote(err) | Self::Timeout(err) => err,
+        }
+    }
+
+    pub(super) fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+}
+
+async fn copy_directional<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut reader: R,
     mut writer: W,
     activity: watch::Sender<Instant>,
-) -> io::Result<()> {
+    read_is_remote: bool,
+) -> Result<(), RelayError> {
+    let map_err = |err: io::Error, is_remote: bool| {
+        if is_remote {
+            RelayError::Remote(err)
+        } else {
+            RelayError::Client(err)
+        }
+    };
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
-        let length = reader.read(&mut buffer).await?;
+        let length = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|err| map_err(err, read_is_remote))?;
         if length == 0 {
-            return writer.shutdown().await;
+            return writer
+                .shutdown()
+                .await
+                .map_err(|err| map_err(err, !read_is_remote));
         }
         activity.send_replace(Instant::now());
         let mut offset = 0;
         while offset < length {
-            let written = writer.write(&buffer[offset..length]).await?;
+            let written = writer
+                .write(&buffer[offset..length])
+                .await
+                .map_err(|err| map_err(err, !read_is_remote))?;
             if written == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero));
+                return Err(map_err(
+                    io::Error::from(io::ErrorKind::WriteZero),
+                    !read_is_remote,
+                ));
             }
             offset += written;
             activity.send_replace(Instant::now());
@@ -612,26 +1026,22 @@ async fn copy_active<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum ClientLifetime {
-    HalfClose,
-    Web,
-}
-pub(super) async fn relay<S>(
+pub(super) async fn relay_stream<S, R>(
     client: S,
-    remote: TcpStream,
+    remote: R,
     lifetime: ClientLifetime,
-) -> io::Result<()>
+) -> Result<(), RelayError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (client_read, client_write) = tokio::io::split(client);
-    let (remote_read, remote_write) = remote.into_split();
+    let (remote_read, remote_write) = tokio::io::split(remote);
     let (activity, changes) = watch::channel(Instant::now());
-    timeout(TUNNEL_TIMEOUT, async {
+    let timed = timeout(TUNNEL_TIMEOUT, async {
         let copying = async {
-            let upload = copy_active(client_read, remote_write, activity.clone());
-            let download = copy_active(remote_read, client_write, activity);
+            let upload = copy_directional(client_read, remote_write, activity.clone(), false);
+            let download = copy_directional(remote_read, client_write, activity, true);
             match lifetime {
                 ClientLifetime::HalfClose => {
                     tokio::try_join!(upload, download)?;
@@ -643,8 +1053,30 @@ where
                 },
             }
         };
-        tokio::select! { result = copying => result, result = idle(changes, IDLE_TIMEOUT) => result }
-    }).await?
+        tokio::select! {
+            result = copying => result,
+            result = idle(changes, IDLE_TIMEOUT) => result.map_err(RelayError::Timeout),
+        }
+    })
+    .await;
+    match timed {
+        Ok(result) => result,
+        Err(elapsed) => Err(RelayError::Timeout(elapsed.into())),
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn relay<S>(
+    client: S,
+    remote: TcpStream,
+    lifetime: ClientLifetime,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    relay_stream(client, remote, lifetime)
+        .await
+        .map_err(RelayError::into_io)
 }
 
 pub(crate) async fn idle(mut changes: watch::Receiver<Instant>, limit: Duration) -> io::Result<()> {

@@ -481,7 +481,7 @@ impl Daemon {
         .await
     }
 
-    async fn open_service_configured(
+    pub async fn open_service_configured(
         &self,
         runtime: Runtime,
         store: SecretStore,
@@ -503,6 +503,7 @@ impl Daemon {
             drain: Drain::Off,
             warm_spare_bytes: 0,
             prune_stopped_on_disk_pressure_ms: None,
+            proxy_policy: kumoba::ProxyPolicyHandle::default(),
         };
         tune(&mut config);
         Service::open(

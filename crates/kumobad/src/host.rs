@@ -391,6 +391,17 @@ pub struct Disk {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EgressInfo {
+    pub routes: bool,
+    pub max_routes: usize,
+    pub max_patterns: usize,
+    pub auth_schemes: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_proxies: Vec<kumoba::AllowedProxyInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Info {
     pub host_id: String,
     pub hostname: String,
@@ -403,6 +414,7 @@ pub struct Info {
     pub labels: BTreeMap<String, String>,
     pub draining: bool,
     pub drain_strict: bool,
+    pub egress: EgressInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk: Option<Disk>,
 }

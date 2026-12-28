@@ -109,6 +109,7 @@
         "argv": "body",
         "cpu": "body",
         "cwd": "body",
+        "egressRoutes": "body",
         "env": "body",
         "image": "body",
         "labels": "body",
@@ -141,6 +142,57 @@
             "default": null,
             "description": "Working directory inside the guest",
             "type": ["string", "null"]
+          },
+          "egressRoutes": {
+            "description": "Optional ordered per-sandbox upstream proxy routes (first match wins)",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "direct falls through to normal host egress; proxy tunnels by name through proxy",
+                  "enum": ["direct", "proxy"],
+                  "type": "string"
+                },
+                "auth": {
+                  "additionalProperties": false,
+                  "description": "Optional proxy authentication credentials when action is proxy",
+                  "properties": {
+                    "password": {
+                      "description": "Write-only proxy password; held in host memory only",
+                      "type": ["string", "null"]
+                    },
+                    "type": {
+                      "description": "Proxy authentication scheme (currently \"basic\")",
+                      "type": "string"
+                    },
+                    "username": {
+                      "description": "Proxy authentication username",
+                      "type": "string"
+                    }
+                  },
+                  "required": ["type", "username"],
+                  "type": ["object", "null"]
+                },
+                "hosts": {
+                  "description": "Host patterns: exact host, *.domain, or * (first match wins)",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "description": "Optional route label recorded in access logs",
+                  "type": ["string", "null"]
+                },
+                "proxy": {
+                  "description": "Canonical http:// or https:// proxy URL when action is proxy",
+                  "type": ["string", "null"]
+                }
+              },
+              "required": ["hosts", "action"],
+              "type": "object"
+            },
+            "type": "array"
           },
           "env": {
             "additionalProperties": {
@@ -241,6 +293,7 @@
         "autoHibernateMinutes": "body",
         "autoStopMinutes": "body",
         "cpu": "body",
+        "egressRoutes": "body",
         "image": "body",
         "labels": "body",
         "memoryMib": "body",
@@ -280,6 +333,57 @@
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
+          },
+          "egressRoutes": {
+            "description": "Optional ordered per-sandbox upstream proxy routes (first match wins)",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "direct falls through to normal host egress; proxy tunnels by name through proxy",
+                  "enum": ["direct", "proxy"],
+                  "type": "string"
+                },
+                "auth": {
+                  "additionalProperties": false,
+                  "description": "Optional proxy authentication credentials when action is proxy",
+                  "properties": {
+                    "password": {
+                      "description": "Write-only proxy password; held in host memory only",
+                      "type": ["string", "null"]
+                    },
+                    "type": {
+                      "description": "Proxy authentication scheme (currently \"basic\")",
+                      "type": "string"
+                    },
+                    "username": {
+                      "description": "Proxy authentication username",
+                      "type": "string"
+                    }
+                  },
+                  "required": ["type", "username"],
+                  "type": ["object", "null"]
+                },
+                "hosts": {
+                  "description": "Host patterns: exact host, *.domain, or * (first match wins)",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "description": "Optional route label recorded in access logs",
+                  "type": ["string", "null"]
+                },
+                "proxy": {
+                  "description": "Canonical http:// or https:// proxy URL when action is proxy",
+                  "type": ["string", "null"]
+                }
+              },
+              "required": ["hosts", "action"],
+              "type": "object"
+            },
+            "type": "array"
           },
           "image": {
             "description": "Image to boot, one of the names `images` lists",
@@ -465,6 +569,7 @@
         "autoHibernateMinutes": "body",
         "autoStopMinutes": "body",
         "dropUnreachableSecrets": "body",
+        "egressRoutes": "body",
         "id": "path",
         "labels": "body",
         "network": "body"
@@ -496,6 +601,57 @@
             "default": false,
             "description": "With network, remove in the same step every secret the new policy no longer reaches; the answer lists them in droppedSecrets",
             "type": "boolean"
+          },
+          "egressRoutes": {
+            "description": "Replace per-sandbox egress proxy routes. Omit to keep existing routes, pass [] or null to clear them",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "direct falls through to normal host egress; proxy tunnels by name through proxy",
+                  "enum": ["direct", "proxy"],
+                  "type": "string"
+                },
+                "auth": {
+                  "additionalProperties": false,
+                  "description": "Optional proxy authentication credentials when action is proxy",
+                  "properties": {
+                    "password": {
+                      "description": "Write-only proxy password; held in host memory only",
+                      "type": ["string", "null"]
+                    },
+                    "type": {
+                      "description": "Proxy authentication scheme (currently \"basic\")",
+                      "type": "string"
+                    },
+                    "username": {
+                      "description": "Proxy authentication username",
+                      "type": "string"
+                    }
+                  },
+                  "required": ["type", "username"],
+                  "type": ["object", "null"]
+                },
+                "hosts": {
+                  "description": "Host patterns: exact host, *.domain, or * (first match wins)",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "description": "Optional route label recorded in access logs",
+                  "type": ["string", "null"]
+                },
+                "proxy": {
+                  "description": "Canonical http:// or https:// proxy URL when action is proxy",
+                  "type": ["string", "null"]
+                }
+              },
+              "required": ["hosts", "action"],
+              "type": "object"
+            },
+            "type": ["array", "null"]
           },
           "id": {
             "description": "Sandbox id",

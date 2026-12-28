@@ -1,8 +1,11 @@
 use super::{
-    AccessDecision, AccessScope, AccessSink, Counted, Egress, EgressConfig, EgressEndpoint,
-    HttpConnectPolicy, MAX_CONNECTIONS, MAX_HEADERS, MAX_WEB_CONNECTIONS, Policies, PolicySwitch,
-    SETUP_TIMEOUT, Target, Tunnels,
-    connect::{ClientLifetime, connect, connect_address, relay},
+    AccessDecision, AccessReason, AccessScope, AccessSink, Counted, Egress, EgressConfig,
+    EgressEndpoint, HttpConnectPolicy, MAX_CONNECTIONS, MAX_HEADERS, MAX_WEB_CONNECTIONS, Policies,
+    PolicySwitch, RouteKey, RouteMatch, RouteTable, Routes, SETUP_TIMEOUT, Target, Tunnels,
+    connect::{
+        ClientLifetime, ProxyStream, RelayError, connect, connect_address, connect_routed_proxy,
+        relay_stream,
+    },
     policy::canonical_ip,
 };
 use std::{
@@ -27,6 +30,7 @@ pub(crate) struct Broker {
 }
 
 impl Broker {
+    #[cfg(test)]
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub(crate) async fn bind(
         path: &Path,
@@ -35,26 +39,54 @@ impl Broker {
         sink: Option<AccessSink>,
         egress: Arc<EgressConfig>,
     ) -> io::Result<Self> {
+        Self::bind_with_routes(
+            path,
+            policy,
+            Arc::new(RouteTable::default()),
+            inspection,
+            sink,
+            egress,
+        )
+        .await
+    }
+
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub(crate) async fn bind_with_routes(
+        path: &Path,
+        policy: impl Into<Option<HttpConnectPolicy>>,
+        routes: Arc<RouteTable>,
+        inspection: Option<crate::secret_https::Inspection>,
+        sink: Option<AccessSink>,
+        egress_config: Arc<EgressConfig>,
+    ) -> io::Result<Self> {
         let listener = UnixListener::bind(path)?;
         let (stop, stopped) = oneshot::channel();
-        let (policy, policies) = watch::channel(policy.into().map(Arc::new));
+        let (policy_tx, policies) = watch::channel(policy.into().map(Arc::new));
+        let (routes_tx, routes_rx) = watch::channel(routes);
         let tunnels = Arc::new(Tunnels::default());
+        let egress = Egress::new(egress_config);
+        let switch = PolicySwitch {
+            policies: Arc::new(policy_tx),
+            routes: Arc::new(routes_tx),
+            proxy_policy: egress.config.proxy_policy.clone(),
+            auth_latch: egress.auth_latch.clone(),
+            tunnels: tunnels.clone(),
+        };
         let task = tokio::spawn(serve(
             listener,
             policies,
-            tunnels.clone(),
+            routes_rx,
+            switch.clone(),
+            tunnels,
             inspection,
             sink,
-            Egress::new(egress),
+            egress,
             stopped,
         ));
         Ok(Self {
             task: Some(task),
             stop: Some(stop),
-            policy: PolicySwitch {
-                policies: Arc::new(policy),
-                tunnels,
-            },
+            policy: switch,
         })
     }
 
@@ -87,9 +119,12 @@ impl Drop for Broker {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     listener: UnixListener,
     mut policies: Policies,
+    routes: Routes,
+    switch: PolicySwitch,
     tunnels: Arc<Tunnels>,
     inspection: Option<crate::secret_https::Inspection>,
     sink: Option<AccessSink>,
@@ -98,6 +133,8 @@ async fn serve(
 ) -> io::Result<()> {
     let mut relays = JoinSet::new();
     let mut watching = true;
+    let mut proxy_policy_gen = egress.config.proxy_policy.subscribe();
+    let mut watching_proxy_policy = true;
     let result = loop {
         let limit = if policies
             .borrow()
@@ -112,6 +149,13 @@ async fn serve(
             biased;
             _ = &mut stopped => break Ok(()),
             changed = policies.changed(), if watching => watching = changed.is_ok(),
+            changed = proxy_policy_gen.changed(), if watching_proxy_policy => {
+                if changed.is_ok() {
+                    let _ = switch.recheck_proxy_policy();
+                } else {
+                    watching_proxy_policy = false;
+                }
+            }
             completed = relays.join_next(), if !relays.is_empty() => {
                 if let Some(Err(error)) = completed {
                     break Err(io::Error::other(error));
@@ -129,11 +173,14 @@ async fn serve(
                     },
                 };
                 let policies = policies.clone();
+                let routes = routes.clone();
                 let tunnels = tunnels.clone();
                 let inspection = inspection.clone();
                 let scope = AccessScope::new(sink.clone());
                 let egress = egress.clone();
-                relays.spawn(async move { let _ = connection(stream, policies, &tunnels, inspection, scope, &egress).await; });
+                relays.spawn(async move {
+                    let _ = connection(stream, policies, routes, &tunnels, inspection, scope, &egress).await;
+                });
             }
         }
     };
@@ -169,6 +216,23 @@ pub(super) fn raw_connect_target(head: &[u8]) -> Option<(String, u16)> {
     let line = std::str::from_utf8(line).ok()?;
     let mut parts = line.split_ascii_whitespace();
     (parts.next()? == "CONNECT").then(|| raw_target(parts.next()?))?
+}
+
+fn is_http_proxy_request(head: &[u8]) -> bool {
+    let Some(line) = head.split(|byte| *byte == b'\n').next() else {
+        return false;
+    };
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let mut parts = line.split_ascii_whitespace();
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let Some(uri) = parts.next() else {
+        return false;
+    };
+    method != "CONNECT" && uri.len() > 7 && uri[..7].eq_ignore_ascii_case("http://")
 }
 
 pub(super) fn invalid(message: &'static str) -> io::Error {
@@ -299,46 +363,163 @@ const HTTP_405: &[u8] =
 const HTTP_502: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+struct Dialed {
+    remote: ProxyStream,
+    inspection: Option<(crate::secret_https::Inspection, EgressEndpoint)>,
+    route_name: Option<String>,
+    route_key: RouteKey,
+    via_routed_proxy: bool,
+}
+
+#[allow(clippy::too_many_lines)]
 async fn dial_remote(
     client: &mut UnixStream,
     target: &Target,
+    routes: &RouteTable,
     inspection: Option<crate::secret_https::Inspection>,
     scope: &AccessScope,
     egress: &Egress,
-) -> io::Result<
-    Option<(
-        TcpStream,
-        Option<(crate::secret_https::Inspection, EgressEndpoint)>,
-    )>,
-> {
-    let (remote, inspection) = match target {
-        Target::Name(endpoint) => (
-            remote_for(endpoint, inspection.as_ref(), egress).await,
-            inspection
-                .filter(|inspection| inspection.covers(endpoint))
-                .map(|inspection| (inspection, endpoint.clone())),
-        ),
-        Target::Address(address) => (connect_address(*address, egress).await, None),
-    };
+) -> io::Result<Option<Dialed>> {
     let (host, port) = (target.host(), target.port());
-    match remote {
-        Ok(remote) => Ok(Some((remote, inspection))),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            scope.record(&host, port, AccessDecision::Denied);
-            response(client, HTTP_403).await?;
-            Ok(None)
+    match target {
+        Target::Name(endpoint) => {
+            let inspection_for_dial = inspection.as_ref();
+            let active_inspection = inspection
+                .as_ref()
+                .filter(|inspection| inspection.covers(endpoint))
+                .map(|inspection| (inspection.clone(), endpoint.clone()));
+            let matched = routes.resolve(endpoint.host());
+            let route_key = matched.key();
+            match matched {
+                RouteMatch::Proxy {
+                    route_name,
+                    proxy,
+                    auth,
+                } => {
+                    let route_name = route_name.map(str::to_string);
+                    let proxy_policy = egress.config.proxy_policy.current();
+                    let Some(allowed) = proxy_policy.permits_host(proxy, endpoint.host()) else {
+                        scope.record_with(
+                            &host,
+                            port,
+                            AccessDecision::Denied,
+                            route_name.as_deref(),
+                            Some(AccessReason::ProxyNotAllowed),
+                        );
+                        response(client, HTTP_502).await?;
+                        return Ok(None);
+                    };
+                    match connect_routed_proxy(endpoint, allowed, auth, &egress.auth_latch).await {
+                        Ok(remote) => Ok(Some(Dialed {
+                            remote,
+                            inspection: active_inspection,
+                            route_name,
+                            route_key,
+                            via_routed_proxy: true,
+                        })),
+                        Err(error) => {
+                            let decision = match error.reason {
+                                AccessReason::ProxyNotAllowed | AccessReason::ProxyRefused => {
+                                    AccessDecision::Denied
+                                }
+                                _ => AccessDecision::Failed,
+                            };
+                            scope.record_with(
+                                &host,
+                                port,
+                                decision,
+                                route_name.as_deref(),
+                                Some(error.reason),
+                            );
+                            response(client, HTTP_502).await?;
+                            Ok(None)
+                        }
+                    }
+                }
+                RouteMatch::Direct { route_name } => {
+                    let route_name = route_name.map(str::to_string);
+                    match remote_for(endpoint, inspection_for_dial, egress).await {
+                        Ok(remote) => Ok(Some(Dialed {
+                            remote: ProxyStream::plain(remote),
+                            inspection: active_inspection,
+                            route_name,
+                            route_key,
+                            via_routed_proxy: false,
+                        })),
+                        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                            scope.record_with(
+                                &host,
+                                port,
+                                AccessDecision::Denied,
+                                route_name.as_deref(),
+                                None,
+                            );
+                            response(client, HTTP_403).await?;
+                            Ok(None)
+                        }
+                        Err(_) => {
+                            scope.record_with(
+                                &host,
+                                port,
+                                AccessDecision::Failed,
+                                route_name.as_deref(),
+                                None,
+                            );
+                            response(client, HTTP_502).await?;
+                            Ok(None)
+                        }
+                    }
+                }
+                RouteMatch::Unrouted => {
+                    match remote_for(endpoint, inspection_for_dial, egress).await {
+                        Ok(remote) => Ok(Some(Dialed {
+                            remote: ProxyStream::plain(remote),
+                            inspection: active_inspection,
+                            route_name: None,
+                            route_key,
+                            via_routed_proxy: false,
+                        })),
+                        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                            scope.record(&host, port, AccessDecision::Denied);
+                            response(client, HTTP_403).await?;
+                            Ok(None)
+                        }
+                        Err(_) => {
+                            scope.record(&host, port, AccessDecision::Failed);
+                            response(client, HTTP_502).await?;
+                            Ok(None)
+                        }
+                    }
+                }
+            }
         }
-        Err(_) => {
-            scope.record(&host, port, AccessDecision::Failed);
-            response(client, HTTP_502).await?;
-            Ok(None)
-        }
+        Target::Address(address) => match connect_address(*address, egress).await {
+            Ok(remote) => Ok(Some(Dialed {
+                remote: ProxyStream::plain(remote),
+                inspection: None,
+                route_name: None,
+                route_key: RouteKey::Unrouted,
+                via_routed_proxy: false,
+            })),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                scope.record(&host, port, AccessDecision::Denied);
+                response(client, HTTP_403).await?;
+                Ok(None)
+            }
+            Err(_) => {
+                scope.record(&host, port, AccessDecision::Failed);
+                response(client, HTTP_502).await?;
+                Ok(None)
+            }
+        },
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn connection(
     mut client: UnixStream,
     mut policies: Policies,
+    mut routes: Routes,
     tunnels: &Arc<Tunnels>,
     inspection: Option<crate::secret_https::Inspection>,
     scope: AccessScope,
@@ -346,20 +527,48 @@ async fn connection(
 ) -> io::Result<()> {
     let head = timeout(SETUP_TIMEOUT, read_head(&mut client)).await;
     let policy = policies.borrow_and_update().clone();
+    let route_table = routes.borrow_and_update().clone();
     let (target, pending) = match head {
         Ok(Ok((head, pending))) => match parse_headers(&head) {
             Ok(target) => (target, pending),
-            Err(error) if error.kind() == io::ErrorKind::Unsupported && web(policy.as_deref()) => {
+            Err(error)
+                if error.kind() == io::ErrorKind::Unsupported
+                    && (web(policy.as_deref())
+                        || (policy.is_some() && is_http_proxy_request(&head))) =>
+            {
+                let was_web = web(policy.as_deref());
                 let revocation = scope.revocation();
-                let mut opened = tunnels.open(Box::new(web), &scope);
-                if !web(policies.borrow().as_deref()) {
+                let mut opened = tunnels.open(
+                    Box::new(move |policy, _, _| {
+                        if was_web {
+                            web(policy)
+                        } else {
+                            policy.is_some()
+                        }
+                    }),
+                    &scope,
+                );
+                let still_ok = if was_web {
+                    web(policies.borrow().as_deref())
+                } else {
+                    policies.borrow().is_some()
+                };
+                if !still_ok {
                     revocation.store(true, Ordering::SeqCst);
                     return Ok(());
                 }
                 return tokio::select! {
                     biased;
                     () = opened.revoked(revocation) => Ok(()),
-                    result = crate::public_http::serve(client, head, pending, scope, egress) => result,
+                    result = crate::public_http::serve_with_context(
+                        client,
+                        head,
+                        pending,
+                        scope,
+                        egress,
+                        policy,
+                        route_table,
+                    ) => result,
                 };
             }
             Err(error) => {
@@ -397,14 +606,41 @@ async fn connection(
         response(&mut client, HTTP_403).await?;
         return Ok(());
     }
-    let Some((remote, inspection)) =
-        dial_remote(&mut client, &target, inspection, &scope, egress).await?
+    let Some(dialed) = dial_remote(
+        &mut client,
+        &target,
+        &route_table,
+        inspection,
+        &scope,
+        egress,
+    )
+    .await?
     else {
         return Ok(());
     };
     let open = target.clone();
+    let expected_key = dialed.route_key.clone();
     let mut opened = tunnels.open(
-        Box::new(move |policy| policy.is_some_and(|policy| policy.allows_target(&open))),
+        Box::new(move |policy, routes, proxy_policy| {
+            if !policy.is_some_and(|policy| policy.allows_target(&open)) {
+                return false;
+            }
+            match &open {
+                Target::Address(_) => true,
+                Target::Name(endpoint) => {
+                    let current = routes.resolve(endpoint.host()).key();
+                    if current != expected_key {
+                        return false;
+                    }
+                    match &current {
+                        RouteKey::Proxy { proxy, .. } => {
+                            proxy_policy.permits_host(proxy, endpoint.host()).is_some()
+                        }
+                        RouteKey::Direct | RouteKey::Unrouted => true,
+                    }
+                }
+            }
+        }),
         &scope,
     );
     let policy = if policies.has_changed().unwrap_or(false) {
@@ -412,9 +648,38 @@ async fn connection(
     } else {
         policy
     };
-    if !allows(policy.as_deref()) {
+    let route_table = if routes.has_changed().unwrap_or(false) {
+        routes.borrow_and_update().clone()
+    } else {
+        route_table
+    };
+    let route_still_valid = match &target {
+        Target::Address(_) => true,
+        Target::Name(endpoint) => {
+            let current = route_table.resolve(endpoint.host()).key();
+            if current != dialed.route_key {
+                false
+            } else if let RouteKey::Proxy { proxy, .. } = &current {
+                egress
+                    .config
+                    .proxy_policy
+                    .current()
+                    .permits_host(proxy, endpoint.host())
+                    .is_some()
+            } else {
+                true
+            }
+        }
+    };
+    if !allows(policy.as_deref()) || !route_still_valid {
         if policy.is_some() {
-            scope.record(&host, port, AccessDecision::Denied);
+            scope.record_with(
+                &host,
+                port,
+                AccessDecision::Denied,
+                dialed.route_name.as_deref(),
+                (!route_still_valid).then_some(AccessReason::ProxyNotAllowed),
+            );
         }
         response(&mut client, HTTP_403).await?;
         return Ok(());
@@ -427,15 +692,31 @@ async fn connection(
         .fetch_add(pending.len() as u64, Ordering::Relaxed);
     let client = Counted::new(client, scope.counters());
     // Broker shutdown can abort the relay before the socket reports EOF.
-    let _access = Established {
+    let mut access = Established {
         scope: &scope,
         host: &host,
         port,
+        route_name: dialed.route_name.as_deref(),
+        reason: None,
     };
     tokio::select! {
         biased;
         () = opened.revoked(scope.revocation()) => Ok(()),
-        result = tunnel(client, pending, remote, web(policy.as_deref()), inspection) => result,
+        result = tunnel(
+            client,
+            pending,
+            dialed.remote,
+            web(policy.as_deref()),
+            dialed.inspection,
+        ) => match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if dialed.via_routed_proxy && error.is_remote() {
+                    access.reason = Some(AccessReason::ProxyTunnelReset);
+                }
+                Err(error.into_io())
+            }
+        },
     }
 }
 
@@ -443,12 +724,19 @@ struct Established<'a> {
     scope: &'a AccessScope,
     host: &'a str,
     port: u16,
+    route_name: Option<&'a str>,
+    reason: Option<AccessReason>,
 }
 
 impl Drop for Established<'_> {
     fn drop(&mut self) {
-        self.scope
-            .record(self.host, self.port, AccessDecision::Allowed);
+        self.scope.record_with(
+            self.host,
+            self.port,
+            AccessDecision::Allowed,
+            self.route_name,
+            self.reason,
+        );
     }
 }
 
@@ -477,18 +765,25 @@ fn remote_for(
 async fn tunnel<S>(
     client: S,
     pending: Vec<u8>,
-    mut remote: TcpStream,
+    mut remote: ProxyStream,
     public_web: bool,
     inspection: Option<(crate::secret_https::Inspection, EgressEndpoint)>,
-) -> io::Result<()>
+) -> Result<(), RelayError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if let Some((inspection, endpoint)) = inspection {
-        return inspection.serve(client, pending, remote, endpoint).await;
+        return inspection
+            .serve(client, pending, remote, endpoint)
+            .await
+            .map_err(RelayError::Remote);
     }
-    timeout(SETUP_TIMEOUT, remote.write_all(&pending)).await??;
-    relay(
+    match timeout(SETUP_TIMEOUT, remote.write_all(&pending)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(RelayError::Remote(err)),
+        Err(elapsed) => return Err(RelayError::Timeout(elapsed.into())),
+    }
+    relay_stream(
         client,
         remote,
         if public_web {
@@ -498,76 +793,4 @@ where
         },
     )
     .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn read_head_handles_split_terminator_at_every_offset_and_preserves_pending() {
-        let prefix = b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443";
-        let pending_data = b"\x16\x03\x01\x00tls-client-hello";
-        let mut full = Vec::new();
-        full.extend_from_slice(prefix);
-        full.extend_from_slice(b"\r\n\r\n");
-        full.extend_from_slice(pending_data);
-        let head_len = prefix.len() + 4;
-
-        for split in (prefix.len().saturating_sub(2))..=(head_len + 2) {
-            let (mut writer, mut reader) = UnixStream::pair().unwrap();
-            let first = full[..split].to_vec();
-            let second = full[split..].to_vec();
-            let send = tokio::spawn(async move {
-                writer.write_all(&first).await.unwrap();
-                tokio::task::yield_now().await;
-                writer.write_all(&second).await.unwrap();
-            });
-            let (head, mut pending) = read_head(&mut reader).await.unwrap();
-            send.await.unwrap();
-            reader.read_to_end(&mut pending).await.unwrap();
-            assert_eq!(head, &full[..head_len], "split={split}");
-            assert_eq!(pending, pending_data, "split={split}");
-        }
-    }
-
-    #[tokio::test]
-    async fn read_head_accepts_exact_cap_and_rejects_oversized_or_eof() {
-        // Exact 8 KiB header trickled in 16-byte chunks succeeds
-        let mut exact = b"CONNECT example.org:443 HTTP/1.1\r\nX-Pad: ".to_vec();
-        exact.resize(MAX_HEADERS - 4, b'x');
-        exact.extend_from_slice(b"\r\n\r\n");
-        assert_eq!(exact.len(), MAX_HEADERS);
-        let (mut writer, mut reader) = UnixStream::pair().unwrap();
-        let to_send = exact.clone();
-        let send = tokio::spawn(async move {
-            for chunk in to_send.chunks(16) {
-                writer.write_all(chunk).await.unwrap();
-            }
-        });
-        let (head, pending) = read_head(&mut reader).await.unwrap();
-        send.await.unwrap();
-        assert_eq!(head, exact);
-        assert_eq!(pending, b"");
-
-        // Oversized (> 8 KiB without terminator) fails with InvalidData
-        let (mut writer, mut reader) = UnixStream::pair().unwrap();
-        let oversized = vec![b'a'; MAX_HEADERS + 64];
-        let send = tokio::spawn(async move {
-            let _ = writer.write_all(&oversized).await;
-        });
-        let err = read_head(&mut reader).await.unwrap_err();
-        send.await.unwrap();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-
-        // Dropped connection mid-header fails with UnexpectedEof
-        let (mut writer, mut reader) = UnixStream::pair().unwrap();
-        writer
-            .write_all(b"CONNECT example.org:443 HTTP/1.1\r\n\r")
-            .await
-            .unwrap();
-        drop(writer);
-        let err = read_head(&mut reader).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-    }
 }

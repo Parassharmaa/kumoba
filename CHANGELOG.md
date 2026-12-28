@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- Per-sandbox upstream proxy routes (`egressRoutes`) with a `SIGHUP`-reloadable operator policy (`KUMOBAD_PROXY_ROUTES_FILE`), scoped by-name routing (`allowByName`, explicit `allowWildcard`), canonical `http://`/`https://` and IPv6 proxy matching, write-only zeroized in-memory Basic credentials, single-flight `407` auth latching, two-phase proxy timeouts, plain HTTP forward-proxy parity, structured `route`/`reason` access-log fields, Verus-verified route matching and containment proofs, proxy-aware fleet placement and moves, and TypeScript SDK support (#429).
+
 ## [0.27.0] - 2026-12-25
 
 ### Changed

@@ -994,6 +994,7 @@ fn meta(auto_stop_minutes: u32, auto_delete_minutes: Option<u32>) -> Meta {
         auto_hibernate_minutes: 0,
         auto_delete_minutes,
         network: crate::model::NetworkSpec::default(),
+        egress_routes: Vec::new(),
         created_at_ms: 0,
         started_at_ms: None,
         stopped_at_ms: None,
@@ -1057,6 +1058,7 @@ async fn booting_service(root: &std::path::Path, boot_timeout: Duration) -> (Arc
             drain: Drain::Off,
             warm_spare_bytes: 0,
             prune_stopped_on_disk_pressure_ms: None,
+            proxy_policy: kumoba::ProxyPolicyHandle::default(),
         },
         receiver,
         tokio::sync::mpsc::unbounded_channel().1,
@@ -1075,6 +1077,7 @@ async fn booting_service(root: &std::path::Path, boot_timeout: Duration) -> (Arc
                 auto_hibernate_minutes: 0,
                 auto_delete_minutes: Some(1),
                 network: crate::model::NetworkSpec::default(),
+                egress_routes: Vec::new(),
                 start: false,
                 wait_ms: 0,
                 placement: serde_json::Map::new(),
@@ -1450,6 +1453,7 @@ fn listed(id: &str, created_at_ms: u64) -> Summary {
         state: "running",
         paused: false,
         hibernated: false,
+        egress_route_credentials: None,
         last_activity_at_ms: 0,
         active_operations: 0,
         open_previews: 0,
@@ -2601,4 +2605,122 @@ async fn secondary_indexes_stay_consistent_under_concurrent_mutations() {
     let (reopened_all, _) = reopened.list(&[], None, 100).await.unwrap();
     let reopened_ids: Vec<String> = reopened_all.iter().map(|s| s.meta.id.clone()).collect();
     assert_eq!(reopened_ids, expected_ids);
+}
+
+fn stg1_route_json(proxy: &str, password: &str) -> serde_json::Value {
+    serde_json::json!([{
+        "name": "stg1",
+        "hosts": ["stg.example.com"],
+        "action": "proxy",
+        "proxy": proxy,
+        "auth": { "type": "basic", "username": "stg1", "password": password }
+    }])
+}
+
+#[tokio::test]
+async fn egress_routes_persist_without_passwords_survive_network_patch_and_recover_after_restart() {
+    let daemon = crate::testing::Daemon::with_trusting_guest();
+    let policy_handle = kumoba::ProxyPolicyHandle::new(
+        kumoba::ProxyPolicy::from_json(
+            br#"{"proxies":[{"url":"http://proxy1.corp.example:3128","allowByName":["stg.example.com","*.stg.example.com"]}]}"#,
+        )
+        .unwrap(),
+    );
+    let policy_for_config = policy_handle.clone();
+    let runtime = daemon.runtime_with(Duration::from_millis(300), 4).await;
+    let service = daemon
+        .open_service_configured(runtime.clone(), SecretStore::new(), |cfg| {
+            cfg.proxy_policy = policy_for_config;
+        })
+        .await;
+
+    // GET /v1/info advertises capability & canonical allowed proxies (no secrets)
+    let info = service.info();
+    assert!(info.egress.routes);
+    assert_eq!(info.egress.allowed_proxies.len(), 1);
+    assert_eq!(
+        info.egress.allowed_proxies[0].url.to_string(),
+        "http://proxy1.corp.example:3128"
+    );
+
+    // 1. Disallowed proxy is refused with 422 proxy_not_allowed naming host
+    let bad_req: CreateRequest = serde_json::from_value(serde_json::json!({
+        "image": "default",
+        "egressRoutes": [{
+            "name": "bad",
+            "hosts": ["stg.example.com"],
+            "action": "proxy",
+            "proxy": "http://unknown.corp.example:3128"
+        }]
+    }))
+    .unwrap();
+    let err = service.create(bad_req, false).await.unwrap_err();
+    assert_eq!(err.status(), 422);
+    assert_eq!(err.code(), "proxy_not_allowed");
+
+    // 2. Allowed proxy with Basic credentials succeeds; password is never returned or persisted
+    let secret_pw = "super-secret-proxy-password-999";
+    let ok_req: CreateRequest = serde_json::from_value(serde_json::json!({
+        "image": "default",
+        "egressRoutes": stg1_route_json("http://PROXY1.CORP.EXAMPLE:3128/", secret_pw)
+    }))
+    .unwrap();
+    let created = service.create(ok_req, false).await.unwrap();
+    let id = created.meta.id.clone();
+    assert_eq!(created.meta.egress_routes.len(), 1);
+    assert_eq!(
+        created.egress_route_credentials,
+        Some(kumoba::RouteCredentialsStatus::Loaded)
+    );
+    assert!(!serde_json::to_string(&created).unwrap().contains(secret_pw));
+    let meta_bytes = std::fs::read_to_string(service.meta_path(&id)).unwrap();
+    assert!(!meta_bytes.contains(secret_pw));
+    assert!(meta_bytes.contains("\"passwordRequired\":true"));
+
+    // 3. PATCH network without egressRoutes leaves egressRoutes intact (E4)
+    let net_only: UpdateRequest = serde_json::from_value(serde_json::json!({
+        "network": { "mode": "allowlist", "hosts": ["stg.example.com"] }
+    }))
+    .unwrap();
+    let updated = service.update(&id, net_only).await.unwrap();
+    assert_eq!(updated.summary.meta.egress_routes.len(), 1);
+    assert_eq!(
+        updated.summary.egress_route_credentials,
+        Some(kumoba::RouteCredentialsStatus::Loaded)
+    );
+
+    // 4. Simulated daemon restart: routes persist, credentials report Missing until re-sent (E3)
+    let policy_reopen = policy_handle.clone();
+    drop(service);
+    let reopened = daemon
+        .open_service_configured(runtime, SecretStore::new(), |cfg| {
+            cfg.proxy_policy = policy_reopen;
+        })
+        .await;
+    let entry = reopened.entry(&id).await.unwrap();
+    let after_restart = reopened.summary(&entry).unwrap();
+    assert_eq!(after_restart.meta.egress_routes.len(), 1);
+    assert_eq!(
+        after_restart.egress_route_credentials,
+        Some(kumoba::RouteCredentialsStatus::Missing)
+    );
+
+    // 5. Re-supplying credentials via PATCH restores Loaded; explicit [] clears routes
+    let restore: UpdateRequest = serde_json::from_value(serde_json::json!({
+        "egressRoutes": stg1_route_json("http://proxy1.corp.example:3128", secret_pw)
+    }))
+    .unwrap();
+    let restored = reopened.update(&id, restore).await.unwrap();
+    assert_eq!(
+        restored.summary.egress_route_credentials,
+        Some(kumoba::RouteCredentialsStatus::Loaded)
+    );
+
+    let clear: UpdateRequest = serde_json::from_value(serde_json::json!({
+        "egressRoutes": []
+    }))
+    .unwrap();
+    let cleared = reopened.update(&id, clear).await.unwrap();
+    assert_eq!(cleared.summary.meta.egress_routes, []);
+    assert_eq!(cleared.summary.egress_route_credentials, None);
 }

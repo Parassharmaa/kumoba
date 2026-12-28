@@ -11,13 +11,42 @@ import {
   readBody,
   type TlsOptions,
 } from "./http.js";
-import type { ForkOptions, Network, SandboxInfo, Secret } from "./types.js";
+import type { EgressRouteInput, ForkOptions, Network, SandboxInfo, Secret } from "./types.js";
 
 const MAX_SCREENSHOT_BYTES = 64 * 1024 * 1024;
 
 const networkSchema = z.object({
   mode: z.enum(["open", "allowlist", "blocked"]),
   hosts: z.array(z.string()),
+});
+
+const routeAuthInfoSchema = z.object({
+  type: z.string(),
+  username: z.string(),
+  passwordRequired: z.boolean().optional(),
+});
+
+const egressRouteInfoSchema = z.object({
+  name: z.string().optional(),
+  hosts: z.array(z.string()),
+  action: z.enum(["direct", "proxy"]),
+  proxy: z.string().optional(),
+  auth: routeAuthInfoSchema.optional(),
+});
+
+const allowedProxyInfoSchema = z.object({
+  url: z.string(),
+  allowByName: z.array(z.string()).optional(),
+  allowWildcard: z.boolean().default(false),
+  connectTimeoutMs: z.number(),
+});
+
+const hostEgressInfoSchema = z.object({
+  routes: z.boolean(),
+  maxRoutes: z.number(),
+  maxPatterns: z.number(),
+  authSchemes: z.array(z.string()),
+  allowedProxies: z.array(allowedProxyInfoSchema).optional(),
 });
 
 const summarySchema = z.object({
@@ -30,6 +59,8 @@ const summarySchema = z.object({
   autoHibernateMinutes: z.number().default(0),
   autoDeleteMinutes: z.number().nullable(),
   network: networkSchema,
+  egressRoutes: z.array(egressRouteInfoSchema).optional(),
+  egressRouteCredentials: z.enum(["loaded", "missing"]).optional(),
   createdAtMs: z.number(),
   startedAtMs: z.number().optional(),
   stoppedAtMs: z.number().optional(),
@@ -130,6 +161,7 @@ const hostInfoSchema = z.object({
   labels: z.record(z.string(), z.string()),
   draining: z.boolean().optional(),
   drainStrict: z.boolean().optional(),
+  egress: hostEgressInfoSchema.optional(),
   disk: diskSchema.optional(),
 });
 
@@ -171,6 +203,8 @@ const accessEntrySchema = z.object({
   startedAtMs: z.number(),
   completedAtMs: z.number(),
   dropped: z.number().optional(),
+  route: z.string().optional(),
+  reason: z.string().optional(),
 });
 const accessLogSchema = z.object({
   entries: z.array(accessEntrySchema),
@@ -246,6 +280,7 @@ export type CreateRequest = {
   autoHibernateMinutes?: number;
   autoDeleteMinutes: number | null;
   network: Network;
+  egressRoutes?: EgressRouteInput[];
   start?: boolean;
   waitMs?: number;
 };
@@ -264,6 +299,7 @@ export type RunRequest = ExecRequest & {
   memoryMib?: number;
   labels?: Record<string, string>;
   network?: Network;
+  egressRoutes?: EgressRouteInput[];
   waitMs?: number;
 };
 
@@ -281,10 +317,14 @@ export function toInfo(summary: Summary): SandboxInfo {
     paused,
     hibernated,
     forkedFrom,
+    egressRoutes,
+    egressRouteCredentials,
     ...rest
   } = summary;
   return {
     ...rest,
+    ...(egressRoutes === undefined ? {} : { egressRoutes }),
+    ...(egressRouteCredentials === undefined ? {} : { egressRouteCredentials }),
     ...(activeOperations === undefined ? {} : { activeOperations }),
     ...(openPreviews === undefined ? {} : { openPreviews }),
     ...(paused === undefined ? {} : { paused }),
@@ -428,6 +468,7 @@ export class Api {
       autoDeleteMinutes?: number | null;
       network?: Network;
       dropUnreachableSecrets?: boolean;
+      egressRoutes?: EgressRouteInput[] | null;
     },
     signal?: AbortSignal
   ): Promise<Updated> {

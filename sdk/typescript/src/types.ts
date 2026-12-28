@@ -3,6 +3,59 @@ export type NetworkMode = "open" | "allowlist" | "blocked";
 /** The network policy as the daemon stores it. */
 export type Network = { mode: NetworkMode; hosts: string[] };
 
+export type EgressRouteAction = "direct" | "proxy";
+
+export type RouteAuthScheme = "basic" | (string & {});
+
+/** Write-only proxy authentication input on sandbox create or update. */
+export type RouteAuthInput = {
+  type: RouteAuthScheme;
+  username: string;
+  password?: string | undefined;
+};
+
+/** Read-back proxy authentication metadata (never contains passwords). */
+export type RouteAuthInfo = {
+  type: RouteAuthScheme;
+  username: string;
+  passwordRequired?: boolean | undefined;
+};
+
+/** Input specification for one per-sandbox egress proxy route (first match wins). */
+export type EgressRouteInput = {
+  name?: string | undefined;
+  hosts: string[];
+  action: EgressRouteAction;
+  proxy?: string | undefined;
+  auth?: RouteAuthInput | undefined;
+};
+
+/** Read-back metadata for one per-sandbox egress proxy route (never contains passwords). */
+export type EgressRouteInfo = {
+  name?: string | undefined;
+  hosts: string[];
+  action: EgressRouteAction;
+  proxy?: string | undefined;
+  auth?: RouteAuthInfo | undefined;
+};
+
+export type RouteCredentialsStatus = "loaded" | "missing";
+
+export type AllowedProxyInfo = {
+  url: string;
+  allowByName?: string[] | undefined;
+  allowWildcard: boolean;
+  connectTimeoutMs: number;
+};
+
+export type HostEgressInfo = {
+  routes: boolean;
+  maxRoutes: number;
+  maxPatterns: number;
+  authSchemes: string[];
+  allowedProxies?: AllowedProxyInfo[] | undefined;
+};
+
 /**
  * How a new sandbox may reach the network.
  * - `"open"` lets it reach any public host (private and link-local ranges are always blocked).
@@ -26,6 +79,10 @@ export type SandboxInfo = {
   autoHibernateMinutes?: number;
   autoDeleteMinutes: number | null;
   network: Network;
+  /** Ordered per-sandbox egress proxy routes, if configured (passwords are never returned). */
+  egressRoutes?: EgressRouteInfo[];
+  /** Runtime readiness of in-memory route credentials (`"loaded"` or `"missing"` after restart/move). */
+  egressRouteCredentials?: RouteCredentialsStatus;
   state: SandboxState;
   createdAt: Date;
   /** When it last finished booting. Absent until its first start. */
@@ -85,6 +142,8 @@ export type CreateOptions = CallOptions & {
   /** Minutes a stopped sandbox is kept before kumobad deletes it. `null` keeps it forever. */
   autoDeleteMinutes?: number | null;
   network?: NetworkOption;
+  /** Ordered per-sandbox upstream proxy routes (first match wins). */
+  egressRoutes?: EgressRouteInput[];
   /** Guest user that `run` and `files` act as unless a call overrides it. Defaults to root. */
   user?: string;
   /** Boot the VM right away. Defaults to true. */
@@ -161,6 +220,7 @@ export type HostInfo = {
   labels: Record<string, string>;
   draining?: boolean | undefined;
   drainStrict?: boolean | undefined;
+  egress?: HostEgressInfo | undefined;
   disk?: DiskUsage | undefined;
 };
 
@@ -245,6 +305,11 @@ export type UpdateOptions = CallOptions & {
    * changes. kumobad 0.12 and earlier refuse it with `invalid_request`.
    */
   dropUnreachableSecrets?: boolean;
+  /**
+   * Replace per-sandbox egress proxy routes. Omit to keep existing routes unchanged;
+   * pass `[]` or `null` to clear them.
+   */
+  egressRoutes?: EgressRouteInput[] | null;
 };
 
 export type UpdateResult = SandboxInfo & {
@@ -384,6 +449,10 @@ export type AccessEntry = {
   completedAt: Date;
   /** Records not kept, only on `dropped` markers. */
   dropped?: number;
+  /** Route name when matched by a named per-sandbox egress route. */
+  route?: string;
+  /** Structured failure reason for routed proxy errors (e.g. `proxy_auth_rejected`). */
+  reason?: string;
 };
 
 /**

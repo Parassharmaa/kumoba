@@ -1,4 +1,8 @@
-use crate::{EgressEndpoint, secret_https::Prefix};
+use crate::{
+    AccessDecision, AccessReason, EgressEndpoint, HttpConnectPolicy, RouteTable,
+    egress::{ProxyAuthenticator, RouteMatch, dial_proxy_transport},
+    secret_https::Prefix,
+};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{
@@ -11,7 +15,7 @@ use std::{
     convert::Infallible,
     io,
     pin::Pin,
-    sync::{Mutex, PoisonError, atomic::Ordering},
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -35,6 +39,7 @@ const LIMITS: Limits = Limits {
     lifetime: crate::egress::TUNNEL_TIMEOUT,
 };
 
+#[cfg(test)]
 pub(crate) async fn serve<S>(
     client: S,
     head: Vec<u8>,
@@ -45,14 +50,43 @@ pub(crate) async fn serve<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_with(client, head, pending, scope, egress, LIMITS).await
+    serve_with(
+        client,
+        head,
+        pending,
+        scope,
+        egress,
+        Some(Arc::new(HttpConnectPolicy::public_web())),
+        Arc::new(RouteTable::default()),
+        LIMITS,
+    )
+    .await
 }
+
+pub(crate) async fn serve_with_context<S>(
+    client: S,
+    head: Vec<u8>,
+    pending: Vec<u8>,
+    scope: crate::egress::AccessScope,
+    egress: &crate::egress::Egress,
+    policy: Option<Arc<HttpConnectPolicy>>,
+    routes: Arc<RouteTable>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_with(client, head, pending, scope, egress, policy, routes, LIMITS).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_with<S>(
     client: S,
     mut head: Vec<u8>,
     pending: Vec<u8>,
     scope: crate::egress::AccessScope,
     egress: &crate::egress::Egress,
+    policy: Option<Arc<HttpConnectPolicy>>,
+    routes: Arc<RouteTable>,
     limits: Limits,
 ) -> io::Result<()>
 where
@@ -66,8 +100,10 @@ where
     };
     head.extend(pending);
     let client = crate::egress::Counted::new(client, scope.counters());
+    let policy_ref = policy.as_deref();
+    let routes_ref = routes.as_ref();
     let service = hyper::service::service_fn(|request| async move {
-        let outcome = forward(request, access, egress, limits).await;
+        let outcome = forward(request, access, egress, policy_ref, routes_ref, limits).await;
         Ok::<_, Infallible>(match outcome {
             Ok(response) => response,
             Err(status) => failure(status),
@@ -93,12 +129,33 @@ where
     })
     .await?
 }
+#[cfg(test)]
 fn destination(uri: &hyper::Uri, headers: &HeaderMap) -> Result<EgressEndpoint, StatusCode> {
-    if uri.scheme_str() != Some("http") || uri.port_u16().unwrap_or(80) != 80 {
+    destination_for(uri, headers, Some(&HttpConnectPolicy::public_web()))
+}
+
+fn destination_for(
+    uri: &hyper::Uri,
+    headers: &HeaderMap,
+    policy: Option<&HttpConnectPolicy>,
+) -> Result<EgressEndpoint, StatusCode> {
+    if uri.scheme_str() != Some("http") {
         return Err(StatusCode::FORBIDDEN);
     }
-    let endpoint = EgressEndpoint::new(uri.host().ok_or(StatusCode::BAD_REQUEST)?, 80)
+    let port = uri.port_u16().unwrap_or(80);
+    let endpoint = EgressEndpoint::new(uri.host().ok_or(StatusCode::BAD_REQUEST)?, port)
         .map_err(|_| StatusCode::FORBIDDEN)?;
+    if let Some(policy) = policy {
+        if policy.is_public_web() {
+            if port != 80 {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        } else if !policy.allows(&endpoint) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    } else if port != 80 {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let host = headers
         .get("host")
         .ok_or(StatusCode::BAD_REQUEST)?
@@ -147,17 +204,20 @@ fn strip_hop_headers(headers: &mut HeaderMap) -> Result<(), StatusCode> {
     }
     Ok(())
 }
+#[allow(clippy::too_many_lines)]
 async fn forward(
     request: Request<Incoming>,
     access: &Access<'_>,
     egress: &crate::egress::Egress,
+    policy: Option<&HttpConnectPolicy>,
+    routes: &RouteTable,
     limits: Limits,
 ) -> Result<Response<ResponseBody>, StatusCode> {
     let scope = access.scope;
     if request.method() == hyper::Method::CONNECT || request.headers().contains_key("upgrade") {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let endpoint = match destination(request.uri(), request.headers()) {
+    let endpoint = match destination_for(request.uri(), request.headers(), policy) {
         Ok(endpoint) => endpoint,
         Err(status) => {
             if status == StatusCode::FORBIDDEN
@@ -166,79 +226,297 @@ async fn forward(
                         .or_else(|| crate::egress::raw_target(&format!("{}:80", authority.host())))
                 })
             {
-                scope.record(&host, port, crate::egress::AccessDecision::Denied);
+                scope.record(&host, port, AccessDecision::Denied);
             }
             return Err(status);
         }
     };
     let (mut parts, body) = request.into_parts();
-    parts.uri = parts
-        .uri
-        .path_and_query()
-        .map_or("/", hyper::http::uri::PathAndQuery::as_str)
-        .parse()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let original_uri = parts.uri.clone();
     strip_hop_headers(&mut parts.headers)?;
     parts.headers.remove("content-length");
     parts
         .headers
         .insert("connection", HeaderValue::from_static("close"));
-    let remote = match crate::egress::connect(&endpoint, egress).await {
-        Ok(remote) => remote,
-        Err(error) => {
-            let (decision, status) = if error.kind() == io::ErrorKind::PermissionDenied {
-                (crate::egress::AccessDecision::Denied, StatusCode::FORBIDDEN)
-            } else {
-                (
-                    crate::egress::AccessDecision::Failed,
-                    StatusCode::BAD_GATEWAY,
-                )
+
+    match routes.resolve(endpoint.host()) {
+        RouteMatch::Proxy {
+            route_name,
+            proxy,
+            auth,
+        } => {
+            let route_name = route_name.map(str::to_string);
+            let proxy_policy = egress.config.proxy_policy.current();
+            let Some(allowed) = proxy_policy.permits_host(proxy, endpoint.host()) else {
+                scope.record_with(
+                    endpoint.host(),
+                    endpoint.port(),
+                    AccessDecision::Denied,
+                    route_name.as_deref(),
+                    Some(AccessReason::ProxyNotAllowed),
+                );
+                return Err(StatusCode::BAD_GATEWAY);
             };
-            scope.record(endpoint.host(), endpoint.port(), decision);
-            return Err(status);
+            let authenticator = ProxyAuthenticator::new(auth);
+            let auth_header = match authenticator.initial_header() {
+                Ok(header) => header,
+                Err(error) => {
+                    scope.record_with(
+                        endpoint.host(),
+                        endpoint.port(),
+                        AccessDecision::Failed,
+                        route_name.as_deref(),
+                        Some(error.reason),
+                    );
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+            };
+            let auth_key = (
+                allowed.url.clone(),
+                auth.map_or([0u8; 32], |entry| entry.fingerprint),
+            );
+            let permit = match egress
+                .auth_latch
+                .acquire(auth_key, allowed.connect_timeout)
+                .await
+            {
+                Ok(permit) => permit,
+                Err(error) => {
+                    scope.record_with(
+                        endpoint.host(),
+                        endpoint.port(),
+                        AccessDecision::Failed,
+                        route_name.as_deref(),
+                        Some(error.reason),
+                    );
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+            };
+            let remote = match dial_proxy_transport(allowed).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    scope.record_with(
+                        endpoint.host(),
+                        endpoint.port(),
+                        AccessDecision::Failed,
+                        route_name.as_deref(),
+                        Some(error.reason),
+                    );
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+            };
+            // Forward-proxy absolute-form URI so proxies that forbid CONNECT on non-SSL ports work.
+            parts.uri = original_uri;
+            if let Some(header) = auth_header
+                && let Ok(value) = HeaderValue::from_str(&header)
+            {
+                parts.headers.insert("proxy-authorization", value);
+            }
+            let Ok((mut sender, connection)) =
+                hyper::client::conn::http1::handshake(TokioIo::new(remote)).await
+            else {
+                scope.record_with(
+                    endpoint.host(),
+                    endpoint.port(),
+                    AccessDecision::Failed,
+                    route_name.as_deref(),
+                    Some(AccessReason::ProxyClosed),
+                );
+                return Err(StatusCode::BAD_GATEWAY);
+            };
+            let guard = AbortOnDrop(tokio::spawn(async move {
+                let _ = connection.await;
+            }));
+            let (sent, uploaded) = oneshot::channel::<Infallible>();
+            let body = RequestBody {
+                sent: (!body.is_end_stream()).then_some(sent),
+                body,
+            };
+            let response = sender.send_request(Request::from_parts(parts, body));
+            let headers_timeout = limits.headers.max(allowed.connect_timeout);
+            let headers = async {
+                let _ = uploaded.await;
+                tokio::time::sleep(headers_timeout).await;
+            };
+            let response = tokio::select! {
+                biased;
+                response = response => {
+                    let Ok(response) = response else {
+                        scope.record_with(
+                            endpoint.host(),
+                            endpoint.port(),
+                            AccessDecision::Failed,
+                            route_name.as_deref(),
+                            Some(AccessReason::ProxyClosed),
+                        );
+                        return Err(StatusCode::BAD_GATEWAY);
+                    };
+                    response
+                }
+                () = headers => {
+                    scope.record_with(
+                        endpoint.host(),
+                        endpoint.port(),
+                        AccessDecision::Failed,
+                        route_name.as_deref(),
+                        Some(AccessReason::ProxyTunnelTimeout),
+                    );
+                    return Err(StatusCode::GATEWAY_TIMEOUT);
+                }
+            };
+            let status = response.status();
+            if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                let auth_headers: Vec<&str> = response
+                    .headers()
+                    .get_all("proxy-authenticate")
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .collect();
+                let error = authenticator.classify_407(auth_headers);
+                permit.trip(error.reason);
+                scope.record_with(
+                    endpoint.host(),
+                    endpoint.port(),
+                    AccessDecision::Failed,
+                    route_name.as_deref(),
+                    Some(error.reason),
+                );
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            permit.verify();
+            if status == StatusCode::FORBIDDEN && is_proxy_generated_error(response.headers()) {
+                scope.record_with(
+                    endpoint.host(),
+                    endpoint.port(),
+                    AccessDecision::Denied,
+                    route_name.as_deref(),
+                    Some(AccessReason::ProxyRefused),
+                );
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            if matches!(
+                status,
+                StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ) && is_proxy_generated_error(response.headers())
+            {
+                let reason = if status == StatusCode::GATEWAY_TIMEOUT {
+                    AccessReason::ProxyUpstreamTimeout
+                } else {
+                    AccessReason::ProxyUpstreamFailed
+                };
+                scope.record_with(
+                    endpoint.host(),
+                    endpoint.port(),
+                    AccessDecision::Failed,
+                    route_name.as_deref(),
+                    Some(reason),
+                );
+                return Err(status);
+            }
+            *access
+                .allowed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((endpoint, route_name));
+            scope.established();
+            let (mut parts, body) = response.into_parts();
+            strip_hop_headers(&mut parts.headers)?;
+            Ok(Response::from_parts(
+                parts,
+                UpstreamBody {
+                    body,
+                    _guard: guard,
+                }
+                .boxed_unsync(),
+            ))
         }
-    };
-    *access
-        .allowed
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(endpoint);
-    scope.established();
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(remote))
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let guard = AbortOnDrop(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let (sent, uploaded) = oneshot::channel::<Infallible>();
-    let body = RequestBody {
-        sent: (!body.is_end_stream()).then_some(sent),
-        body,
-    };
-    let response = sender.send_request(Request::from_parts(parts, body));
-    let headers = async {
-        let _ = uploaded.await;
-        tokio::time::sleep(limits.headers).await;
-    };
-    let response = tokio::select! {
-        biased;
-        response = response => response.map_err(|_| StatusCode::BAD_GATEWAY)?,
-        () = headers => return Err(StatusCode::GATEWAY_TIMEOUT),
-    };
-    let (mut parts, body) = response.into_parts();
-    strip_hop_headers(&mut parts.headers)?;
-    Ok(Response::from_parts(
-        parts,
-        UpstreamBody {
-            body,
-            _guard: guard,
+        matched @ (RouteMatch::Direct { .. } | RouteMatch::Unrouted) => {
+            let route_name = match matched {
+                RouteMatch::Direct { route_name } => route_name.map(str::to_string),
+                RouteMatch::Unrouted | RouteMatch::Proxy { .. } => None,
+            };
+            parts.uri = parts
+                .uri
+                .path_and_query()
+                .map_or("/", hyper::http::uri::PathAndQuery::as_str)
+                .parse()
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            let remote = match crate::egress::connect(&endpoint, egress).await {
+                Ok(remote) => remote,
+                Err(error) => {
+                    let (decision, status) = if error.kind() == io::ErrorKind::PermissionDenied {
+                        (AccessDecision::Denied, StatusCode::FORBIDDEN)
+                    } else {
+                        (AccessDecision::Failed, StatusCode::BAD_GATEWAY)
+                    };
+                    scope.record_with(
+                        endpoint.host(),
+                        endpoint.port(),
+                        decision,
+                        route_name.as_deref(),
+                        None,
+                    );
+                    return Err(status);
+                }
+            };
+            *access
+                .allowed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((endpoint, route_name));
+            scope.established();
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(remote))
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let guard = AbortOnDrop(tokio::spawn(async move {
+                let _ = connection.await;
+            }));
+            let (sent, uploaded) = oneshot::channel::<Infallible>();
+            let body = RequestBody {
+                sent: (!body.is_end_stream()).then_some(sent),
+                body,
+            };
+            let response = sender.send_request(Request::from_parts(parts, body));
+            let headers = async {
+                let _ = uploaded.await;
+                tokio::time::sleep(limits.headers).await;
+            };
+            let response = tokio::select! {
+                biased;
+                response = response => response.map_err(|_| StatusCode::BAD_GATEWAY)?,
+                () = headers => return Err(StatusCode::GATEWAY_TIMEOUT),
+            };
+            let (mut parts, body) = response.into_parts();
+            strip_hop_headers(&mut parts.headers)?;
+            Ok(Response::from_parts(
+                parts,
+                UpstreamBody {
+                    body,
+                    _guard: guard,
+                }
+                .boxed_unsync(),
+            ))
         }
-        .boxed_unsync(),
-    ))
+    }
 }
+
+fn is_proxy_generated_error(headers: &HeaderMap) -> bool {
+    if headers.contains_key("x-squid-error") || headers.contains_key("proxy-agent") {
+        return true;
+    }
+    if let Some(server) = headers.get("server").and_then(|v| v.to_str().ok())
+        && server.to_ascii_lowercase().contains("squid")
+    {
+        return true;
+    }
+    headers.contains_key("via")
+}
+
 struct Access<'a> {
     scope: &'a crate::egress::AccessScope,
     pending: u64,
-    allowed: Mutex<Option<EgressEndpoint>>,
+    allowed: Mutex<Option<(EgressEndpoint, Option<String>)>>,
 }
 impl Drop for Access<'_> {
     fn drop(&mut self) {
@@ -246,15 +524,17 @@ impl Drop for Access<'_> {
             .allowed
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(endpoint) = allowed.take() {
+        if let Some((endpoint, route_name)) = allowed.take() {
             self.scope
                 .counters()
                 .from_guest
                 .fetch_add(self.pending, Ordering::Relaxed);
-            self.scope.record(
+            self.scope.record_with(
                 endpoint.host(),
                 endpoint.port(),
-                crate::egress::AccessDecision::Allowed,
+                AccessDecision::Allowed,
+                route_name.as_deref(),
+                None,
             );
         }
     }
@@ -414,6 +694,8 @@ mod tests {
                     records.lock().unwrap().push(record);
                 }))),
                 self.egress,
+                Some(Arc::new(HttpConnectPolicy::public_web())),
+                Arc::new(RouteTable::default()),
                 limits,
             ));
             (client, task)
@@ -845,17 +1127,17 @@ mod tests {
     }
     #[test]
     fn public_policy_cannot_expand_secret_scope() {
-        let policy = crate::HttpConnectPolicy::public_web();
+        let policy = HttpConnectPolicy::public_web();
         assert!(policy.allows(&EgressEndpoint::new("example.com", 443).unwrap()));
         assert!(!policy.allows(&EgressEndpoint::new("example.com", 22).unwrap()));
         let serialized = serde_json::to_string(&policy).unwrap();
         assert!(
-            serde_json::from_str::<crate::HttpConnectPolicy>(&serialized)
+            serde_json::from_str::<HttpConnectPolicy>(&serialized)
                 .unwrap()
                 .is_public_web()
         );
         assert!(
-            serde_json::from_str::<crate::HttpConnectPolicy>(
+            serde_json::from_str::<HttpConnectPolicy>(
                 r#"{"endpoints":[{"host":"example.com","port":22}],"public_web":true}"#
             )
             .is_err()
