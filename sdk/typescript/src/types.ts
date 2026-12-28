@@ -357,13 +357,7 @@ export type DisplayInfo = { width: number; height: number };
  * not know yet; those come through as plain strings.
  */
 export type AccessDecision =
-  | "allowed"
-  | "denied"
-  | "failed"
-  | "revoked"
-  | "reset"
-  | "dropped"
-  | (string & {});
+  "allowed" | "denied" | "failed" | "revoked" | "reset" | "dropped" | (string & {});
 
 /** One proxied connection attempt, as recorded by kumobad's egress broker. */
 export type AccessEntry = {
@@ -397,13 +391,7 @@ export type AccessEntry = {
  * those come through as plain strings.
  */
 export type StopReason =
-  | "api"
-  | "auto_stop"
-  | "guest_exit"
-  | "crash"
-  | "shutdown"
-  | "hibernated"
-  | (string & {});
+  "api" | "auto_stop" | "guest_exit" | "crash" | "shutdown" | "hibernated" | (string & {});
 
 /**
  * Why kumobad deleted a sandbox by itself. Newer daemons may report values this SDK does
