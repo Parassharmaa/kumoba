@@ -80,6 +80,7 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
           { text: lang === "ja" ? "形式検証 (Verus)" : "Formal verification", url: localePath(lang, "/verification") },
         ],
       },
+      { text: lang === "ja" ? "ホスト版" : "Hosted", url: localePath(lang, "/hosted") },
       { text: lang === "ja" ? "法人向け" : "Enterprise", url: localePath(lang, "/enterprise") },
       { text: `${release} · ${t.changelog}`, url: "/changelog", on: "menu" },
       {
