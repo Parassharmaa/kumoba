@@ -107,9 +107,14 @@ export function HomePage({ lang }: { lang: Lang }) {
               </Link>
             )}
             {section.scene === "anywhere" && (
-              <Link href={localePath(lang, "/enterprise")} className="mt-4 inline-block font-medium text-fd-primary hover:underline">
-                {lang === "ja" ? "法人向けの導入支援と長期サポート" : "Enterprise deployment and long-term support"} →
-              </Link>
+              <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2">
+                <Link href={localePath(lang, "/hosted")} className="inline-block font-medium text-fd-primary hover:underline">
+                  {lang === "ja" ? "ホスト版の先行登録" : "Join hosted waitlist"} →
+                </Link>
+                <Link href={localePath(lang, "/enterprise")} className="inline-block font-medium text-fd-primary hover:underline">
+                  {lang === "ja" ? "法人向けの導入支援と長期サポート" : "Enterprise deployment and long-term support"} →
+                </Link>
+              </div>
             )}
           </div>
           <div className={`min-w-0 ${index % 2 === 1 ? "md:order-1" : ""}`}>
