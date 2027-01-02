@@ -5241,4 +5241,111 @@ async fn fleet_port_proxy_and_wildcard_preview_route_headers_cookies_and_websock
             .status(),
         403
     );
+
+    // 7. Regression checks: dual-credential strip, unsigned fleet bootstrap rejection, open redirect
+    //    defense, X-Forwarded-Host/Proto preservation, //path preservation, /healthz routing, and
+    //    double-slash API route 404 (no panic).
+    let dual_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/v1/sandboxes/{full_id}/ports/9001/proxy//double/a"
+        ))
+        .header(hyper::header::HOST, "api.fleet.example.com")
+        .header("x-kumoba-preview-token", &token)
+        .header(
+            hyper::header::AUTHORIZATION,
+            format!("Bearer {FLEET_TOKEN}"),
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let dual_resp = send_on(fleet.fleet.clone(), Listener::Api, dual_req).await;
+    assert_eq!(dual_resp.status(), 201);
+    let body: Value =
+        serde_json::from_slice(&dual_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body["headers"].get("authorization").is_none());
+    assert_eq!(body["headers"]["x-forwarded-host"], "api.fleet.example.com");
+    assert_eq!(body["uri"], "//double/a");
+
+    // Forged token on fleet /_kumoba/auth MUST be rejected with 403 and set NO cookie
+    let forged_boot = Request::builder()
+        .method("GET")
+        .uri("/_kumoba/auth?token=eyJzYW5kYm94SWQiOiJ4In0.AAAA")
+        .header(hyper::header::HOST, &wild_host)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let forged_resp = send_on(fleet.fleet.clone(), Listener::Browser, forged_boot).await;
+    assert_eq!(forged_resp.status(), 403);
+    assert!(
+        forged_resp
+            .headers()
+            .get(hyper::header::SET_COOKIE)
+            .is_none()
+    );
+
+    // Open redirect via ?_kumoba_token= on fleet wildcard is collapsed to /
+    let open_redir = Request::builder()
+        .method("GET")
+        .uri(format!("//evil.example/x?_kumoba_token={token}"))
+        .header(hyper::header::HOST, &wild_host)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let redir_resp = send_on(fleet.fleet.clone(), Listener::Browser, open_redir).await;
+    assert_eq!(redir_resp.status(), 302);
+    assert_eq!(
+        redir_resp.headers().get(hyper::header::LOCATION).unwrap(),
+        "/"
+    );
+
+    // /healthz on fleet wildcard requires auth (does not return kumobad's /healthz)
+    let wild_health = Request::builder()
+        .method("GET")
+        .uri("/healthz")
+        .header(hyper::header::HOST, &wild_host)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(
+        send_on(fleet.fleet.clone(), Listener::Browser, wild_health)
+            .await
+            .status(),
+        403
+    );
+
+    // Double-slash API port-proxy path returns 404 (no panic)
+    let double_slash = Request::builder()
+        .method("GET")
+        .uri(format!("//v1/sandboxes/{full_id}/ports/9001/proxy"))
+        .header(
+            hyper::header::AUTHORIZATION,
+            format!("Bearer {FLEET_TOKEN}"),
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(
+        send_on(fleet.fleet.clone(), Listener::Api, double_slash)
+            .await
+            .status(),
+        404
+    );
+
+    // Fleet wildcard preserves //double/a path and X-Forwarded-Host
+    let wild_double = Request::builder()
+        .method("GET")
+        .uri("//double/a")
+        .header(hyper::header::HOST, &wild_host)
+        .header("x-kumoba-preview-token", &token)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let wild_double_resp = send_on(fleet.fleet.clone(), Listener::Browser, wild_double).await;
+    assert_eq!(wild_double_resp.status(), 201);
+    let body: Value = serde_json::from_slice(
+        &wild_double_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(body["uri"], "//double/a");
+    assert_eq!(body["headers"]["x-forwarded-host"], wild_host);
 }

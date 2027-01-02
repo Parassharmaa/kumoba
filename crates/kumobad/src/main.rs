@@ -55,6 +55,7 @@ struct Options {
     drain: service::Drain,
     disk_mode: Option<kumoba::DiskMode>,
     proxy_max_body_bytes: u64,
+    proxy_head_timeout_seconds: u64,
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -341,6 +342,9 @@ fn options() -> Result<Options, String> {
         proxy_max_body_bytes: preview_policy::parse_proxy_max_body_bytes(std::env::var_os(
             "KUMOBAD_PROXY_MAX_BODY_BYTES",
         ))?,
+        proxy_head_timeout_seconds: preview_policy::parse_proxy_head_timeout_seconds(
+            std::env::var_os("KUMOBAD_PROXY_HEAD_TIMEOUT_SECONDS"),
+        )?,
     })
 }
 
@@ -416,6 +420,8 @@ Environment, all optional:
                         header or host-only cookie authentication so root-relative SPAs work at /
   KUMOBAD_PROXY_MAX_BODY_BYTES  maximum streaming request body size for the port proxy in bytes
                         (default 268435456 / 256 MiB; 0 means unlimited)
+  KUMOBAD_PROXY_HEAD_TIMEOUT_SECONDS  maximum seconds to wait for guest response headers after
+                        the request body finishes uploading (default 60; 0 means unlimited)
   KUMOBAD_TLS_CERT      PEM certificate chain; with KUMOBAD_TLS_KEY, both TCP listeners
                         speak TLS. The Unix socket stays plain
   KUMOBAD_TLS_KEY       PEM private key of that certificate
@@ -697,6 +703,7 @@ async fn run() -> Result<(), String> {
             prune_stopped_on_disk_pressure_ms: options.prune_stopped_on_disk_pressure_ms,
             proxy_policy: proxy_policy.clone(),
             proxy_max_body_bytes: options.proxy_max_body_bytes,
+            proxy_head_timeout_seconds: options.proxy_head_timeout_seconds,
         },
         access_rx,
         exit_rx,

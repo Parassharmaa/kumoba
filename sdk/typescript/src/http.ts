@@ -414,12 +414,35 @@ export class Http {
     const headers: Record<string, string | string[]> = {};
     if (init.headers !== undefined) {
       for (const [key, value] of Object.entries(init.headers)) {
-        headers[key.toLowerCase()] = Array.isArray(value) ? [...value] : String(value);
+        const lower = key.toLowerCase();
+        if (lower === "x-kumoba-preview-token" || lower === "x-kumoba-forwarded-authorization") {
+          throw new KumobaError(
+            `pass ${
+              lower === "x-kumoba-preview-token" ? "previewToken" : "forwardedAuthorization"
+            } instead of setting ${key} in headers`,
+            { code: "invalid_request" }
+          );
+        }
+        headers[lower] = Array.isArray(value) ? [...value] : String(value);
       }
     }
     if (init.previewToken !== undefined) {
       headers["x-kumoba-preview-token"] = init.previewToken;
     } else {
+      if (headers.authorization !== undefined) {
+        if (init.forwardedAuthorization !== undefined) {
+          throw new KumobaError(
+            "pass either headers.authorization or forwardedAuthorization, not both",
+            { code: "invalid_request" }
+          );
+        }
+        const guestAuth = Array.isArray(headers.authorization)
+          ? headers.authorization[0]
+          : headers.authorization;
+        if (guestAuth !== undefined) {
+          headers["x-kumoba-forwarded-authorization"] = guestAuth;
+        }
+      }
       headers.authorization = `Bearer ${this.token}`;
       if (init.forwardedAuthorization !== undefined) {
         headers["x-kumoba-forwarded-authorization"] = init.forwardedAuthorization;

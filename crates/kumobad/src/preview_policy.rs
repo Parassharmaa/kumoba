@@ -4,9 +4,11 @@ pub const PREVIEW_TOKEN_HEADER: &str = "x-kumoba-preview-token";
 #[cfg(test)]
 pub const FORWARDED_AUTHORIZATION_HEADER: &str = "x-kumoba-forwarded-authorization";
 pub const BOOTSTRAP_COOKIE_NAME: &str = "kumoba_preview";
+pub const BOOTSTRAP_SECURE_COOKIE_NAME: &str = "__Host-kumoba_preview";
 pub const BOOTSTRAP_PATH: &str = "/_kumoba/auth";
 pub const BOOTSTRAP_QUERY_TOKEN: &str = "_kumoba_token";
 pub const DEFAULT_PROXY_MAX_BODY_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_PROXY_HEAD_TIMEOUT_SECONDS: u64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortProxyRoute<'a> {
@@ -170,6 +172,7 @@ pub open spec fn request_header_decision_spec(
     auth: AuthMode,
     upgrading: bool,
     in_connection_list: bool,
+    is_daemon_credential: bool,
 ) -> RequestHeaderDecision {
     if is_preview_token_header_spec(name) {
         RequestHeaderDecision::Strip
@@ -184,13 +187,17 @@ pub open spec fn request_header_decision_spec(
     {
         RequestHeaderDecision::Strip
     } else if is_authorization_header_spec(name) {
-        match auth {
-            AuthMode::BearerToken => RequestHeaderDecision::Strip,
-            AuthMode::PreviewToken | AuthMode::BootstrapCookie => {
-                if in_connection_list {
-                    RequestHeaderDecision::Strip
-                } else {
-                    RequestHeaderDecision::Forward
+        if is_daemon_credential {
+            RequestHeaderDecision::Strip
+        } else {
+            match auth {
+                AuthMode::BearerToken => RequestHeaderDecision::Strip,
+                AuthMode::PreviewToken | AuthMode::BootstrapCookie => {
+                    if in_connection_list {
+                        RequestHeaderDecision::Strip
+                    } else {
+                        RequestHeaderDecision::Forward
+                    }
                 }
             }
         }
@@ -216,13 +223,20 @@ pub fn decide_request_header(
     auth: AuthMode,
     upgrading: bool,
     in_connection_list: bool,
+    is_daemon_credential: bool,
 ) -> (r: RequestHeaderDecision)
     ensures
-        r == request_header_decision_spec(name@, auth, upgrading, in_connection_list),
+        r == request_header_decision_spec(
+            name@,
+            auth,
+            upgrading,
+            in_connection_list,
+            is_daemon_credential,
+        ),
         is_preview_token_header_spec(name@) ==> r == RequestHeaderDecision::Strip,
         is_forwarded_auth_header_spec(name@) ==> r != RequestHeaderDecision::Forward,
-        (is_authorization_header_spec(name@) && auth == AuthMode::BearerToken) ==> r
-            == RequestHeaderDecision::Strip,
+        (is_authorization_header_spec(name@) && (auth == AuthMode::BearerToken || is_daemon_credential))
+            ==> r == RequestHeaderDecision::Strip,
         is_strict_hop_by_hop_spec(name@) ==> r == RequestHeaderDecision::Strip,
         is_connection_header_spec(name@) ==> r == RequestHeaderDecision::Strip,
         is_host_header_spec(name@) ==> r == RequestHeaderDecision::Strip,
@@ -249,6 +263,9 @@ pub fn decide_request_header(
         return RequestHeaderDecision::Strip;
     }
     if eq_icase(name, b"authorization") {
+        if is_daemon_credential {
+            return RequestHeaderDecision::Strip;
+        }
         return match auth {
             AuthMode::BearerToken => RequestHeaderDecision::Strip,
             AuthMode::PreviewToken | AuthMode::BootstrapCookie => {
@@ -328,6 +345,7 @@ pub proof fn kumoba_credentials_never_leak_to_guest(
     auth: AuthMode,
     upgrading: bool,
     in_connection_list: bool,
+    is_daemon_credential: bool,
 )
     ensures
         is_preview_token_header_spec(name) ==> request_header_decision_spec(
@@ -335,16 +353,23 @@ pub proof fn kumoba_credentials_never_leak_to_guest(
             auth,
             upgrading,
             in_connection_list,
+            is_daemon_credential,
         ) == RequestHeaderDecision::Strip,
         is_forwarded_auth_header_spec(name) ==> request_header_decision_spec(
             name,
             auth,
             upgrading,
             in_connection_list,
+            is_daemon_credential,
         ) != RequestHeaderDecision::Forward,
-        (is_authorization_header_spec(name) && auth == AuthMode::BearerToken)
-            ==> request_header_decision_spec(name, auth, upgrading, in_connection_list)
-            == RequestHeaderDecision::Strip,
+        (is_authorization_header_spec(name) && (auth == AuthMode::BearerToken || is_daemon_credential))
+            ==> request_header_decision_spec(
+                name,
+                auth,
+                upgrading,
+                in_connection_list,
+                is_daemon_credential,
+            ) == RequestHeaderDecision::Strip,
 {
 }
 
@@ -714,10 +739,19 @@ pub open spec fn cookie_has_no_domain_attribute_spec(cookie: Seq<u8>) -> bool {
         )
 }
 
-pub open spec fn cookie_prefix_spec() -> Seq<u8> {
-    seq![
-        b'k', b'u', b'm', b'o', b'b', b'a', b'_', b'p', b'r', b'e', b'v', b'i', b'e', b'w', b'=',
-    ]
+pub open spec fn cookie_prefix_spec(secure: bool) -> Seq<u8> {
+    if secure {
+        seq![
+            b'_', b'_', b'H', b'o', b's', b't', b'-',
+            b'k', b'u', b'm', b'o', b'b', b'a', b'_', b'p', b'r', b'e', b'v', b'i', b'e', b'w',
+            b'=',
+        ]
+    } else {
+        seq![
+            b'k', b'u', b'm', b'o', b'b', b'a', b'_', b'p', b'r', b'e', b'v', b'i', b'e', b'w',
+            b'=',
+        ]
+    }
 }
 
 pub open spec fn cookie_mid_spec() -> Seq<u8> {
@@ -729,6 +763,17 @@ pub open spec fn cookie_mid_spec() -> Seq<u8> {
     ]
 }
 
+pub open spec fn httponly_attr_spec() -> Seq<u8> {
+    seq![b';', b' ', b'H', b't', b't', b'p', b'O', b'n', b'l', b'y']
+}
+
+pub open spec fn cookie_has_httponly_attribute_spec(cookie: Seq<u8>) -> bool {
+    exists|i: int|
+        0 <= i && i + httponly_attr_spec().len() <= cookie.len()
+            && #[trigger] cookie.subrange(i, i + httponly_attr_spec().len())
+                == httponly_attr_spec()
+}
+
 pub open spec fn cookie_sec_spec() -> Seq<u8> {
     seq![b';', b' ', b'S', b'e', b'c', b'u', b'r', b'e']
 }
@@ -738,7 +783,7 @@ pub open spec fn bootstrap_cookie_bytes_spec(
     max_age_digits: Seq<u8>,
     secure: bool,
 ) -> Seq<u8> {
-    let base = cookie_prefix_spec() + token + cookie_mid_spec() + max_age_digits;
+    let base = cookie_prefix_spec(secure) + token + cookie_mid_spec() + max_age_digits;
     if secure {
         base + cookie_sec_spec()
     } else {
@@ -748,6 +793,29 @@ pub open spec fn bootstrap_cookie_bytes_spec(
 
 pub open spec fn all_digits_spec(s: Seq<u8>) -> bool {
     s.len() > 0 && forall|i: int| 0 <= i < s.len() ==> is_digit_spec(s[i])
+}
+
+#[allow(clippy::len_zero, clippy::manual_range_contains)]
+pub fn is_all_digits(s: &[u8]) -> (r: bool)
+    ensures
+        r == all_digits_spec(s@),
+{
+    if s.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            i <= s@.len(),
+            forall|j: int| 0 <= j < i ==> is_digit_spec(s@[j]),
+        decreases s@.len() - i,
+    {
+        if s[i] < b'0' || s[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 pub proof fn bootstrap_cookie_is_always_host_only_and_httponly(
@@ -762,12 +830,15 @@ pub proof fn bootstrap_cookie_is_always_host_only_and_httponly(
         cookie_has_no_domain_attribute_spec(
             bootstrap_cookie_bytes_spec(token, max_age_digits, secure),
         ),
+        cookie_has_httponly_attribute_spec(
+            bootstrap_cookie_bytes_spec(token, max_age_digits, secure),
+        ),
         secure ==> bootstrap_cookie_bytes_spec(token, max_age_digits, secure).subrange(
             bootstrap_cookie_bytes_spec(token, max_age_digits, secure).len() - 8,
             bootstrap_cookie_bytes_spec(token, max_age_digits, secure).len() as int,
         ) == cookie_sec_spec(),
 {
-    let prefix = cookie_prefix_spec();
+    let prefix = cookie_prefix_spec(secure);
     let mid = cookie_mid_spec();
     let sec = cookie_sec_spec();
     let cookie = bootstrap_cookie_bytes_spec(token, max_age_digits, secure);
@@ -831,9 +902,80 @@ pub proof fn bootstrap_cookie_is_always_host_only_and_httponly(
             assert(domain_attr_prefix_spec()[0] == b'd');
         }
     };
+    let ho_start: int = (p1 + 8) as int;
+    assert(cookie.subrange(ho_start, ho_start + httponly_attr_spec().len() as int) =~= httponly_attr_spec());
     if secure {
         assert(cookie.subrange(cookie.len() - 8, cookie.len() as int) =~= sec);
     }
+}
+
+fn append_slice(out: &mut Vec<u8>, src: &[u8])
+    ensures
+        final(out)@ =~= old(out)@ + src@,
+{
+    let ghost orig = out@;
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            i <= src@.len(),
+            out@ =~= orig + src@.subrange(0, i as int),
+        decreases src@.len() - i,
+    {
+        out.push(src[i]);
+        assert(src@.subrange(0, (i + 1) as int) =~= src@.subrange(0, i as int).push(src@[i as int]));
+        i += 1;
+    }
+    assert(src@.subrange(0, src@.len() as int) =~= src@);
+}
+
+#[allow(clippy::byte_char_slices)]
+pub fn build_bootstrap_cookie_bytes(
+    token: &[u8],
+    max_age_digits: &[u8],
+    secure: bool,
+) -> (r: Vec<u8>)
+    requires
+        is_safe_cookie_token_spec(token@),
+        all_digits_spec(max_age_digits@),
+    ensures
+        r@ == bootstrap_cookie_bytes_spec(token@, max_age_digits@, secure),
+        cookie_has_no_domain_attribute_spec(r@),
+        cookie_has_httponly_attribute_spec(r@),
+{
+    let mut out: Vec<u8> = Vec::new();
+    let host_prefix: [u8; 22] = [
+        b'_', b'_', b'H', b'o', b's', b't', b'-', b'k', b'u', b'm', b'o', b'b', b'a', b'_', b'p',
+        b'r', b'e', b'v', b'i', b'e', b'w', b'=',
+    ];
+    let plain_prefix: [u8; 15] = [
+        b'k', b'u', b'm', b'o', b'b', b'a', b'_', b'p', b'r', b'e', b'v', b'i', b'e', b'w', b'=',
+    ];
+    let prefix: &[u8] = if secure {
+        &host_prefix
+    } else {
+        &plain_prefix
+    };
+    let mid: [u8; 42] = [
+        b';', b' ', b'P', b'a', b't', b'h', b'=', b'/', b';', b' ', b'H', b't', b't', b'p', b'O',
+        b'n', b'l', b'y', b';', b' ', b'S', b'a', b'm', b'e', b'S', b'i', b't', b'e', b'=', b'L',
+        b'a', b'x', b';', b' ', b'M', b'a', b'x', b'-', b'A', b'g', b'e', b'=',
+    ];
+    let sec: [u8; 8] = [b';', b' ', b'S', b'e', b'c', b'u', b'r', b'e'];
+    assert(prefix@ =~= cookie_prefix_spec(secure));
+    assert(mid@ =~= cookie_mid_spec());
+    assert(sec@ =~= cookie_sec_spec());
+    append_slice(&mut out, prefix);
+    append_slice(&mut out, token);
+    append_slice(&mut out, &mid);
+    append_slice(&mut out, max_age_digits);
+    if secure {
+        append_slice(&mut out, &sec);
+    }
+    proof {
+        assert(out@ =~= bootstrap_cookie_bytes_spec(token@, max_age_digits@, secure));
+        bootstrap_cookie_is_always_host_only_and_httponly(token@, max_age_digits@, secure);
+    }
+    out
 }
 
 pub open spec fn claims_authorize_target_spec(
@@ -905,27 +1047,10 @@ pub fn claims_authorize_target(
 
 pub fn is_bootstrap_cookie_name(name: &[u8]) -> (r: bool)
     ensures
-        r == (name@ == b"kumoba_preview"@),
+        r == (eq_icase_spec(name@, b"kumoba_preview"@)
+            || eq_icase_spec(name@, b"__Host-kumoba_preview"@)),
 {
-    if name.len() != b"kumoba_preview".len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    while i < name.len()
-        invariant
-            i <= name@.len(),
-            name@.len() == b"kumoba_preview"@.len(),
-            forall|j: int| 0 <= j < i ==> name@[j] == b"kumoba_preview"@[j],
-        decreases name@.len() - i,
-    {
-        if name[i] != b"kumoba_preview"[i] {
-            assert(name@[i as int] != b"kumoba_preview"@[i as int]);
-            return false;
-        }
-        i += 1;
-    }
-    assert(name@ =~= b"kumoba_preview"@);
-    true
+    eq_icase(name, b"kumoba_preview") || eq_icase(name, b"__Host-kumoba_preview")
 }
 
 } // verus!
@@ -1054,21 +1179,25 @@ pub fn parse_fleet_wildcard_host(
 }
 
 /// Format a strictly host-only bootstrap `Set-Cookie` header value (never includes `Domain=`).
+/// Built directly by the Verus-verified `build_bootstrap_cookie_bytes` function.
 pub fn format_bootstrap_cookie(token: &str, max_age_seconds: u64, secure: bool) -> Option<String> {
     if !is_safe_cookie_token(token.as_bytes()) {
         return None;
     }
-    let mut cookie = format!(
-        "{BOOTSTRAP_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_seconds}"
-    );
-    if secure {
-        cookie.push_str("; Secure");
+    let max_age = max_age_seconds.to_string();
+    if !is_all_digits(max_age.as_bytes()) {
+        return None;
     }
-    Some(cookie)
+    let bytes = build_bootstrap_cookie_bytes(token.as_bytes(), max_age.as_bytes(), secure);
+    String::from_utf8(bytes).ok()
 }
 
-/// Extract the value of the `kumoba_preview` cookie from incoming `Cookie` headers.
-pub fn extract_bootstrap_cookie(headers: &hyper::HeaderMap) -> Option<String> {
+/// Extract all candidate values of `__Host-kumoba_preview` and `kumoba_preview` cookies from
+/// incoming `Cookie` headers, prioritizing `__Host-kumoba_preview` first so a tossed non-host
+/// cookie cannot shadow a valid secure bootstrap cookie.
+pub fn extract_bootstrap_cookies(headers: &hyper::HeaderMap) -> Vec<String> {
+    let mut host_prefixed = Vec::new();
+    let mut plain = Vec::new();
     for value in headers.get_all(hyper::header::COOKIE) {
         let Ok(text) = value.to_str() else {
             continue;
@@ -1077,19 +1206,119 @@ pub fn extract_bootstrap_cookie(headers: &hyper::HeaderMap) -> Option<String> {
             let Some((name, val)) = pair.trim().split_once('=') else {
                 continue;
             };
-            if is_bootstrap_cookie_name(name.trim().as_bytes()) {
-                let val = val.trim();
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
+            let trimmed_name = name.trim();
+            let val = val.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if trimmed_name.eq_ignore_ascii_case(BOOTSTRAP_SECURE_COOKIE_NAME) {
+                host_prefixed.push(val.to_string());
+            } else if trimmed_name.eq_ignore_ascii_case(BOOTSTRAP_COOKIE_NAME) {
+                plain.push(val.to_string());
             }
         }
     }
-    None
+    host_prefixed.extend(plain);
+    host_prefixed
 }
 
-/// Remove only the `kumoba_preview` cookie from a `Cookie` header value, preserving all other
-/// application cookies intact. Returns `None` if no cookies remain.
+/// Sanitize a guest `Set-Cookie` header value on wildcard preview origins:
+/// - Drops any cookie attempting to set `kumoba_preview` or `__Host-kumoba_preview`.
+/// - Strips any `Domain=...` attribute so a guest app cannot toss cookies onto sibling sandboxes.
+pub fn sanitize_guest_set_cookie(set_cookie: &str) -> Option<String> {
+    let mut parts = set_cookie.split(';');
+    let first = parts.next()?.trim();
+    let (name, _) = first.split_once('=')?;
+    if is_bootstrap_cookie_name(name.trim().as_bytes()) {
+        return None;
+    }
+    let mut out = vec![first.to_string()];
+    for attr in parts {
+        let trimmed = attr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let attr_name = trimmed.split_once('=').map_or(trimmed, |(k, _)| k).trim();
+        if attr_name.eq_ignore_ascii_case("domain") {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    Some(out.join("; "))
+}
+
+/// Returns true only for a genuine WebSocket upgrade request: `GET` with `Upgrade: websocket`
+/// and `Connection` containing the `upgrade` token (case-insensitive).
+pub fn is_websocket_upgrade_request(method: &hyper::Method, headers: &hyper::HeaderMap) -> bool {
+    if method != hyper::Method::GET {
+        return false;
+    }
+    let has_ws_upgrade = headers.get_all(hyper::header::UPGRADE).iter().any(|val| {
+        val.as_bytes().split(|&b| b == b',').any(|part| {
+            let trimmed = trim_ascii_bytes(part);
+            trimmed.eq_ignore_ascii_case(b"websocket")
+        })
+    });
+    if !has_ws_upgrade {
+        return false;
+    }
+    connection_header_tokens(headers)
+        .iter()
+        .any(|token| token == "upgrade")
+}
+
+/// Verify that an HTTP `Origin` header matches the target wildcard `Host` header (preventing
+/// cross-sandbox WebSocket hijacking and sibling-subdomain CSRF in cookie auth mode).
+pub fn origin_matches_host(origin: &str, host_header: &str, is_https: bool) -> bool {
+    let Ok(parsed) = url::Url::parse(origin.trim()) else {
+        return false;
+    };
+    let expected_scheme = if is_https { "https" } else { "http" };
+    if !parsed.scheme().eq_ignore_ascii_case(expected_scheme) {
+        return false;
+    }
+    let Some(origin_host) = parsed.host_str() else {
+        return false;
+    };
+    let default_port = if is_https { 443 } else { 80 };
+    let origin_port = parsed.port().unwrap_or(default_port);
+
+    let trimmed_host = host_header.trim();
+    if trimmed_host.is_empty() || trimmed_host.starts_with('[') {
+        return false;
+    }
+    let (req_host, req_port) = match trimmed_host.split_once(':') {
+        Some((h, p)) => {
+            let Some(port) = parse_port_str(p) else {
+                return false;
+            };
+            (h, port)
+        }
+        None => (trimmed_host, default_port),
+    };
+    origin_host.eq_ignore_ascii_case(req_host) && origin_port == req_port
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Remove only the `kumoba_preview` / `__Host-kumoba_preview` cookie from a `Cookie` header
+/// value, preserving all other application cookies intact. Returns `None` if no cookies remain.
 pub fn strip_bootstrap_cookie_value(cookie_header: &str) -> Option<String> {
     let kept: Vec<&str> = cookie_header
         .split(';')
@@ -1107,23 +1336,25 @@ pub fn strip_bootstrap_cookie_value(cookie_header: &str) -> Option<String> {
     (!kept.is_empty()).then(|| kept.join("; "))
 }
 
-/// Collect lowercased header names nominated in all `Connection` headers.
+/// Collect lowercased header names nominated in all `Connection` headers, parsing raw bytes so
+/// non-ASCII bytes in one token cannot cause sibling nominated headers to skip stripping.
 pub fn connection_header_tokens(headers: &hyper::HeaderMap) -> Vec<String> {
     let mut tokens = Vec::new();
     for value in headers.get_all(hyper::header::CONNECTION) {
-        if let Ok(text) = value.to_str() {
-            for part in text.split(',') {
-                let token = part.trim();
-                if !token.is_empty() {
-                    tokens.push(token.to_ascii_lowercase());
-                }
+        for part in value.as_bytes().split(|&b| b == b',') {
+            let trimmed = trim_ascii_bytes(part);
+            if !trimmed.is_empty()
+                && let Ok(text) = std::str::from_utf8(trimmed)
+            {
+                tokens.push(text.to_ascii_lowercase());
             }
         }
     }
     tokens
 }
 
-/// Validate a relative redirect path for bootstrap redirects (prevents open redirects).
+/// Validate a relative redirect path for bootstrap redirects (prevents open redirects including
+/// protocol-relative `//evil` and backslash `/\evil`).
 pub fn safe_relative_redirect(next: Option<&str>) -> String {
     match next {
         Some(path)
@@ -1157,6 +1388,25 @@ pub fn parse_proxy_max_body_bytes(raw: Option<std::ffi::OsString>) -> Result<u64
     })
 }
 
+/// Parse `KUMOBAD_PROXY_HEAD_TIMEOUT_SECONDS` (`0` means unlimited, default 60 s).
+pub fn parse_proxy_head_timeout_seconds(raw: Option<std::ffi::OsString>) -> Result<u64, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_PROXY_HEAD_TIMEOUT_SECONDS);
+    };
+    let text = raw
+        .into_string()
+        .map_err(|_| "KUMOBAD_PROXY_HEAD_TIMEOUT_SECONDS must be UTF-8".to_string())?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_PROXY_HEAD_TIMEOUT_SECONDS);
+    }
+    trimmed.parse::<u64>().map_err(|_| {
+        format!(
+            "KUMOBAD_PROXY_HEAD_TIMEOUT_SECONDS must be a non-negative number of seconds (0 for unlimited), not {trimmed:?}"
+        )
+    })
+}
+
 /// Build the wildcard origin URL (`scheme://label.wildcard_domain[:port]`) from the configured
 /// preview base URL and wildcard domain.
 pub fn wildcard_origin(preview_url: Option<&str>, wildcard_domain: &str, label: &str) -> String {
@@ -1173,10 +1423,11 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn request_header_decisions_strip_credentials_and_hop_by_hop_while_preserving_app_headers() {
         // Bearer mode: daemon Authorization is stripped, X-Kumoba-Forwarded-Authorization promoted
         assert_eq!(
-            decide_request_header(b"Authorization", AuthMode::BearerToken, false, false),
+            decide_request_header(b"Authorization", AuthMode::BearerToken, false, false, true),
             RequestHeaderDecision::Strip
         );
         assert_eq!(
@@ -1184,7 +1435,8 @@ mod tests {
                 b"X-Kumoba-Forwarded-Authorization",
                 AuthMode::BearerToken,
                 false,
-                false
+                false,
+                false,
             ),
             RequestHeaderDecision::PromoteToAuthorization
         );
@@ -1193,22 +1445,44 @@ mod tests {
                 b"X-Kumoba-Preview-Token",
                 AuthMode::BearerToken,
                 false,
-                false
+                false,
+                false,
             ),
             RequestHeaderDecision::Strip
         );
 
-        // PreviewToken mode: Authorization passes untouched, both kumoba headers stripped
+        // PreviewToken mode: app Authorization passes untouched, daemon Authorization is ALWAYS stripped
         assert_eq!(
-            decide_request_header(b"Authorization", AuthMode::PreviewToken, false, false),
+            decide_request_header(
+                b"Authorization",
+                AuthMode::PreviewToken,
+                false,
+                false,
+                false
+            ),
             RequestHeaderDecision::Forward
+        );
+        assert_eq!(
+            decide_request_header(b"Authorization", AuthMode::PreviewToken, false, false, true),
+            RequestHeaderDecision::Strip
+        );
+        assert_eq!(
+            decide_request_header(
+                b"Authorization",
+                AuthMode::BootstrapCookie,
+                false,
+                false,
+                true
+            ),
+            RequestHeaderDecision::Strip
         );
         assert_eq!(
             decide_request_header(
                 b"X-Kumoba-Preview-Token",
                 AuthMode::PreviewToken,
                 true,
-                false
+                false,
+                false,
             ),
             RequestHeaderDecision::Strip
         );
@@ -1217,7 +1491,8 @@ mod tests {
                 b"X-Kumoba-Forwarded-Authorization",
                 AuthMode::PreviewToken,
                 false,
-                false
+                false,
+                false,
             ),
             RequestHeaderDecision::Strip
         );
@@ -1234,7 +1509,7 @@ mod tests {
             b"Content-Type",
         ] {
             assert_eq!(
-                decide_request_header(header, AuthMode::BearerToken, false, false),
+                decide_request_header(header, AuthMode::BearerToken, false, false, false),
                 RequestHeaderDecision::Forward,
                 "{:?}",
                 String::from_utf8_lossy(header)
@@ -1243,19 +1518,31 @@ mod tests {
 
         // Hop-by-hop stripped, except Upgrade + Sec-WebSocket-* during upgrade
         assert_eq!(
-            decide_request_header(b"Upgrade", AuthMode::BearerToken, false, false),
+            decide_request_header(b"Upgrade", AuthMode::BearerToken, false, false, false),
             RequestHeaderDecision::Strip
         );
         assert_eq!(
-            decide_request_header(b"Upgrade", AuthMode::BearerToken, true, true),
+            decide_request_header(b"Upgrade", AuthMode::BearerToken, true, true, false),
             RequestHeaderDecision::Forward
         );
         assert_eq!(
-            decide_request_header(b"Sec-WebSocket-Key", AuthMode::BearerToken, true, true),
+            decide_request_header(
+                b"Sec-WebSocket-Key",
+                AuthMode::BearerToken,
+                true,
+                true,
+                false
+            ),
             RequestHeaderDecision::Forward
         );
         assert_eq!(
-            decide_request_header(b"X-Connection-Listed", AuthMode::BearerToken, false, true),
+            decide_request_header(
+                b"X-Connection-Listed",
+                AuthMode::BearerToken,
+                false,
+                true,
+                false
+            ),
             RequestHeaderDecision::Strip
         );
     }
@@ -1305,18 +1592,37 @@ mod tests {
 
     #[test]
     fn bootstrap_cookie_is_host_only_and_strips_cleanly_from_app_cookies() {
-        let cookie = format_bootstrap_cookie("abc.def_123-xyz", 600, true).unwrap();
+        let secure_cookie = format_bootstrap_cookie("abc.def_123-xyz", 600, true).unwrap();
         assert_eq!(
-            cookie,
-            "kumoba_preview=abc.def_123-xyz; Path=/; HttpOnly; SameSite=Lax; Max-Age=600; Secure"
+            secure_cookie,
+            "__Host-kumoba_preview=abc.def_123-xyz; Path=/; HttpOnly; SameSite=Lax; Max-Age=600; Secure"
         );
-        assert!(!cookie.to_ascii_lowercase().contains("domain="));
+        let plain_cookie = format_bootstrap_cookie("abc.def_123-xyz", 600, false).unwrap();
+        assert_eq!(
+            plain_cookie,
+            "kumoba_preview=abc.def_123-xyz; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"
+        );
+        assert!(!secure_cookie.to_ascii_lowercase().contains("domain="));
         assert!(format_bootstrap_cookie("bad; Domain=.example.com", 600, true).is_none());
 
         assert_eq!(
-            strip_bootstrap_cookie_value("session=abc; kumoba_preview=tok.sig; csrf=xyz"),
+            strip_bootstrap_cookie_value(
+                "session=abc; __Host-kumoba_preview=tok.sig; kumoba_preview=old.sig; csrf=xyz"
+            ),
             Some("session=abc; csrf=xyz".into())
         );
         assert_eq!(strip_bootstrap_cookie_value("kumoba_preview=tok.sig"), None);
+        assert_eq!(
+            sanitize_guest_set_cookie("app_sid=111; Domain=preview.example.com; Path=/; HttpOnly"),
+            Some("app_sid=111; Path=/; HttpOnly".into())
+        );
+        assert_eq!(
+            sanitize_guest_set_cookie("kumoba_preview=evil; Domain=preview.example.com; Path=/"),
+            None
+        );
+        assert_eq!(
+            sanitize_guest_set_cookie("__Host-kumoba_preview=evil; Path=/; Secure"),
+            None
+        );
     }
 }

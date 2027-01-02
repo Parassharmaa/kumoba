@@ -935,6 +935,11 @@ impl Service {
         self.config.proxy_max_body_bytes
     }
 
+    pub fn proxy_head_timeout(&self) -> Option<Duration> {
+        let secs = self.config.proxy_head_timeout_seconds;
+        (secs > 0).then(|| Duration::from_secs(secs))
+    }
+
     pub fn state_dir(&self) -> &std::path::Path {
         &self.config.state_dir
     }

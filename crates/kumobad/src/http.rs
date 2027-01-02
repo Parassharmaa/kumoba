@@ -3,7 +3,7 @@ mod desktop;
 mod exec;
 mod files;
 mod pair;
-mod port_proxy;
+pub(crate) mod port_proxy;
 mod preview;
 #[cfg(test)]
 mod tests;
@@ -289,6 +289,7 @@ impl crate::listen::Handler for Api {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn handle(
     request: Request<Incoming>,
     service: Arc<Service>,
@@ -309,15 +310,9 @@ pub async fn handle(
         };
         return Ok(closing(pair::pair(request, service, tokens, peer).await));
     }
-    if request.uri().path() == "/healthz" {
-        return Ok(closing(json_bytes_response(
-            200,
-            Bytes::from_static(b"{\"ok\":true}"),
-        )));
-    }
     if listener == Listener::Browser && port_proxy::is_wildcard_browser_request(&request, &service)
     {
-        return Ok(port_proxy::handle_browser_preview(request, service)
+        return Ok(port_proxy::handle_browser_preview(request, service, &tokens)
             .await
             .unwrap_or_else(|| {
                 closing(json_response(
@@ -325,6 +320,28 @@ pub async fn handle(
                     json!({"error": "not_found", "message": "this listener serves previews only"}),
                 ))
             }));
+    }
+    if listener == Listener::Browser
+        && request
+            .headers()
+            .contains_key(crate::preview_policy::PREVIEW_TOKEN_HEADER)
+        && !request.uri().path().starts_with("/v1/preview/")
+        && !request.uri().path().starts_with("/v1/dashboard/")
+    {
+        return Ok(port_proxy::handle_browser_preview(request, service, &tokens)
+            .await
+            .unwrap_or_else(|| {
+                closing(json_response(
+                    404,
+                    json!({"error": "not_found", "message": "this listener serves previews only"}),
+                ))
+            }));
+    }
+    if request.uri().path() == "/healthz" {
+        return Ok(closing(json_bytes_response(
+            200,
+            Bytes::from_static(b"{\"ok\":true}"),
+        )));
     }
     if request.uri().path().starts_with("/v1/preview/") {
         let response = preview::preview(request, service, listener == Listener::Browser)
@@ -346,7 +363,8 @@ pub async fn handle(
         ));
     }
     if listener == Listener::Browser {
-        if let Some(response) = port_proxy::handle_browser_preview(request, service).await {
+        if let Some(response) = port_proxy::handle_browser_preview(request, service, &tokens).await
+        {
             return Ok(response);
         }
         return Ok(closing(json_response(
@@ -359,6 +377,11 @@ pub async fn handle(
     }
     if !authorized(&request, &tokens) {
         return Ok(closing(json_response(401, unauthorized_body())));
+    }
+    if request.uri().path() == "/v1/preview-verify" {
+        return Ok(port_proxy::handle_preview_verify(request, service)
+            .await
+            .unwrap_or_else(error_response));
     }
     if listener == Listener::SecureApi && request.uri().path().starts_with(transfer::PREFIX) {
         return Ok(transfer::handle(service, request, &tokens)
@@ -795,7 +818,7 @@ async fn dispatch_sandbox(
             Ok(json_response(200, json!({"mountedEnvVars": mounted})))
         }
         Operation::Expose => handle_expose(request, &service, id).await,
-        Operation::PortProxy => unreachable!("port proxy is handled before catalog routing"),
+        Operation::PortProxy => Err(ApiError::Status(404, "route not found".into())),
         operation @ (Operation::BrowserTabs
         | Operation::BrowserOpen
         | Operation::BrowserActivate

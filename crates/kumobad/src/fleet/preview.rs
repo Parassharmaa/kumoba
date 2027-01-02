@@ -226,6 +226,8 @@ pub async fn forward_header_preview(
         return Some(Err(ApiError::Status(500, "invalid host authority".into())));
     };
     let headers = request.headers_mut();
+    super::route::strip_fleet_auth_and_bootstrap_cookies(headers, &fleet.tokens);
+    super::route::preserve_forwarded_host_and_proto(headers, fleet.preview_is_https());
     headers.insert(
         hyper::header::HeaderName::from_static(crate::preview_policy::PREVIEW_TOKEN_HEADER),
         token_header,
@@ -233,7 +235,9 @@ pub async fn forward_header_preview(
     headers.remove(hyper::header::TRANSFER_ENCODING);
     headers.insert(hyper::header::HOST, host_header);
 
-    let client = hyper::upgrade::on(&mut request);
+    let client =
+        crate::preview_policy::is_websocket_upgrade_request(request.method(), request.headers())
+            .then(|| hyper::upgrade::on(&mut request));
     let mut sender = match preview.connect().await {
         Ok(sender) => sender,
         Err(why) => return Some(Err(upstream::unavailable(&host_id, &why))),
@@ -242,18 +246,74 @@ pub async fn forward_header_preview(
         Ok(response) => response,
         Err(error) => return Some(Err(upstream::unavailable(&host_id, &error.to_string()))),
     };
-    Some(Ok(upstream::splice(response, client)))
+    if let Some(client) = client {
+        return Some(Ok(upstream::splice(response, client)));
+    }
+    Some(Ok(upstream::respond(response)))
 }
 
-fn unverified_token_claims(token: &str) -> Option<crate::preview::PreviewClaims> {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    let (payload, _sig) = token.split_once('.')?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    serde_json::from_slice(&bytes).ok()
+async fn verify_token_on_host(
+    fleet: &Arc<Fleet>,
+    token: &str,
+    target: &crate::preview_policy::FleetWildcardTarget,
+) -> ApiResult<u64> {
+    let host = fleet.registry.host(&target.host_id).ok_or_else(not_found)?;
+    if host.status().identity_refused.is_some() {
+        return Err(not_found());
+    }
+    let upstream = host.upstream(fleet.unhealthy_after)?;
+    let payload = serde_json::json!({
+        "token": token,
+        "sandboxId": target.sandbox_id,
+        "port": target.port,
+    });
+    let (status, body) = host
+        .guard(
+            fleet.unhealthy_after,
+            upstream.json(
+                hyper::Method::POST,
+                "/v1/preview-verify",
+                Some(&payload),
+                std::time::Duration::from_secs(10),
+            ),
+        )
+        .await?;
+    if status != 200 {
+        let message = body["message"]
+            .as_str()
+            .unwrap_or("preview token is invalid or expired")
+            .to_string();
+        return Err(ApiError::Status(status, message));
+    }
+    let exp_ms = body["expMs"].as_u64().ok_or_else(|| {
+        ApiError::Status(502, "host preview verify response missing expMs".into())
+    })?;
+    Ok(exp_ms.saturating_sub(crate::service::now_ms()) / 1000)
+}
+
+fn sanitize_wildcard_response_cookies(response: &mut Response<Body>) {
+    if !response.headers().contains_key(hyper::header::SET_COOKIE) {
+        return;
+    }
+    let sanitized: Vec<hyper::header::HeaderValue> = response
+        .headers()
+        .get_all(hyper::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(crate::preview_policy::sanitize_guest_set_cookie)
+        .filter_map(|s| hyper::header::HeaderValue::from_str(&s).ok())
+        .collect();
+    response.headers_mut().remove(hyper::header::SET_COOKIE);
+    for val in sanitized {
+        response
+            .headers_mut()
+            .append(hyper::header::SET_COOKIE, val);
+    }
 }
 
 /// Forward a wildcard subdomain request (`<port>-<sandboxId>.<hostId>.<wildcard_domain>`)
 /// on the fleet's browser preview listener to the target host's port proxy endpoint.
+#[allow(clippy::too_many_lines)]
 pub async fn forward_wildcard(
     fleet: &Arc<Fleet>,
     mut request: Request<Incoming>,
@@ -262,14 +322,15 @@ pub async fn forward_wildcard(
     let host_header = request
         .headers()
         .get(hyper::header::HOST)
-        .and_then(|value| value.to_str().ok())?;
-    let target = crate::preview_policy::parse_fleet_wildcard_host(host_header, &domain)?;
+        .and_then(|value| value.to_str().ok())?
+        .to_string();
+    let target = crate::preview_policy::parse_fleet_wildcard_host(&host_header, &domain)?;
 
     // Bootstrap endpoint (`/_kumoba/auth`) or query handoff (`?_kumoba_token=<tok>`).
     if request.uri().path() == crate::preview_policy::BOOTSTRAP_PATH
         && matches!(*request.method(), hyper::Method::GET | hyper::Method::POST)
     {
-        return Some(handle_fleet_wildcard_bootstrap(&request, fleet, &target));
+        return Some(handle_fleet_wildcard_bootstrap(&request, fleet, &target).await);
     }
     if request.method() == hyper::Method::GET
         && let Some(query) = request.uri().query()
@@ -277,16 +338,19 @@ pub async fn forward_wildcard(
             .find(|(key, _)| key == crate::preview_policy::BOOTSTRAP_QUERY_TOKEN)
             .map(|(_, value)| value.into_owned())
     {
-        return Some(handle_fleet_wildcard_query_handoff(
-            request.uri().path(),
-            query,
-            &token,
-            fleet,
-            &target,
-        ));
+        return Some(
+            handle_fleet_wildcard_query_handoff(
+                request.uri().path(),
+                query,
+                &token,
+                fleet,
+                &target,
+            )
+            .await,
+        );
     }
 
-    // Authenticate via `X-Kumoba-Preview-Token` header or `kumoba_preview` cookie.
+    // Authenticate via `X-Kumoba-Preview-Token` header or bootstrap cookie.
     // The downstream host cryptographically verifies the HMAC signature against its own preview key.
     let token = if let Some(val) = request
         .headers()
@@ -301,29 +365,63 @@ pub async fn forward_wildcard(
                 )));
             }
         }
-    } else if let Some(cookie_token) =
-        crate::preview_policy::extract_bootstrap_cookie(request.headers())
-    {
-        // Strip only `kumoba_preview` from Cookie headers before forwarding app cookies.
-        let filtered: Vec<hyper::header::HeaderValue> = request
-            .headers()
-            .get_all(hyper::header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .filter_map(crate::preview_policy::strip_bootstrap_cookie_value)
-            .filter_map(|s| hyper::header::HeaderValue::from_str(&s).ok())
-            .collect();
-        request.headers_mut().remove(hyper::header::COOKIE);
-        for val in filtered {
-            request.headers_mut().append(hyper::header::COOKIE, val);
-        }
-        cookie_token
     } else {
-        return Some(Err(ApiError::Status(
-            403,
-            "preview token header or bootstrap cookie is required".into(),
-        )));
+        let candidates = crate::preview_policy::extract_bootstrap_cookies(request.headers());
+        if candidates.is_empty() {
+            return Some(Err(ApiError::Status(
+                403,
+                "preview token header or bootstrap cookie is required".into(),
+            )));
+        }
+        let needs_origin_check = crate::preview_policy::is_websocket_upgrade_request(
+            request.method(),
+            request.headers(),
+        ) || !request.method().is_safe();
+        if needs_origin_check {
+            let origin_ok = request
+                .headers()
+                .get(hyper::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|origin| {
+                    crate::preview_policy::origin_matches_host(
+                        origin,
+                        &host_header,
+                        fleet.preview_is_https(),
+                    )
+                });
+            if !origin_ok {
+                return Some(Err(ApiError::Status(
+                    403,
+                    "cross-origin cookie request on preview origin is forbidden".into(),
+                )));
+            }
+        }
+        if candidates.len() == 1 {
+            candidates.into_iter().next().unwrap()
+        } else {
+            let mut matched = None;
+            let mut last_err = ApiError::Status(403, "preview token is invalid or expired".into());
+            for cand in candidates {
+                match verify_token_on_host(fleet, &cand, &target).await {
+                    Ok(_) => {
+                        matched = Some(cand);
+                        break;
+                    }
+                    Err(err) => last_err = err,
+                }
+            }
+            match matched {
+                Some(tok) => tok,
+                None => return Some(Err(last_err)),
+            }
+        }
     };
+
+    super::route::strip_fleet_auth_and_bootstrap_cookies(request.headers_mut(), &fleet.tokens);
+    super::route::preserve_forwarded_host_and_proto(
+        request.headers_mut(),
+        fleet.preview_is_https(),
+    );
 
     let Ok(token_header) = hyper::header::HeaderValue::from_str(&token) else {
         return Some(Err(ApiError::Status(
@@ -336,7 +434,7 @@ pub async fn forward_wildcard(
         token_header,
     );
 
-    let guest_path = request.uri().path().trim_start_matches('/');
+    let guest_path = request.uri().path().strip_prefix('/').unwrap_or("");
     let proxy_path = if guest_path.is_empty() {
         format!(
             "/v1/sandboxes/{}/ports/{}/proxy",
@@ -358,37 +456,17 @@ pub async fn forward_wildcard(
     };
     *request.uri_mut() = parsed_uri;
 
-    Some(super::route::forward_host_port_proxy(fleet, &target.host_id, request, false).await)
-}
-
-fn check_bootstrap_token_shape(
-    token: &str,
-    target: &crate::preview_policy::FleetWildcardTarget,
-) -> ApiResult<u64> {
-    let now = crate::service::now_ms();
-    let claims = unverified_token_claims(token)
-        .ok_or_else(|| ApiError::Status(403, "preview token is invalid or expired".into()))?;
-    if !crate::preview_policy::claims_authorize_target(
-        claims.sandbox_id.as_bytes(),
-        claims.port,
-        claims.exp_ms,
-        claims.access == crate::preview::Access::Control,
-        claims.host_view,
-        target.sandbox_id.as_bytes(),
-        target.port,
-        now,
-    ) {
-        return Err(ApiError::Status(
-            403,
-            "preview token does not authorize this sandbox and port".into(),
-        ));
+    let mut result =
+        super::route::forward_host_port_proxy(fleet, &target.host_id, request, false).await;
+    if let Ok(ref mut response) = result {
+        sanitize_wildcard_response_cookies(response);
     }
-    Ok(claims.exp_ms.saturating_sub(now) / 1000)
+    Some(result)
 }
 
-fn handle_fleet_wildcard_bootstrap(
+async fn handle_fleet_wildcard_bootstrap(
     request: &Request<Incoming>,
-    fleet: &Fleet,
+    fleet: &Arc<Fleet>,
     target: &crate::preview_policy::FleetWildcardTarget,
 ) -> ApiResult<Response<Body>> {
     let params = crate::http::query(request);
@@ -403,7 +481,7 @@ fn handle_fleet_wildcard_bootstrap(
         None => crate::http::optional_param(&params, "token")
             .ok_or_else(|| ApiError::Status(403, "preview token is required".into()))?,
     };
-    let max_age = check_bootstrap_token_shape(&token, target)?;
+    let max_age = verify_token_on_host(fleet, &token, target).await?;
     let cookie =
         crate::preview_policy::format_bootstrap_cookie(&token, max_age, fleet.preview_is_https())
             .ok_or_else(|| ApiError::Status(403, "preview token format is invalid".into()))?;
@@ -438,14 +516,14 @@ fn handle_fleet_wildcard_bootstrap(
         .map_err(|error| ApiError::Status(500, error.to_string()))
 }
 
-fn handle_fleet_wildcard_query_handoff(
+async fn handle_fleet_wildcard_query_handoff(
     path: &str,
     query: &str,
     token: &str,
-    fleet: &Fleet,
+    fleet: &Arc<Fleet>,
     target: &crate::preview_policy::FleetWildcardTarget,
 ) -> ApiResult<Response<Body>> {
-    let max_age = check_bootstrap_token_shape(token, target)?;
+    let max_age = verify_token_on_host(fleet, token, target).await?;
     let cookie =
         crate::preview_policy::format_bootstrap_cookie(token, max_age, fleet.preview_is_https())
             .ok_or_else(|| ApiError::Status(403, "preview token format is invalid".into()))?;
@@ -453,7 +531,7 @@ fn handle_fleet_wildcard_query_handoff(
         .filter(|(k, _)| k != crate::preview_policy::BOOTSTRAP_QUERY_TOKEN)
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    let location = if kept.is_empty() {
+    let raw_location = if kept.is_empty() {
         path.to_string()
     } else {
         let mut ser = url::form_urlencoded::Serializer::new(String::new());
@@ -462,6 +540,7 @@ fn handle_fleet_wildcard_query_handoff(
         }
         format!("{path}?{}", ser.finish())
     };
+    let location = crate::preview_policy::safe_relative_redirect(Some(&raw_location));
     Response::builder()
         .status(302)
         .header(hyper::header::LOCATION, location)

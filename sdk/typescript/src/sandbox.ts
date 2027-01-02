@@ -255,6 +255,11 @@ export class Sandbox implements AsyncDisposable {
     return this.context.api.portProxyPath(this.id, port, path);
   }
 
+  /** Alias for {@link proxyPath}. */
+  portProxyPath(port: number, path = "/"): string {
+    return this.proxyPath(port, path);
+  }
+
   /**
    * Send an HTTP/1.1 request to a TCP port listening inside the sandbox via kumobad's
    * header-authenticated port proxy (`/v1/sandboxes/{id}/ports/{port}/proxy[/{*path}]`).
@@ -277,6 +282,11 @@ export class Sandbox implements AsyncDisposable {
       text,
       json,
     };
+  }
+
+  /** Alias for {@link proxy}. */
+  async portProxy(port: number, options: ProxyOptions = {}): Promise<ProxyResponse> {
+    return this.proxy(port, options);
   }
 
   private link(preview: {

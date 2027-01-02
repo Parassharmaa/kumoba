@@ -508,6 +508,7 @@ impl Daemon {
             prune_stopped_on_disk_pressure_ms: None,
             proxy_policy: kumoba::ProxyPolicyHandle::default(),
             proxy_max_body_bytes: crate::preview_policy::DEFAULT_PROXY_MAX_BODY_BYTES,
+            proxy_head_timeout_seconds: crate::preview_policy::DEFAULT_PROXY_HEAD_TIMEOUT_SECONDS,
         };
         tune(&mut config);
         Service::open(

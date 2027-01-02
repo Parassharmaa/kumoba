@@ -38,14 +38,16 @@ curl -H "X-Kumoba-Preview-Token: $preview_token" \
      "http://127.0.0.1:7788/v1/sandboxes/$id/ports/8000/proxy/api/status"
 ```
 
-Request and response bodies stream over HTTP/1.1 (configurable up to `KUMOBAD_PROXY_MAX_BODY_BYTES`, 256 MiB by default) and WebSocket upgrades work bidirectionally.
+Request and response bodies stream over HTTP/1.1 (configurable up to `KUMOBAD_PROXY_MAX_BODY_BYTES`, 256 MiB by default; post-upload response head timeout configurable via `KUMOBAD_PROXY_HEAD_TIMEOUT_SECONDS`, 60 s by default) and WebSocket upgrades work bidirectionally.
+
+On a `kumobad fleet` preview listener, direct header-authenticated root requests (without a wildcard subdomain) pass `X-Kumoba-Preview-Token: <hostId>/<token>` so the fleet can route to the owning host.
 
 ## Wildcard subdomain and cookie mode for root-relative SPAs
 
 To run full-stack SPAs (such as Penpot, GitLab, or Next.js) at `/` on the preview listener without tokens in URLs:
 
-1. Point `*.preview.example.com` at the preview listener and set `KUMOBAD_PREVIEW_WILDCARD_DOMAIN=preview.example.com`.
+1. Point `*.preview.example.com` at the preview listener and set `KUMOBAD_PREVIEW_WILDCARD_DOMAIN=preview.example.com` (or `KUMOBA_FLEET_PREVIEW_WILDCARD_DOMAIN` on a fleet). For full browser site-isolation between sibling sandboxes, register the wildcard domain on the [Public Suffix List](https://publicsuffix.org/); kumobad also strips `Domain=` attributes from guest `Set-Cookie` headers, uses `__Host-kumoba_preview` over HTTPS, and enforces same-origin checks on cookie-authenticated WebSockets and unsafe HTTP methods.
 2. Call `POST /v1/sandboxes/$id/preview` (`kumoba expose`), which returns `token`, `wildcardUrl` (`https://8000-$id.preview.example.com/`), and `bootstrapUrl`.
-3. For browsers, open `bootstrapUrl` (or pass `X-Kumoba-Preview-Token` via Playwright/CDP `extraHTTPHeaders`). `bootstrapUrl` sets a strictly host-only `HttpOnly; SameSite=Lax` cookie (`Secure` over HTTPS, never scoped to `.preview.example.com`) and redirects cleanly to `/`, stripping the token from the URL.
+3. For browsers and Playwright/CDP automation, open `bootstrapUrl` once (avoid setting `X-Kumoba-Preview-Token` via global `extraHTTPHeaders`, which browsers also send to third-party origins). `bootstrapUrl` sets a strictly host-only `HttpOnly; SameSite=Lax` cookie (`__Host-kumoba_preview` + `Secure` over HTTPS, never scoped to `.preview.example.com`) and redirects cleanly to `/`, stripping the token from the URL.
 
 To share links beyond your machine, put a reverse proxy in front of the preview listener and set `KUMOBAD_PREVIEW_URL` to its public address. See [Running as a service](/service).

@@ -730,6 +730,7 @@ pub struct ServiceConfig {
     pub prune_stopped_on_disk_pressure_ms: Option<u64>,
     pub proxy_policy: kumoba::ProxyPolicyHandle,
     pub proxy_max_body_bytes: u64,
+    pub proxy_head_timeout_seconds: u64,
 }
 
 #[derive(Clone, Default)]

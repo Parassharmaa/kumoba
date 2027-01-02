@@ -25,29 +25,55 @@ use std::{
     time::Duration,
 };
 
-const PROXY_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const PROXY_RESUME_TIMEOUT: Duration = Duration::from_secs(30);
 const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-struct CappedBody<B> {
+struct UploadBody<B> {
     inner: B,
+    max_bytes: Option<u64>,
     remaining: u64,
     exceeded: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    idle: Pin<Box<tokio::time::Sleep>>,
+    finished: Arc<AtomicBool>,
+    done: Arc<tokio::sync::Notify>,
 }
 
-impl<B> CappedBody<B> {
-    fn new(inner: B, max_bytes: u64, exceeded: Arc<AtomicBool>) -> Self {
+impl<B: hyper::body::Body> UploadBody<B> {
+    fn new(
+        inner: B,
+        max_bytes: u64,
+        exceeded: Arc<AtomicBool>,
+        timed_out: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+        done: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        if inner.is_end_stream() {
+            finished.store(true, Ordering::Release);
+            done.notify_waiters();
+        }
         Self {
             inner,
+            max_bytes: (max_bytes > 0).then_some(max_bytes),
             remaining: max_bytes,
             exceeded,
+            timed_out,
+            idle: Box::pin(tokio::time::sleep(PROXY_IDLE_TIMEOUT)),
+            finished,
+            done,
+        }
+    }
+
+    fn mark_done(&self) {
+        if !self.finished.swap(true, Ordering::AcqRel) {
+            self.done.notify_waiters();
         }
     }
 }
 
-impl<B> hyper::body::Body for CappedBody<B>
+impl<B> hyper::body::Body for UploadBody<B>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: Into<BoxError>,
@@ -61,19 +87,44 @@ where
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
+            Poll::Pending => match this.idle.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    this.timed_out.store(true, Ordering::Release);
+                    this.mark_done();
+                    Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "proxy request body upload timed out",
+                    )))))
+                }
+                Poll::Pending => Poll::Pending,
+            },
+            Poll::Ready(None) => {
+                this.mark_done();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.mark_done();
+                Poll::Ready(Some(Err(error.into())))
+            }
             Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
+                this.idle
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + PROXY_IDLE_TIMEOUT);
+                if this.max_bytes.is_some()
+                    && let Some(data) = frame.data_ref()
+                {
                     let len = data.len() as u64;
                     if len > this.remaining {
                         this.exceeded.store(true, Ordering::Release);
+                        this.mark_done();
                         return Poll::Ready(Some(Err(Box::new(std::io::Error::other(
                             "proxy request body too large",
                         )))));
                     }
                     this.remaining -= len;
+                }
+                if this.inner.is_end_stream() {
+                    this.mark_done();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -149,12 +200,29 @@ fn declared_content_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|text| text.trim().parse::<u64>().ok())
 }
 
+pub(crate) fn is_daemon_auth_header(value: &HeaderValue, tokens: &crate::tokens::Tokens) -> bool {
+    let Ok(text) = value.to_str() else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if tokens.accepts(trimmed.as_bytes()) {
+        return true;
+    }
+    if let Some((scheme, rest)) = trimmed.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+    {
+        return tokens.accepts(rest.trim().as_bytes());
+    }
+    false
+}
+
 fn build_guest_headers(
     incoming: &HeaderMap,
     auth: AuthMode,
     upgrading: bool,
     port: u16,
     is_https: bool,
+    tokens: &crate::tokens::Tokens,
 ) -> ApiResult<HeaderMap> {
     let conn_tokens = preview_policy::connection_header_tokens(incoming);
     let mut out = HeaderMap::with_capacity(incoming.len() + 3);
@@ -174,13 +242,23 @@ fn build_guest_headers(
         }
 
         let in_conn = conn_tokens.iter().any(|token| token == lower);
-        match preview_policy::decide_request_header(lower.as_bytes(), auth, upgrading, in_conn) {
+        let is_daemon_credential =
+            name == hyper::header::AUTHORIZATION && is_daemon_auth_header(value, tokens);
+        match preview_policy::decide_request_header(
+            lower.as_bytes(),
+            auth,
+            upgrading,
+            in_conn,
+            is_daemon_credential,
+        ) {
             RequestHeaderDecision::Strip => {}
             RequestHeaderDecision::PromoteToAuthorization => {
-                forwarded_auth = Some(value.clone());
+                if !is_daemon_auth_header(value, tokens) {
+                    forwarded_auth = Some(value.clone());
+                }
             }
             RequestHeaderDecision::Forward => {
-                if auth == AuthMode::BootstrapCookie && name == hyper::header::COOKIE {
+                if name == hyper::header::COOKIE {
                     if let Ok(text) = value.to_str()
                         && let Some(filtered) = preview_policy::strip_bootstrap_cookie_value(text)
                         && let Ok(header_val) = HeaderValue::from_str(&filtered)
@@ -218,14 +296,23 @@ fn build_guest_headers(
     Ok(out)
 }
 
-fn filter_response_headers(incoming: &HeaderMap, is_101: bool) -> HeaderMap {
+fn filter_response_headers(incoming: &HeaderMap, is_101: bool, is_wildcard: bool) -> HeaderMap {
     let conn_tokens = preview_policy::connection_header_tokens(incoming);
     let mut out = HeaderMap::with_capacity(incoming.len() + 2);
     for (name, value) in incoming {
         let lower = name.as_str();
         let in_conn = conn_tokens.iter().any(|token| token == lower);
         if preview_policy::should_forward_response_header(lower.as_bytes(), is_101, in_conn) {
-            out.append(name.clone(), value.clone());
+            if is_wildcard && name == hyper::header::SET_COOKIE {
+                if let Ok(text) = value.to_str()
+                    && let Some(sanitized) = preview_policy::sanitize_guest_set_cookie(text)
+                    && let Ok(header_val) = HeaderValue::from_str(&sanitized)
+                {
+                    out.append(hyper::header::SET_COOKIE, header_val);
+                }
+            } else {
+                out.append(name.clone(), value.clone());
+            }
         }
     }
     if !is_101 {
@@ -241,15 +328,22 @@ fn filter_response_headers(incoming: &HeaderMap, is_101: bool) -> HeaderMap {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct RelayOptions<'a> {
+    pub guest_path: &'a str,
+    pub port: u16,
+    pub auth: AuthMode,
+    pub max_body_bytes: u64,
+    pub head_timeout: Option<Duration>,
+    pub is_https: bool,
+    pub is_wildcard: bool,
+    pub tokens: &'a crate::tokens::Tokens,
+}
+
+#[allow(clippy::too_many_lines)]
 pub(super) async fn relay_port_request<B, C, F, G>(
     mut request: Request<B>,
     connect: C,
-    guest_path: &str,
-    port: u16,
-    auth: AuthMode,
-    max_body_bytes: u64,
-    is_https: bool,
+    opts: RelayOptions<'_>,
     keep: G,
 ) -> ApiResult<Response<Body>>
 where
@@ -259,35 +353,53 @@ where
     F: Future<Output = ApiResult<tokio::net::UnixStream>>,
     G: Send + Sync + Unpin + 'static,
 {
-    let upgrading = request.headers().contains_key(hyper::header::UPGRADE);
+    let upgrading =
+        preview_policy::is_websocket_upgrade_request(request.method(), request.headers());
     if !upgrading
-        && max_body_bytes > 0
+        && opts.max_body_bytes > 0
         && let Some(declared) = declared_content_length(request.headers())
-        && declared > max_body_bytes
+        && declared > opts.max_body_bytes
     {
         return Err(ApiError::Status(413, "proxy request body too large".into()));
     }
 
     let client_upgrade = upgrading.then(|| hyper::upgrade::on(&mut request));
     let target = match request.uri().query() {
-        Some(query) => format!("{guest_path}?{query}"),
-        None => guest_path.to_string(),
+        Some(query) => format!("{}?{query}", opts.guest_path),
+        None => opts.guest_path.to_string(),
     };
     let target_uri: Uri = target
         .parse()
         .map_err(|_| ApiError::bad_request("invalid proxy path"))?;
-    let guest_headers = build_guest_headers(request.headers(), auth, upgrading, port, is_https)?;
+    let guest_headers = build_guest_headers(
+        request.headers(),
+        opts.auth,
+        upgrading,
+        opts.port,
+        opts.is_https,
+        opts.tokens,
+    )?;
     let (parts, incoming_body) = request.into_parts();
 
     let body_too_large = Arc::new(AtomicBool::new(false));
+    let body_timed_out = Arc::new(AtomicBool::new(false));
+    let body_finished = Arc::new(AtomicBool::new(upgrading));
+    let body_done = Arc::new(tokio::sync::Notify::new());
     let guest_body: http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError> = if upgrading {
+        body_done.notify_waiters();
         Empty::<Bytes>::new()
             .map_err(|never| -> BoxError { match never {} })
             .boxed_unsync()
-    } else if max_body_bytes > 0 {
-        CappedBody::new(incoming_body, max_body_bytes, body_too_large.clone()).boxed_unsync()
     } else {
-        incoming_body.map_err(Into::into).boxed_unsync()
+        UploadBody::new(
+            incoming_body,
+            opts.max_body_bytes,
+            body_too_large.clone(),
+            body_timed_out.clone(),
+            body_finished.clone(),
+            body_done.clone(),
+        )
+        .boxed_unsync()
     };
 
     let mut guest_req = Request::new(guest_body);
@@ -300,29 +412,56 @@ where
     let mut sender = crate::dial::handshake(tunnel)
         .await
         .map_err(|error| ApiError::Status(502, format!("guest proxy handshake failed: {error}")))?;
-    let mut guest_response =
-        match tokio::time::timeout(PROXY_HEAD_TIMEOUT, sender.send_request(guest_req)).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
+
+    let send_fut = sender.send_request(guest_req);
+    let head_timer = async {
+        match opts.head_timeout {
+            Some(timeout) => {
+                if !body_finished.load(Ordering::Acquire) {
+                    let notified = body_done.notified();
+                    if !body_finished.load(Ordering::Acquire) {
+                        notified.await;
+                    }
+                }
+                tokio::time::sleep(timeout).await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+
+    let mut guest_response = tokio::select! {
+        result = send_fut => match result {
+            Ok(response) => response,
+            Err(error) => {
                 if body_too_large.load(Ordering::Acquire) {
                     return Err(ApiError::Status(413, "proxy request body too large".into()));
+                }
+                if body_timed_out.load(Ordering::Acquire) {
+                    return Err(ApiError::Status(408, "proxy request body upload timed out".into()));
                 }
                 return Err(ApiError::Status(
                     502,
                     format!("guest proxy failed: {error}"),
                 ));
             }
-            Err(_) => {
-                return Err(ApiError::Status(
-                    504,
-                    "guest proxy did not respond in time".into(),
-                ));
-            }
-        };
+        },
+        () = head_timer => {
+            return Err(ApiError::Status(
+                504,
+                "guest proxy did not respond in time".into(),
+            ));
+        }
+    };
 
     let status = guest_response.status();
     let is_101 = status == StatusCode::SWITCHING_PROTOCOLS;
-    let out_headers = filter_response_headers(guest_response.headers(), is_101);
+    if is_101 && client_upgrade.is_none() {
+        return Err(ApiError::Status(
+            502,
+            "guest returned unexpected 101 Switching Protocols".into(),
+        ));
+    }
+    let out_headers = filter_response_headers(guest_response.headers(), is_101, opts.is_wildcard);
 
     if is_101 {
         let guest_upgrade = hyper::upgrade::on(&mut guest_response);
@@ -433,10 +572,43 @@ pub(super) async fn handle_api_port_proxy(
         (AuthMode::BearerToken, port)
     };
 
-    let result = proxy_to_sandbox(request, service, &sandbox_id, port, &guest_path, auth).await;
+    let result = proxy_to_sandbox(
+        request,
+        service,
+        &sandbox_id,
+        port,
+        &guest_path,
+        auth,
+        false,
+        tokens,
+    )
+    .await;
     result.unwrap_or_else(super::error_response)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyPreviewTokenRequest {
+    token: String,
+    sandbox_id: String,
+    port: u16,
+}
+
+/// Handle authenticated `POST /v1/preview/verify` (used by `kumobad fleet` to cryptographically
+/// verify preview token signatures on the owning host before issuing wildcard bootstrap cookies).
+pub(super) async fn handle_preview_verify(
+    request: Request<Incoming>,
+    service: Arc<Service>,
+) -> ApiResult<Response<Body>> {
+    if request.method() != Method::POST {
+        return Err(ApiError::Status(404, "route not found".into()));
+    }
+    let body: VerifyPreviewTokenRequest = super::read_json(request.into_body()).await?;
+    let claims = verify_token_for_target(&service, &body.token, &body.sandbox_id, body.port)?;
+    Ok(json_response(200, json!({ "expMs": claims.exp_ms })))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn proxy_to_sandbox(
     request: Request<Incoming>,
     service: Arc<Service>,
@@ -444,20 +616,28 @@ async fn proxy_to_sandbox(
     port: u16,
     guest_path: &str,
     auth: AuthMode,
+    is_wildcard: bool,
+    tokens: &crate::tokens::Tokens,
 ) -> ApiResult<Response<Body>> {
     let (operation, agent) = service
         .preview_agent(sandbox_id, PROXY_RESUME_TIMEOUT)
         .await?;
     let max_body_bytes = service.proxy_max_body_bytes();
+    let head_timeout = service.proxy_head_timeout();
     let is_https = service.preview_is_https();
     relay_port_request(
         request,
         || async { Ok(agent.connect(port).await?) },
-        guest_path,
-        port,
-        auth,
-        max_body_bytes,
-        is_https,
+        RelayOptions {
+            guest_path,
+            port,
+            auth,
+            max_body_bytes,
+            head_timeout,
+            is_https,
+            is_wildcard,
+            tokens,
+        },
         operation,
     )
     .await
@@ -548,10 +728,13 @@ pub(super) fn is_wildcard_browser_request(request: &Request<Incoming>, service: 
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_wildcard_browser_preview(
     request: Request<Incoming>,
     service: Arc<Service>,
     target: &preview_policy::WildcardTarget,
+    host_header: &str,
+    tokens: &crate::tokens::Tokens,
 ) -> Response<Body> {
     if request.uri().path() == BOOTSTRAP_PATH
         && matches!(*request.method(), Method::GET | Method::POST)
@@ -577,13 +760,14 @@ async fn handle_wildcard_browser_preview(
                 service.preview_is_https(),
             )
             .ok_or_else(|| ApiError::Status(403, "preview token format is invalid".into()))?;
-            let clean_location = strip_query_token(request.uri().path(), query);
+            let stripped = strip_query_token(request.uri().path(), query);
+            let clean_location = preview_policy::safe_relative_redirect(Some(&stripped));
             bootstrap_redirect_response(&cookie, &clean_location, StatusCode::FOUND)
         })();
         return outcome.unwrap_or_else(|error| closing(super::error_response(error)));
     }
 
-    // Header-authenticated request on wildcard host (`X-Kumoba-Preview-Token`).
+    // Header-authenticated request on wildcard host (`X-Kumoba-Preview-Token`), or cookie auth.
     let auth = if let Some(token_result) = preview_token_header(request.headers()) {
         let token = match token_result {
             Ok(token) => token.to_string(),
@@ -595,21 +779,54 @@ async fn handle_wildcard_browser_preview(
             return closing(super::error_response(error));
         }
         AuthMode::PreviewToken
-    } else if let Some(cookie_token) = preview_policy::extract_bootstrap_cookie(request.headers()) {
-        if let Err(error) =
-            verify_token_for_target(&service, &cookie_token, &target.sandbox_id, target.port)
-        {
-            return closing(super::error_response(error));
+    } else {
+        let candidates = preview_policy::extract_bootstrap_cookies(request.headers());
+        if candidates.is_empty() {
+            return closing(json_response(
+                403,
+                json!({
+                    "error": "forbidden",
+                    "message": "preview token header or bootstrap cookie is required"
+                }),
+            ));
+        }
+        let mut last_err = ApiError::Status(403, "preview token is invalid or expired".into());
+        let mut verified = false;
+        for cookie_token in &candidates {
+            match verify_token_for_target(&service, cookie_token, &target.sandbox_id, target.port) {
+                Ok(_) => {
+                    verified = true;
+                    break;
+                }
+                Err(error) => last_err = error,
+            }
+        }
+        if !verified {
+            return closing(super::error_response(last_err));
+        }
+        let needs_origin_check =
+            preview_policy::is_websocket_upgrade_request(request.method(), request.headers())
+                || !request.method().is_safe();
+        if needs_origin_check {
+            let origin_ok = request
+                .headers()
+                .get(hyper::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|origin| {
+                    preview_policy::origin_matches_host(
+                        origin,
+                        host_header,
+                        service.preview_is_https(),
+                    )
+                });
+            if !origin_ok {
+                return closing(super::error_response(ApiError::Status(
+                    403,
+                    "cross-origin cookie request on preview origin is forbidden".into(),
+                )));
+            }
         }
         AuthMode::BootstrapCookie
-    } else {
-        return closing(json_response(
-            403,
-            json!({
-                "error": "forbidden",
-                "message": "preview token header or bootstrap cookie is required"
-            }),
-        ));
     };
 
     let guest_path = request.uri().path().to_string();
@@ -620,6 +837,8 @@ async fn handle_wildcard_browser_preview(
         target.port,
         &guest_path,
         auth,
+        true,
+        tokens,
     )
     .await
     .unwrap_or_else(super::error_response)
@@ -630,6 +849,7 @@ async fn handle_wildcard_browser_preview(
 pub(super) async fn handle_browser_preview(
     request: Request<Incoming>,
     service: Arc<Service>,
+    tokens: &crate::tokens::Tokens,
 ) -> Option<Response<Body>> {
     // 1. Wildcard subdomain host routing (`<port>-<sandboxId>.<wildcard_domain>`).
     if let Some(domain) = service.preview_wildcard_domain()
@@ -637,9 +857,12 @@ pub(super) async fn handle_browser_preview(
             .headers()
             .get(hyper::header::HOST)
             .and_then(|value| value.to_str().ok())
-        && let Some(target) = preview_policy::parse_wildcard_host(host, &domain)
+            .map(str::to_string)
+        && let Some(target) = preview_policy::parse_wildcard_host(&host, &domain)
     {
-        return Some(handle_wildcard_browser_preview(request, service, &target).await);
+        return Some(
+            handle_wildcard_browser_preview(request, service, &target, &host, tokens).await,
+        );
     }
 
     // 2. Direct header-authenticated root preview on the browser listener (`X-Kumoba-Preview-Token`).
@@ -655,7 +878,17 @@ pub(super) async fn handle_browser_preview(
                 "preview token is invalid or expired".into(),
             ))));
         };
-        if claims.access != crate::preview::Access::Control || claims.host_view || claims.port == 0
+        if claims.port == 0
+            || !preview_policy::claims_authorize_target(
+                claims.sandbox_id.as_bytes(),
+                claims.port,
+                claims.exp_ms,
+                claims.access == crate::preview::Access::Control,
+                claims.host_view,
+                claims.sandbox_id.as_bytes(),
+                claims.port,
+                now,
+            )
         {
             return Some(closing(super::error_response(ApiError::Status(
                 403,
@@ -670,6 +903,8 @@ pub(super) async fn handle_browser_preview(
             claims.port,
             &guest_path,
             AuthMode::PreviewToken,
+            false,
+            tokens,
         )
         .await
         .unwrap_or_else(super::error_response);
@@ -1191,7 +1426,7 @@ mod tests {
         upgraded.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"ws-hello");
 
-        // 2. WebSocket upgrade on wildcard preview host with bootstrap cookie
+        // 2. WebSocket upgrade on wildcard preview host with bootstrap cookie + matching Origin
         let (mut browser, _driver) =
             connect_listener::<Full<Bytes>>(service.clone(), Listener::Browser).await;
         let req = Request::builder()
@@ -1202,8 +1437,12 @@ mod tests {
                 format!("9001-{id}.preview.example.com"),
             )
             .header(
+                hyper::header::ORIGIN,
+                format!("https://9001-{id}.preview.example.com"),
+            )
+            .header(
                 hyper::header::COOKIE,
-                format!("kumoba_preview={token}; sid=42"),
+                format!("__Host-kumoba_preview={token}; sid=42"),
             )
             .header(hyper::header::CONNECTION, "Upgrade")
             .header(hyper::header::UPGRADE, "websocket")
@@ -1292,7 +1531,7 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        assert!(set_cookie.starts_with(&format!("kumoba_preview={token_a};")));
+        assert!(set_cookie.starts_with(&format!("__Host-kumoba_preview={token_a};")));
         assert!(set_cookie.contains("Path=/"));
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Lax"));
@@ -1390,11 +1629,292 @@ mod tests {
                 .header(hyper::header::COOKIE, format!("kumoba_preview={token_a}"))
                 .body(Full::new(Bytes::new()))
                 .unwrap();
+            let resp = browser.send_request(req).await.unwrap();
             assert_eq!(
-                browser.send_request(req).await.unwrap().status(),
+                resp.status(),
                 StatusCode::NOT_FOUND,
                 "spoofed host {spoofed} should not match"
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn port_proxy_security_and_edge_case_regressions() {
+        let daemon = Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let service = daemon
+            .open_service_configured(runtime, kumoba::SecretStore::new(), |cfg| {
+                cfg.proxy_head_timeout_seconds = 1;
+            })
+            .await;
+        service.set_public_url(Some("https://preview.example.com".into()));
+        service.set_preview_wildcard_domain(Some("preview.example.com".into()));
+        service.set_preview_tls(true);
+
+        let (id, boot_dir) = create_blocked_started_sandbox(&daemon, &service).await;
+        let sock_path = boot_dir.join("port-9001.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let _guest = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                        let uri = req.uri().to_string();
+                        if uri == "/unsolicited-101" {
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
+                        if uri == "/slow-head" {
+                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"late")))
+                                .unwrap());
+                        }
+                        let mut headers_map = serde_json::Map::new();
+                        for (name, value) in req.headers() {
+                            headers_map.insert(
+                                name.as_str().to_string(),
+                                json!(value.to_str().unwrap_or("<non-utf8>")),
+                            );
+                        }
+                        let body_bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(http_body_util::Collected::to_bytes)
+                            .unwrap_or_default();
+                        let payload = json!({
+                            "uri": uri,
+                            "headers": headers_map,
+                            "body": String::from_utf8_lossy(&body_bytes),
+                        });
+                        let mut resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, "application/json")
+                            .body(Full::new(Bytes::from(payload.to_string())))
+                            .unwrap();
+                        resp.headers_mut().append(
+                            hyper::header::SET_COOKIE,
+                            HeaderValue::from_static(
+                                "kumoba_preview=evil; Domain=preview.example.com; Path=/",
+                            ),
+                        );
+                        resp.headers_mut().append(
+                            hyper::header::SET_COOKIE,
+                            HeaderValue::from_static(
+                                "app_cookie=ok; Domain=preview.example.com; Path=/",
+                            ),
+                        );
+                        Ok(resp)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let token = service.preview_key.sign(&crate::preview::PreviewClaims {
+            sandbox_id: id.clone(),
+            port: 9001,
+            exp_ms: crate::service::now_ms() + 600_000,
+            host_view: false,
+            view: false,
+            access: crate::preview::Access::Control,
+        });
+        let wild_host = format!("9001-{id}.preview.example.com");
+
+        // 1. Dual-credential request (both daemon Authorization + X-Kumoba-Preview-Token) MUST strip daemon token AND bootstrap cookie!
+        let (mut api, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Api).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/sandboxes/{id}/ports/9001/proxy/dual"))
+            .header(PREVIEW_TOKEN_HEADER, &token)
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(
+                hyper::header::COOKIE,
+                format!("__Host-kumoba_preview={token}; app=1"),
+            )
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = api.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(body["headers"].get("authorization").is_none());
+        assert_eq!(body["headers"]["cookie"], "app=1");
+
+        // 2. Open redirect via //evil.example and /\evil.example with ?_kumoba_token= is blocked
+        for bad_path in ["//evil.example/x", "/\\evil.example/x"] {
+            let (mut browser, _driver) =
+                connect_listener::<Full<Bytes>>(service.clone(), Listener::Browser).await;
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("{bad_path}?_kumoba_token={token}"))
+                .header(hyper::header::HOST, &wild_host)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = browser.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FOUND);
+            assert_eq!(resp.headers().get(hyper::header::LOCATION).unwrap(), "/");
+        }
+
+        // 3. Slow upload exceeding proxy_head_timeout_seconds (1s) succeeds while progressing,
+        //    whereas guest stalling >1s after upload finishes returns 504
+        let slow_stream = tokio_stream::StreamExt::then(
+            tokio_stream::iter([Bytes::from_static(b"part1-"), Bytes::from_static(b"part2")]),
+            |chunk| async move {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                Ok::<_, Infallible>(Frame::data(chunk))
+            },
+        );
+        let (mut api, _driver) = connect_listener(service.clone(), Listener::Api).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/sandboxes/{id}/ports/9001/proxy/slow-upload"))
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(StreamBody::new(slow_stream))
+            .unwrap();
+        let resp = api.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["body"], "part1-part2");
+
+        let (mut api, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Api).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/sandboxes/{id}/ports/9001/proxy/slow-head"))
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            api.send_request(req).await.unwrap().status(),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+
+        // 4. POST with Upgrade: h2c forwards its body intact (not discarded!)
+        let (mut api, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Api).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/sandboxes/{id}/ports/9001/proxy/h2c-post"))
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(hyper::header::UPGRADE, "h2c")
+            .header(hyper::header::CONNECTION, "Upgrade, HTTP2-Settings")
+            .body(Full::new(Bytes::from_static(b"hello")))
+            .unwrap();
+        let resp = api.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["body"], "hello");
+        assert!(body["headers"].get("upgrade").is_none());
+
+        // 5. Unsolicited 101 from guest -> 502
+        let (mut api, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Api).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/v1/sandboxes/{id}/ports/9001/proxy/unsolicited-101"
+            ))
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            api.send_request(req).await.unwrap().status(),
+            StatusCode::BAD_GATEWAY
+        );
+
+        // 6. Double-slash API path returns 404 instead of panicking
+        let (mut api, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Api).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("//v1/sandboxes/{id}/ports/9001/proxy"))
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            api.send_request(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 7. /healthz on wildcard host requires auth and routes to guest, NOT kumobad's /healthz
+        let (mut browser, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Browser).await;
+        let unauth_health = Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .header(hyper::header::HOST, &wild_host)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            browser.send_request(unauth_health).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 8. Wildcard cookie tossing defense: tossed junk cookie before valid __Host- cookie still works,
+        //    guest Set-Cookie strips Domain= and drops kumoba_preview, and cross-origin WS cookie upgrade returns 403!
+        let (mut browser, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Browser).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .header(hyper::header::HOST, &wild_host)
+            .header(
+                hyper::header::COOKIE,
+                format!("kumoba_preview=junk; __Host-kumoba_preview={token}"),
+            )
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = browser.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookies: Vec<&str> = resp
+            .headers()
+            .get_all(hyper::header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, vec!["app_cookie=ok; Path=/"]);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["uri"], "/healthz");
+
+        let (mut browser, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Browser).await;
+        let cross_origin_ws = Request::builder()
+            .method(Method::GET)
+            .uri("/ws")
+            .header(hyper::header::HOST, &wild_host)
+            .header(
+                hyper::header::ORIGIN,
+                "https://9001-sibling.preview.example.com",
+            )
+            .header(
+                hyper::header::COOKIE,
+                format!("__Host-kumoba_preview={token}"),
+            )
+            .header(hyper::header::CONNECTION, "Upgrade")
+            .header(hyper::header::UPGRADE, "websocket")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            browser
+                .send_request(cross_origin_ws)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
     }
 }
