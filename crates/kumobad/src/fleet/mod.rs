@@ -39,6 +39,8 @@ pub struct Fleet {
     unhealthy_after: u32,
     read_timeout: Duration,
     public_url: RwLock<Option<String>>,
+    preview_wildcard_domain: RwLock<Option<String>>,
+    preview_tls: std::sync::atomic::AtomicBool,
     refused: std::sync::atomic::AtomicU64,
 }
 
@@ -50,8 +52,17 @@ impl Fleet {
             unhealthy_after,
             read_timeout: upstream::READ_TIMEOUT,
             public_url: RwLock::new(None),
+            preview_wildcard_domain: RwLock::new(None),
+            preview_tls: std::sync::atomic::AtomicBool::new(false),
             refused: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    fn public_url(&self) -> Option<String> {
+        self.public_url
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn public_link(&self, path: &str) -> Option<String> {
@@ -60,6 +71,20 @@ impl Fleet {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|base| format!("{base}{path}"))
+    }
+
+    fn preview_wildcard_domain(&self) -> Option<String> {
+        self.preview_wildcard_domain
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn preview_is_https(&self) -> bool {
+        self.preview_tls.load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .public_url()
+                .is_some_and(|url| url.starts_with("https://"))
     }
 
     fn describe_hosts(&self) -> Vec<Value> {
@@ -147,8 +172,8 @@ Environment, all optional:
   KUMOBA_FLEET_TOKEN_FILE  bearer token of the fleet API (default
                          $KUMOBA_HOME/fleet/token, created)
   KUMOBA_FLEET_SOCKET, KUMOBA_FLEET_LISTEN, KUMOBA_FLEET_PREVIEW_LISTEN,
-  KUMOBA_FLEET_PREVIEW_URL, KUMOBA_FLEET_TLS_CERT, KUMOBA_FLEET_TLS_KEY,
-  KUMOBA_FLEET_TLS_CLIENT_CA
+  KUMOBA_FLEET_PREVIEW_URL, KUMOBA_FLEET_PREVIEW_WILDCARD_DOMAIN,
+  KUMOBA_FLEET_TLS_CERT, KUMOBA_FLEET_TLS_KEY, KUMOBA_FLEET_TLS_CLIENT_CA
                          as the KUMOBAD_ settings, with $KUMOBA_HOME/fleet.sock and
                          127.0.0.1:7798 and :7799 as the defaults
   KUMOBA_FLEET_POLL_MS   how often each host is checked (default 2000)
@@ -1265,6 +1290,15 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone_from(&listening.preview_url);
+    fleet
+        .preview_wildcard_domain
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone_from(&listening.preview_wildcard_domain);
+    fleet.preview_tls.store(
+        listening.tls.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut ready = json!({
         "version": health::VERSION,
         "socket": listening.socket,
@@ -1275,6 +1309,9 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
         "hostsFile": paths.hosts,
         "hosts": fleet.describe_hosts().iter().map(|host| json!({"hostId": host["hostId"], "state": host["state"]})).collect::<Vec<_>>(),
     });
+    if let Some(domain) = &listening.preview_wildcard_domain {
+        ready["previewWildcardDomain"] = json!(domain);
+    }
     if let Some(mode) = listening.tls {
         ready["tls"] = json!(mode);
     }

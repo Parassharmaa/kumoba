@@ -147,6 +147,23 @@ const moved = await other.import(createReadStream("sandbox.kumoba"));
 ```ts
 const link = await sandbox.expose(3000, { ttlSeconds: 600 });
 
+// Header-authenticated HTTP/1.1 port proxy (works even with network: "blocked"):
+const reply = await sandbox.proxy(3000, {
+  method: "POST",
+  path: "/api/items",
+  forwardedAuthorization: "Bearer guest-app-jwt",
+  headers: { "content-type": "application/json", "x-csrf-token": "abc" },
+  body: JSON.stringify({ ok: true }),
+});
+console.log(reply.status, reply.headers["set-cookie"], await reply.json());
+
+// Or authenticate with the signed preview token so Authorization passes untouched:
+const direct = await sandbox.proxy(3000, {
+  path: "/api/me",
+  previewToken: link.token,
+  headers: { authorization: "Bearer guest-app-jwt" },
+});
+
 await sandbox.setSecrets([
   { name: "gh", value: token, hosts: ["api.github.com"], envVars: ["GITHUB_TOKEN"] },
 ]);
@@ -161,7 +178,9 @@ const view = await sandbox.desktop.liveView({ ttlSeconds: 600 });
 console.log(view.url, view.viewer);
 ```
 
-`expose()` and `liveView()` return the link kumobad sends, on its preview listener. When browsers reach that listener at another address, for example through a reverse proxy, pass `publicUrl` and the links start with it instead. Never point `publicUrl` at the API address: it serves previews only as downloads. `url` is `null` when kumobad has no preview listener and `publicUrl` is not set; `path` is always there.
+`expose()` and `liveView()` return the link kumobad sends, on its preview listener. `expose()` also returns `token` (for `X-Kumoba-Preview-Token`), `proxyPath`, and — when `KUMOBAD_PREVIEW_WILDCARD_DOMAIN` is configured — `wildcardUrl` and `bootstrapUrl`. When browsers reach that listener at another address, for example through a reverse proxy, pass `publicUrl` and the links start with it instead. Never point `publicUrl` at the API address: it serves legacy `/v1/preview/...` links only as downloads. `url` is `null` when kumobad has no preview listener and `publicUrl` is not set; `path` is always there.
+
+`sandbox.proxy(port, options?)` calls `ALL /v1/sandboxes/{id}/ports/{port}/proxy[/{*path}]` with streaming request and response bodies, preserving guest status codes, `Content-Type`, `Cookie`, multiple `Set-Cookie` headers, `Origin`, `Range`, `ETag`, and custom `X-*` headers. Use `sandbox.proxyPath(port, path?)` to construct the path for custom HTTP or WebSocket clients.
 
 - **`desktop.start(options?)`**: Starts the desktop (1024x768 by default, or pass `{ width, height }` from 320x240 to 4096x4096). On Linux it waits until the first frame is painted (`painted: true`), or returns after 20 s with `painted: false` and a `warning`. Throws status 422 if the image has no desktop, or status 409 (`reason: "desktop_size"`) if already running at another size.
 - **`desktop.screenshot({ settle: true })`**: Waits up to 3 s for two identical non-blank frames before capturing (requires kumobad 0.17+).

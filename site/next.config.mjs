@@ -48,6 +48,10 @@ const config = {
       { source: "/kumoba/:path*", destination: "/:path*", permanent: true },
       { source: "/index.html", destination: "/", permanent: true },
       { source: "/:path+.html", destination: "/:path+", permanent: true },
+      { source: "/hosted", destination: "/cloud", permanent: true },
+      { source: "/ja/hosted", destination: "/ja/cloud", permanent: true },
+      { source: "/waitlist", destination: "/cloud", permanent: true },
+      { source: "/ja/waitlist", destination: "/ja/cloud", permanent: true },
     ];
   },
   async rewrites() {

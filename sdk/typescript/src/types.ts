@@ -453,6 +453,51 @@ export type Exposed = {
   /** Full URL for a browser: under `publicUrl` when set, otherwise kumobad's link, or `null` when it has none. */
   url: string | null;
   expiresAt: Date;
+  /** Signed port token for `X-Kumoba-Preview-Token` header authentication (no token in URL). */
+  token?: string;
+  /** Programmatic API proxy path `/v1/sandboxes/<id>/ports/<port>/proxy/`. */
+  proxyPath?: string;
+  /** Wildcard origin URL when `KUMOBAD_PREVIEW_WILDCARD_DOMAIN` is configured. */
+  wildcardUrl?: string | null;
+  /** One-shot bootstrap URL that sets the host-only preview cookie and redirects to `/`. */
+  bootstrapUrl?: string | null;
+};
+
+export type ProxyOptions = CallOptions & {
+  /** HTTP method to send to the guest service. Defaults to `"GET"`. */
+  method?: string | undefined;
+  /** Guest path starting with `/` (with optional `?query`). Defaults to `"/"`. */
+  path?: string | undefined;
+  /** Additional request headers forwarded to the guest service (cookies, `Origin`, `Range`, `X-*`, etc.). */
+  headers?: Record<string, string | readonly string[]> | undefined;
+  /** Optional request body: string, byte buffer, or streaming sync/async iterable of bytes. */
+  body?: string | Uint8Array | AsyncIterable<Uint8Array> | Iterable<Uint8Array> | undefined;
+  /**
+   * Signed port token from `sandbox.expose(port)`.
+   * When set, authenticates via `X-Kumoba-Preview-Token` instead of the daemon bearer token,
+   * leaving any `headers.authorization` untouched for the guest service.
+   */
+  previewToken?: string | undefined;
+  /**
+   * Guest-facing `Authorization` header value when authenticating to kumobad with the daemon
+   * bearer token (transmitted via `X-Kumoba-Forwarded-Authorization`).
+   */
+  forwardedAuthorization?: string | undefined;
+};
+
+export type ProxyResponse = {
+  /** HTTP status code returned by the guest service. */
+  status: number;
+  /** Response headers returned by the guest service (including multi-value `set-cookie`). */
+  headers: Record<string, string | string[] | undefined>;
+  /** Streaming response body from the guest service. */
+  body: import("node:stream").Readable;
+  /** Collect the full response body into a Buffer. */
+  bytes(maxBytes?: number): Promise<Buffer>;
+  /** Collect the full response body as a UTF-8 string. */
+  text(maxBytes?: number): Promise<string>;
+  /** Collect and parse the response body as JSON. */
+  json<T = unknown>(maxBytes?: number): Promise<T>;
 };
 
 export type ScreenshotOptions = CallOptions & {

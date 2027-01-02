@@ -4,7 +4,7 @@ import { Browser } from "./browser.js";
 import { Desktop } from "./desktop.js";
 import { KumobaError } from "./errors.js";
 import { Files } from "./files.js";
-import { abortedError, withDeadline } from "./http.js";
+import { abortedError, readBody, withDeadline } from "./http.js";
 import { toNetwork } from "./network.js";
 import { toArgv } from "./shell.js";
 import type {
@@ -15,6 +15,8 @@ import type {
   ExposeOptions,
   ForkOptions,
   HibernateOptions,
+  ProxyOptions,
+  ProxyResponse,
   ResetOptions,
   RunOptions,
   RunResult,
@@ -272,9 +274,55 @@ export class Sandbox implements AsyncDisposable {
     return this.link(preview);
   }
 
+  /**
+   * Build the programmatic API port proxy path for `port` and an optional guest `path`
+   * (for custom HTTP/WebSocket clients such as `ws` or Playwright).
+   */
+  proxyPath(port: number, path = "/"): string {
+    return this.context.api.portProxyPath(this.id, port, path);
+  }
+
+  /** Alias for {@link proxyPath}. */
+  portProxyPath(port: number, path = "/"): string {
+    return this.proxyPath(port, path);
+  }
+
+  /**
+   * Send an HTTP/1.1 request to a TCP port listening inside the sandbox via kumobad's
+   * header-authenticated port proxy (`/v1/sandboxes/{id}/ports/{port}/proxy[/{*path}]`).
+   * Preserves status codes, `Content-Type`, `Cookie`, `Set-Cookie`, `Origin`, `Range`, `ETag`,
+   * and custom headers, and works even when `network` is `"blocked"`.
+   */
+  async proxy(port: number, options: ProxyOptions = {}): Promise<ProxyResponse> {
+    const response = await withDeadline(options, (signal) =>
+      this.context.api.proxyPort(this.id, port, options, signal)
+    );
+    const bytes = (maxBytes?: number) => readBody(response, maxBytes);
+    const text = async (maxBytes?: number) => (await bytes(maxBytes)).toString("utf8");
+    const json = async <T = unknown>(maxBytes?: number): Promise<T> =>
+      JSON.parse(await text(maxBytes)) as T;
+    return {
+      status: response.statusCode ?? 500,
+      headers: { ...response.headers },
+      body: response,
+      bytes,
+      text,
+      json,
+    };
+  }
+
+  /** Alias for {@link proxy}. */
+  async portProxy(port: number, options: ProxyOptions = {}): Promise<ProxyResponse> {
+    return this.proxy(port, options);
+  }
+
   private link(preview: {
     url?: string | null | undefined;
     path: string;
+    token?: string | undefined;
+    proxyPath?: string | undefined;
+    wildcardUrl?: string | null | undefined;
+    bootstrapUrl?: string | null | undefined;
     expiresAtMs: number;
   }): Exposed {
     const base = this.context.publicUrl;
@@ -282,6 +330,10 @@ export class Sandbox implements AsyncDisposable {
       path: preview.path,
       url: base === null ? (preview.url ?? null) : `${base.replace(/\/$/, "")}${preview.path}`,
       expiresAt: new Date(preview.expiresAtMs),
+      ...(preview.token === undefined ? {} : { token: preview.token }),
+      ...(preview.proxyPath === undefined ? {} : { proxyPath: preview.proxyPath }),
+      ...(preview.wildcardUrl === undefined ? {} : { wildcardUrl: preview.wildcardUrl }),
+      ...(preview.bootstrapUrl === undefined ? {} : { bootstrapUrl: preview.bootstrapUrl }),
     };
   }
 

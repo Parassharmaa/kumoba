@@ -108,8 +108,8 @@ export function HomePage({ lang }: { lang: Lang }) {
             )}
             {section.scene === "anywhere" && (
               <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2">
-                <Link href={localePath(lang, "/hosted")} className="inline-block font-medium text-fd-primary hover:underline">
-                  {lang === "ja" ? "ホスト版の先行登録" : "Join hosted waitlist"} →
+                <Link href={localePath(lang, "/cloud")} className="inline-block font-medium text-fd-primary hover:underline">
+                  {lang === "ja" ? "Kumoba Cloudの先行登録" : "Join Kumoba Cloud waitlist"} →
                 </Link>
                 <Link href={localePath(lang, "/enterprise")} className="inline-block font-medium text-fd-primary hover:underline">
                   {lang === "ja" ? "法人向けの導入支援と長期サポート" : "Enterprise deployment and long-term support"} →

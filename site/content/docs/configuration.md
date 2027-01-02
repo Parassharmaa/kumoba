@@ -23,6 +23,9 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_LISTEN` | `127.0.0.1:7788` when neither it nor `KUMOBAD_SOCKET` is set | `host:port` for the API. An address other than loopback needs TLS |
 | `KUMOBAD_PREVIEW_LISTEN` | `127.0.0.1:7789` when nothing else is set | `host:port` that serves previews and the desktop to browsers. An address other than loopback needs TLS |
 | `KUMOBAD_PREVIEW_URL` | `http://<preview listen address>`, `https://` with TLS | Base URL browsers reach that listener at, behind a reverse proxy or another host name. Required when the preview listener is on `0.0.0.0` or `[::]` |
+| `KUMOBAD_PREVIEW_WILDCARD_DOMAIN` | none | Optional wildcard domain suffix (e.g. `preview.example.com`) enabling `<port>-<sandboxId>.<domain>/` routing on the preview listener (`KUMOBA_FLEET_PREVIEW_WILDCARD_DOMAIN` routes `<port>-<sandboxId>.<hostId>.<domain>/` on a fleet) with `X-Kumoba-Preview-Token` header or host-only `HttpOnly; SameSite=Lax` bootstrap cookie authentication |
+| `KUMOBAD_PROXY_MAX_BODY_BYTES` | `268435456` (256 MiB) | Maximum streaming request body size in bytes for the programmatic port proxy and wildcard/header previews (`0` disables the cap) |
+| `KUMOBAD_PROXY_HEAD_TIMEOUT_SECONDS` | `60` | Maximum seconds to wait for guest response headers after the request body finishes uploading (`0` disables the timeout) |
 | `KUMOBAD_TLS_CERT` | none | PEM certificate chain. With `KUMOBAD_TLS_KEY`, both TCP listeners speak TLS; the Unix socket stays plain. See [Run sandboxes on another machine](/guide/remote-daemon) |
 | `KUMOBAD_TLS_KEY` | none | PEM private key of that certificate |
 | `KUMOBAD_TLS_CLIENT_CA` | none | PEM CA certificates. The API listener then accepts only clients with a certificate one of them signed (mutual TLS). The token is still required, and previews take no client certificate |

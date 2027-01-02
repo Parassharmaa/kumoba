@@ -15,6 +15,7 @@ mod metrics;
 mod model;
 mod pairing;
 mod preview;
+mod preview_policy;
 mod service;
 mod stderr;
 mod terminal;
@@ -53,6 +54,8 @@ struct Options {
     labels: BTreeMap<String, String>,
     drain: service::Drain,
     disk_mode: Option<kumoba::DiskMode>,
+    proxy_max_body_bytes: u64,
+    proxy_head_timeout_seconds: u64,
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -336,6 +339,12 @@ fn options() -> Result<Options, String> {
         labels: host::host_labels(std::env::var_os("KUMOBAD_HOST_LABELS"))?,
         drain: drain_on_start(std::env::var("KUMOBAD_DRAIN_ON_START").ok().as_deref())?,
         disk_mode: disk_mode(std::env::var("KUMOBAD_DISK_MODE").ok().as_deref())?,
+        proxy_max_body_bytes: preview_policy::parse_proxy_max_body_bytes(std::env::var_os(
+            "KUMOBAD_PROXY_MAX_BODY_BYTES",
+        ))?,
+        proxy_head_timeout_seconds: preview_policy::parse_proxy_head_timeout_seconds(
+            std::env::var_os("KUMOBAD_PROXY_HEAD_TIMEOUT_SECONDS"),
+        )?,
     })
 }
 
@@ -406,6 +415,13 @@ Environment, all optional:
                         address other than loopback needs TLS, as KUMOBAD_LISTEN does
   KUMOBAD_PREVIEW_URL   browser base URL for expose, desktop and dashboard
                         links (default http://<preview listen address>, https:// with TLS)
+  KUMOBAD_PREVIEW_WILDCARD_DOMAIN  optional wildcard domain suffix (e.g. preview.example.com)
+                        routing <port>-<sandboxId>.<domain>/ on the preview listener with
+                        header or host-only cookie authentication so root-relative SPAs work at /
+  KUMOBAD_PROXY_MAX_BODY_BYTES  maximum streaming request body size for the port proxy in bytes
+                        (default 268435456 / 256 MiB; 0 means unlimited)
+  KUMOBAD_PROXY_HEAD_TIMEOUT_SECONDS  maximum seconds to wait for guest response headers after
+                        the request body finishes uploading (default 60; 0 means unlimited)
   KUMOBAD_TLS_CERT      PEM certificate chain; with KUMOBAD_TLS_KEY, both TCP listeners
                         speak TLS. The Unix socket stays plain
   KUMOBAD_TLS_KEY       PEM private key of that certificate
@@ -587,6 +603,9 @@ fn log_ready(
     if let Some(budget) = memory_budget {
         ready["memoryBudget"] = serde_json::json!(budget);
     }
+    if let Some(domain) = &listening.preview_wildcard_domain {
+        ready["previewWildcardDomain"] = serde_json::json!(domain);
+    }
     if let Some(mode) = listening.tls {
         ready["tls"] = serde_json::json!(mode);
     }
@@ -683,6 +702,8 @@ async fn run() -> Result<(), String> {
             warm_spare_bytes: warm::SPARE_BYTES,
             prune_stopped_on_disk_pressure_ms: options.prune_stopped_on_disk_pressure_ms,
             proxy_policy: proxy_policy.clone(),
+            proxy_max_body_bytes: options.proxy_max_body_bytes,
+            proxy_head_timeout_seconds: options.proxy_head_timeout_seconds,
         },
         access_rx,
         exit_rx,
@@ -712,6 +733,8 @@ async fn run() -> Result<(), String> {
 
     let listening = prepared.bind().await?;
     service.set_public_url(listening.preview_url.clone());
+    service.set_preview_wildcard_domain(listening.preview_wildcard_domain.clone());
+    service.set_preview_tls(listening.tls.is_some());
     log_ready(
         &options.token_file,
         options.token_file_next.as_deref(),
@@ -874,6 +897,7 @@ mod tests {
                 listen_is_default: true,
                 preview_listen: Some("127.0.0.1:7789".into()),
                 preview_url: None,
+                preview_wildcard_domain: None,
                 tls: None,
             })
         );
@@ -885,6 +909,7 @@ mod tests {
                 listen_is_default: false,
                 preview_listen: None,
                 preview_url: None,
+                preview_wildcard_domain: None,
                 tls: None,
             })
         );
@@ -899,6 +924,7 @@ mod tests {
                 listen_is_default: false,
                 preview_listen: Some("[::1]:7790".into()),
                 preview_url: None,
+                preview_wildcard_domain: None,
                 tls: None,
             })
         );
@@ -944,6 +970,7 @@ mod tests {
                 listen_is_default: false,
                 preview_listen: Some("0.0.0.0:7789".into()),
                 preview_url: Some("https://sandboxes.example.com:7789".into()),
+                preview_wildcard_domain: None,
                 tls: Some(files.tls_files()),
             })
         );

@@ -117,6 +117,26 @@ impl TestHost {
         }
     }
 
+    async fn with_guest(max_running: usize) -> Self {
+        let daemon = Daemon::with_guest();
+        let runtime = daemon
+            .runtime_with(Duration::from_secs(10), max_running)
+            .await;
+        let service = daemon.service(runtime.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let serving = serve_api(&socket, &service);
+        Self {
+            id: service.info().host_id,
+            daemon,
+            runtime,
+            service,
+            socket,
+            serving,
+            _dir: dir,
+        }
+    }
+
     async fn with_secrets() -> Self {
         let daemon = Daemon::new();
         let store = kumoba::SecretStore::new();
@@ -1311,6 +1331,7 @@ impl TlsHost {
             listen_is_default: false,
             preview_listen: None,
             preview_url: None,
+            preview_wildcard_domain: None,
             tls: Some(crate::tls::TlsFiles {
                 prefix: "KUMOBAD",
                 cert: write(dir.path(), "cert.pem", &server.pem),
@@ -5182,4 +5203,406 @@ async fn fleet_routes_checkpoint_creates_and_replicates_checkpoints_between_host
     assert_eq!(del_c1["deletedHosts"], json!([h1.id]));
     assert!(h1.service.get_checkpoint(&c1.id).is_err());
     assert!(h2.service.get_checkpoint(&c2.id).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn fleet_port_proxy_and_wildcard_preview_route_headers_cookies_and_websockets() {
+    use hyper::{Response, body::Incoming};
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let host = TestHost::with_guest(2).await;
+    let mut fleet = TestFleet::new(&[host.new_host(None)]).await;
+    let send_on = |fleet: Arc<Fleet>, listener: Listener, req: Request<Full<Bytes>>| async move {
+        let mut sender = connect(fleet, listener).await;
+        sender.send_request(req).await.unwrap()
+    };
+    *fleet.fleet.preview_wildcard_domain.write().unwrap() = Some("preview.example.com".into());
+
+    // Create a started sandbox with network.mode = blocked on the fleet.
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({
+                "image": "default",
+                "network": { "mode": "blocked" },
+                "start": true
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let full_id = created["id"].as_str().unwrap().to_string();
+    let (host_id, sandbox_id) = super::route::split(&full_id).unwrap();
+    assert_eq!(host_id, host.id);
+
+    // Attach a real HTTP/1.1 + WebSocket server to the sandbox's port 9001.
+    let port_sock = host.daemon.last_boot().join("port-9001.sock");
+    let _ = std::fs::remove_file(&port_sock);
+    let listener = UnixListener::bind(&port_sock).unwrap();
+    let _guest = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(|mut req: Request<Incoming>| async move {
+                    if req.headers().contains_key(hyper::header::UPGRADE) {
+                        let upgrade = hyper::upgrade::on(&mut req);
+                        tokio::spawn(async move {
+                            let Ok(upgraded) = upgrade.await else {
+                                return;
+                            };
+                            let mut io = TokioIo::new(upgraded);
+                            let mut buf = [0u8; 32];
+                            while let Ok(n) = io.read(&mut buf).await {
+                                if n == 0 || io.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        return Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(101)
+                                .header("connection", "Upgrade")
+                                .header("upgrade", "websocket")
+                                .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        );
+                    }
+                    let mut headers = serde_json::Map::new();
+                    for (name, val) in req.headers() {
+                        headers
+                            .insert(name.as_str().to_string(), json!(val.to_str().unwrap_or("")));
+                    }
+                    let uri = req.uri().to_string();
+                    let body = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(http_body_util::Collected::to_bytes)
+                        .unwrap_or_default();
+                    let mut resp = Response::builder()
+                        .status(201)
+                        .header("content-type", "application/json")
+                        .header("etag", "\"fleet-v1\"")
+                        .header("x-guest-id", "port-9001")
+                        .body(Full::new(Bytes::from(
+                            json!({
+                                "uri": uri,
+                                "headers": headers,
+                                "body": String::from_utf8_lossy(&body),
+                            })
+                            .to_string(),
+                        )))
+                        .unwrap();
+                    resp.headers_mut().append(
+                        hyper::header::SET_COOKIE,
+                        hyper::header::HeaderValue::from_static("s1=a; Path=/"),
+                    );
+                    resp.headers_mut().append(
+                        hyper::header::SET_COOKIE,
+                        hyper::header::HeaderValue::from_static("s2=b; Path=/"),
+                    );
+                    Ok(resp)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    // 1. POST /v1/sandboxes/{hostId}.{sandboxId}/preview returns token, relinked proxyPath, wildcardUrl, bootstrapUrl
+    let (status, _, exposed) = fleet
+        .call(
+            "POST",
+            &format!("/v1/sandboxes/{full_id}/preview"),
+            json!({"port": 9001, "ttlSeconds": 300}),
+        )
+        .await;
+    assert_eq!(status, 200, "{exposed}");
+    let token = exposed["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        exposed["proxyPath"],
+        format!("/v1/sandboxes/{full_id}/ports/9001/proxy/")
+    );
+    assert_eq!(
+        exposed["wildcardUrl"],
+        format!("https://9001-{sandbox_id}.{host_id}.preview.example.com:7799/")
+    );
+    assert_eq!(
+        exposed["bootstrapUrl"],
+        format!(
+            "https://9001-{sandbox_id}.{host_id}.preview.example.com:7799/_kumoba/auth?token={token}"
+        )
+    );
+
+    // 2. Fleet API port proxy with Bearer auth + X-Kumoba-Forwarded-Authorization
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/v1/sandboxes/{full_id}/ports/9001/proxy/api/run?x=1"
+        ))
+        .header(
+            hyper::header::AUTHORIZATION,
+            format!("Bearer {FLEET_TOKEN}"),
+        )
+        .header("x-kumoba-forwarded-authorization", "Bearer guest-fleet-jwt")
+        .header("cookie", "app_cookie=hello")
+        .header("x-csrf-token", "csrf-fleet")
+        .body(Full::new(Bytes::from_static(b"payload")))
+        .unwrap();
+    let resp = send_on(fleet.fleet.clone(), Listener::Api, req).await;
+    assert_eq!(resp.status(), 201);
+    assert_eq!(resp.headers().get("etag").unwrap(), "\"fleet-v1\"");
+    assert_eq!(resp.headers().get("x-guest-id").unwrap(), "port-9001");
+    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(
+        resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    let cookies: Vec<&str> = resp
+        .headers()
+        .get_all(hyper::header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(cookies, vec!["s1=a; Path=/", "s2=b; Path=/"]);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["uri"], "/api/run?x=1");
+    assert_eq!(body["body"], "payload");
+    assert_eq!(body["headers"]["authorization"], "Bearer guest-fleet-jwt");
+    assert_eq!(body["headers"]["cookie"], "app_cookie=hello");
+    assert_eq!(body["headers"]["x-csrf-token"], "csrf-fleet");
+    assert!(
+        body["headers"]
+            .get("x-kumoba-forwarded-authorization")
+            .is_none()
+    );
+
+    // 3. Fleet API port proxy with X-Kumoba-Preview-Token (NO fleet bearer token! guest Authorization preserved)
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/sandboxes/{full_id}/ports/9001/proxy/me"))
+        .header("x-kumoba-preview-token", &token)
+        .header(hyper::header::AUTHORIZATION, "Token direct-guest")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = send_on(fleet.fleet.clone(), Listener::Api, req).await;
+    assert_eq!(resp.status(), 201);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["uri"], "/me");
+    assert_eq!(body["headers"]["authorization"], "Token direct-guest");
+    assert!(body["headers"].get("x-kumoba-preview-token").is_none());
+
+    // 4. Forged X-Kumoba-Preview-Token on fleet MUST be rejected with 403 (fleet must NOT inject host bearer token!)
+    let forged = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/sandboxes/{full_id}/ports/9001/proxy/me"))
+        .header("x-kumoba-preview-token", "forged.token")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(
+        send_on(fleet.fleet.clone(), Listener::Api, forged)
+            .await
+            .status(),
+        403
+    );
+
+    // 5. WebSocket upgrade through fleet API port proxy
+    let (server, mut client) = UnixStream::pair().unwrap();
+    crate::listen::serve(
+        server,
+        fleet.fleet.clone(),
+        Listener::Api,
+        crate::listen::Limits::default(),
+    );
+    client
+        .write_all(
+            format!(
+                "GET /v1/sandboxes/{full_id}/ports/9001/proxy/ws HTTP/1.1\r\nhost: fleet\r\nx-kumoba-preview-token: {token}\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    client.write_all(b"fleet-ws").await.unwrap();
+    let mut echoed = [0u8; 8];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"fleet-ws");
+
+    // 6. Fleet wildcard subdomain bootstrap cookie + root-relative request + cross-sandbox rejection
+    let wild_host = format!("9001-{sandbox_id}.{host_id}.preview.example.com");
+    let boot_req = Request::builder()
+        .method("GET")
+        .uri(format!("/_kumoba/auth?token={token}&next=/spa"))
+        .header(hyper::header::HOST, &wild_host)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let boot_resp = send_on(fleet.fleet.clone(), Listener::Browser, boot_req).await;
+    assert_eq!(boot_resp.status(), 302);
+    assert_eq!(boot_resp.headers().get("location").unwrap(), "/spa");
+    let set_cookie = boot_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    assert!(!set_cookie.to_ascii_lowercase().contains("domain="));
+
+    let spa_req = Request::builder()
+        .method("GET")
+        .uri("/api/dashboard")
+        .header(hyper::header::HOST, &wild_host)
+        .header(
+            hyper::header::COOKIE,
+            format!("kumoba_preview={token}; app=1"),
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let spa_resp = send_on(fleet.fleet.clone(), Listener::Browser, spa_req).await;
+    assert_eq!(spa_resp.status(), 201);
+    let body: Value =
+        serde_json::from_slice(&spa_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["uri"], "/api/dashboard");
+    assert_eq!(body["headers"]["cookie"], "app=1");
+
+    // Cross-sandbox isolation on fleet wildcard host
+    let wrong_host = format!("5005-{sandbox_id}.{host_id}.preview.example.com");
+    let wrong_req = Request::builder()
+        .method("GET")
+        .uri("/")
+        .header(hyper::header::HOST, &wrong_host)
+        .header(hyper::header::COOKIE, format!("kumoba_preview={token}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(
+        send_on(fleet.fleet.clone(), Listener::Browser, wrong_req)
+            .await
+            .status(),
+        403
+    );
+
+    // 7. Regression checks: dual-credential strip, unsigned fleet bootstrap rejection, open redirect
+    //    defense, X-Forwarded-Host/Proto preservation, //path preservation, /healthz routing, and
+    //    double-slash API route 404 (no panic).
+    let dual_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/v1/sandboxes/{full_id}/ports/9001/proxy//double/a"
+        ))
+        .header(hyper::header::HOST, "api.fleet.example.com")
+        .header("x-kumoba-preview-token", &token)
+        .header(
+            hyper::header::AUTHORIZATION,
+            format!("Bearer {FLEET_TOKEN}"),
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let dual_resp = send_on(fleet.fleet.clone(), Listener::Api, dual_req).await;
+    assert_eq!(dual_resp.status(), 201);
+    let body: Value =
+        serde_json::from_slice(&dual_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body["headers"].get("authorization").is_none());
+    assert_eq!(body["headers"]["x-forwarded-host"], "api.fleet.example.com");
+    assert_eq!(body["uri"], "//double/a");
+
+    // Forged token on fleet /_kumoba/auth MUST be rejected with 403 and set NO cookie
+    let forged_boot = Request::builder()
+        .method("GET")
+        .uri("/_kumoba/auth?token=eyJzYW5kYm94SWQiOiJ4In0.AAAA")
+        .header(hyper::header::HOST, &wild_host)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let forged_resp = send_on(fleet.fleet.clone(), Listener::Browser, forged_boot).await;
+    assert_eq!(forged_resp.status(), 403);
+    assert!(
+        forged_resp
+            .headers()
+            .get(hyper::header::SET_COOKIE)
+            .is_none()
+    );
+
+    // Open redirect via ?_kumoba_token= on fleet wildcard is collapsed to /
+    let open_redir = Request::builder()
+        .method("GET")
+        .uri(format!("//evil.example/x?_kumoba_token={token}"))
+        .header(hyper::header::HOST, &wild_host)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let redir_resp = send_on(fleet.fleet.clone(), Listener::Browser, open_redir).await;
+    assert_eq!(redir_resp.status(), 302);
+    assert_eq!(
+        redir_resp.headers().get(hyper::header::LOCATION).unwrap(),
+        "/"
+    );
+
+    // /healthz on fleet wildcard requires auth (does not return kumobad's /healthz)
+    let wild_health = Request::builder()
+        .method("GET")
+        .uri("/healthz")
+        .header(hyper::header::HOST, &wild_host)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(
+        send_on(fleet.fleet.clone(), Listener::Browser, wild_health)
+            .await
+            .status(),
+        403
+    );
+
+    // Double-slash API port-proxy path returns 404 (no panic)
+    let double_slash = Request::builder()
+        .method("GET")
+        .uri(format!("//v1/sandboxes/{full_id}/ports/9001/proxy"))
+        .header(
+            hyper::header::AUTHORIZATION,
+            format!("Bearer {FLEET_TOKEN}"),
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(
+        send_on(fleet.fleet.clone(), Listener::Api, double_slash)
+            .await
+            .status(),
+        404
+    );
+
+    // Fleet wildcard preserves //double/a path and X-Forwarded-Host
+    let wild_double = Request::builder()
+        .method("GET")
+        .uri("//double/a")
+        .header(hyper::header::HOST, &wild_host)
+        .header("x-kumoba-preview-token", &token)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let wild_double_resp = send_on(fleet.fleet.clone(), Listener::Browser, wild_double).await;
+    assert_eq!(wild_double_resp.status(), 201);
+    let body: Value = serde_json::from_slice(
+        &wild_double_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(body["uri"], "//double/a");
+    assert_eq!(body["headers"]["x-forwarded-host"], wild_host);
 }

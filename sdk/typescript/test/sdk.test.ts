@@ -1162,7 +1162,111 @@ describe("Sandbox extras", () => {
     const link = await sandbox.expose(8080, { ttlSeconds: 60 });
     expect(link.path).toBe("/v1/preview/token-8080/");
     expect(link.url).toBe("http://127.0.0.1:7789/v1/preview/token-8080/");
+    expect(link.token).toBe("token-8080");
+    expect(link.proxyPath).toBe(`/v1/sandboxes/${sandbox.id}/ports/8080/proxy/`);
     expect(link.expiresAt).toBeInstanceOf(Date);
+
+    fake.previewWildcardDomain = "preview.example.com";
+    const wildcard = await sandbox.expose(9001, { ttlSeconds: 60 });
+    expect(wildcard.wildcardUrl).toBe(`https://9001-${sandbox.id}.preview.example.com/`);
+    expect(wildcard.bootstrapUrl).toBe(
+      `https://9001-${sandbox.id}.preview.example.com/_kumoba/auth?token=token-9001`
+    );
+    fake.previewWildcardDomain = undefined;
+  });
+
+  it("proxies HTTP requests to guest ports with header auth, cookies, and custom headers", async () => {
+    const sandbox = await kumoba.create();
+    expect(sandbox.proxyPath(9001)).toBe(`/v1/sandboxes/${sandbox.id}/ports/9001/proxy`);
+    expect(sandbox.proxyPath(9001, "/api/items?page=2")).toBe(
+      `/v1/sandboxes/${sandbox.id}/ports/9001/proxy/api/items?page=2`
+    );
+
+    // 1. Daemon bearer auth with X-Kumoba-Forwarded-Authorization and rich app headers
+    fake.onPortProxy = (call) => ({
+      status: 201,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "set-cookie": ["session=abc; Path=/; HttpOnly", "theme=dark; Path=/"],
+        etag: '"v1"',
+        "x-app-trace": "trace-42",
+      },
+      body: JSON.stringify({
+        path: call.path,
+        auth: call.headers.authorization,
+        cookie: call.headers.cookie,
+        csrf: call.headers["x-csrf-token"],
+        origin: call.headers.origin,
+        range: call.headers.range,
+        body: call.body.toString("utf8"),
+      }),
+    });
+
+    const bearerReply = await sandbox.proxy(9001, {
+      method: "POST",
+      path: "/api/v1/submit?dry=1",
+      forwardedAuthorization: "Bearer guest-app-jwt",
+      headers: {
+        cookie: "session=old",
+        origin: "https://app.example.com",
+        range: "bytes=0-10",
+        "x-csrf-token": "csrf-123",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ hello: "world" }),
+    });
+    expect(bearerReply.status).toBe(201);
+    expect(bearerReply.headers["content-type"]).toBe("application/json; charset=utf-8");
+    expect(bearerReply.headers["set-cookie"]).toEqual([
+      "session=abc; Path=/; HttpOnly",
+      "theme=dark; Path=/",
+    ]);
+    expect(bearerReply.headers.etag).toBe('"v1"');
+    expect(bearerReply.headers["x-app-trace"]).toBe("trace-42");
+    expect(bearerReply.headers["cache-control"]).toBe("no-store");
+    expect(bearerReply.headers["x-content-type-options"]).toBe("nosniff");
+    expect(await bearerReply.json()).toEqual({
+      path: "/api/v1/submit?dry=1",
+      auth: "Bearer guest-app-jwt",
+      cookie: "session=old",
+      csrf: "csrf-123",
+      origin: "https://app.example.com",
+      range: "bytes=0-10",
+      body: '{"hello":"world"}',
+    });
+
+    // 2. X-Kumoba-Preview-Token auth preserving guest Authorization untouched + streaming body
+    const exposed = await sandbox.expose(5005, { ttlSeconds: 60 });
+    async function* chunks() {
+      yield Buffer.from("chunk-1-");
+      yield Buffer.from("chunk-2");
+    }
+    const tokenReply = await sandbox.proxy(5005, {
+      method: "PUT",
+      path: "/upload",
+      previewToken: exposed.token,
+      headers: {
+        authorization: "Token direct-guest-secret",
+        "x-custom-rpc": "step-7",
+      },
+      body: chunks(),
+    });
+    expect(tokenReply.status).toBe(201);
+    expect(await tokenReply.json()).toMatchObject({
+      path: "/upload",
+      auth: "Token direct-guest-secret",
+      body: "chunk-1-chunk-2",
+    });
+
+    // 3. Non-2xx guest responses are returned intact (not thrown as daemon errors)
+    fake.onPortProxy = () => ({
+      status: 404,
+      headers: { "content-type": "text/plain" },
+      body: "guest missing resource",
+    });
+    const missing = await sandbox.proxy(5005, { path: "/nope" });
+    expect(missing.status).toBe(404);
+    expect(await missing.text()).toBe("guest missing resource");
   });
 
   it("never builds a link from an http API URL", async () => {

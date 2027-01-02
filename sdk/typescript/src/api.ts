@@ -286,6 +286,10 @@ const eventsSchema = z.object({
 const previewSchema = z.object({
   url: z.string().nullish(),
   path: z.string(),
+  token: z.string().optional(),
+  proxyPath: z.string().optional(),
+  wildcardUrl: z.string().nullish(),
+  bootstrapUrl: z.string().nullish(),
   expiresAtMs: z.number(),
 });
 const dashboardSchema = previewSchema.extend({
@@ -765,11 +769,48 @@ export class Api {
     port: number,
     ttlSeconds: number,
     signal?: AbortSignal
-  ): Promise<{ path: string; expiresAtMs: number }> {
+  ): Promise<z.infer<typeof previewSchema>> {
     return this.http.json(previewSchema, {
       method: "POST",
       path: sandboxPath(id, "/preview"),
       json: { port, ttlSeconds },
+      signal,
+    });
+  }
+
+  portProxyPath(id: string, port: number, path = "/"): string {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new KumobaError(`port must be an integer from 1 to 65535, got ${String(port)}`, {
+        code: "invalid_request",
+      });
+    }
+    const normalized = path === "" ? "/" : path.startsWith("/") ? path : `/${path}`;
+    const [pathname = "/", ...rest] = normalized.split("?");
+    const query = rest.length > 0 ? `?${rest.join("?")}` : "";
+    const suffix = pathname === "/" ? "" : pathname;
+    return `${sandboxPath(id, `/ports/${String(port)}/proxy`)}${suffix}${query}`;
+  }
+
+  async proxyPort(
+    id: string,
+    port: number,
+    options: {
+      method?: string | undefined;
+      path?: string | undefined;
+      headers?: Record<string, string | readonly string[]> | undefined;
+      body?: string | Uint8Array | AsyncIterable<Uint8Array> | Iterable<Uint8Array> | undefined;
+      previewToken?: string | undefined;
+      forwardedAuthorization?: string | undefined;
+    } = {},
+    signal?: AbortSignal
+  ): Promise<import("node:http").IncomingMessage> {
+    return this.http.proxy({
+      method: options.method ?? "GET",
+      path: this.portProxyPath(id, port, options.path),
+      headers: options.headers,
+      body: options.body,
+      previewToken: options.previewToken,
+      forwardedAuthorization: options.forwardedAuthorization,
       signal,
     });
   }
