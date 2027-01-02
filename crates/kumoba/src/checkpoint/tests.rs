@@ -143,6 +143,20 @@ impl Harness {
     }
 }
 
+async fn reopen_sandbox(runtime: &Runtime, id: SandboxId) -> Sandbox {
+    // Parallel worker tests can briefly inherit an open flock fd until exec.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match runtime.get(id).await {
+                Err(Error::InUse) => tokio::time::sleep(Duration::from_millis(10)).await,
+                result => return result.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("sandbox stayed locked after dropping its owner")
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn checkpoint_lifecycle_isolation_refcount_and_restart_safety() {
@@ -297,8 +311,16 @@ async fn checkpoint_lifecycle_isolation_refcount_and_restart_safety() {
     ));
 
     // Deleting all referencing sandboxes allows checkpoint deletion.
-    reopened.get(s1_id).await.unwrap().delete().await.unwrap();
-    reopened.get(s2_id).await.unwrap().delete().await.unwrap();
+    reopen_sandbox(&reopened, s1_id)
+        .await
+        .delete()
+        .await
+        .unwrap();
+    reopen_sandbox(&reopened, s2_id)
+        .await
+        .delete()
+        .await
+        .unwrap();
     assert_eq!(reopened.get_checkpoint("warm-env").unwrap().active_refs, 0);
     reopened.delete_checkpoint("warm-env").await.unwrap();
     assert!(matches!(
@@ -611,7 +633,7 @@ async fn reset_preserves_hibernated_memory_on_failure_and_recovers_crash_intent(
     );
     assert!(!sb_dir.join(crate::runtime::RESET_INTENT_FILE).exists());
     assert!(!stage_dir.exists());
-    let mut recovered = reopened.get(target_id).await.unwrap();
+    let mut recovered = reopen_sandbox(&reopened, target_id).await;
     assert_eq!(recovered.checkpoint_id(), Some(ckpt.id));
     recovered.start().await.unwrap();
     assert_eq!(recovered.state().unwrap(), State::Running);

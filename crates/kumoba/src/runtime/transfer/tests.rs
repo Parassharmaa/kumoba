@@ -119,7 +119,17 @@ async fn move_installs_private_sparse_files_and_verifies_a_reused_base() {
         let digest = hash_file(&writable).unwrap();
         fs::write(&writable, b"attempted boot").unwrap();
         drop(copy);
-        let mut recovered = runtime.get(id).await.unwrap();
+        // Parallel worker tests can briefly inherit an open flock fd until exec.
+        let mut recovered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match runtime.get(id).await {
+                    Err(Error::InUse) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    result => return result.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("sandbox stayed locked after dropping its owner");
         assert!(recovered.is_hibernated());
         assert_eq!(hash_file(&writable).unwrap(), digest);
         assert!(recovered.resume().await.is_err());
