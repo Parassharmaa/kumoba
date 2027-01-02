@@ -9,7 +9,7 @@ Each sandbox runs in a hardware-isolated VM with its own kernel on kumoba's buil
 
 ## Formal verification
 
-Core host-guest safety boundaries are proved with [Verus](/verification) (828 obligations checked in CI on every commit): guest memory and IRQ layout, virtio queue and block bounds, vsock credit accounting, host-folder FUSE path confinement, snapshot manifest validation, always-blocked network ranges, and streaming secret redaction. See [Formal verification](/verification) for exact coverage and the Trusted Computing Base.
+Core host-guest safety boundaries are proved with [Verus](/verification) (976 obligations checked in CI on every commit): guest memory and IRQ layout, virtio queue and block bounds, vsock credit accounting, host-folder FUSE path confinement, snapshot manifest validation, always-blocked network ranges, and streaming secret redaction. See [Formal verification](/verification) for exact coverage and the Trusted Computing Base.
 
 ## Network and corporate proxies
 

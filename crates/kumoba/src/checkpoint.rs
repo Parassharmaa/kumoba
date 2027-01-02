@@ -719,6 +719,8 @@ impl Runtime {
                 )));
             }
         }
+        sandbox.available()?;
+        sandbox.ensure_reset_settled()?;
         sandbox.check_fork_support()?;
         if !sandbox.config().mounts.is_empty() {
             return Err(Error::InvalidInput(

@@ -307,6 +307,8 @@ impl Runtime {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(invalid("requires x86_64 Linux"));
         }
+        sandbox.available()?;
+        sandbox.ensure_reset_settled()?;
         let producer = if fork {
             Some(sandbox.producer()?)
         } else {

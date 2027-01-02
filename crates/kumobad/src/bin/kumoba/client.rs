@@ -293,6 +293,7 @@ pub struct Connection {
     pool: Arc<Pool>,
     token: String,
     transfer_token: Option<String>,
+    transfer_token_file: Option<PathBuf>,
     pub display: String,
     pub token_source: String,
     pub home: PathBuf,
@@ -373,23 +374,13 @@ impl Connection {
                 (token, source)
             }
         };
-        let transfer_token = match text("KUMOBA_TRANSFER_TOKEN") {
-            Some(token) if !token.trim().is_empty() => Some(token.trim().to_string()),
-            _ => lookup("KUMOBA_TRANSFER_TOKEN_FILE")
+        let transfer_token = text("KUMOBA_TRANSFER_TOKEN").filter(|token| !token.trim().is_empty());
+        let transfer_token_file = if transfer_token.is_some() {
+            None
+        } else {
+            lookup("KUMOBA_TRANSFER_TOKEN_FILE")
                 .or_else(|| lookup("KUMOBAD_TRANSFER_TOKEN_FILE"))
                 .map(PathBuf::from)
-                .map(|path| {
-                    std::fs::read_to_string(&path)
-                        .map(|t| t.trim().to_string())
-                        .map_err(|error| {
-                            Failure::config(format!(
-                                "cannot read transfer token file {}: {error}",
-                                path.display()
-                            ))
-                        })
-                })
-                .transpose()?
-                .filter(|t| !t.is_empty()),
         };
         Ok(Self {
             display: shown_url(&url),
@@ -397,6 +388,7 @@ impl Connection {
             pool: Arc::new(Pool::default()),
             token,
             transfer_token,
+            transfer_token_file,
             token_source,
             home,
         })
@@ -512,6 +504,24 @@ impl Connection {
         body: Option<(&'static str, crate::args::Payload)>,
     ) -> Result<Response<Incoming>, Failure> {
         let empty_get = method == "GET" && body.is_none();
+        let transfer_token = if method == "POST" && path.starts_with("/v1/checkpoints/import") {
+            if let Some(token) = &self.transfer_token {
+                Some(token.trim().to_string())
+            } else if let Some(path) = &self.transfer_token_file {
+                let raw = std::fs::read_to_string(path).map_err(|error| {
+                    Failure::config(format!(
+                        "cannot read transfer token file {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                let trimmed = raw.trim().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (mut host, mut sender, reused) =
             if empty_get && let Some((host, sender)) = self.pool.checkout().await {
                 (host, sender, true)
@@ -524,10 +534,7 @@ impl Connection {
             .uri(path)
             .header("host", &host)
             .header("authorization", format!("Bearer {}", self.token));
-        if method == "POST"
-            && path.starts_with("/v1/checkpoints/import")
-            && let Some(transfer_token) = &self.transfer_token
-        {
+        if let Some(transfer_token) = transfer_token {
             request = request.header("kumoba-transfer-token", transfer_token);
         }
         let payload = match body {
@@ -949,6 +956,7 @@ mod tests {
             pool: Arc::new(super::Pool::default()),
             token: "token".into(),
             transfer_token: None,
+            transfer_token_file: None,
             display: super::shown_url(url),
             token_source: "KUMOBA_TOKEN".into(),
             home: std::path::PathBuf::from("/nonexistent-home"),
@@ -1404,6 +1412,95 @@ mod tests {
         let err = client.send("POST", "/drop", None).await.unwrap_err();
         assert_eq!(err.reason.as_deref(), Some("outcome_unknown"));
         assert_eq!(post_count.load(Ordering::SeqCst), 2);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transfer_token_file_is_read_lazily_and_sent_on_checkpoint_import() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_req_head(stream: &mut tokio::net::TcpStream) -> String {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            String::from_utf8(head).unwrap()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+        let dir = tempfile::tempdir().unwrap();
+        let missing_path = dir.path().join("does-not-exist-transfer-token");
+        let valid_path = dir.path().join("valid-transfer-token");
+        std::fs::write(&valid_path, "lazy-secret-value\n").unwrap();
+
+        // 1. Unreadable KUMOBAD_TRANSFER_TOKEN_FILE must NOT break Connection::from_lookup or GETs.
+        let mut env_missing = HashMap::<&str, OsString>::new();
+        env_missing.insert("KUMOBA_URL", OsString::from(&url));
+        env_missing.insert("KUMOBA_TOKEN", OsString::from("api-tok"));
+        env_missing.insert(
+            "KUMOBAD_TRANSFER_TOKEN_FILE",
+            missing_path.as_os_str().to_os_string(),
+        );
+        let client_missing = Connection::from_lookup(
+            |k| env_missing.get(k).cloned(),
+            || Some(dir.path().to_path_buf()),
+        )
+        .expect("unreadable transfer token file must not fail general CLI connection");
+
+        // 2. Readable KUMOBAD_TRANSFER_TOKEN_FILE sends `kumoba-transfer-token` on checkpoint import.
+        let mut env_valid = HashMap::<&str, OsString>::new();
+        env_valid.insert("KUMOBA_URL", OsString::from(&url));
+        env_valid.insert("KUMOBA_TOKEN", OsString::from("api-tok"));
+        env_valid.insert(
+            "KUMOBAD_TRANSFER_TOKEN_FILE",
+            valid_path.as_os_str().to_os_string(),
+        );
+        let client_valid = Connection::from_lookup(
+            |k| env_valid.get(k).cloned(),
+            || Some(dir.path().to_path_buf()),
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let head1 = read_req_head(&mut s1).await;
+            assert!(head1.starts_with("GET /v1/info "));
+            assert!(!head1.to_ascii_lowercase().contains("kumoba-transfer-token"));
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let head2 = read_req_head(&mut s2).await;
+            assert!(head2.starts_with("POST /v1/checkpoints/import "));
+            assert!(
+                head2
+                    .to_ascii_lowercase()
+                    .contains("kumoba-transfer-token: lazy-secret-value"),
+                "expected transfer token header in:\n{head2}"
+            );
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+
+        let r1 = client_missing.send("GET", "/v1/info", None).await.unwrap();
+        let _ = super::read_all(r1, 1024).await.unwrap();
+
+        let err = client_missing
+            .send("POST", "/v1/checkpoints/import", None)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("cannot read transfer token file"));
+
+        let r2 = client_valid
+            .send("POST", "/v1/checkpoints/import", None)
+            .await
+            .unwrap();
+        let _ = super::read_all(r2, 1024).await.unwrap();
 
         server.await.unwrap();
     }

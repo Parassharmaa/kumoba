@@ -197,7 +197,7 @@ export class Sandbox implements AsyncDisposable {
   }
 
   /**
-   * Reset this sandbox in place to a clean state from a checkpoint (or its origin checkpoint /
+   * Reset this sandbox in place to a clean state from a checkpoint (or its current checkpoint /
    * base image if omitted), preserving its id, labels, network policy, egress routes, secrets,
    * and running slot.
    */

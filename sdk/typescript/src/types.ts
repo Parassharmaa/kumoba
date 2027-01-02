@@ -252,7 +252,7 @@ export type ImportCheckpointOptions = CallOptions & {
 };
 
 export type ResetOptions = CallOptions & {
-  /** Checkpoint id or name to reset to; omit to reset to the sandbox's origin checkpoint or base image. */
+  /** Checkpoint id or name to reset to; omit to reset to the sandbox's current checkpoint or base image. */
   checkpoint?: string | undefined;
 };
 

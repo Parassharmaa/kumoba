@@ -1410,7 +1410,11 @@ pub(crate) fn recover_reset_intent(directory: &Path) -> Result<()> {
     }
     File::open(directory)?.sync_all()?;
     save_manifest(directory, &intent.next_manifest)?;
-    let _ = std::fs::remove_file(&intent_path);
+    match std::fs::remove_file(&intent_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let _ = std::fs::remove_dir_all(&staging);
     let local_mem = directory.join(crate::session::MEMORY_DIR);
     if local_mem.try_exists().unwrap_or(false) {

@@ -285,6 +285,22 @@ impl Service {
                 restored = hibernated;
             }
             booted?;
+            // Sync checkpoint_id in case a pending reset settled during start().
+            let current_ckpt = sandbox.checkpoint_id().map(|cid| cid.to_string());
+            let ckpt_changed = {
+                let mut meta = entry.meta.lock().expect("meta lock");
+                if meta.checkpoint_id == current_ckpt {
+                    None
+                } else {
+                    meta.checkpoint_id = current_ckpt;
+                    Some(meta.clone())
+                }
+            };
+            if let Some(meta) = ckpt_changed
+                && let Err(error) = self.persist_async(&meta).await
+            {
+                log("meta_persist_failed", &meta.id, Some(error));
+            }
         }
         self.mark_running(entry);
         if !entry.meta.lock().expect("meta lock").running() {

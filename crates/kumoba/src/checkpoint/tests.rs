@@ -734,6 +734,7 @@ async fn reset_of_forked_and_imported_sandboxes_and_incompatible_protocol_load()
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn sixty_four_sandboxes_from_one_checkpoint_stay_isolated() {
     let harness = Harness::new();
     let runtime = harness.open("state-64", 64).await;
@@ -815,7 +816,7 @@ async fn sixty_four_sandboxes_from_one_checkpoint_stay_isolated() {
                 .join(sb.id().to_string())
                 .join(layer::LAYER_FILE);
             let mut data = fs::read(&p).unwrap();
-            data.extend_from_slice(&[u8::try_from(idx).unwrap(); 16]);
+            data.extend_from_slice(&[u8::try_from(idx + 1).unwrap(); 16]);
             fs::write(&p, &data).unwrap();
             layer_paths.push(p);
             sandboxes.push(sb);
@@ -855,11 +856,19 @@ async fn sixty_four_sandboxes_from_one_checkpoint_stay_isolated() {
             sandboxes.push(sb);
         }
     }
+    for (idx, p) in layer_paths.iter().enumerate().take(8) {
+        let data = fs::read(p).unwrap();
+        assert_ne!(
+            &data[data.len() - 16..],
+            &[u8::try_from(idx + 1).unwrap(); 16],
+            "reset sandbox {idx} must have had its dirty layer replaced"
+        );
+    }
     for (idx, p) in layer_paths.iter().enumerate().skip(8) {
         let data = fs::read(p).unwrap();
         assert_eq!(
             &data[data.len() - 16..],
-            &[u8::try_from(idx).unwrap(); 16],
+            &[u8::try_from(idx + 1).unwrap(); 16],
             "sandbox {idx} layer mutated unexpectedly"
         );
     }
@@ -962,4 +971,53 @@ async fn trash_sweep_removes_interrupted_checkpoint_deletions() {
         !trash_ckpt.exists(),
         "Runtime::open must sweep leftover trash/ckpt-<uuid> directories"
     );
+}
+
+#[tokio::test]
+async fn pending_reset_is_settled_before_network_update_so_restrictions_are_never_reverted() {
+    let harness = Harness::new();
+    let runtime = harness.open("state-net-settle", 8).await;
+    let mut cfg = SandboxConfig::new(harness.image());
+    cfg.network = crate::Network::HttpConnect(
+        crate::HttpConnectPolicy::new([crate::EgressEndpoint::new("example.com", 443).unwrap()])
+            .unwrap(),
+    );
+    let mut sb = runtime.create(cfg).await.unwrap();
+    sb.start().await.unwrap();
+    sb.hibernate().await.unwrap();
+
+    // Inject a pending reset intent whose `next_manifest` still has the old open network.
+    let sb_dir = harness
+        .root
+        .path()
+        .join("state-net-settle")
+        .join("sandboxes")
+        .join(sb.id().to_string());
+    let staging = sb_dir.join(".reset-stage-net");
+    fs::create_dir_all(&staging).unwrap();
+    let base_len = fs::metadata(sb_dir.join(layer::BASE_FILE)).unwrap().len();
+    layer::create(&staging.join(layer::LAYER_FILE), base_len).unwrap();
+    let mut next_manifest = sb.manifest.clone();
+    next_manifest.clean = true;
+    next_manifest.memory = None;
+    let intent = crate::runtime::ResetIntent {
+        staging_dir: ".reset-stage-net".into(),
+        disk: Disk::Layer,
+        has_base: false,
+        next_manifest,
+    };
+    crate::runtime::save_reset_intent(&sb_dir, &intent).unwrap();
+
+    // Blocking the network MUST settle the pending reset first so a subsequent `start()`
+    // cannot replay the old open policy from `reset-intent.json`.
+    sb.set_network(crate::Network::Disabled).unwrap();
+    assert!(!sb_dir.join(crate::runtime::RESET_INTENT_FILE).exists());
+    assert!(matches!(sb.config().network, crate::Network::Disabled));
+
+    sb.start().await.unwrap();
+    assert!(
+        matches!(sb.config().network, crate::Network::Disabled),
+        "start() must keep the restricted network policy"
+    );
+    sb.delete().await.unwrap();
 }

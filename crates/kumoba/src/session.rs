@@ -306,16 +306,20 @@ impl Sandbox {
                 .checkpoints
                 .register_sandbox(cid, self.manifest.id)?;
         }
-        crate::runtime::recover_reset_intent(&self.directory)?;
-        self.manifest = intent.next_manifest;
-        if old_ckpt_id != new_ckpt_id
-            && let Some(old) = old_ckpt_id
-        {
-            self.inner
-                .checkpoints
-                .unregister_sandbox(old, self.manifest.id);
+        let result = crate::runtime::recover_reset_intent(&self.directory);
+        // If `save_manifest` + intent removal already committed before a late directory-sync
+        // error, publish the committed manifest immediately so `self.manifest` never stays stale.
+        if result.is_ok() || !intent_path.try_exists().unwrap_or(true) {
+            self.manifest = intent.next_manifest;
+            if old_ckpt_id != new_ckpt_id
+                && let Some(old) = old_ckpt_id
+            {
+                self.inner
+                    .checkpoints
+                    .unregister_sandbox(old, self.manifest.id);
+            }
         }
-        Ok(())
+        result
     }
     /// Returns the current lifecycle [`State`] of the sandbox, refreshing exit status if running.
     ///
@@ -362,7 +366,7 @@ impl Sandbox {
             .and_then(|metadata| metadata.modified())
             .ok()
     }
-    fn available(&self) -> Result<()> {
+    pub(crate) fn available(&self) -> Result<()> {
         if matches!(self.phase, Phase::Deleted) {
             return Err(Error::Deleted);
         }
@@ -433,6 +437,9 @@ impl Sandbox {
         reservation: Option<Reservation>,
         expected: Option<&crate::transfer::Producer>,
     ) -> Result<()> {
+        // Check availability BEFORE settling any reset so a concurrent in-flight reset
+        // (e.g. a dropped reset future still executing its blocking commit) cannot race.
+        self.available()?;
         // Finish any committed-but-unsettled reset before booting so old RAM
         // can never be restored onto a replaced disk.
         self.ensure_reset_settled()?;
@@ -1278,6 +1285,7 @@ impl Sandbox {
     /// invalid or unsupported, or if saving the manifest fails.
     pub fn set_mounts(&mut self, mounts: Vec<crate::HostMount>) -> Result<()> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if self.state()? != State::Stopped {
             return Err(Error::Busy);
         }
@@ -1347,6 +1355,7 @@ impl Sandbox {
         bindings: Option<std::collections::BTreeMap<String, crate::SecretId>>,
     ) -> Result<usize> {
         self.available()?;
+        self.ensure_reset_settled()?;
         let live = match (self.state()?, &self.phase) {
             (State::Stopped, _) => None,
             (State::Running, Phase::Running(vm)) => match (&vm.untrusted, &network) {
@@ -1476,6 +1485,7 @@ impl Sandbox {
         bindings: std::collections::BTreeMap<String, crate::SecretId>,
     ) -> Result<()> {
         self.available()?;
+        self.ensure_reset_settled()?;
         let mut next = self.manifest.config.clone();
         next.secrets = bindings.clone();
         next.validate()?;
@@ -1824,6 +1834,7 @@ impl Sandbox {
     /// or saving the manifest fails.
     pub async fn stop(&mut self) -> Result<StopOutcome> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if self.state()? == State::Stopped {
             self.discard_memory()?;
             return Ok(StopOutcome::AlreadyStopped);
@@ -1872,6 +1883,7 @@ impl Sandbox {
     /// saving the manifest fails.
     pub async fn force_stop(&mut self) -> Result<()> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if let Phase::Running(vm) = &mut self.phase {
             vm.request_kill();
             vm.wait().await?;
@@ -2362,18 +2374,27 @@ impl Sandbox {
                 }
                 return Err(error);
             }
-            crate::runtime::recover_reset_intent(&directory)?;
-            // Publish the committed manifest before returning so dropping the async reset future
-            // after commit never leaves `self.manifest` pointing at the old checkpoint.
-            *committed_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next_manifest.clone());
-            // Only release the old checkpoint reference AFTER the new manifest is durable.
-            if old_ckpt_id != new_ckpt_id
-                && let Some(old) = old_ckpt_id
-            {
-                inner.checkpoints.unregister_sandbox(old, sandbox_id);
+            let recover_result = crate::runtime::recover_reset_intent(&directory);
+            let intent_cleared = !directory
+                .join(crate::runtime::RESET_INTENT_FILE)
+                .try_exists()
+                .unwrap_or(true);
+            // Publish the committed manifest as soon as the manifest save + intent removal
+            // succeeded (even if the trailing directory fsync failed) so dropping the reset
+            // future or retrying never leaves `self.manifest` pointing at the old checkpoint.
+            if recover_result.is_ok() || intent_cleared {
+                *committed_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(next_manifest.clone());
+                // Only release the old checkpoint reference AFTER the new manifest is durable.
+                if old_ckpt_id != new_ckpt_id
+                    && let Some(old) = old_ckpt_id
+                {
+                    inner.checkpoints.unregister_sandbox(old, sandbox_id);
+                }
             }
+            recover_result?;
             Ok::<_, Error>((next_manifest, reservation))
         })
         .await??;

@@ -66,7 +66,7 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
   "guestProtocolVersion": 3,
   "diskMode": "layer",
   "images": [{"name": "default", "kind": "linux", "digest": "sha256:50eb0be2...", "baseReady": true}],
-  "checkpoints": [{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "base-env", "architecture": "x86_64", "guestProtocol": 4, "memoryMib": 4096}],
+  "checkpoints": [{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "base-env", "image": "default", "cpu": 2, "memoryMib": 4096}],
   "platform": {"os": "linux", "arch": "x86_64", "hypervisor": "kvm", "hypervisorAvailable": true, "cpus": 16, "memoryMib": 64000},
   "limits": {
     "maxRunning": 4,
@@ -86,7 +86,7 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
 - With `reflink` and `layer`, a Linux image has `baseReady`: whether kumobad already holds the shared copy of the image's current version. Until it does, the next create copies the image first, which takes as long as copying the image does. kumobad makes the copy in the background when it starts and after the image changes, unless that would leave less than `KUMOBAD_MIN_FREE_DISK_MIB` plus 2 GiB free on the state directory's disk. A macOS image and the `copy` mode leave `baseReady` out.
 - Each image's `kind` is `linux` for a disk file and `macos` for a macOS image directory; a sandbox of a `macos` image takes one of the host's macOS slots too.
 - Each image's `digest` is `sha256:` of its disk file, or for a macOS image directory of the lines `<file> <sha256>` for `root.raw`, `aux.img` and `machine.json` in that order. kumobad hashes images one at a time in the background: every image when it starts, and an image whose files changed (size, modification or change time) on the next `/v1/info` after the change. It keeps the results in `KUMOBAD_STATE_DIR/image-digests.json`, so a restart does not hash again. `digest` is `null` while the image is being hashed or waits behind other images, and while its files are missing.
-- `checkpoints` lists the immutable checkpoints stored on this host (`id`, optional `name`, `architecture`, `guestProtocol`, `memoryMib`). A [fleet](#fleet) uses this advertisement to place `POST /v1/sandboxes` requests that name a `checkpoint` onto hosts carrying it.
+- `checkpoints` lists the immutable checkpoints stored on this host (`id`, optional `name`, `image`, `cpu`, `memoryMib`). A [fleet](#fleet) uses this advertisement to place `POST /v1/sandboxes` requests that name a `checkpoint` onto hosts carrying it.
 - `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the memory it may use: the host's, or on Linux a lower cgroup CPU quota or memory limit, as `KUMOBAD_MAX_RUNNING=auto` counts them.
 - `limits.maxRunning` is `KUMOBAD_MAX_RUNNING`; on a Mac `limits.macosMaxRunning` is the two-VM limit for macOS sandboxes. `defaults` is what a create without `cpu` or `memoryMib` gets, and `max` the most a create accepts. A macOS image ignores both: its sandboxes get the CPUs and memory its `machine.json` sets.
 - `labels` come from `KUMOBAD_HOST_LABELS`.

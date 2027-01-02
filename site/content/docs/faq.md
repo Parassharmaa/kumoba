@@ -27,7 +27,7 @@ Firecracker is a virtual machine monitor for Linux with KVM: it boots VMs, and i
 
 ## What is formally verified?
 
-kumoba uses [Verus](/verification) to mathematically prove critical host–guest security boundaries on every commit (828 proof obligations in CI, zero runtime cost): guest memory and IRQ non-overlap, virtio DMA and block bounds, vsock flow control, host-folder path confinement, snapshot manifest validation, always-blocked network ranges and streaming secret redaction. See [Formal verification](/verification) for exact coverage and the Trusted Computing Base.
+kumoba uses [Verus](/verification) to mathematically prove critical host–guest security boundaries on every commit (976 proof obligations in CI, zero runtime cost): guest memory and IRQ non-overlap, virtio DMA and block bounds, vsock flow control, host-folder path confinement, snapshot manifest validation, always-blocked network ranges and streaming secret redaction. See [Formal verification](/verification) for exact coverage and the Trusted Computing Base.
 
 ## How is it different from a hosted sandbox service?
 

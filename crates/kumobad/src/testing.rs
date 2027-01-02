@@ -42,10 +42,8 @@ exit "$(/bin/cat "$dir/exit")"
     )
 }
 
-fn checkpoint_worker(root: &Path) -> String {
-    let boots = root.join("boots");
-    format!(
-        r#"#!/bin/sh
+fn checkpoint_worker(_root: &Path) -> String {
+    r#"#!/bin/sh
 IFS= read -r config
 case "$config" in
     "prepare-restore "*)
@@ -54,8 +52,8 @@ case "$config" in
         [ "$command" = restore ] || exit 125
         ;;
 esac
-dir=${{config#*\"socket\":\"}}
-dir=${{dir%%/agent.sock\"*}}
+dir=${config#*\"socket\":\"}
+dir=${dir%%/agent.sock\"*}
 vcpus=$(printf '%s' "$config" | sed -n 's/.*"vcpus":\([0-9]*\).*/\1/p')
 mem=$(printf '%s' "$config" | sed -n 's/.*"memory_mib":\([0-9]*\).*/\1/p')
 [ -n "$vcpus" ] || vcpus=1
@@ -65,23 +63,23 @@ case "$(uname -m)" in x86_64|amd64) arch_id=1;; *) arch_id=2;; esac
 vcpu_list=""
 i=0
 while [ "$i" -lt "$vcpus" ]; do
-    [ -n "$vcpu_list" ] && vcpu_list="${{vcpu_list}},"
-    vcpu_list="${{vcpu_list}}{{\"id\":$i}}"
+    [ -n "$vcpu_list" ] && vcpu_list="${vcpu_list},"
+    vcpu_list="${vcpu_list}{\"id\":$i}"
     i=$((i + 1))
 done
-printf '%s\n' "$dir" >> '{}'
+printf '%s\n' "$dir" >> "$(dirname "$0")/boots"
 while IFS= read -r line; do
     case "$line" in
         pause|resume)
             echo ok
             ;;
         snapshot\ *|snapshot-nosync\ *)
-            target=${{line#* }}
+            target=${line#* }
             mkdir -p "$target"
             dd if=/dev/zero of="$target/memory.img" bs=1048576 count=0 seek="$mem" 2>/dev/null
             printf 'fake-checkpoint-memory-image-bytes' | dd of="$target/memory.img" bs=1 conv=notrunc 2>/dev/null
-            printf '{{"vcpus":[%s],"devices":[{{"device_id":2}},{{"device_id":19}}]}}\n' "$vcpu_list" > "$target/vmstate.json"
-            printf '{{"manifest_version":4,"vmm":"kumoba-vmm","arch_id":%s,"vcpus":%s,"memory_mib":%s,"device_ids":[2,19],"has_vmgenid":true,"memory_bytes":%s}}\n' "$arch_id" "$vcpus" "$mem" "$bytes" > "$target/manifest.json"
+            printf '{"vcpus":[%s],"devices":[{"device_id":2},{"device_id":19}]}\n' "$vcpu_list" > "$target/vmstate.json"
+            printf '{"manifest_version":4,"vmm":"kumoba-vmm","arch_id":%s,"vcpus":%s,"memory_mib":%s,"device_ids":[2,19],"has_vmgenid":true,"memory_bytes":%s}\n' "$arch_id" "$vcpus" "$mem" "$bytes" > "$target/manifest.json"
             echo ok
             ;;
         *)
@@ -89,9 +87,8 @@ while IFS= read -r line; do
             ;;
     esac
 done
-"#,
-        boots.display()
-    )
+"#
+    .to_string()
 }
 
 fn end(dir: &Path, code: u8) {
