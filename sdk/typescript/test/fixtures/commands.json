@@ -1244,6 +1244,35 @@
     },
     {
       "in": {
+        "id": "path",
+        "port": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          },
+          "port": {
+            "description": "Guest TCP port (1 to 65535)",
+            "type": "integer"
+          }
+        },
+        "required": ["id", "port"],
+        "type": "object"
+      },
+      "mcp": false,
+      "method": "GET",
+      "name": "port-proxy",
+      "output": "bytes",
+      "path": "/v1/sandboxes/{id}/ports/{port}/proxy",
+      "positional": ["id", "port"],
+      "rest": null,
+      "summary": "Proxy HTTP/1.1 or WebSocket traffic to a TCP port inside the sandbox using header authentication"
+    },
+    {
+      "in": {
         "ttlSeconds": "body",
         "watchOnly": "body"
       },

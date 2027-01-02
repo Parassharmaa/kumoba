@@ -33,6 +33,16 @@ export type HttpInit = {
   signal?: AbortSignal | undefined;
 };
 
+export type ProxyInit = {
+  method: string;
+  path: string;
+  headers?: Record<string, string | readonly string[]> | undefined;
+  body?: string | Uint8Array | Body | undefined;
+  previewToken?: string | undefined;
+  forwardedAuthorization?: string | undefined;
+  signal?: AbortSignal | undefined;
+};
+
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 export const CLEANUP_TIMEOUT_MS = 10_000;
 
@@ -397,6 +407,56 @@ export class Http {
     if (status < 400) return response;
     const body = await this.body(response, init.signal, init.method);
     throw responseError(status, body, response.headers);
+  }
+
+  async proxy(init: ProxyInit): Promise<IncomingMessage> {
+    if (init.signal?.aborted) throw abortedError(init.signal);
+    const headers: Record<string, string | string[]> = {};
+    if (init.headers !== undefined) {
+      for (const [key, value] of Object.entries(init.headers)) {
+        headers[key.toLowerCase()] = Array.isArray(value) ? [...value] : String(value);
+      }
+    }
+    if (init.previewToken !== undefined) {
+      headers["x-kumoba-preview-token"] = init.previewToken;
+    } else {
+      headers.authorization = `Bearer ${this.token}`;
+      if (init.forwardedAuthorization !== undefined) {
+        headers["x-kumoba-forwarded-authorization"] = init.forwardedAuthorization;
+      }
+    }
+    let payload: Buffer | undefined;
+    let streamBody: Body | undefined;
+    if (typeof init.body === "string") {
+      payload = Buffer.from(init.body, "utf8");
+    } else if (init.body instanceof Uint8Array) {
+      payload = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength);
+    } else if (init.body !== undefined) {
+      streamBody = init.body;
+    }
+    if (payload !== undefined && headers["content-length"] === undefined) {
+      headers["content-length"] = String(payload.byteLength);
+    }
+    const options: RequestOptions = {
+      method: init.method,
+      path: init.path,
+      headers,
+      ...(init.signal ? { signal: init.signal } : {}),
+    };
+    return new Promise<IncomingMessage>((resolve, reject) => {
+      const outgoing = this.request(options);
+      const connected = connection(outgoing);
+      const source: { error?: unknown } = {};
+      const fail = (cause: unknown) => {
+        if (init.signal?.aborted) reject(abortedError(init.signal));
+        else if ("error" in source && cause === source.error) reject(cause);
+        else reject(this.sendFailure(cause, connected(), init.method, init.signal));
+      };
+      outgoing.on("response", resolve);
+      outgoing.on("error", fail);
+      if (streamBody) pipeline(Readable.from(watched(streamBody, source)), outgoing).catch(fail);
+      else outgoing.end(payload);
+    });
   }
 
   lostAfter(cause: unknown, signal: AbortSignal | undefined, method: string): KumobaError {

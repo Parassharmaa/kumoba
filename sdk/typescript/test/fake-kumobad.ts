@@ -90,6 +90,21 @@ export type FakeEvent = {
   revoked?: boolean;
 };
 
+export type FakePortProxyCall = {
+  sandboxId: string;
+  port: number;
+  method: string;
+  path: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: Buffer;
+};
+
+export type FakePortProxyReply = {
+  status?: number;
+  headers?: Record<string, string | string[]>;
+  body?: string | Buffer;
+};
+
 export type FakeKumobad = {
   url: string;
   httpUrl: string;
@@ -97,6 +112,9 @@ export type FakeKumobad = {
   mtlsUrl: string;
   tlsRefusals: string[];
   previewUrl: string | null | undefined;
+  previewWildcardDomain: string | undefined;
+  portProxyCalls: FakePortProxyCall[];
+  onPortProxy: (call: FakePortProxyCall) => FakePortProxyReply;
   token: string;
   sandboxes: Map<string, FakeSandbox>;
   fleetRead?: (url: URL) => unknown;
@@ -228,6 +246,19 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     mtlsUrl: "",
     tlsRefusals: [],
     previewUrl: "http://127.0.0.1:7789",
+    previewWildcardDomain: undefined,
+    portProxyCalls: [],
+    onPortProxy: (call) => ({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        method: call.method,
+        path: call.path,
+        port: call.port,
+        headers: call.headers,
+        body: call.body.toString("utf8"),
+      }),
+    }),
     token: "fake-token-0123456789abcdef0123456789",
     sandboxes: new Map(),
     accessEntries: [],
@@ -286,13 +317,70 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
 
   const server: Server = createServer((request, response) => {
     (async () => {
+      const url = new URL(request.url ?? "/", "http://fake");
+      const parts = url.pathname.split("/").filter(Boolean);
+      const method = request.method ?? "GET";
+      const isPortProxy =
+        parts[0] === "v1" &&
+        parts[1] === "sandboxes" &&
+        parts[2] !== undefined &&
+        parts[3] === "ports" &&
+        parts[4] !== undefined &&
+        parts[5] === "proxy";
+      if (isPortProxy) {
+        const sandboxId = parts[2] as string;
+        const port = Number(parts[4]);
+        const previewToken = request.headers["x-kumoba-preview-token"];
+        const forwardedHeaders: Record<string, string | string[] | undefined> = {
+          ...request.headers,
+        };
+        delete forwardedHeaders["x-kumoba-preview-token"];
+        delete forwardedHeaders["x-kumoba-forwarded-authorization"];
+        if (typeof previewToken === "string") {
+          if (previewToken !== `token-${String(port)}`) {
+            send(response, 403, { error: "forbidden", message: "invalid preview token" });
+            return;
+          }
+        } else {
+          if (request.headers.authorization !== `Bearer ${fake.token}`) {
+            send(response, 401, { error: "unauthorized" });
+            return;
+          }
+          delete forwardedHeaders.authorization;
+          const fwdAuth = request.headers["x-kumoba-forwarded-authorization"];
+          if (typeof fwdAuth === "string") {
+            forwardedHeaders.authorization = fwdAuth;
+          }
+        }
+        if (!fake.sandboxes.has(sandboxId)) {
+          send(response, 404, { error: "sandbox_not_found" });
+          return;
+        }
+        const tail = parts.slice(6).join("/");
+        const guestPath = `/${tail}${url.search}`;
+        const reqBody = await body(request);
+        const call: FakePortProxyCall = {
+          sandboxId,
+          port,
+          method,
+          path: guestPath,
+          headers: forwardedHeaders,
+          body: reqBody,
+        };
+        fake.portProxyCalls.push(call);
+        const reply = fake.onPortProxy(call);
+        response.writeHead(reply.status ?? 200, {
+          ...(reply.headers ?? {}),
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        response.end(reply.body ?? "");
+        return;
+      }
       if (request.headers.authorization !== `Bearer ${fake.token}`) {
         send(response, 401, { error: "unauthorized" });
         return;
       }
-      const url = new URL(request.url ?? "/", "http://fake");
-      const parts = url.pathname.split("/").filter(Boolean);
-      const method = request.method ?? "GET";
       if (fake.restored?.(method, url.pathname)) {
         send(response, 503, { error: "unavailable", reason: "sandbox_restored" });
         return;
@@ -799,8 +887,18 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         send(response, 200, { mountedEnvVars: input.secrets.flatMap((secret) => secret.envVars) });
       } else if (method === "POST" && action === "preview") {
         const { port } = JSON.parse((await body(request)).toString()) as { port: number };
+        const token = `token-${String(port)}`;
+        const domain = fake.previewWildcardDomain;
         send(response, 200, {
-          ...link(fake, `/v1/preview/token-${String(port)}/`),
+          ...link(fake, `/v1/preview/${token}/`),
+          token,
+          proxyPath: `/v1/sandboxes/${sandbox.id}/ports/${String(port)}/proxy/`,
+          ...(domain === undefined
+            ? {}
+            : {
+                wildcardUrl: `https://${String(port)}-${sandbox.id}.${domain}/`,
+                bootstrapUrl: `https://${String(port)}-${sandbox.id}.${domain}/_kumoba/auth?token=${token}`,
+              }),
           expiresAtMs: Date.now() + 60_000,
         });
       } else if (action === "browser") {

@@ -40,16 +40,43 @@ impl crate::listen::Handler for Fleet {
         if path == "/healthz" {
             return closing(json_response(200, json!({"ok": true})));
         }
+        if listener == Listener::Browser && is_fleet_wildcard_request(&self, &request) {
+            if let Some(result) = super::preview::forward_wildcard(&self, request).await {
+                let response = result.unwrap_or_else(error_response);
+                return if response.status() == 403 {
+                    closing(response)
+                } else {
+                    response
+                };
+            }
+            return closing(json_response(
+                404,
+                json!({"error": "not_found", "message": "this listener serves previews only"}),
+            ));
+        }
         if path.starts_with("/v1/preview/") {
             return super::preview::forward(&self, request, listener == Listener::Browser)
                 .await
                 .unwrap_or_else(error_response);
         }
         if listener == Listener::Browser {
+            if let Some(result) = super::preview::forward_header_preview(&self, request).await {
+                let response = result.unwrap_or_else(error_response);
+                return if response.status() == 403 {
+                    closing(response)
+                } else {
+                    response
+                };
+            }
             return closing(json_response(
                 404,
                 json!({"error": "not_found", "message": "this listener serves previews only"}),
             ));
+        }
+        if crate::preview_policy::parse_port_proxy_route(path).is_some() {
+            return handle_port_proxy(&self, request)
+                .await
+                .unwrap_or_else(error_response);
         }
         if !crate::http::authorized(&request, &self.tokens) {
             return closing(json_response(401, crate::http::unauthorized_body()));
@@ -59,6 +86,116 @@ impl crate::listen::Handler for Fleet {
         }
         route(&self, request).await.unwrap_or_else(error_response)
     }
+}
+
+fn is_fleet_wildcard_request(fleet: &Fleet, request: &Request<Incoming>) -> bool {
+    fleet.preview_wildcard_domain().is_some_and(|domain| {
+        request
+            .headers()
+            .get(hyper::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|host| {
+                crate::preview_policy::parse_fleet_wildcard_host(host, &domain).is_some()
+            })
+    })
+}
+
+async fn handle_port_proxy(
+    fleet: &Arc<Fleet>,
+    mut request: Request<Incoming>,
+) -> ApiResult<Response<Body>> {
+    let path = request.uri().path().to_string();
+    let route = crate::preview_policy::parse_port_proxy_route(&path)
+        .ok_or_else(|| ApiError::Status(404, "route not found".into()))?;
+    let id = route.sandbox_id.to_string();
+
+    let use_preview_token = request
+        .headers()
+        .contains_key(crate::preview_policy::PREVIEW_TOKEN_HEADER);
+    if use_preview_token {
+        let valid = request
+            .headers()
+            .get(crate::preview_policy::PREVIEW_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !valid {
+            return Ok(closing(error_response(ApiError::Status(
+                403,
+                "preview token header is invalid".into(),
+            ))));
+        }
+    } else if !crate::http::authorized(&request, &fleet.tokens) {
+        return Ok(closing(json_response(
+            401,
+            crate::http::unauthorized_body(),
+        )));
+    }
+
+    let (host_id, sandbox_id) = split(&id).ok_or_else(|| ApiError::sandbox_not_found(&id))?;
+    let host_id = host_id.to_string();
+    let rewritten_path = path.replacen(
+        &format!("/v1/sandboxes/{id}"),
+        &format!("/v1/sandboxes/{sandbox_id}"),
+        1,
+    );
+    let target = match request.uri().query() {
+        Some(query) => format!("{rewritten_path}?{query}"),
+        None => rewritten_path,
+    };
+    *request.uri_mut() = target
+        .parse()
+        .map_err(|_| ApiError::bad_request("invalid path"))?;
+
+    forward_host_port_proxy(fleet, &host_id, request, !use_preview_token).await
+}
+
+pub(super) async fn forward_host_port_proxy(
+    fleet: &Arc<Fleet>,
+    host_id: &str,
+    mut request: Request<Incoming>,
+    inject_bearer: bool,
+) -> ApiResult<Response<Body>> {
+    let host = fleet
+        .registry
+        .host(host_id)
+        .ok_or_else(|| ApiError::Reasoned {
+            status: 404,
+            reason: "sandbox_not_found",
+            message: format!("no host {host_id} in this fleet"),
+        })?;
+    let upstream = host.upstream(fleet.unhealthy_after)?;
+    request
+        .headers_mut()
+        .remove(hyper::header::TRANSFER_ENCODING);
+    let after = fleet.unhealthy_after;
+    let safe = request.method() == hyper::Method::GET;
+    let client = request
+        .headers()
+        .contains_key(hyper::header::UPGRADE)
+        .then(|| hyper::upgrade::on(&mut request));
+    let connected = std::sync::atomic::AtomicBool::new(false);
+    let sent = host
+        .guard(after, async {
+            Ok(if inject_bearer {
+                upstream.send_watched(request, &connected).await
+            } else {
+                upstream.send_without_bearer(request, &connected).await
+            })
+        })
+        .await;
+    let reached = connected.load(std::sync::atomic::Ordering::SeqCst);
+    let response = match sent {
+        Ok(Ok(response)) => response,
+        Ok(Err(failure)) if failure.reached && !safe => return Ok(outcome_unknown(&failure.error)),
+        Ok(Err(failure)) => return Err(failure.error),
+        Err(error) if reached && !safe => return Ok(outcome_unknown(&error)),
+        Err(error) => return Err(error),
+    };
+    if let Some(client) = client {
+        return Ok(upstream::splice(response, client));
+    }
+    Ok(upstream::respond(response))
 }
 
 async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Response<Body>> {
@@ -91,6 +228,7 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         Operation::Run => super::place::create(fleet, request, true).await,
         Operation::Fork => super::transfer::fork(fleet, &id, request).await,
         Operation::Import => super::place::import(fleet, request).await,
+        Operation::PortProxy => unreachable!("port proxy is handled before catalog routing"),
         operation @ (Operation::Get
         | Operation::Update
         | Operation::Delete

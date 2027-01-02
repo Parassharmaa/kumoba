@@ -93,7 +93,10 @@ async fn serve_guest(dir: PathBuf, bundle: PathBuf) {
                     if send(&mut stream, &Response::Connected).await.is_ok()
                         && stream.read_u8().await.is_ok()
                     {
-                        if port == 6090
+                        let port_sock = dir.join(format!("port-{port}.sock"));
+                        if let Ok(mut target) = tokio::net::UnixStream::connect(&port_sock).await {
+                            let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
+                        } else if port == 6090
                             && let Ok(mut view) =
                                 tokio::net::UnixStream::connect(dir.join("view.sock")).await
                         {
@@ -504,6 +507,7 @@ impl Daemon {
             warm_spare_bytes: 0,
             prune_stopped_on_disk_pressure_ms: None,
             proxy_policy: kumoba::ProxyPolicyHandle::default(),
+            proxy_max_body_bytes: crate::preview_policy::DEFAULT_PROXY_MAX_BODY_BYTES,
         };
         tune(&mut config);
         Service::open(

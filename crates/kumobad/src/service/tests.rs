@@ -1059,6 +1059,7 @@ async fn booting_service(root: &std::path::Path, boot_timeout: Duration) -> (Arc
             warm_spare_bytes: 0,
             prune_stopped_on_disk_pressure_ms: None,
             proxy_policy: kumoba::ProxyPolicyHandle::default(),
+            proxy_max_body_bytes: crate::preview_policy::DEFAULT_PROXY_MAX_BODY_BYTES,
         },
         receiver,
         tokio::sync::mpsc::unbounded_channel().1,
