@@ -82,7 +82,7 @@ export function formatSummaryLines(entry) {
 }
 
 export function formatWebhookPayload(entry) {
-  const summary = ["New hosted kumoba waitlist signup", ...formatSummaryLines(entry)].join("\n");
+  const summary = ["New Kumoba Cloud waitlist signup", ...formatSummaryLines(entry)].join("\n");
   return {
     // Compatible with Discord (`content`), Slack (`text`), and generic JSON webhooks (`submission`).
     content: summary,
@@ -112,13 +112,13 @@ export function formatResendPayload(from, to, entry) {
     from,
     to: [to],
     reply_to: entry.email,
-    subject: `Hosted kumoba waitlist: ${entry.region} · ${entry.concurrency} (${entry.email})`,
+    subject: `Kumoba Cloud waitlist: ${entry.region} · ${entry.concurrency} (${entry.email})`,
     text: formatSummaryLines(entry).join("\n"),
   };
 }
 
 export function waitlistMailto(entry) {
-  const subject = `Hosted kumoba waitlist (${entry.region}, ${entry.concurrency})`;
+  const subject = `Kumoba Cloud waitlist (${entry.region}, ${entry.concurrency})`;
   const body = formatSummaryLines(entry).join("\r\n");
   return (
     "mailto:" +

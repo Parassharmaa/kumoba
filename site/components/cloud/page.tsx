@@ -7,20 +7,20 @@ import { landing } from "@/components/site/landing";
 import { i18n, type Lang, localePath } from "@/lib/i18n";
 import { alternates, socialMetadata } from "@/lib/metadata";
 import { WaitlistForm } from "./form";
-import s from "./hosted.module.css";
+import s from "./cloud.module.css";
 
-const PATH = "/hosted";
+const PATH = "/cloud";
 
 const connectSample = `export KUMOBA_URL=https://api.kumoba.dev
 export KUMOBA_TOKEN=km_live_...
 kumoba run -- python3 --version`;
 
-export function hostedMetadata(lang: Lang): Metadata {
+export function cloudMetadata(lang: Lang): Metadata {
   const ja = lang === "ja";
-  const title = ja ? "ホスト版 kumoba（早期アクセス）" : "Hosted kumoba — Early access";
+  const title = ja ? "Kumoba Cloud（早期アクセス）" : "Kumoba Cloud — Early access";
   const description = ja
-    ? "ホスト構築なしでkumobaの分離VMサンドボックスとライブデスクトップを利用できるホスト版の先行登録。"
-    : "Join the waitlist for hosted kumoba: sub-second verified VM sandboxes with a built-in desktop, without managing KVM hosts.";
+    ? "ホスト構築なしでkumobaの分離VMサンドボックスとライブデスクトップを利用できるKumoba Cloudの先行登録。"
+    : "Join the waitlist for Kumoba Cloud: sub-second verified VM sandboxes with a built-in desktop, without managing KVM hosts.";
   return {
     title,
     description,
@@ -33,7 +33,7 @@ const pillars = {
   en: [
     [
       "Same CLI, SDK, and MCP",
-      "Point KUMOBA_URL and KUMOBA_TOKEN at hosted kumoba. Develop locally on your laptop, deploy hosted, or self-host later with no code changes.",
+      "Point KUMOBA_URL and KUMOBA_TOKEN at Kumoba Cloud. Develop locally on your laptop, deploy to Kumoba Cloud, or self-host later with no code changes.",
     ],
     [
       "Desktop and browser built in",
@@ -47,7 +47,7 @@ const pillars = {
   ja: [
     [
       "同じCLI・SDK・MCPをそのまま利用",
-      "KUMOBA_URLとKUMOBA_TOKENを切り替えるだけ。手元のPCでの開発、ホスト版、自社環境へのセルフホストをコード変更なしで行き来できます。",
+      "KUMOBA_URLとKUMOBA_TOKENを切り替えるだけ。手元のPCでの開発、Kumoba Cloud、自社環境へのセルフホストをコード変更なしで行き来できます。",
     ],
     [
       "デスクトップとブラウザを標準搭載",
@@ -60,7 +60,7 @@ const pillars = {
   ],
 } satisfies Record<Lang, [string, string][]>;
 
-export function HostedPage({ lang }: { lang: Lang }) {
+export function CloudPage({ lang }: { lang: Lang }) {
   const ja = lang === "ja";
   const url = (path: string) => localePath(lang, path);
 
@@ -68,14 +68,14 @@ export function HostedPage({ lang }: { lang: Lang }) {
     <div className={`${landing.page} ${s.page}`}>
       <section className={landing.hero}>
         <div className="min-w-0">
-          <p className={s.eyebrow}>{ja ? "ホスト版 kumoba · 早期アクセス" : "Hosted kumoba · Early access"}</p>
+          <p className={s.eyebrow}>{ja ? "Kumoba Cloud · 早期アクセス" : "Kumoba Cloud · Early access"}</p>
           <h1 className={landing.title}>
             {ja ? "ホスト管理なしで、kumobaをすぐ使う。" : "Run kumoba without managing hosts."}
           </h1>
           <p className={landing.lead}>
             {ja
-              ? "同じVerus検証済みVMランタイム、ライブデスクトップ、CLIとSDKを、KVMサーバーの構築なしで使えるホスト版を準備しています。オープンソース版も引き続き自由にセルフホストできます。"
-              : "We're building a hosted option for the same Verus-verified VM runtime, live desktop, CLI, and SDK—so you can spin up sandboxes without provisioning KVM hosts. The open-source runtime stays Apache-2.0."}
+              ? "同じVerus検証済みVMランタイム、ライブデスクトップ、CLIとSDKを、KVMサーバーの構築なしで使えるKumoba Cloudを準備しています。オープンソース版も引き続き自由にセルフホストできます。"
+              : "We're building Kumoba Cloud around the same Verus-verified VM runtime, live desktop, CLI, and SDK—so you can spin up sandboxes without provisioning KVM hosts. The open-source runtime stays Apache-2.0."}
           </p>
           <div className={landing.actions}>
             <a className={landing.primary} href="#waitlist">
@@ -90,8 +90,8 @@ export function HostedPage({ lang }: { lang: Lang }) {
           name="anywhere"
           label={
             ja
-              ? "ノートPC、サーバー、ホスト環境で同じように動くkumoba"
-              : "Laptop, server, and hosted sandboxes running the same kumoba runtime"
+              ? "ノートPC、サーバー、クラウドで同じように動くkumoba"
+              : "Laptop, server, and cloud sandboxes running the same kumoba runtime"
           }
           className="k-hero-figure"
           pad={36}

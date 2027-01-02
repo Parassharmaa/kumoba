@@ -36,12 +36,9 @@ export const translations = i18n
   });
 
 const copy = {
-  en: { docs: "Docs", cli: "CLI", sdk: "SDK", api: "HTTP API", changelog: "Changelog", star: "Star on GitHub" },
+  en: { docs: "Docs", changelog: "Changelog", star: "Star on GitHub" },
   ja: {
     docs: "ドキュメント",
-    cli: "CLI(英語)",
-    sdk: "SDK(英語)",
-    api: "HTTP API(英語)",
     changelog: "変更履歴(英語)",
     star: "GitHubでスター",
   },
@@ -65,9 +62,6 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
     },
     links: [
       { text: t.docs, url: localePath(lang, "/getting-started"), active: "none" },
-      { text: t.cli, url: "/cli" },
-      { text: t.sdk, url: "/typescript" },
-      { text: t.api, url: "/http-api" },
       {
         type: "menu",
         text: lang === "ja" ? "活用例と比較" : "Explore",
@@ -80,7 +74,7 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
           { text: lang === "ja" ? "形式検証 (Verus)" : "Formal verification", url: localePath(lang, "/verification") },
         ],
       },
-      { text: lang === "ja" ? "ホスト版" : "Hosted", url: localePath(lang, "/hosted") },
+      { text: lang === "ja" ? "クラウド" : "Cloud", url: localePath(lang, "/cloud") },
       { text: lang === "ja" ? "法人向け" : "Enterprise", url: localePath(lang, "/enterprise") },
       { text: `${release} · ${t.changelog}`, url: "/changelog", on: "menu" },
       {

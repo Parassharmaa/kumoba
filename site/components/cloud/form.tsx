@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { landing } from "@/components/site/landing";
 import { type Lang, localePath } from "@/lib/i18n";
-import s from "./hosted.module.css";
+import s from "./cloud.module.css";
 import {
   CONCURRENCIES,
   REGIONS,
