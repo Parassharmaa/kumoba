@@ -12,6 +12,8 @@ mod archive;
 mod bases;
 mod boot_failure;
 pub use boot_failure::BootFailure;
+mod checkpoint;
+pub use checkpoint::{CheckpointExport, CheckpointId, CheckpointInfo, validate_checkpoint_name};
 mod desktop;
 mod disk_copy;
 mod disk_space;
@@ -96,6 +98,15 @@ pub enum Error {
     Integrity,
     #[error("memory snapshot failed: {0}")]
     Memory(String),
+    #[error("checkpoint not found: {0}")]
+    CheckpointNotFound(String),
+    #[error(
+        "checkpoint is in use ({active_mmaps} active memory mappings, {active_refs} active references)"
+    )]
+    CheckpointInUse {
+        active_mmaps: usize,
+        active_refs: usize,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

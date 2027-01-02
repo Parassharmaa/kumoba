@@ -30,6 +30,7 @@ export type HttpInit = {
   path: string;
   json?: unknown;
   body?: Body;
+  headers?: Record<string, string> | undefined;
   signal?: AbortSignal | undefined;
 };
 
@@ -361,7 +362,10 @@ export class Http {
 
   private async openOnce(init: HttpInit, allowStaleRetry = true): Promise<IncomingMessage> {
     if (init.signal?.aborted) throw abortedError(init.signal);
-    const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    const headers: Record<string, string> = {
+      ...(init.headers ?? {}),
+      authorization: `Bearer ${this.token}`,
+    };
     const payload = init.json === undefined ? undefined : Buffer.from(JSON.stringify(init.json));
     if (payload) {
       headers["content-type"] = "application/json";

@@ -42,6 +42,59 @@ exit "$(/bin/cat "$dir/exit")"
     )
 }
 
+fn checkpoint_worker(_root: &Path) -> String {
+    let arch_id = if cfg!(target_arch = "x86_64") { 1 } else { 2 };
+    format!(
+        r#"#!/bin/sh
+PATH=/usr/bin:/bin
+export PATH
+IFS= read -r config
+case "$config" in
+    "prepare-restore "*)
+        echo restore-ready
+        IFS= read -r command
+        [ "$command" = restore ] || exit 125
+        ;;
+esac
+dir=${{config#*\"socket\":\"}}
+dir=${{dir%%/agent.sock\"*}}
+vcpus=$(printf '%s' "$config" | sed -n 's/.*"vcpus":\([0-9]*\).*/\1/p')
+mem=$(printf '%s' "$config" | sed -n 's/.*"memory_mib":\([0-9]*\).*/\1/p')
+[ -n "$vcpus" ] || vcpus=1
+[ -n "$mem" ] || mem=512
+bytes=$((mem * 1048576))
+arch_id={arch_id}
+vcpu_list=""
+i=0
+while [ "$i" -lt "$vcpus" ]; do
+    [ -n "$vcpu_list" ] && vcpu_list="${{vcpu_list}},"
+    vcpu_list="${{vcpu_list}}{{\"id\":$i}}"
+    i=$((i + 1))
+done
+printf '%s\n' "$dir" >> "${{0%/*}}/boots"
+while IFS= read -r line; do
+    case "$line" in
+        pause|resume)
+            echo ok
+            ;;
+        snapshot\ *|snapshot-nosync\ *)
+            target=${{line#* }}
+            mkdir -p "$target" || exit 1
+            dd if=/dev/zero of="$target/memory.img" bs=1048576 count=0 seek="$mem" 2>/dev/null || exit 1
+            printf 'fake-checkpoint-memory-image-bytes' | dd of="$target/memory.img" bs=1 conv=notrunc 2>/dev/null || exit 1
+            printf '{{"vcpus":[%s],"devices":[{{"device_id":2}},{{"device_id":19}}]}}\n' "$vcpu_list" > "$target/vmstate.json" || exit 1
+            printf '{{"manifest_version":4,"vmm":"kumoba-vmm","arch_id":%s,"vcpus":%s,"memory_mib":%s,"device_ids":[2,19],"has_vmgenid":true,"memory_bytes":%s}}\n' "$arch_id" "$vcpus" "$mem" "$bytes" > "$target/manifest.json" || exit 1
+            echo ok
+            ;;
+        *)
+            echo "error unknown $line"
+            ;;
+    esac
+done
+"#
+    )
+}
+
 fn end(dir: &Path, code: u8) {
     let staged = dir.join("exit.staged");
     std::fs::write(&staged, code.to_string()).unwrap();
@@ -118,7 +171,9 @@ async fn serve_guest(dir: PathBuf, bundle: PathBuf) {
                         clock: true,
                         upload: false,
                     },
-                    Request::SetClock { .. } | Request::Write { .. } => Response::Ok,
+                    Request::SetClock { .. }
+                    | Request::NewIdentity { .. }
+                    | Request::Write { .. } => Response::Ok,
                     Request::Shutdown => {
                         end(&dir, 0);
                         Response::Ok
@@ -171,6 +226,10 @@ impl Daemon {
 
     pub fn with_guest() -> Self {
         Self::with_worker(true, booting_worker)
+    }
+
+    pub fn with_checkpoint_guest() -> Self {
+        Self::with_worker(true, checkpoint_worker)
     }
 
     pub fn with_failing_worker(stderr: &'static str, code: u8) -> Self {

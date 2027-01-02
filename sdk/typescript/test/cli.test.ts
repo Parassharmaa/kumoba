@@ -491,6 +491,49 @@ describe("kumoba CLI", () => {
       { selector: "#q", text: "hello" },
     ]);
   });
+
+  it("routes grouped checkpoint commands and sandbox reset", async () => {
+    expect(await main(["checkpoint"], io())).toBe(0);
+    expect(text()).toContain("kumoba checkpoint");
+
+    out = [];
+    expect(await main(["create", "--image", "test", "--start", "-q"], io())).toBe(0);
+    const sbxId = text().trim();
+
+    out = [];
+    expect(
+      await main(
+        ["checkpoint", "create", "--sandbox-id", sbxId, "--name", "snap-1", "--json"],
+        io()
+      )
+    ).toBe(0);
+    const created = JSON.parse(text()) as { id: string; name: string };
+    expect(created.name).toBe("snap-1");
+
+    out = [];
+    expect(await main(["checkpoint", "list", "--json"], io())).toBe(0);
+    expect((JSON.parse(text()) as { checkpoints: { id: string }[] }).checkpoints).toHaveLength(1);
+
+    out = [];
+    expect(await main(["checkpoint", "get", "snap-1", "--json"], io())).toBe(0);
+    expect((JSON.parse(text()) as { id: string }).id).toBe(created.id);
+
+    out = [];
+    expect(await main(["create", "--checkpoint", "snap-1", "--start", "-q"], io())).toBe(0);
+    const clonedId = text().trim();
+
+    out = [];
+    expect(await main(["reset", clonedId, "--checkpoint", "snap-1", "--json"], io())).toBe(0);
+    expect(JSON.parse(text()) as { id: string; state: string }).toMatchObject({
+      id: clonedId,
+      state: "started",
+    });
+
+    expect(await main(["delete", clonedId], io())).toBe(0);
+    out = [];
+    expect(await main(["checkpoint", "delete", "snap-1", "--json"], io())).toBe(0);
+    expect(JSON.parse(text())).toEqual({ deleted: true });
+  });
   it("prints the ui tree as lines and says when it was cut", async () => {
     const { id } = await new Kumoba({ url: fake.url, token: fake.token }).create({ image: "test" });
     expect(await main(["ui-tree", id, "--limit", "2"], io())).toBe(0);

@@ -212,6 +212,14 @@ impl ApiServer {
 }
 
 fn serve_api(socket: &std::path::Path, service: &Arc<Service>) -> ApiServer {
+    serve_api_on(socket, service, Listener::Api)
+}
+
+fn serve_api_on(
+    socket: &std::path::Path,
+    service: &Arc<Service>,
+    listener_kind: Listener,
+) -> ApiServer {
     let listener = UnixListener::bind(socket).unwrap();
     let api = Arc::new(crate::http::Api {
         service: service.clone(),
@@ -227,7 +235,7 @@ fn serve_api(socket: &std::path::Path, service: &Arc<Service>) -> ApiServer {
                     let api = api.clone();
                     async move {
                         Ok::<_, std::convert::Infallible>(
-                            crate::listen::Handler::handle(api, request, Listener::Api).await,
+                            crate::listen::Handler::handle(api, request, listener_kind).await,
                         )
                     }
                 });
@@ -4946,6 +4954,255 @@ fn same_disk_settings_compares_persisted_routes_and_ignores_runtime_credential_s
         .unwrap()
         .remove("egressRoutes");
     assert!(!super::same_disk_settings(&source, &dropped_routes));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn fleet_routes_checkpoint_creates_and_replicates_checkpoints_between_hosts() {
+    async fn checkpoint_host(max_running: usize) -> TestHost {
+        let daemon = Daemon::with_checkpoint_guest();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_secs(30), |config| {
+                config.max_running = max_running;
+                config.stop_timeout = Duration::from_millis(50);
+                config.disk_mode = Some(kumoba::DiskMode::Layer);
+            })
+            .await;
+        let service = daemon
+            .service_with(runtime.clone(), BTreeMap::new(), crate::service::Drain::Off)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let serving = serve_api_on(&socket, &service, Listener::SecureApi);
+        TestHost {
+            id: service.info().host_id,
+            daemon,
+            runtime,
+            service,
+            socket,
+            serving,
+            _dir: dir,
+        }
+    }
+
+    let h1 = checkpoint_host(2).await;
+    let h2 = checkpoint_host(4).await;
+    let mut fleet = TestFleet::new(&[h1.new_host(None), h2.new_host(None)]).await;
+
+    // Create and start a sandbox directly on h1 (via placement or direct service) and capture checkpoint through fleet.
+    let created_on_h1 = h1
+        .service
+        .create(
+            serde_json::from_value(json!({
+                "image": "default",
+                "cpu": 1,
+                "memoryMib": 512,
+                "start": false
+            }))
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    h1.service.start(&created_on_h1.meta.id).await.unwrap();
+    let full_source = super::route::join(&h1.id, &created_on_h1.meta.id);
+
+    let (status, _, ckpt) = fleet
+        .call(
+            "POST",
+            "/v1/checkpoints",
+            json!({"sandboxId": full_source, "name": "fleet-snap"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{ckpt}");
+    let ckpt_id = ckpt["id"].as_str().unwrap().to_string();
+    assert_eq!(ckpt["hosts"], json!([h1.id]));
+
+    // Even though h2 has more free slots (4 vs 1), fleet MUST route checkpoint create to h1!
+    let (status, _, cloned) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"checkpoint": "fleet-snap", "start": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{cloned}");
+    let cloned_id = cloned["id"].as_str().unwrap().to_string();
+    assert_eq!(super::route::split(&cloned_id).unwrap().0, h1.id);
+
+    // Reset through fleet preserves host-tagged id.
+    let (status, _, reset_reply) = fleet
+        .call(
+            "POST",
+            &format!("/v1/sandboxes/{cloned_id}/reset"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{reset_reply}");
+    assert_eq!(reset_reply["id"], cloned_id);
+    assert_eq!(reset_reply["state"], "started");
+
+    // Export from h1 works through fleet.
+    let export_path = format!("/v1/checkpoints/{ckpt_id}/export");
+    let export_resp = fleet
+        .send(|| {
+            Request::builder()
+                .method("GET")
+                .uri(&export_path)
+                .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        })
+        .await;
+    assert_eq!(export_resp.status().as_u16(), 200);
+    let archive = export_resp.into_body().collect().await.unwrap().to_bytes();
+
+    // Public API-token-only import through fleet MUST be refused with 403.
+    let import_path = format!("/v1/checkpoints/import?host={}", h2.id);
+    let import_resp = fleet
+        .send(|| {
+            Request::builder()
+                .method("POST")
+                .uri(&import_path)
+                .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+                .header("content-type", crate::http::CHECKPOINT_ARCHIVE_TYPE)
+                .body(Full::new(archive.clone()))
+                .unwrap()
+        })
+        .await;
+    assert_eq!(import_resp.status().as_u16(), 403);
+
+    // Authorized import over SecureApi with transfer token + KUMOBA_FLEET_TRANSFER_DIR
+    // peeks the archive header, validates uniqueness, and forwards to h2.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_guard = crate::http::transfer::TEST_ENV_LOCK.lock().await;
+        let td = tempfile::tempdir().unwrap();
+        let fleet_token_path = td.path().join("fleet-transfer-token");
+        let host_dir = td.path().join("host-tokens");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let transfer_secret = "fleet-checkpoint-transfer-secret-0123456789abcdef";
+        std::fs::write(&fleet_token_path, transfer_secret).unwrap();
+        std::fs::set_permissions(&fleet_token_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let host_token_path = host_dir.join(&h2.id);
+        std::fs::write(&host_token_path, transfer_secret).unwrap();
+        std::fs::set_permissions(&host_token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // SAFETY: serialized by TEST_ENV_LOCK and restored before dropping guard.
+        unsafe {
+            std::env::set_var("KUMOBAD_TRANSFER_TOKEN_FILE", &fleet_token_path);
+            std::env::set_var("KUMOBA_FLEET_TRANSFER_DIR", &host_dir);
+        }
+        let mut secure_sender = connect(fleet.fleet.clone(), Listener::SecureApi).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri(&import_path)
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .header(crate::http::transfer::TOKEN, transfer_secret)
+            .header("content-type", crate::http::CHECKPOINT_ARCHIVE_TYPE)
+            .body(Full::new(archive.clone()))
+            .unwrap();
+        let resp = secure_sender.send_request(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        // SAFETY: restoring test env vars while holding TEST_ENV_LOCK.
+        unsafe {
+            std::env::remove_var("KUMOBAD_TRANSFER_TOKEN_FILE");
+            std::env::remove_var("KUMOBA_FLEET_TRANSFER_DIR");
+        }
+        assert_ne!(
+            status,
+            403,
+            "authorized fleet import must not be rejected with 403: {}",
+            String::from_utf8_lossy(&body)
+        );
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        }
+    }
+
+    // Creating a second checkpoint with the same name through the fleet is rejected with 409.
+    let created_on_h2 = h2
+        .service
+        .create(
+            serde_json::from_value(json!({
+                "image": "default",
+                "cpu": 1,
+                "memoryMib": 512,
+                "start": false
+            }))
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    h2.service.start(&created_on_h2.meta.id).await.unwrap();
+    let full_h2_source = super::route::join(&h2.id, &created_on_h2.meta.id);
+    let (status, _, dup_err) = fleet
+        .call(
+            "POST",
+            "/v1/checkpoints",
+            json!({"sandboxId": full_h2_source, "name": "fleet-snap"}),
+        )
+        .await;
+    assert_eq!(status, 409, "{dup_err}");
+    assert_eq!(dup_err["reason"], "checkpoint_name_exists");
+
+    // If two hosts independently create distinct checkpoints with the same name ("same"),
+    // fleet GET, create-from-checkpoint, and DELETE by name MUST all return 409
+    // `ambiguous_checkpoint_name` and leave BOTH checkpoints intact.
+    let c1 = h1
+        .service
+        .create_checkpoint(crate::model::CreateCheckpointRequest {
+            sandbox_id: created_on_h1.meta.id.clone(),
+            name: Some("same".into()),
+            labels: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let c2 = h2
+        .service
+        .create_checkpoint(crate::model::CreateCheckpointRequest {
+            sandbox_id: created_on_h2.meta.id.clone(),
+            name: Some("same".into()),
+            labels: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert_ne!(c1.id, c2.id);
+    fleet.poll().await;
+
+    let (status, _, ambig_get) = fleet.call("GET", "/v1/checkpoints/same", Value::Null).await;
+    assert_eq!(status, 409, "{ambig_get}");
+    assert_eq!(ambig_get["reason"], "ambiguous_checkpoint_name");
+
+    let (status, _, ambig_create) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"checkpoint": "same", "start": false}),
+        )
+        .await;
+    assert_eq!(status, 409, "{ambig_create}");
+    assert_eq!(ambig_create["reason"], "ambiguous_checkpoint_name");
+
+    let (status, _, ambig_del) = fleet
+        .call("DELETE", "/v1/checkpoints/same", Value::Null)
+        .await;
+    assert_eq!(status, 409, "{ambig_del}");
+    assert_eq!(ambig_del["reason"], "ambiguous_checkpoint_name");
+
+    // Both checkpoints still exist; deleting by UUID removes only c1 and leaves c2 intact.
+    assert!(h1.service.get_checkpoint(&c1.id).is_ok());
+    assert!(h2.service.get_checkpoint(&c2.id).is_ok());
+    let (status, _, del_c1) = fleet
+        .call("DELETE", &format!("/v1/checkpoints/{}", c1.id), Value::Null)
+        .await;
+    assert_eq!(status, 200, "{del_c1}");
+    assert_eq!(del_c1["deleted"], true);
+    assert_eq!(del_c1["deletedHosts"], json!([h1.id]));
+    assert!(h1.service.get_checkpoint(&c1.id).is_err());
+    assert!(h2.service.get_checkpoint(&c2.id).is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]

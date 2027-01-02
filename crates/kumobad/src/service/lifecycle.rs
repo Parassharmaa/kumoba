@@ -1,5 +1,5 @@
 use super::{
-    ApiError, ApiResult, Entry, OperationGuard, SHUTDOWN_DEADLINE, SHUTDOWN_PARALLEL,
+    ApiError, ApiResult, CreateSource, Entry, OperationGuard, SHUTDOWN_DEADLINE, SHUTDOWN_PARALLEL,
     SHUTDOWN_STOP, Service, Stale, idle_for, log, log_error, network_policy, now_ms, settled_since,
 };
 use crate::{
@@ -20,10 +20,29 @@ impl Service {
         self.admit_new()?;
         let (routes_table, egress_routes) =
             self.compile_egress_routes(&request.egress_routes, None)?;
-        let config = self.sandbox_config(&request)?;
+        let source = self.resolve_create_source(&request)?;
+        let config = self.sandbox_config(&request, &source)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
-        let mut sandbox = self.create_sandbox(config).await?;
+        let (mut sandbox, image_name, checkpoint_id) = match source {
+            CreateSource::Image(image) => (self.create_sandbox(config).await?, image, None),
+            CreateSource::Checkpoint(info) => {
+                let ckpt_id = info.id.to_string();
+                let image = info
+                    .host
+                    .get("image")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("checkpoint")
+                    .to_string();
+                let copying = std::time::Instant::now();
+                let sandbox = self
+                    .runtime
+                    .create_from_checkpoint(&ckpt_id, config)
+                    .await?;
+                self.metrics.disk_copied(copying.elapsed());
+                (sandbox, image, Some(ckpt_id))
+            }
+        };
         if !routes_table.is_empty()
             && let Err(error) = sandbox.set_egress_routes(routes_table.clone())
         {
@@ -32,7 +51,7 @@ impl Service {
         }
         let meta = Meta {
             id: sandbox.id().to_string(),
-            image: request.image,
+            image: image_name,
             labels: request.labels,
             cpu: sandbox.config().vcpus,
             memory_mib: sandbox.config().memory_mib,
@@ -49,6 +68,7 @@ impl Service {
             imported_at_ms: None,
             network_changed_at_ms: None,
             forked_from: None,
+            checkpoint_id,
         };
         if let Err(error) = self.persist_async(&meta).await {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -167,6 +187,7 @@ impl Service {
             imported_at_ms: Some(now),
             network_changed_at_ms: None,
             forked_from: None,
+            checkpoint_id: None,
         };
         if let Err(error) = self.persist_async(&meta).await {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -264,6 +285,22 @@ impl Service {
                 restored = hibernated;
             }
             booted?;
+            // Sync checkpoint_id in case a pending reset settled during start().
+            let current_ckpt = sandbox.checkpoint_id().map(|cid| cid.to_string());
+            let ckpt_changed = {
+                let mut meta = entry.meta.lock().expect("meta lock");
+                if meta.checkpoint_id == current_ckpt {
+                    None
+                } else {
+                    meta.checkpoint_id = current_ckpt;
+                    Some(meta.clone())
+                }
+            };
+            if let Some(meta) = ckpt_changed
+                && let Err(error) = self.persist_async(&meta).await
+            {
+                log("meta_persist_failed", &meta.id, Some(error));
+            }
         }
         self.mark_running(entry);
         if !entry.meta.lock().expect("meta lock").running() {
@@ -428,6 +465,7 @@ impl Service {
                 imported_at_ms: None,
                 network_changed_at_ms: None,
                 forked_from: Some(id.to_string()),
+                checkpoint_id: child.checkpoint_id().map(|cid| cid.to_string()),
             };
             if let Err(error) = self.persist_async(&meta).await {
                 for mut rest in children {

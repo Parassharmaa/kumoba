@@ -82,14 +82,20 @@ pub(crate) struct Inner {
     pub disk_mode: DiskMode,
     pub bases: crate::bases::Bases,
     pub digests: std::sync::Mutex<DigestCache>,
+    pub checkpoints: Arc<crate::checkpoint::CheckpointStore>,
 }
 impl Inner {
     fn uses_bases(&self) -> bool {
         matches!(self.disk_mode, DiskMode::Reflink | DiskMode::Layer)
     }
 
-    fn pinned(&self, source: &Path) -> bool {
+    pub(crate) fn pinned(&self, source: &Path) -> bool {
         source.starts_with(self.config.state_dir.join("snapshots"))
+            || source.starts_with(
+                self.config
+                    .state_dir
+                    .join(crate::checkpoint::CHECKPOINT_DIR),
+            )
     }
 
     pub(crate) fn record_digest(&self, path: &Path, digest: &str) {
@@ -128,14 +134,14 @@ impl Inner {
         Ok(digest)
     }
 
-    fn verify_pinned(&self, path: &Path, expected: &str) -> Result<()> {
+    pub(crate) fn verify_pinned(&self, path: &Path, expected: &str) -> Result<()> {
         if self.hash_file_cached(path)? != expected {
             return Err(Error::Integrity);
         }
         Ok(())
     }
 
-    fn copy_claimed(
+    pub(crate) fn copy_claimed(
         &self,
         copy: crate::disk_copy::CopyHook,
         source: &Path,
@@ -186,8 +192,13 @@ impl Inner {
         source: &Path,
         memory: PathBuf,
         mount_ids: Vec<kumoba_protocol::MountIdentity>,
+        checkpoint_id: Option<crate::CheckpointId>,
     ) -> Result<Sandbox> {
         self.admission.check(config.memory_mib.into())?;
+        let _ckpt_guard = match checkpoint_id {
+            Some(cid) => Some(self.checkpoints.acquire_ref(&cid.to_string())?),
+            None => None,
+        };
         let id = SandboxId(uuid::Uuid::new_v4());
         let parent = self.config.state_dir.join("sandboxes");
         let staging = tempfile::Builder::new()
@@ -210,21 +221,30 @@ impl Inner {
                 fork: true,
                 origin: None,
                 transferred: false,
+                checkpoint_id: None,
             }),
+            checkpoint_id,
         };
         save_manifest(staging.path(), &manifest)?;
         let directory = parent.join(id.to_string());
         let lock = locked(&staging.path().join("disk.lock"))?;
         let parent_dir = File::open(&parent)?;
         std::fs::rename(staging.path(), &directory)?;
+        let _ = staging.keep();
         if let Err(error) = parent_dir.sync_all() {
             let _ = std::fs::remove_dir_all(&directory);
             return Err(error.into());
         }
+        if let Some(cid) = checkpoint_id
+            && let Err(error) = self.checkpoints.register_sandbox(cid, id)
+        {
+            let _ = std::fs::remove_dir_all(&directory);
+            return Err(error);
+        }
         Ok(Sandbox::new(self, directory, manifest, lock))
     }
 
-    fn link_or_copy(
+    pub(crate) fn link_or_copy(
         &self,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
         base: &Path,
@@ -241,7 +261,7 @@ impl Inner {
         }
     }
 
-    fn place_disk(
+    pub(crate) fn place_disk(
         &self,
         source: &Path,
         directory: &Path,
@@ -380,6 +400,12 @@ pub struct Reservation {
     slot: Slot,
 }
 
+impl Reservation {
+    pub(crate) fn from_slot(slot: Slot) -> Self {
+        Self { slot }
+    }
+}
+
 impl std::fmt::Debug for Reservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let need = self.slot.need();
@@ -461,6 +487,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Importing<R> {
                 disk: Disk::Raw,
                 mount_ids: Vec::new(),
                 memory: None,
+                checkpoint_id: None,
             };
             save_manifest(staging.path(), &manifest)?;
             std::fs::rename(staging.path(), &directory)?;
@@ -521,6 +548,8 @@ pub(crate) struct Manifest {
     pub memory: Option<SavedMemory>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mount_ids: Vec<kumoba_protocol::MountIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<crate::CheckpointId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,6 +561,8 @@ pub(crate) struct SavedMemory {
     pub origin: Option<transfer::Origin>,
     #[serde(default)]
     pub transferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<crate::CheckpointId>,
 }
 
 pub const MAX_FORKS: usize = 16;
@@ -625,13 +656,7 @@ impl Runtime {
         for kind in ["sandboxes", "snapshots"] {
             sweep_staging(&config.state_dir.join(kind));
         }
-        if let Ok(checkpoints) = std::fs::read_dir(config.state_dir.join("checkpoints")) {
-            for entry in checkpoints.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("fork-") {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
+        let checkpoints = crate::checkpoint::CheckpointStore::open(&config.state_dir)?;
         let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
             &config.state_dir.join("sandboxes"),
         ));
@@ -651,13 +676,12 @@ impl Runtime {
         private_dir(&trash)?;
         for entry in std::fs::read_dir(&trash)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                    .is_some()
-            {
+            let is_trash_entry = entry.file_type()?.is_dir()
+                && entry.file_name().to_str().is_some_and(|s| {
+                    let raw = s.strip_prefix("ckpt-").unwrap_or(s);
+                    uuid::Uuid::parse_str(raw).is_ok()
+                });
+            if is_trash_entry {
                 remove_trash(&entry.path())?;
             }
         }
@@ -680,6 +704,7 @@ impl Runtime {
                 disk_mode,
                 bases,
                 digests: std::sync::Mutex::new(DigestCache::default()),
+                checkpoints,
             }),
         })
     }
@@ -918,6 +943,7 @@ impl Runtime {
                 disk,
                 mount_ids,
                 memory: None,
+                checkpoint_id: None,
             };
             save_manifest(staging.path(), &manifest)?;
             let directory = parent.join(id.to_string());
@@ -944,6 +970,8 @@ impl Runtime {
             .join("sandboxes")
             .join(id.to_string());
         let lock = locked(&directory.join("disk.lock"))?;
+        recover_reset_intent(&directory)?;
+        sweep_reset_staging(&directory);
         let manifest: Manifest =
             serde_json::from_slice(&std::fs::read(directory.join("manifest.json"))?)?;
         if manifest.id != id || !matches!(manifest.version, 2 | 3 | MACOS_SAVED) {
@@ -1049,13 +1077,14 @@ impl Runtime {
             )));
         }
         let mount_ids = parent.fork_mounts(&self.inner)?;
+        let parent_checkpoint_id = parent.checkpoint_id();
         let checkpoint = self.fork_checkpoint(parent).await?;
         let (disk, _) = parent.disk_files();
         let mut config = parent.config().clone();
         config.secrets.clear();
         let routes = parent.egress_routes().without_secrets();
-        // Local forks keep the parent's access modes and pinned root identities,
-        // and inherit route structure without in-memory proxy credentials.
+        // Local forks keep the parent's access modes, checkpoint lineage and pinned root
+        // identities, and inherit route structure without in-memory proxy credentials.
         self.restore_forks_with_routes(
             checkpoint.path(),
             disk,
@@ -1064,6 +1093,7 @@ impl Runtime {
             None,
             mount_ids,
             routes,
+            parent_checkpoint_id,
         )
         .await
     }
@@ -1085,6 +1115,7 @@ impl Runtime {
             expected,
             mount_ids,
             crate::RouteTable::default(),
+            None,
         )
         .await
     }
@@ -1099,6 +1130,7 @@ impl Runtime {
         expected: Option<&transfer::Producer>,
         mount_ids: Vec<kumoba_protocol::MountIdentity>,
         routes: crate::RouteTable,
+        checkpoint_id: Option<crate::CheckpointId>,
     ) -> Result<Vec<Sandbox>> {
         let count = slots.len();
         let mut created = Vec::with_capacity(count);
@@ -1114,6 +1146,7 @@ impl Runtime {
                     &source,
                     source.join(crate::session::MEMORY_DIR),
                     mount_ids,
+                    checkpoint_id,
                 )
             })
             .await
@@ -1317,6 +1350,98 @@ pub(crate) fn snapshot(
     Ok(Snapshot { directory })
 }
 
+pub(crate) const RESET_INTENT_FILE: &str = "reset-intent.json";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ResetIntent {
+    pub staging_dir: String,
+    pub disk: Disk,
+    pub has_base: bool,
+    pub next_manifest: Manifest,
+}
+
+pub(crate) fn save_reset_intent(directory: &Path, intent: &ResetIntent) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    temp.write_all(&serde_json::to_vec(intent)?)?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(directory.join(RESET_INTENT_FILE))
+        .map_err(|e| e.error)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn recover_reset_intent(directory: &Path) -> Result<()> {
+    let intent_path = directory.join(RESET_INTENT_FILE);
+    if !intent_path.try_exists()? {
+        return Ok(());
+    }
+    let intent: ResetIntent = serde_json::from_slice(&std::fs::read(&intent_path)?)?;
+    if intent.staging_dir.is_empty()
+        || intent.staging_dir.contains('/')
+        || intent.staging_dir.contains('\\')
+        || intent.staging_dir == "."
+        || intent.staging_dir == ".."
+    {
+        return Err(Error::InvalidInput(
+            "invalid reset intent staging directory".into(),
+        ));
+    }
+    let staging = directory.join(&intent.staging_dir);
+    match intent.disk {
+        Disk::Layer => {
+            if intent.has_base {
+                let staged_base = staging.join(crate::layer::BASE_FILE);
+                if staged_base.try_exists()? {
+                    std::fs::rename(&staged_base, directory.join(crate::layer::BASE_FILE))?;
+                }
+            }
+            let staged_layer = staging.join(crate::layer::LAYER_FILE);
+            if staged_layer.try_exists()? {
+                std::fs::rename(&staged_layer, directory.join(crate::layer::LAYER_FILE))?;
+            }
+        }
+        Disk::Raw => {
+            let staged_raw = staging.join("root.raw");
+            if staged_raw.try_exists()? {
+                std::fs::rename(&staged_raw, directory.join("root.raw"))?;
+            }
+        }
+    }
+    File::open(directory)?.sync_all()?;
+    save_manifest(directory, &intent.next_manifest)?;
+    match std::fs::remove_file(&intent_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    let local_mem = directory.join(crate::session::MEMORY_DIR);
+    if local_mem.try_exists().unwrap_or(false) {
+        let _ = std::fs::remove_dir_all(&local_mem);
+    }
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn sweep_reset_staging(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if (name.starts_with(".reset-stage-")
+            || name.starts_with(".reset-base-")
+            || name.starts_with(".reset-layer-")
+            || name.starts_with(".reset-raw-"))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 pub(crate) fn save_manifest(directory: &Path, manifest: &Manifest) -> Result<()> {
     persist_manifest(directory, manifest)?;
     File::open(directory)?.sync_all()?;
@@ -1332,7 +1457,7 @@ pub(crate) fn persist_manifest(directory: &Path, manifest: &Manifest) -> Result<
         .map_err(|e| e.error)?;
     Ok(())
 }
-fn private_dir(path: &Path) -> Result<()> {
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -1345,7 +1470,7 @@ fn private_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn sweep_staging(directory: &Path) {
+pub(crate) fn sweep_staging(directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -1361,7 +1486,7 @@ fn sweep_staging(directory: &Path) {
     }
 }
 
-fn locked(path: &Path) -> Result<File> {
+pub(crate) fn locked(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1384,7 +1509,7 @@ pub(crate) fn format_digest(digest: &ring::digest::Digest) -> String {
     hex
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn try_hash_sparse(source: &File, size: u64) -> std::io::Result<Option<ring::digest::Digest>> {
     use std::os::{fd::AsRawFd, unix::fs::FileExt as _};
 
@@ -1464,7 +1589,7 @@ fn try_hash_sparse(source: &File, size: u64) -> std::io::Result<Option<ring::dig
 
 pub(crate) fn hash_file(path: &Path) -> Result<String> {
     let mut source = File::open(path)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::io::Seek as _;
 

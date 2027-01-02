@@ -134,6 +134,30 @@ KUMOBA_URL=https://other-host:7788 kumoba import content=@sandbox.kumoba
 
 The archive contains the disk, labels, and settings; the imported sandbox starts stopped with a new ID. Under a [fleet](/guide/fleet#move-sandboxes-between-hosts), `kumobad fleet move` handles export, import, and cleanup in one step.
 
+## Persistent checkpoints and fast resets
+
+When many tasks or evaluation episodes share the same warmed-up state (installed dependencies, loaded caches, running services), capture a **checkpoint** instead of booting from scratch or keeping a parent VM alive:
+
+```sh
+# 1. Warm up a sandbox and capture an immutable checkpoint (memory + CoW disk)
+id=$(kumoba create --image default --start -q)
+kumoba exec "$id" -- pip install pytest numpy
+ckpt=$(kumoba checkpoint create --sandbox-id "$id" --name py-warm -q)
+kumoba delete "$id"   # the checkpoint stands on its own and uses zero running slots
+
+# 2. Boot any number of isolated sandboxes from the checkpoint
+s1=$(kumoba create --checkpoint "$ckpt" --start -q)
+s2=$(kumoba create --checkpoint "$ckpt" --start -q)
+
+# 3. Reset a sandbox in place between episodes without losing its slot or secrets
+kumoba reset "$s1"
+```
+
+- **Zero idle overhead.** A checkpoint lives read-only (`0400`) on disk and consumes zero running slots and zero live VM RAM while idle.
+- **Copy-on-write isolation.** Every sandbox booted or reset from a checkpoint gets a fresh writable `root.qcow2` layer over the checkpoint's read-only disk and maps `memory.img` with `MAP_PRIVATE`, plus a rotated VMGenID, fresh guest entropy and updated clock. Writes in one sandbox never mutate the checkpoint or leak to siblings.
+- **Slot-preserving reset.** `kumoba reset` stops the worker while holding the sandbox's running slot, resets the disk layer, clears stale desktop observation state IDs, and restores the checkpoint immediately—keeping the sandbox ID, labels, network policy, egress routes and attached secrets intact.
+- **Safe cleanup and replication.** `kumoba checkpoint delete` refuses while any sandbox still links the checkpoint's backing disk or maps its memory image. Export and import checkpoints (`kumoba checkpoint export` / `KUMOBA_TRANSFER_TOKEN_FILE=... kumoba checkpoint import`) over a Unix socket or mutual TLS to replicate them across compatible x86_64 Linux hosts; `kumobad fleet` automatically routes `--checkpoint` creates to hosts advertising that checkpoint.
+
 To delete every sandbox:
 
 ```sh

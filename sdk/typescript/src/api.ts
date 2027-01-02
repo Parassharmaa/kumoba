@@ -11,7 +11,14 @@ import {
   readBody,
   type TlsOptions,
 } from "./http.js";
-import type { EgressRouteInput, ForkOptions, Network, SandboxInfo, Secret } from "./types.js";
+import type {
+  CheckpointInfo,
+  EgressRouteInput,
+  ForkOptions,
+  Network,
+  SandboxInfo,
+  Secret,
+} from "./types.js";
 
 const MAX_SCREENSHOT_BYTES = 64 * 1024 * 1024;
 
@@ -71,7 +78,34 @@ const summarySchema = z.object({
   paused: z.boolean().optional(),
   hibernated: z.boolean().optional(),
   forkedFrom: z.string().optional(),
+  checkpointId: z.string().optional(),
   state: z.enum(["started", "stopped", "destroyed"]),
+});
+
+const checkpointSchema = z.object({
+  id: z.string(),
+  name: z.string().optional(),
+  sourceSandboxId: z.string().optional(),
+  image: z.string().optional(),
+  cpu: z.number(),
+  memoryMib: z.number(),
+  diskBytes: z.number(),
+  memoryBytes: z.number(),
+  diskSha256: z.string(),
+  memorySha256: z.string(),
+  hasMemory: z.boolean(),
+  architecture: z.string(),
+  guestProtocol: z.number(),
+  createdAtMs: z.number(),
+  labels: z.record(z.string(), z.string()).default({}),
+  activeRefs: z.number(),
+  activeMmaps: z.number(),
+  hosts: z.array(z.string()).optional(),
+});
+
+const checkpointsListSchema = z.object({
+  checkpoints: z.array(checkpointSchema),
+  unavailableHosts: z.array(z.string()).optional(),
 });
 
 const updatedSchema = summarySchema.extend({ droppedSecrets: z.array(z.string()).optional() });
@@ -144,6 +178,17 @@ const hostInfoSchema = z.object({
       baseReady: z.boolean().optional(),
     })
   ),
+  checkpoints: z
+    .array(
+      z.object({
+        id: z.string(),
+        name: z.string().optional(),
+        image: z.string().optional(),
+        cpu: z.number(),
+        memoryMib: z.number(),
+      })
+    )
+    .optional(),
   platform: z.object({
     os: z.string(),
     arch: z.string(),
@@ -266,6 +311,7 @@ const deletedSchema = z.object({ deletedNames: z.array(z.string()) });
 const anySchema = z.unknown();
 
 export type Summary = z.infer<typeof summarySchema>;
+export type CheckpointSummary = z.infer<typeof checkpointSchema>;
 export type Updated = z.infer<typeof updatedSchema>;
 export type CapacitySummary = z.infer<typeof capacitySchema>;
 export type HostInfoSummary = z.infer<typeof hostInfoSchema>;
@@ -276,7 +322,8 @@ export type EventSummary = z.infer<typeof eventSchema>;
 export type ExecEvent = z.infer<typeof execEventSchema>;
 
 export type CreateRequest = {
-  image: string;
+  image?: string;
+  checkpoint?: string;
   labels: Record<string, string>;
   cpu: number;
   memoryMib: number;
@@ -321,6 +368,7 @@ export function toInfo(summary: Summary): SandboxInfo {
     paused,
     hibernated,
     forkedFrom,
+    checkpointId,
     egressRoutes,
     egressRouteCredentials,
     ...rest
@@ -334,11 +382,24 @@ export function toInfo(summary: Summary): SandboxInfo {
     ...(paused === undefined ? {} : { paused }),
     ...(hibernated === undefined ? {} : { hibernated }),
     ...(forkedFrom === undefined ? {} : { forkedFrom }),
+    ...(checkpointId === undefined ? {} : { checkpointId }),
     createdAt: new Date(createdAtMs),
     ...(startedAtMs === undefined ? {} : { startedAt: new Date(startedAtMs) }),
     ...(stoppedAtMs === undefined ? {} : { stoppedAt: new Date(stoppedAtMs) }),
     ...(networkChangedAtMs === undefined ? {} : { networkChangedAt: new Date(networkChangedAtMs) }),
     lastActivityAt: new Date(lastActivityAtMs),
+  };
+}
+
+export function toCheckpointInfo(summary: CheckpointSummary): CheckpointInfo {
+  const { createdAtMs, name, sourceSandboxId, image, hosts, ...rest } = summary;
+  return {
+    ...rest,
+    ...(name === undefined ? {} : { name }),
+    ...(sourceSandboxId === undefined ? {} : { sourceSandboxId }),
+    ...(image === undefined ? {} : { image }),
+    ...(hosts === undefined ? {} : { hosts }),
+    createdAt: new Date(createdAtMs),
   };
 }
 
@@ -547,6 +608,96 @@ export class Api {
       signal,
     });
     return sandboxes;
+  }
+
+  async reset(id: string, checkpoint: string | undefined, signal?: AbortSignal): Promise<Summary> {
+    return this.http.json(summarySchema, {
+      method: "POST",
+      path: sandboxPath(id, "/reset"),
+      json: checkpoint === undefined ? {} : { checkpoint },
+      signal,
+    });
+  }
+
+  async createCheckpoint(
+    request: {
+      sandboxId: string;
+      name?: string | undefined;
+      labels?: Record<string, string> | undefined;
+    },
+    signal?: AbortSignal
+  ): Promise<CheckpointSummary> {
+    return this.http.json(checkpointSchema, {
+      method: "POST",
+      path: "/v1/checkpoints",
+      json: {
+        sandboxId: request.sandboxId,
+        ...(request.name === undefined ? {} : { name: request.name }),
+        ...(request.labels === undefined ? {} : { labels: request.labels }),
+      },
+      signal,
+    });
+  }
+
+  async listCheckpoints(signal?: AbortSignal): Promise<z.infer<typeof checkpointsListSchema>> {
+    return this.http.json(checkpointsListSchema, {
+      method: "GET",
+      path: "/v1/checkpoints",
+      signal,
+    });
+  }
+
+  async getCheckpoint(id: string, signal?: AbortSignal): Promise<CheckpointSummary> {
+    return this.http.json(checkpointSchema, {
+      method: "GET",
+      path: `/v1/checkpoints/${encodeURIComponent(id)}`,
+      signal,
+    });
+  }
+
+  async deleteCheckpoint(
+    id: string,
+    host: string | undefined,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const query = host === undefined ? "" : `?host=${encodeURIComponent(host)}`;
+    await this.http.json(anySchema, {
+      method: "DELETE",
+      path: `/v1/checkpoints/${encodeURIComponent(id)}${query}`,
+      signal,
+    });
+  }
+
+  async exportCheckpoint(
+    id: string,
+    host: string | undefined,
+    signal?: AbortSignal
+  ): Promise<Readable> {
+    const query = host === undefined ? "" : `?host=${encodeURIComponent(host)}`;
+    const response = await this.http.open({
+      method: "GET",
+      path: `/v1/checkpoints/${encodeURIComponent(id)}/export${query}`,
+      signal,
+    });
+    return checkedDownload(response, signal);
+  }
+
+  async importCheckpoint(
+    body: Body,
+    host: string | undefined,
+    transferToken: string | undefined,
+    signal?: AbortSignal
+  ): Promise<CheckpointSummary> {
+    const query = host === undefined ? "" : `?host=${encodeURIComponent(host)}`;
+    const headers =
+      transferToken === undefined ? undefined : { "kumoba-transfer-token": transferToken };
+    return this.http.json(checkpointSchema, {
+      method: "POST",
+      path: `/v1/checkpoints/import${query}`,
+      body,
+      ...(headers === undefined ? {} : { headers }),
+      signal,
+    });
   }
 
   async exportSandbox(id: string, signal?: AbortSignal): Promise<Readable> {

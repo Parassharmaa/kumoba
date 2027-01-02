@@ -1,3 +1,4 @@
+mod checkpoints;
 mod dashboard;
 mod desktop;
 mod exec;
@@ -9,6 +10,7 @@ mod preview;
 mod tests;
 pub(crate) mod transfer;
 
+pub(crate) use checkpoints::CHECKPOINT_ARCHIVE_TYPE;
 pub(crate) use desktop::DESKTOP_HELPER;
 pub(crate) use files::refuse_upload;
 pub use files::{ARCHIVE_TYPE, STOP_MARKER};
@@ -393,7 +395,7 @@ pub async fn handle(
             crate::metrics::host(&service).await,
         ));
     }
-    let response = Box::pin(route(request, service.clone()))
+    let response = Box::pin(route(request, service.clone(), listener, &tokens))
         .await
         .unwrap_or_else(error_response);
     if response.status() == 429 {
@@ -415,7 +417,12 @@ where
         .map_err(|error| ApiError::Io(std::io::Error::other(error)))?
 }
 
-async fn route(request: Request<Incoming>, service: Arc<Service>) -> ApiResult<Response<Body>> {
+async fn route(
+    request: Request<Incoming>,
+    service: Arc<Service>,
+    listener: Listener,
+    tokens: &crate::tokens::Tokens,
+) -> ApiResult<Response<Body>> {
     let Some(resolved) = crate::catalog::resolve(request.method(), request.uri().path()) else {
         return Err(ApiError::Status(404, "route not found".into()));
     };
@@ -427,9 +434,11 @@ async fn route(request: Request<Incoming>, service: Arc<Service>) -> ApiResult<R
         let entry = service
             .entry(resolved.id.as_deref().expect("sandbox read"))
             .await?;
-        return entry.guest_read(dispatch(request, service, resolved)).await;
+        return entry
+            .guest_read(dispatch(request, service, resolved, listener, tokens))
+            .await;
     }
-    dispatch(request, service, resolved).await
+    dispatch(request, service, resolved, listener, tokens).await
 }
 
 async fn handle_prune_stopped(
@@ -658,6 +667,8 @@ async fn dispatch_daemon(
     request: Request<Incoming>,
     service: Arc<Service>,
     operation: Operation,
+    listener: Listener,
+    tokens: &crate::tokens::Tokens,
 ) -> ApiResult<Response<Body>> {
     match operation {
         Operation::Commands => Ok(json_bytes_response(200, crate::catalog::catalog_bytes())),
@@ -715,6 +726,16 @@ async fn dispatch_daemon(
         Operation::Run => {
             let body: RunRequest = read_json(request.into_body()).await?;
             exec::run(service, body).await
+        }
+        Operation::CreateCheckpoint => checkpoints::create(request, service).await,
+        Operation::ListCheckpoints => Ok(checkpoints::list(&service)),
+        Operation::ImportCheckpoint => {
+            let params = query(&request);
+            checkpoints::validate_checkpoint_host_param(
+                &service,
+                optional_param(&params, "host").as_deref(),
+            )?;
+            checkpoints::import(request, service, listener, tokens).await
         }
         Operation::Import => {
             let moved_from = optional_param(&query(&request), "movedFrom");
@@ -800,6 +821,24 @@ async fn dispatch_lifecycle(
             })
             .await?;
             Ok(json_typed_response(200, &ForkResponse { sandboxes }))
+        }
+        Operation::Reset => checkpoints::reset(request, service, id).await,
+        Operation::GetCheckpoint => checkpoints::get(&service, &id),
+        Operation::DeleteCheckpoint => {
+            let params = query(&request);
+            checkpoints::validate_checkpoint_host_param(
+                &service,
+                optional_param(&params, "host").as_deref(),
+            )?;
+            checkpoints::delete(service, id).await
+        }
+        Operation::ExportCheckpoint => {
+            let params = query(&request);
+            checkpoints::validate_checkpoint_host_param(
+                &service,
+                optional_param(&params, "host").as_deref(),
+            )?;
+            checkpoints::export(service, &id).await
         }
         _ => unreachable!("non-lifecycle operation routed to dispatch_lifecycle"),
     }
@@ -892,6 +931,8 @@ async fn dispatch(
     request: Request<Incoming>,
     service: Arc<Service>,
     resolved: crate::catalog::Resolved,
+    listener: Listener,
+    tokens: &crate::tokens::Tokens,
 ) -> ApiResult<Response<Body>> {
     match resolved.operation {
         Operation::Commands
@@ -908,8 +949,18 @@ async fn dispatch(
         | Operation::DeleteSecrets
         | Operation::Dashboard
         | Operation::Run
-        | Operation::Import => {
-            Box::pin(dispatch_daemon(request, service, resolved.operation)).await
+        | Operation::Import
+        | Operation::CreateCheckpoint
+        | Operation::ListCheckpoints
+        | Operation::ImportCheckpoint => {
+            Box::pin(dispatch_daemon(
+                request,
+                service,
+                resolved.operation,
+                listener,
+                tokens,
+            ))
+            .await
         }
         Operation::Get
         | Operation::Update
@@ -919,7 +970,11 @@ async fn dispatch(
         | Operation::Pause
         | Operation::Resume
         | Operation::Hibernate
-        | Operation::Fork => {
+        | Operation::Fork
+        | Operation::Reset
+        | Operation::GetCheckpoint
+        | Operation::DeleteCheckpoint
+        | Operation::ExportCheckpoint => {
             let id = resolved.id.unwrap_or_default();
             Box::pin(dispatch_lifecycle(request, service, resolved.operation, id)).await
         }

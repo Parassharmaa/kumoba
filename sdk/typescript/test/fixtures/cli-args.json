@@ -346,11 +346,11 @@
       "suggestion": "did you mean `kumoba exec sbx-1 --env ... -- echo ...`?"
     },
     {
-      "name": "extra positional on create suggests required argument",
-      "command": "create",
-      "tokens": ["default"],
-      "error": "create takes no positional value, got default",
-      "suggestion": "did you mean `image=default`?"
+      "name": "extra positional on prune-stopped suggests required argument",
+      "command": "prune-stopped",
+      "tokens": ["60000"],
+      "error": "prune-stopped takes no positional value, got 60000",
+      "suggestion": "did you mean `older-than-ms=60000`?"
     },
     {
       "name": "trailing -- on command without rest is rejected",

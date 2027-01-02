@@ -103,7 +103,9 @@ impl crate::listen::Handler for Fleet {
         if path == "/metrics" && request.method() == hyper::Method::GET {
             return super::merge::metrics(&self).await;
         }
-        route(&self, request).await.unwrap_or_else(error_response)
+        route(&self, request, listener)
+            .await
+            .unwrap_or_else(error_response)
     }
 }
 
@@ -293,7 +295,11 @@ pub(super) async fn forward_host_port_proxy(
     Ok(upstream::respond(response))
 }
 
-async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Response<Body>> {
+async fn route(
+    fleet: &Arc<Fleet>,
+    request: Request<Incoming>,
+    listener: Listener,
+) -> ApiResult<Response<Body>> {
     if request.uri().path() == "/v1/fleet/hosts" {
         if request.method() != hyper::Method::GET {
             return Err(ApiError::Status(404, "route not found".into()));
@@ -323,6 +329,12 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         Operation::Run => super::place::create(fleet, request, true).await,
         Operation::Fork => super::transfer::fork(fleet, &id, request).await,
         Operation::Import => super::place::import(fleet, request).await,
+        Operation::CreateCheckpoint => super::checkpoints::create(fleet, request).await,
+        Operation::ListCheckpoints => super::checkpoints::list(fleet).await,
+        Operation::GetCheckpoint => super::checkpoints::get(fleet, &id).await,
+        Operation::DeleteCheckpoint => super::checkpoints::delete(fleet, &request, &id).await,
+        Operation::ExportCheckpoint => super::checkpoints::export(fleet, &request, &id).await,
+        Operation::ImportCheckpoint => super::checkpoints::import(fleet, request, listener).await,
         Operation::PortProxy => Err(ApiError::Status(404, "route not found".into())),
         operation @ (Operation::Get
         | Operation::Update
@@ -332,6 +344,7 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         | Operation::Pause
         | Operation::Resume
         | Operation::Hibernate
+        | Operation::Reset
         | Operation::SetSecrets
         | Operation::Expose
         | Operation::Desktop
@@ -421,7 +434,8 @@ async fn forward(
         | Operation::Stop
         | Operation::Pause
         | Operation::Resume
-        | Operation::Hibernate => {
+        | Operation::Hibernate
+        | Operation::Reset => {
             rewrite_json(&host, after, response, |value| tag(host_id, value, "id")).await
         }
         Operation::Expose | Operation::Desktop => {

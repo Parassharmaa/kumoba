@@ -15,7 +15,7 @@ When an AI agent runs untrusted code inside a sandbox, host safety depends on th
 
 ## What is proved today
 
-The workspace verifies **828 proof obligations with 0 errors** across five crates:
+The workspace verifies **976 proof obligations with 0 errors** across five crates:
 
 | Area | Crate / Modules | What Verus proves |
 | --- | --- | --- |
@@ -27,6 +27,7 @@ The workspace verifies **828 proof obligations with 0 errors** across five crate
 | **ARM64 trap & register decoding** | `kumoba-vmm` (`backend/arm64/decode.rs`, `backend/arm64/regs.rs`) | `ESR_EL2` MMIO access width (1/2/4/8 bytes), register index (`Rt`), direction and PSCI function classification decode cleanly without out-of-range shifts or casts. |
 | **Network egress blocks** | `kumoba` (`egress/address.rs`) | The always-blocked IPv4/IPv6 check refuses exactly loopback, link-local, cloud metadata and embedded IPv4 forms (IPv4-mapped, IPv4-compatible, SIIT, NAT64, 6to4), regardless of sandbox policy. |
 | **Streaming secret redaction** | `kumoba` (`secrets/scrub.rs`) | Single-pass streaming replacement finds the leftmost-longest match and never flushes an undecided secret prefix across chunk boundaries. |
+| **Checkpoints & episode resets** | `kumoba` (`checkpoint/state.rs`) | Checkpoint state transitions refuse deletion while any sandbox disk reference or live `mmap` mapping is held, forbid reusing a deleted checkpoint state, and prove that reusing a covering running slot across an in-place reset (or releasing it on failure) preserves admission ledger soundness without overflow or underflow. |
 | **Port proxy & wildcard preview policy** | `kumobad` (`preview_policy.rs`) | Header filtering strips hop-by-hop headers, `X-Kumoba-Preview-Token`, `X-Kumoba-Forwarded-Authorization`, and daemon bearer `Authorization` so credentials never leak to guests; wildcard subdomain host parsing rejects apex/look-alike/multi-label spoofing and is injective; bootstrap `Set-Cookie` headers never emit `Domain=` (strictly host-only); and token claims strictly bind sandbox id, port, control access, and expiry. |
 | **Live-view codec & daemon limits** | `kumoba-view-codec`, `kumobad`, `kumoba-protocol` | Screen diff encoding/decoding bounds, daemon admission/rate limits and protocol framing invariants hold across all inputs. |
 

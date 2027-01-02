@@ -20,9 +20,9 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 400 | `invalid_request` | The body, a path or query argument, a cursor or a `label` filter is not valid, the query has a parameter the route does not take, or the daemon refuses a value, such as an unknown image |
 | 401 | `unauthorized` | The bearer token is missing or wrong. A kumobad from 0.14 or earlier sends no `message` with it |
 | 403 | `forbidden` | A preview token is invalid or expired |
-| 404 | `not_found` | No such sandbox or route. The preview listener answers this for anything but a preview |
+| `404` | `not_found` | No such sandbox, checkpoint (`reason: "checkpoint_not_found"`) or route. The preview listener answers this for anything but a preview |
 | 408 | `request_timeout` | The request body did not arrive in time: 30 s for a JSON or preview body, and an upload that sends nothing for 60 s |
-| 409 | `conflict` | The sandbox is in the wrong state for the call: not started, or busy with another operation |
+| 409 | `conflict` | The sandbox is in the wrong state for the call: not started, busy with another operation, or a checkpoint is still in use (`reason: "checkpoint_in_use"`) |
 | 409 | `draining` | The host is [draining](#drain): it creates no sandboxes, and with `strict` starts no stopped ones |
 | 409 | `not_idle` | A [stop](#start-and-stop) or [hibernate](#pause-hibernate-and-fork) with `ifIdleForMs` found the sandbox in use or recently active, and left it running |
 | 413 | `request_too_large` | The request body is over its limit: 1 MiB for a JSON body, 10 MiB for a preview |
@@ -66,6 +66,7 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
   "guestProtocolVersion": 3,
   "diskMode": "layer",
   "images": [{"name": "default", "kind": "linux", "digest": "sha256:50eb0be2...", "baseReady": true}],
+  "checkpoints": [{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "base-env", "image": "default", "cpu": 2, "memoryMib": 4096}],
   "platform": {"os": "linux", "arch": "x86_64", "hypervisor": "kvm", "hypervisorAvailable": true, "cpus": 16, "memoryMib": 64000},
   "limits": {
     "maxRunning": 4,
@@ -85,6 +86,7 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
 - With `reflink` and `layer`, a Linux image has `baseReady`: whether kumobad already holds the shared copy of the image's current version. Until it does, the next create copies the image first, which takes as long as copying the image does. kumobad makes the copy in the background when it starts and after the image changes, unless that would leave less than `KUMOBAD_MIN_FREE_DISK_MIB` plus 2 GiB free on the state directory's disk. A macOS image and the `copy` mode leave `baseReady` out.
 - Each image's `kind` is `linux` for a disk file and `macos` for a macOS image directory; a sandbox of a `macos` image takes one of the host's macOS slots too.
 - Each image's `digest` is `sha256:` of its disk file, or for a macOS image directory of the lines `<file> <sha256>` for `root.raw`, `aux.img` and `machine.json` in that order. kumobad hashes images one at a time in the background: every image when it starts, and an image whose files changed (size, modification or change time) on the next `/v1/info` after the change. It keeps the results in `KUMOBAD_STATE_DIR/image-digests.json`, so a restart does not hash again. `digest` is `null` while the image is being hashed or waits behind other images, and while its files are missing.
+- `checkpoints` lists the immutable checkpoints stored on this host (`id`, optional `name`, `image`, `cpu`, `memoryMib`). A [fleet](#fleet) uses this advertisement to place `POST /v1/sandboxes` requests that name a `checkpoint` onto hosts carrying it.
 - `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the memory it may use: the host's, or on Linux a lower cgroup CPU quota or memory limit, as `KUMOBAD_MAX_RUNNING=auto` counts them.
 - `limits.maxRunning` is `KUMOBAD_MAX_RUNNING`; on a Mac `limits.macosMaxRunning` is the two-VM limit for macOS sandboxes. `defaults` is what a create without `cpu` or `memoryMib` gets, and `max` the most a create accepts. A macOS image ignores both: its sandboxes get the CPUs and memory its `machine.json` sets.
 - `labels` come from `KUMOBAD_HOST_LABELS`.
@@ -110,6 +112,7 @@ A drain lasts until `DELETE /v1/drain` or until kumobad stops; it is not written
 ```json
 {
   "image": "default",
+  "checkpoint": "base-env",
   "labels": {"project": "demo"},
   "cpu": 2,
   "memoryMib": 4096,
@@ -122,7 +125,7 @@ A drain lasts until `DELETE /v1/drain` or until kumobad stops; it is not written
 }
 ```
 
-Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` lists what the sandbox may reach; see [Allowlist entries](#allowlist-entries). `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it. A `labels` key must not be empty or contain `:`, since a `label` filter could never match it; create, `PATCH` and `/v1/run` answer such a key with 400 `invalid_request`.
+Pass either `image` or `checkpoint`, never both; omitting both is 400 `invalid_request`. With `checkpoint`, kumobad creates a fresh writable `root.qcow2` copy-on-write layer over the checkpoint's read-only backing disk (`0400`) and uses the checkpoint's fixed CPU and memory sizing (`cpu` and `memoryMib` on the request are ignored); with `"start": true`, the VM restores directly from the checkpoint's shared `memory/memory.img` via `MAP_PRIVATE`, rotates VMGenID, updates the guest clock and seeds a fresh guest identity while leaving the checkpoint immutable for unlimited future boots. The summary includes `"checkpointId"` when created from a checkpoint. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` lists what the sandbox may reach; see [Allowlist entries](#allowlist-entries). `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it. A `labels` key must not be empty or contain `:`, since a `label` filter could never match it; create, `PATCH` and `/v1/run` answer such a key with 400 `invalid_request`.
 
 #### Allowlist entries
 
@@ -284,6 +287,38 @@ Reconnect database clients and other network clients in the guest. An interrupte
 For a file read, directory listing, screenshot or UI tree that loses its guest connection before the response starts, kumobad waits up to 5 seconds for that sandbox to restore. A successful restore during the read yields HTTP 503 with `reason: "sandbox_restored"`. The CLI and TypeScript SDK retry that GET once within the original deadline. This includes the SDK’s `screenshotWithState()` and `uiTree()`. The default `screenshot()` runs a guest command and then reads the image file. Only the file GET can retry. Commands, desktop input and partial transfers are never replayed.
 
 The built-in stream viewer reconnects with the same link. **Close the viewer before hibernating to keep the sandbox asleep.** A reconnect through a valid preview link can restore it. If the link expires, request a new one.
+
+### Checkpoints and reset
+
+Persistent checkpoints capture a running (briefly paused) or hibernated Linux sandbox's disk and RAM into an immutable artifact under `<state>/runtime/checkpoints/<id>/` (`root.raw`, `checkpoint.json` and `memory/{memory.img,vmstate.json,manifest.json}`, all `0400`). Idle checkpoints hold zero running slots and zero live VM RAM.
+
+- `POST /v1/checkpoints` with `{"sandboxId": "<id>", "name": "base-env"}` (`name` optional: 1–63 ASCII letters, digits, `-` or `_`, starting with a letter or digit and not a UUID; every checkpoint receives a generated UUID `id`) → checkpoint summary:
+  ```json
+  {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "name": "base-env",
+    "image": "default",
+    "sourceSandboxId": "6a0b...",
+    "cpu": 2,
+    "memoryMib": 4096,
+    "architecture": "x86_64",
+    "guestProtocol": 4,
+    "diskBytes": 1073741824,
+    "memoryBytes": 4294967296,
+    "diskSha256": "...",
+    "memorySha256": "...",
+    "hasMemory": true,
+    "createdAtMs": 1760000000000,
+    "activeRefs": 0,
+    "activeMmaps": 0
+  }
+  ```
+- `GET /v1/checkpoints` → `{"checkpoints": [...]}`.
+- `GET /v1/checkpoints/{id}` → checkpoint summary by UUID or `name` (404 `not_found`, `reason: "checkpoint_not_found"` if absent).
+- `DELETE /v1/checkpoints/{id}` → `{"deleted": true}`. Refuses with 409 `conflict` (`reason: "checkpoint_in_use"`) while any sandbox links the checkpoint's backing disk or any running VM actively maps its `memory.img`.
+- `GET /v1/checkpoints/{id}/export` streams an immutable checkpoint archive (`application/vnd.kumoba.checkpoint`, with `Content-Length`) containing its metadata, flattened backing disk and saved memory files.
+- `POST /v1/checkpoints/import[?host=<hostId>]` with that archive as the body requires a Unix socket or mutual TLS listener and the private `kumoba-transfer-token` header (`KUMOBAD_TRANSFER_TOKEN_FILE`, mode `0600`, distinct from the API token) so an ordinary API token never suffices to submit host-parsed VMM state. On x86_64 Linux, it verifies the archive's host origin profile (CPU, worker, firmware, protocol, digests, and exact `memoryMib << 20` memory image size), marks its files `0400`, and returns its summary; imports on platforms without a verified host profile are refused.
+- `POST /v1/sandboxes/{id}/reset` with optional `{"checkpoint": "<id>"}` resets a sandbox in place for a fresh episode. When `checkpoint` is omitted, it resets to the sandbox's current checkpoint (or its base image if not checkpoint-backed; imported sandboxes without a base image require an explicit `checkpoint`). kumobad validates the target and stages + fsyncs the replacement disk before stopping the worker; if the sandbox is running, it stops the worker while **holding the sandbox's running-slot reservation** so the reset never loses capacity under contention, commits the disk swap atomically via a crash-recoverable intent record, invalidates any desktop observation `stateId`, and restores from the checkpoint's `memory.img` via `MAP_PRIVATE` (or cold-boots the base image). Sandbox `id`, `labels`, `network` policy, `egressRoutes` and attached `secrets` are preserved; VMGenID, guest RNG entropy and the guest clock are rotated on every reset. Each reset records a `reset` [event](#events) and observes `kumobad_reset_seconds` in [Metrics](#metrics).
 
 ## Running commands
 
@@ -470,7 +505,7 @@ Every connection the egress proxy handled, in the order it was recorded (close t
 
 `GET /v1/events[?cursor=<token>][&limit=<n>]` → `{"events": [...], "truncated": false, "nextCursor": "9f3c2a1b7d4e6f80:1760000000000:12", "reset": false, "gap": false}`
 
-Every sandbox being created, started, stopped, deleted, paused or resumed, every change of a sandbox's network policy (`"type": "network_changed"`), and every update that removed secrets with `dropUnreachableSecrets` (`"type": "secrets_dropped"` with their names in `secrets`), in the order kumobad recorded it:
+Every sandbox being created, started, stopped, reset, deleted, paused or resumed, every change of a sandbox's network policy (`"type": "network_changed"`), and every update that removed secrets with `dropUnreachableSecrets` (`"type": "secrets_dropped"` with their names in `secrets`), in the order kumobad recorded it:
 
 ```json
 {
@@ -483,6 +518,7 @@ Every sandbox being created, started, stopped, deleted, paused or resumed, every
 ```
 
 - `started` is when the boot finished. `stopped` carries a `reason`: `api` (a stop call, or a delete of a running sandbox), `auto_stop`, `guest_exit` (the guest shut down cleanly and its VM process exited with status 0), `crash` (the VM process ended any other way, with another exit status or a signal, for example when it was killed on the host) `shutdown` (kumobad stopped it while shutting down on SIGTERM or Ctrl-C) or `hibernated` (manual or automatic hibernation saved its memory). A successful restore records `started` followed by `resumed`. A fresh boot after a failed restore records only `started`. `paused` and `resumed` mark a pause and the end of one, including a resume that a command started; a preview link request that resumes a paused sandbox or restores a hibernated one holds the request until the guest answers (up to 30 seconds, or 503 if restoring fails, times out or has no free slot) and records `resumed` with `"reason": "preview"`. A stop call keeps its `api` reason, and finishes, when the client disconnects or gives up first. A sandbox that was running when kumobad itself died gets `crash` at kumobad's next start, stamped with the latest sign that it was still running: its start, the last time its VM process wrote to its `worker.log` (on Linux it writes there when it outlives kumobad), or kumobad's own heartbeat, a file under `<state>` it touches every 30 seconds. So a power loss is placed within 30 seconds of the moment it happened.
+- `reset` is recorded after `POST /v1/sandboxes/{id}/reset` completes.
 - `deleted` carries `"reason": "disk_pressure"` when kumobad deleted the sandbox itself to make room for a create (`KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS`), and no `reason` for a delete, a prune or `autoDeleteMinutes`.
 - `network_changed` carries `previousMode` and `mode`, the sandbox's `network.mode` before and after, which can be the same, as for an allowlist that lost a host, and `revoked`, true when the change closed at least one established connection the new policy no longer allows, each of which then has a `revoked` [access log](#access-log) entry; a connection still being set up at that moment may be refused or closed without making it true, and a stopped sandbox has none, so it is always false there. Its `atMs` is the summary's `networkChangedAtMs`: the moment just before the new policy took effect, so a connection the change closed ends at or after it. A `PATCH` whose policy is the same as the current one records none. When kumobad starts and applies a saved policy the sandbox never took, it records one then, with `revoked` false; see [Change the network of a started sandbox](#change-the-network-of-a-started-sandbox) for when that happens. A kumobad from 0.12 or earlier records none, and skips these lines if it is started on a newer state directory.
 - `atMs` is when it happened. For a stop it is when the VM process exited, taken the moment kumobad sees the exit rather than at its next check. `labels` are the sandbox's labels at that time.
@@ -529,6 +565,7 @@ With TLS, add `scheme: https` and a `tls_config` with `ca_file`, and with client
 | `kumobad_boot_failures_total` | counter | Starts that failed while booting the guest, such as a boot timeout. A start refused before it booted (429, a pending disk operation) is not counted |
 | `kumobad_boot_cancellations_total` | counter | Boots abandoned because the request that began them ended first, such as a client that hung up |
 | `kumobad_boot_seconds` | histogram | From the start of a boot to a running guest, for starts that succeeded |
+| `kumobad_reset_seconds` | histogram | From the start of an in-place sandbox reset to a running guest, for resets that succeeded |
 | `kumobad_disk_copy_seconds` | histogram | Preparing a new sandbox's disk from its image, for every create. A create with `start` takes this plus a boot |
 
 Counters start at 0 when kumobad starts. No metric carries a sandbox id or a sandbox's labels.
@@ -539,6 +576,7 @@ Counters start at 0 when kumobad starts. No metric carries a sandbox id or a san
 
 - **Ids.** Sandbox ids are `<hostId>.<sandboxId>`, in every reply that carries one: summaries, lists, the `sandbox` event of `/v1/run` and `sandboxId` in the access log. Every call on an id goes to that host. An id without a known host answers 404 `not_found`; a host that does not answer, failed its last health checks or is refused answers 503 `host_unavailable`. A call that is waiting for a host's answer ends with 503 `host_unavailable` as soon as the host fails its health checks, so a host that hangs does not hold calls forever. Once the fleet has connected to the host (after the TLS handshake), a call other than a `GET` may have reached it, so a 503 from then on, whether the answer broke off, never came or the host failed its health checks meanwhile, has the reason `outcome_unknown`; a 2xx answer to such a call that is not JSON is that 503 too, where a `GET` gets 502 `bad_gateway`. A 503 for a call that never got that far has no reason and is safe to repeat. A create, a `run` or an import the host may have taken, including one it answered with something that is not JSON, answers 503 `host_unavailable` with `"mayExist": true` and `may_exist`, since repeating it makes a second sandbox. JSON answers the fleet rewrites (summaries, links) must also arrive within 30 s; once a streamed answer has started, such as an `exec` stream, a shell or a preview, it runs for as long as the host sends it.
 - **Placement.** `POST /v1/sandboxes` and `POST /v1/run` take an optional `"placement": {"key": "value"}`. With `start`, and for `/v1/run`, the fleet picks among hosts that are healthy, not draining, on an accepted version, serve the image and carry every placement label, the one with the most free slots, trying hosts that report free disk above their `minFreeBytes` before those that do not; on a host's 429, 422 `exceeds_host_memory`, 507 `disk_full`, `draining` or 503, or when the fleet could not connect to it, it tries the next one; when every host it tried was short of disk it answers 507 `disk_full` at once, even with `waitMs`, with those hosts' ids in `diskFullHosts` so a client can prune them, and when some were short of disk and others did not answer, 503 `host_unavailable`. It skips hosts whose `memoryMibBudget` is smaller than the sandbox's `memoryMib` and ranks hosts that report a budget by the smaller of their free slots and how many such sandboxes their free memory holds; when no host's budget can ever hold the sandbox it answers 422 `exceeds_host_memory` at once. When a host received the request but no complete answer came, the fleet does not try another host, since the sandbox may exist there: it answers 503 `host_unavailable` naming the host with `"mayExist": true`, so look for the sandbox on that host (by its labels) before creating again. A 503 without `mayExist` never reached a host. When all are full it answers 429 `capacity` with `Retry-After: 5`, or keeps trying until `waitMs` has passed. A create without `start` goes to the host with the most free slots. When no host serves the image it answers 400 `invalid_request` (503 `host_unavailable` when only unavailable hosts serve it), when none carries the labels 409 `conflict` with `reason` `no_matching_host`, when all that could are draining 409 `draining`, and when no host is available 503 `host_unavailable`.
+- **Checkpoints.** Checkpoints are identified by their UUID `id` (or unique `name`) across the fleet, with `"hosts": [...]` listing every host carrying that checkpoint. `POST /v1/checkpoints` routes to the source sandbox's host and rejects a `name` already used by a different checkpoint in the fleet (`409` `checkpoint_name_exists`). `POST /v1/sandboxes` with `"checkpoint"` resolves the name to one canonical UUID (`409` `ambiguous_checkpoint_name` if multiple UUIDs share a name) and places the sandbox onto healthy, non-draining hosts carrying that UUID (matching any `placement` labels). `GET /v1/checkpoints` merges checkpoints by UUID across healthy hosts (`unavailableHosts` lists hosts that did not answer), `GET /v1/checkpoints/{id}` and `DELETE /v1/checkpoints/{id}` resolve to one canonical UUID and report per-host deletion results (`deletedHosts`, `inUseHosts`, `failedHosts`), and `GET /v1/checkpoints/{id}/export` + `POST /v1/checkpoints/import?host=<hostId>` (authenticated with `kumoba-transfer-token` over Unix socket or mTLS, forwarding per-host credentials from `KUMOBA_FLEET_TRANSFER_DIR`) replicate checkpoints between compatible hosts.
 - **Previews and port proxy.** Preview paths are `/v1/preview/<hostId>/<token>/...` on the fleet's own listeners. The fleet forwards them to the host's preview URL, WebSocket upgrades included, without the fleet's token, and rewrites the host's redirects to keep the host in the path. `expose` and `desktop` return `path`, `url`, `watchPath`, `watchUrl`, `token`, and relinked `proxyPath` (`/v1/sandboxes/<hostId>.<sandboxId>/ports/<port>/proxy/`); with `KUMOBA_FLEET_PREVIEW_WILDCARD_DOMAIN`, `expose` also returns `wildcardUrl` (`https://<port>-<sandboxId>.<hostId>.<domain>/`) and `bootstrapUrl`. Programmatic `ALL /v1/sandboxes/<hostId>.<sandboxId>/ports/<port>/proxy[/{*path}]` calls work with either the fleet's `Authorization: Bearer` (plus optional `X-Kumoba-Forwarded-Authorization`) or the host's signed `X-Kumoba-Preview-Token` (forwarded without injecting the host's bearer token so the host verifies the signature and preserves the guest's `Authorization`), including streaming bodies and WebSocket upgrades. On the fleet's API listener, legacy `/v1/preview/...` answers remain download-only (`application/octet-stream`, `content-security-policy: sandbox`, `content-disposition: attachment`).
 - **`GET /v1/capacity`** sums `running` and `maxRunning` (and the macOS pair and `memoryMibInUse`) over healthy hosts, and `memoryMibBudget` when every one of them reports it; it has no top-level `disk`, since each host has its own, so read each host's `disk` under `hosts`. It sets `draining` when no healthy host is active, and lists every host under `hosts` with its `hostId`, `state` and its own capacity fields.
 - **`GET /v1/sandboxes`** asks every host with the same filters and merges the answers newest first, cut to `limit`. `truncated` is also true when a host did not answer; those hosts are listed in `unavailableHosts`.

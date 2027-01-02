@@ -292,6 +292,7 @@
         "autoDeleteMinutes": "body",
         "autoHibernateMinutes": "body",
         "autoStopMinutes": "body",
+        "checkpoint": "body",
         "cpu": "body",
         "egressRoutes": "body",
         "image": "body",
@@ -325,6 +326,10 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "checkpoint": {
+            "description": "Checkpoint id or name to boot from; mutually exclusive with `image`",
+            "type": ["string", "null"]
           },
           "cpu": {
             "default": 2,
@@ -386,8 +391,8 @@
             "type": "array"
           },
           "image": {
-            "description": "Image to boot, one of the names `images` lists",
-            "type": "string"
+            "description": "Image to boot, one of the names `images` lists; mutually exclusive with `checkpoint`",
+            "type": ["string", "null"]
           },
           "labels": {
             "additionalProperties": {
@@ -451,7 +456,7 @@
             "type": "integer"
           }
         },
-        "required": ["image"],
+        "required": [],
         "type": "object"
       },
       "method": "POST",
@@ -905,6 +910,200 @@
       "positional": ["id"],
       "rest": null,
       "summary": "Copy a started sandbox, memory and disk, into new started sandboxes that carry on from the same moment"
+    },
+    {
+      "defaultSandbox": true,
+      "in": {
+        "checkpoint": "body",
+        "id": "path"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "checkpoint": {
+            "description": "Checkpoint id or name to reset to; omit to reset to the sandbox's current checkpoint or base image",
+            "type": ["string", "null"]
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "reset",
+      "output": "json",
+      "path": "/v1/sandboxes/{id}/reset",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Reset a sandbox in place from a checkpoint or its base image while keeping its id, slot, network, routes and secrets"
+    },
+    {
+      "in": {
+        "labels": "body",
+        "name": "body",
+        "sandboxId": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Free-form key=value labels attached to the checkpoint",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "name": {
+            "description": "Optional unique human-readable checkpoint name (letters, digits, `-`, `_`)",
+            "type": ["string", "null"]
+          },
+          "sandboxId": {
+            "description": "Running or hibernated sandbox id to capture",
+            "type": "string"
+          }
+        },
+        "required": ["sandboxId"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "checkpoint-create",
+      "output": "json",
+      "path": "/v1/checkpoints",
+      "positional": [],
+      "rest": null,
+      "summary": "Capture an immutable reusable checkpoint (memory + CoW disk) from a running or hibernated sandbox"
+    },
+    {
+      "in": {},
+      "input": "none",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "checkpoint-list",
+      "output": "json",
+      "path": "/v1/checkpoints",
+      "positional": [],
+      "rest": null,
+      "summary": "List reusable checkpoints, newest first"
+    },
+    {
+      "in": {
+        "content": "bytes",
+        "host": "query"
+      },
+      "input": "bytes",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "description": "File content; @path reads a local file, @- reads stdin",
+            "type": "string"
+          },
+          "host": {
+            "description": "Under kumobad fleet, the host to import the checkpoint onto; a single kumobad refuses any host but its own",
+            "type": "string"
+          }
+        },
+        "required": ["content"],
+        "type": "object"
+      },
+      "mcp": false,
+      "method": "POST",
+      "name": "checkpoint-import",
+      "output": "json",
+      "path": "/v1/checkpoints/import",
+      "positional": [],
+      "rest": null,
+      "summary": "Import a checkpoint archive exported from another host"
+    },
+    {
+      "in": {
+        "id": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Checkpoint id or name",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "checkpoint-get",
+      "output": "json",
+      "path": "/v1/checkpoints/{id}",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Show one checkpoint by id or name"
+    },
+    {
+      "in": {
+        "host": "query",
+        "id": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "host": {
+            "description": "Under kumobad fleet, delete only on this host; without it the fleet deletes on every host carrying the checkpoint",
+            "type": "string"
+          },
+          "id": {
+            "description": "Checkpoint id or name",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "DELETE",
+      "name": "checkpoint-delete",
+      "output": "json",
+      "path": "/v1/checkpoints/{id}",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Delete an unused checkpoint by id or name"
+    },
+    {
+      "in": {
+        "host": "query",
+        "id": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "host": {
+            "description": "Under kumobad fleet, export from this host; without it the fleet picks a healthy host carrying the checkpoint",
+            "type": "string"
+          },
+          "id": {
+            "description": "Checkpoint id or name",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "mcp": false,
+      "method": "GET",
+      "name": "checkpoint-export",
+      "output": "bytes",
+      "path": "/v1/checkpoints/{id}/export",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Stream a checkpoint archive that checkpoint-import recreates on another host"
     },
     {
       "defaultSandbox": true,

@@ -258,6 +258,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "checkpoint": {
+            "description": "Checkpoint id or name to boot from; mutually exclusive with `image`",
+            "type": ["string", "null"]
+          },
           "cpu": {
             "default": 2,
             "description": "Virtual CPUs",
@@ -318,8 +322,8 @@
             "type": "array"
           },
           "image": {
-            "description": "Image to boot, one of the names `images` lists",
-            "type": "string"
+            "description": "Image to boot, one of the names `images` lists; mutually exclusive with `checkpoint`",
+            "type": ["string", "null"]
           },
           "labels": {
             "additionalProperties": {
@@ -383,7 +387,7 @@
             "type": "integer"
           }
         },
-        "required": ["image"],
+        "required": [],
         "type": "object"
       },
       "name": "create"
@@ -745,6 +749,109 @@
         "type": "object"
       },
       "name": "fork"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Reset a sandbox in place from a checkpoint or its base image while keeping its id, slot, network, routes and secrets.",
+      "inputSchema": {
+        "properties": {
+          "checkpoint": {
+            "description": "Checkpoint id or name to reset to; omit to reset to the sandbox's current checkpoint or base image",
+            "type": ["string", "null"]
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "reset"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Capture an immutable reusable checkpoint (memory + CoW disk) from a running or hibernated sandbox.",
+      "inputSchema": {
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Free-form key=value labels attached to the checkpoint",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "name": {
+            "description": "Optional unique human-readable checkpoint name (letters, digits, `-`, `_`)",
+            "type": ["string", "null"]
+          },
+          "sandboxId": {
+            "description": "Running or hibernated sandbox id to capture",
+            "type": "string"
+          }
+        },
+        "required": ["sandboxId"],
+        "type": "object"
+      },
+      "name": "checkpoint-create"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List reusable checkpoints, newest first.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "checkpoint-list"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show one checkpoint by id or name.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Checkpoint id or name",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "checkpoint-get"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Delete an unused checkpoint by id or name.",
+      "inputSchema": {
+        "properties": {
+          "host": {
+            "description": "Under kumobad fleet, delete only on this host; without it the fleet deletes on every host carrying the checkpoint",
+            "type": "string"
+          },
+          "id": {
+            "description": "Checkpoint id or name",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "checkpoint-delete"
     },
     {
       "annotations": {
@@ -2450,6 +2557,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "checkpoint": {
+            "description": "Checkpoint id or name to boot from; mutually exclusive with `image`",
+            "type": ["string", "null"]
+          },
           "cpu": {
             "default": 2,
             "description": "Virtual CPUs",
@@ -2510,8 +2621,8 @@
             "type": "array"
           },
           "image": {
-            "description": "Image to boot, one of the names `images` lists",
-            "type": "string"
+            "description": "Image to boot, one of the names `images` lists; mutually exclusive with `checkpoint`",
+            "type": ["string", "null"]
           },
           "labels": {
             "additionalProperties": {
@@ -2575,7 +2686,7 @@
             "type": "integer"
           }
         },
-        "required": ["image"],
+        "required": [],
         "type": "object"
       },
       "name": "create"
@@ -2937,6 +3048,109 @@
         "type": "object"
       },
       "name": "fork"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Reset a sandbox in place from a checkpoint or its base image while keeping its id, slot, network, routes and secrets. Leave out id to act on sandbox sbx-1.",
+      "inputSchema": {
+        "properties": {
+          "checkpoint": {
+            "description": "Checkpoint id or name to reset to; omit to reset to the sandbox's current checkpoint or base image",
+            "type": ["string", "null"]
+          },
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "reset"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Capture an immutable reusable checkpoint (memory + CoW disk) from a running or hibernated sandbox.",
+      "inputSchema": {
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Free-form key=value labels attached to the checkpoint",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "name": {
+            "description": "Optional unique human-readable checkpoint name (letters, digits, `-`, `_`)",
+            "type": ["string", "null"]
+          },
+          "sandboxId": {
+            "description": "Running or hibernated sandbox id to capture",
+            "type": "string"
+          }
+        },
+        "required": ["sandboxId"],
+        "type": "object"
+      },
+      "name": "checkpoint-create"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List reusable checkpoints, newest first.",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "checkpoint-list"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show one checkpoint by id or name.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Checkpoint id or name",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "checkpoint-get"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "description": "Delete an unused checkpoint by id or name.",
+      "inputSchema": {
+        "properties": {
+          "host": {
+            "description": "Under kumobad fleet, delete only on this host; without it the fleet deletes on every host carrying the checkpoint",
+            "type": "string"
+          },
+          "id": {
+            "description": "Checkpoint id or name",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "checkpoint-delete"
     },
     {
       "annotations": {

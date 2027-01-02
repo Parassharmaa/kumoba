@@ -1,3 +1,4 @@
+mod checkpoints;
 mod entry;
 mod error;
 mod lifecycle;
@@ -978,6 +979,22 @@ impl Service {
                     }
                 })
                 .collect(),
+            checkpoints: self
+                .runtime
+                .list_checkpoints()
+                .into_iter()
+                .map(|info| crate::host::CheckpointAdvert {
+                    id: info.id.to_string(),
+                    name: info.name,
+                    image: info
+                        .host
+                        .get("image")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    cpu: info.vcpus,
+                    memory_mib: info.memory_mib,
+                })
+                .collect(),
             platform: crate::host::platform(),
             limits: Limits {
                 max_running: capacity.max_running,
@@ -1171,13 +1188,41 @@ impl Service {
         }
     }
 
-    fn sandbox_config(&self, request: &CreateRequest) -> ApiResult<SandboxConfig> {
+    pub(super) fn resolve_create_source(&self, request: &CreateRequest) -> ApiResult<CreateSource> {
+        match (request.image.as_deref(), request.checkpoint.as_deref()) {
+            (Some(_), Some(_)) => Err(ApiError::bad_request(
+                "specify either image or checkpoint, not both",
+            )),
+            (None, None) => Err(ApiError::bad_request("specify either image or checkpoint")),
+            (Some(image), None) => Ok(CreateSource::Image(image.to_string())),
+            (None, Some(checkpoint)) => Ok(CreateSource::Checkpoint(Box::new(
+                self.runtime.get_checkpoint(checkpoint)?,
+            ))),
+        }
+    }
+
+    pub(super) fn sandbox_config(
+        &self,
+        request: &CreateRequest,
+        source: &CreateSource,
+    ) -> ApiResult<SandboxConfig> {
         check_label_keys(&request.labels).map_err(ApiError::bad_request)?;
         check_auto_hibernate(request.auto_hibernate_minutes)?;
         let _ = self.compile_egress_routes(&request.egress_routes, None)?;
-        let mut config = SandboxConfig::new(self.image_path(&request.image)?);
-        config.vcpus = request.cpu;
-        config.memory_mib = request.memory_mib;
+        let mut config = match source {
+            CreateSource::Image(image) => {
+                let mut config = SandboxConfig::new(self.image_path(image)?);
+                config.vcpus = request.cpu;
+                config.memory_mib = request.memory_mib;
+                config
+            }
+            CreateSource::Checkpoint(info) => {
+                let mut config = SandboxConfig::new(self.config.state_dir.join("checkpoint"));
+                config.vcpus = info.vcpus;
+                config.memory_mib = info.memory_mib;
+                config
+            }
+        };
         config.network = network_policy(&request.network)?;
         Ok(config)
     }
@@ -1206,13 +1251,22 @@ impl Service {
         }
         self.admit_lifecycle()?;
         self.admit_new()?;
-        let config = self.sandbox_config(request)?;
+        let source = self.resolve_create_source(request)?;
+        let config = self.sandbox_config(request, &source)?;
         let mut drain = self.drain.subscribe();
-        tokio::select! {
-            reserved = self
-                .runtime
-                .reserve(&config, Duration::from_millis(request.wait_ms)) => Ok(reserved?),
-            _ = drain.wait_for(|drain| drain.is_on()) => Err(ApiError::draining(DRAINING)),
+        let wait = Duration::from_millis(request.wait_ms);
+        match source {
+            CreateSource::Image(_) => tokio::select! {
+                reserved = self.runtime.reserve(&config, wait) => Ok(reserved?),
+                _ = drain.wait_for(|drain| drain.is_on()) => Err(ApiError::draining(DRAINING)),
+            },
+            CreateSource::Checkpoint(info) => {
+                let ckpt_id = info.id.to_string();
+                tokio::select! {
+                    reserved = self.runtime.reserve_for_checkpoint(&ckpt_id, &config, wait) => Ok(reserved?),
+                    _ = drain.wait_for(|drain| drain.is_on()) => Err(ApiError::draining(DRAINING)),
+                }
+            }
         }
     }
 
@@ -1428,6 +1482,11 @@ impl Service {
             dropped_secrets,
         })
     }
+}
+
+pub(super) enum CreateSource {
+    Image(String),
+    Checkpoint(Box<kumoba::CheckpointInfo>),
 }
 
 struct LoadedSandbox {

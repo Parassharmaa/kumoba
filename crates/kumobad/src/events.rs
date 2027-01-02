@@ -25,6 +25,7 @@ pub enum EventKind {
     NetworkChanged,
     Paused,
     Resumed,
+    Reset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -209,6 +209,7 @@ impl Service {
                 meta.id = child.id().to_string();
                 meta.ephemeral = false;
                 meta.network_changed_at_ms = None;
+                meta.checkpoint_id = None;
                 if fork {
                     meta.created_at_ms = now;
                     meta.started_at_ms = Some(now);

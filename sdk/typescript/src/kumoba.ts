@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Api, type CreateRequest, toInfo } from "./api.js";
+import type { Readable } from "node:stream";
+import { Api, type CreateRequest, toCheckpointInfo, toInfo } from "./api.js";
 import { AccessLogIncompleteError, KumobaError } from "./errors.js";
 import {
   CLEANUP_TIMEOUT_MS,
@@ -21,11 +22,16 @@ import type {
   AccessLogPage,
   CallOptions,
   Capacity,
+  CheckpointInfo,
+  CreateCheckpointOptions,
   CreateOptions,
+  DeleteCheckpointOptions,
   DrainOptions,
   EventsOptions,
   EventsPage,
+  ExportCheckpointOptions,
   HostInfo,
+  ImportCheckpointOptions,
   ImportOptions,
   ListOptions,
   PruneOptions,
@@ -276,11 +282,18 @@ export class Kumoba {
     await withDeadline(options, (signal) => this.api.undrain(signal));
   }
 
-  /** Create a sandbox and, unless `start: false`, boot it. */
+  /** Create a sandbox from an image or persistent checkpoint and, unless `start: false`, boot it. */
   async create(options: CreateOptions = {}): Promise<Sandbox> {
+    if (options.image !== undefined && options.checkpoint !== undefined) {
+      throw new KumobaError("specify either image or checkpoint, not both", {
+        code: "invalid_request",
+      });
+    }
     return withDeadline(options, async (signal) => {
       const request: CreateRequest = {
-        image: options.image ?? "default",
+        ...(options.checkpoint === undefined
+          ? { image: options.image ?? "default" }
+          : { checkpoint: options.checkpoint }),
         labels: options.labels ?? {},
         cpu: options.cpu ?? 2,
         memoryMib: options.memoryMib ?? 4096,
@@ -503,5 +516,52 @@ export class Kumoba {
   /** Forget secrets by name across every sandbox. Returns the names that existed. */
   async deleteSecrets(names: readonly string[], options: CallOptions = {}): Promise<string[]> {
     return withDeadline(options, (signal) => this.api.deleteSecrets(names, signal));
+  }
+
+  /** Capture an immutable reusable checkpoint (memory + CoW disk) from a running or hibernated sandbox. */
+  async createCheckpoint(
+    sandboxId: string,
+    options: CreateCheckpointOptions = {}
+  ): Promise<CheckpointInfo> {
+    const summary = await withDeadline(options, (signal) =>
+      this.api.createCheckpoint({ sandboxId, name: options.name, labels: options.labels }, signal)
+    );
+    return toCheckpointInfo(summary);
+  }
+
+  /** List persistent checkpoints, newest first. */
+  async listCheckpoints(options: CallOptions = {}): Promise<CheckpointInfo[]> {
+    const { checkpoints } = await withDeadline(options, (signal) =>
+      this.api.listCheckpoints(signal)
+    );
+    return checkpoints.map(toCheckpointInfo);
+  }
+
+  /** Fetch one checkpoint by id or name. */
+  async getCheckpoint(id: string, options: CallOptions = {}): Promise<CheckpointInfo> {
+    const summary = await withDeadline(options, (signal) => this.api.getCheckpoint(id, signal));
+    return toCheckpointInfo(summary);
+  }
+
+  /** Delete an unused checkpoint by id or name. Refuses with 409 while live VMs or sandboxes reference it. */
+  async deleteCheckpoint(id: string, options: DeleteCheckpointOptions = {}): Promise<void> {
+    await withDeadline(options, (signal) => this.api.deleteCheckpoint(id, options.host, signal));
+  }
+
+  /** Stream a checkpoint archive suitable for `importCheckpoint()`. */
+  async exportCheckpoint(id: string, options: ExportCheckpointOptions = {}): Promise<Readable> {
+    return withDeadline(options, (signal) => this.api.exportCheckpoint(id, options.host, signal));
+  }
+
+  /** Import a checkpoint archive onto this daemon (or `options.host` under a fleet). */
+  async importCheckpoint(
+    archive: Uint8Array | AsyncIterable<Uint8Array>,
+    options: ImportCheckpointOptions = {}
+  ): Promise<CheckpointInfo> {
+    const body = archive instanceof Uint8Array ? [archive] : archive;
+    const summary = await withDeadline(options, (signal) =>
+      this.api.importCheckpoint(body, options.host, options.transferToken, signal)
+    );
+    return toCheckpointInfo(summary);
   }
 }

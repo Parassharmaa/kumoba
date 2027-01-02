@@ -65,6 +65,7 @@ pub struct Sandbox {
     inner: Arc<Inner>,
     directory: PathBuf,
     pub(crate) manifest: Manifest,
+    committed_manifest: Arc<std::sync::Mutex<Option<Manifest>>>,
     lock: File,
     phase: Phase,
     copying: Arc<AtomicBool>,
@@ -97,8 +98,22 @@ struct Running {
     desktop: Option<crate::DesktopInfo>,
     egress: crate::egress::PolicySwitch,
     untrusted: Option<String>,
+    slot: Arc<std::sync::Mutex<Option<crate::admission::Slot>>>,
 }
 impl Running {
+    fn slot_need(&self) -> Option<crate::admission::Need> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(crate::admission::Slot::need)
+    }
+    fn take_slot(&mut self) -> Option<crate::admission::Slot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
     fn request_kill(&mut self) {
         self.tainted = true;
         if let Some(kill) = self.kill.take() {
@@ -169,6 +184,21 @@ impl Drop for CancelGuard<'_> {
         }
     }
 }
+struct ReturnSlotGuard {
+    dest: Arc<std::sync::Mutex<Option<crate::admission::Slot>>>,
+    slot: Option<crate::admission::Slot>,
+}
+impl Drop for ReturnSlotGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            *self
+                .dest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slot);
+        }
+    }
+}
+
 pub(crate) struct CopyGuard(Arc<AtomicBool>);
 impl Drop for CopyGuard {
     fn drop(&mut self) {
@@ -188,6 +218,7 @@ impl Sandbox {
             inner,
             directory,
             manifest,
+            committed_manifest: Arc::new(std::sync::Mutex::new(None)),
             bindings,
             routes: Arc::new(crate::RouteTable::default()),
             lock,
@@ -234,6 +265,62 @@ impl Sandbox {
     pub fn config(&self) -> &crate::SandboxConfig {
         &self.manifest.config
     }
+    #[must_use]
+    pub fn checkpoint_id(&self) -> Option<crate::CheckpointId> {
+        if let Some(manifest) = self
+            .committed_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return manifest.checkpoint_id;
+        }
+        self.manifest.checkpoint_id
+    }
+
+    fn sync_manifest(&mut self) {
+        if let Some(manifest) = self
+            .committed_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            self.manifest = manifest;
+        }
+    }
+
+    pub(crate) fn ensure_reset_settled(&mut self) -> Result<()> {
+        self.sync_manifest();
+        let intent_path = self.directory.join(crate::runtime::RESET_INTENT_FILE);
+        if !intent_path.try_exists()? {
+            return Ok(());
+        }
+        let intent: crate::runtime::ResetIntent =
+            serde_json::from_slice(&std::fs::read(&intent_path)?)?;
+        let old_ckpt_id = self.manifest.checkpoint_id;
+        let new_ckpt_id = intent.next_manifest.checkpoint_id;
+        if old_ckpt_id != new_ckpt_id
+            && let Some(cid) = new_ckpt_id
+        {
+            self.inner
+                .checkpoints
+                .register_sandbox(cid, self.manifest.id)?;
+        }
+        let result = crate::runtime::recover_reset_intent(&self.directory);
+        // If `save_manifest` + intent removal already committed before a late directory-sync
+        // error, publish the committed manifest immediately so `self.manifest` never stays stale.
+        if result.is_ok() || !intent_path.try_exists().unwrap_or(true) {
+            self.manifest = intent.next_manifest;
+            if old_ckpt_id != new_ckpt_id
+                && let Some(old) = old_ckpt_id
+            {
+                self.inner
+                    .checkpoints
+                    .unregister_sandbox(old, self.manifest.id);
+            }
+        }
+        result
+    }
     /// Returns the current lifecycle [`State`] of the sandbox, refreshing exit status if running.
     ///
     /// # Errors
@@ -279,7 +366,7 @@ impl Sandbox {
             .and_then(|metadata| metadata.modified())
             .ok()
     }
-    fn available(&self) -> Result<()> {
+    pub(crate) fn available(&self) -> Result<()> {
         if matches!(self.phase, Phase::Deleted) {
             return Err(Error::Deleted);
         }
@@ -320,7 +407,27 @@ impl Sandbox {
     }
     #[must_use]
     pub fn is_hibernated(&self) -> bool {
-        matches!(self.phase, Phase::Stopped) && self.manifest.memory.is_some()
+        if !matches!(self.phase, Phase::Stopped) {
+            return false;
+        }
+        if let Some(manifest) = self
+            .committed_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return manifest.memory.is_some();
+        }
+        let intent_path = self.directory.join(crate::runtime::RESET_INTENT_FILE);
+        if intent_path.try_exists().unwrap_or(false) {
+            return std::fs::read(&intent_path)
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<crate::runtime::ResetIntent>(&bytes).ok()
+                })
+                .is_some_and(|intent| intent.next_manifest.memory.is_some());
+        }
+        self.manifest.memory.is_some()
     }
     pub fn take_restore_error(&mut self) -> Option<String> {
         self.restore_error.take()
@@ -330,12 +437,18 @@ impl Sandbox {
         reservation: Option<Reservation>,
         expected: Option<&crate::transfer::Producer>,
     ) -> Result<()> {
+        // Check availability BEFORE settling any reset so a concurrent in-flight reset
+        // (e.g. a dropped reset future still executing its blocking commit) cannot race.
+        self.available()?;
+        // Finish any committed-but-unsettled reset before booting so old RAM
+        // can never be restored onto a replaced disk.
+        self.ensure_reset_settled()?;
         // Native saves need neither libkrun nor its preparation handshake.
         if self.manifest.version == crate::runtime::MACOS_SAVED {
             return self.restore_native(reservation).await;
         }
         let Some(memory) = self.manifest.memory.clone() else {
-            return self.boot_with(reservation, None, None).await;
+            return self.boot_with(reservation, None, None, None).await;
         };
         self.memory_supported("restoring")?;
         self.check_checkpoint_mounts()?;
@@ -354,8 +467,35 @@ impl Sandbox {
                 .restore_transferred(reservation, memory.directory, &verified, save_manifest)
                 .await;
         }
+        let mut local_verified: Option<crate::transfer::Producer> = None;
+        if let Some(ckpt_id) = memory.checkpoint_id
+            && let Some(origin) = memory.origin.clone()
+        {
+            let inner = self.inner.clone();
+            let directory = memory.directory.clone();
+            let shape = self.config().clone();
+            local_verified = Some(
+                tokio::task::spawn_blocking(move || {
+                    if let Ok((ckpt, _guard)) = inner.checkpoints.acquire_ref(&ckpt_id.to_string())
+                        && let Some(stamp) =
+                            inner.checkpoints.verify_origin(&inner.config, &ckpt)?
+                    {
+                        return Ok::<_, Error>(stamp);
+                    }
+                    let stamp = crate::transfer::Producer::stamp(&inner.config)?;
+                    origin.verify(stamp.profile(&inner.config)?, &directory, &shape)?;
+                    Ok::<_, Error>(stamp)
+                })
+                .await??,
+            );
+        }
         let restored = self
-            .boot_with(reservation, Some(memory.directory.clone()), expected)
+            .boot_with(
+                reservation,
+                Some(memory.directory.clone()),
+                memory.checkpoint_id,
+                expected.or(local_verified.as_ref()),
+            )
             .await;
         if self.manifest.memory.is_some() {
             return restored;
@@ -381,7 +521,7 @@ impl Sandbox {
             if memory.fork || !self.config().mounts.is_empty() {
                 return Err(error);
             }
-            return self.boot_with(None, None, None).await;
+            return self.boot_with(None, None, None, None).await;
         }
         let refreshed = match self.set_guest_clock().await {
             Ok(()) if memory.fork => self.new_identity().await,
@@ -401,7 +541,7 @@ impl Sandbox {
         save: fn(&std::path::Path, &Manifest) -> Result<()>,
     ) -> Result<()> {
         let result = async {
-            self.boot_with(reservation, Some(directory), Some(verified))
+            self.boot_with(reservation, Some(directory), None, Some(verified))
                 .await?;
             self.set_guest_clock().await?;
             self.discard_with(save)
@@ -651,6 +791,7 @@ impl Sandbox {
             fork: false,
             origin,
             transferred: false,
+            checkpoint_id: None,
         });
         save_manifest(&self.directory, &self.manifest)?;
         Ok(())
@@ -811,6 +952,7 @@ impl Sandbox {
         &mut self,
         reservation: Option<Reservation>,
         restore: Option<PathBuf>,
+        checkpoint_id: Option<crate::CheckpointId>,
         expected: Option<&crate::transfer::Producer>,
     ) -> Result<()> {
         self.available()?;
@@ -842,6 +984,9 @@ impl Sandbox {
             },
             reservation,
         )?;
+        let mmap_guard = checkpoint_id
+            .map(|cid| self.inner.checkpoints.acquire_mmap(cid))
+            .transpose()?;
         self.last_exit = None;
         let machine_vm = machine.is_some();
         let boot_timeout = if machine_vm {
@@ -976,6 +1121,8 @@ impl Sandbox {
         }
         let (kill, mut kill_rx) = oneshot::channel();
         let (exit_tx, exit) = watch::channel(None);
+        let slot_holder = Arc::new(std::sync::Mutex::new(Some(slot)));
+        let slot_for_task = slot_holder.clone();
         let inner = self.inner.clone();
         let id = self.id();
         tokio::spawn(async move {
@@ -992,7 +1139,11 @@ impl Sandbox {
             };
             let at = std::time::SystemTime::now();
             let _ = broker.shutdown().await;
-            drop(slot);
+            drop(mmap_guard);
+            let _ = slot_for_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             drop(socket_dir);
             let _ = exit_tx.send(Some(crate::VmExit {
                 at,
@@ -1021,6 +1172,7 @@ impl Sandbox {
             desktop: None,
             egress,
             untrusted: None,
+            slot: slot_holder,
         }));
         let Phase::Running(vm) = &mut self.phase else {
             unreachable!()
@@ -1133,6 +1285,7 @@ impl Sandbox {
     /// invalid or unsupported, or if saving the manifest fails.
     pub fn set_mounts(&mut self, mounts: Vec<crate::HostMount>) -> Result<()> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if self.state()? != State::Stopped {
             return Err(Error::Busy);
         }
@@ -1202,6 +1355,7 @@ impl Sandbox {
         bindings: Option<std::collections::BTreeMap<String, crate::SecretId>>,
     ) -> Result<usize> {
         self.available()?;
+        self.ensure_reset_settled()?;
         let live = match (self.state()?, &self.phase) {
             (State::Stopped, _) => None,
             (State::Running, Phase::Running(vm)) => match (&vm.untrusted, &network) {
@@ -1331,6 +1485,7 @@ impl Sandbox {
         bindings: std::collections::BTreeMap<String, crate::SecretId>,
     ) -> Result<()> {
         self.available()?;
+        self.ensure_reset_settled()?;
         let mut next = self.manifest.config.clone();
         next.secrets = bindings.clone();
         next.validate()?;
@@ -1679,6 +1834,7 @@ impl Sandbox {
     /// or saving the manifest fails.
     pub async fn stop(&mut self) -> Result<StopOutcome> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if self.state()? == State::Stopped {
             self.discard_memory()?;
             return Ok(StopOutcome::AlreadyStopped);
@@ -1727,6 +1883,7 @@ impl Sandbox {
     /// saving the manifest fails.
     pub async fn force_stop(&mut self) -> Result<()> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if let Phase::Running(vm) = &mut self.phase {
             vm.request_kill();
             vm.wait().await?;
@@ -1747,6 +1904,7 @@ impl Sandbox {
     /// or copying the disk fails.
     pub async fn snapshot(&mut self) -> Result<Snapshot> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput(
                 "snapshots of macOS sandboxes are not supported yet".into(),
@@ -1785,6 +1943,7 @@ impl Sandbox {
         host: serde_json::Map<String, serde_json::Value>,
     ) -> Result<Export> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput(
                 "exports of macOS sandboxes are not supported yet".into(),
@@ -1843,6 +2002,411 @@ impl Sandbox {
             receiver,
         })
     }
+    /// Resets this sandbox in place to a clean state from `checkpoint` (or its current
+    /// checkpoint / base image if omitted), preserving its ID, network policy, egress routes,
+    /// secrets, and running-slot reservation while rotating `VMGenID`, guest RNG, and guest clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox is deleted or busy, is macOS, the target checkpoint is
+    /// missing or incompatible in shape, capacity is unavailable for a stopped sandbox, or
+    /// re-initializing disk / booting fails.
+    #[allow(clippy::too_many_lines)]
+    pub async fn reset(
+        &mut self,
+        checkpoint: Option<&str>,
+        reservation: Option<Reservation>,
+    ) -> Result<()> {
+        self.available()?;
+        self.ensure_reset_settled()?;
+        if crate::runtime::is_machine(&self.directory) {
+            return Err(Error::InvalidInput(
+                "resetting macOS sandboxes is not supported".into(),
+            ));
+        }
+        self.manifest.config.validate()?;
+        self.inner.validate_secrets(&self.manifest.config)?;
+
+        let target_ckpt = match checkpoint {
+            Some(id_or_name) => {
+                let (manifest, guard) = self.inner.checkpoints.acquire_ref(id_or_name)?;
+                manifest.validate_compatible()?;
+                if manifest.vcpus != self.manifest.config.vcpus
+                    || manifest.memory_mib != self.manifest.config.memory_mib
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "checkpoint shape ({} vCPU, {} MiB) does not match sandbox ({} vCPU, {} MiB)",
+                        manifest.vcpus,
+                        manifest.memory_mib,
+                        self.manifest.config.vcpus,
+                        self.manifest.config.memory_mib,
+                    )));
+                }
+                if !self.manifest.config.mounts.is_empty() {
+                    return Err(Error::InvalidInput(
+                        "resetting to a checkpoint is not supported for sandboxes with host mounts"
+                            .into(),
+                    ));
+                }
+                self.memory_supported("restoring")?;
+                let inner = self.inner.clone();
+                let manifest_for_verify = manifest.clone();
+                tokio::task::spawn_blocking(move || {
+                    inner
+                        .checkpoints
+                        .verify_origin(&inner.config, &manifest_for_verify)
+                })
+                .await??;
+                Some((manifest, guard))
+            }
+            None => match self.manifest.checkpoint_id {
+                Some(cid) => {
+                    if !self.manifest.config.mounts.is_empty() {
+                        return Err(Error::InvalidInput(
+                            "resetting to a checkpoint is not supported for sandboxes with host mounts"
+                                .into(),
+                        ));
+                    }
+                    self.memory_supported("restoring")?;
+                    let (manifest, guard) = self.inner.checkpoints.acquire_ref(&cid.to_string())?;
+                    manifest.validate_compatible()?;
+                    let inner = self.inner.clone();
+                    let manifest_for_verify = manifest.clone();
+                    tokio::task::spawn_blocking(move || {
+                        inner
+                            .checkpoints
+                            .verify_origin(&inner.config, &manifest_for_verify)
+                    })
+                    .await??;
+                    Some((manifest, guard))
+                }
+                None => None,
+            },
+        };
+
+        // Validate base-image reset source BEFORE touching the running VM, slot, or saved memory.
+        let base_source = if target_ckpt.is_none() {
+            let image_path = self.manifest.config.image.clone();
+            let imported_placeholder = self
+                .inner
+                .config
+                .state_dir
+                .parent()
+                .map(|parent| parent.join("imported"));
+            if imported_placeholder.as_deref() == Some(image_path.as_path())
+                || image_path == self.inner.config.state_dir.join("imported")
+            {
+                return Err(Error::InvalidInput(
+                    "sandbox has no reset source image; specify a checkpoint".into(),
+                ));
+            }
+            let canonical = std::fs::canonicalize(&image_path).map_err(|_| {
+                Error::InvalidInput(
+                    "sandbox has no reset source image; specify a checkpoint".into(),
+                )
+            })?;
+            if !std::fs::metadata(&canonical).is_ok_and(|meta| meta.is_file()) {
+                return Err(Error::InvalidInput(
+                    "sandbox reset source image is not a regular disk file".into(),
+                ));
+            }
+            Some(canonical)
+        } else {
+            None
+        };
+
+        let need = crate::admission::Need {
+            memory_mib: self.manifest.config.memory_mib.into(),
+            macos: false,
+        };
+        let was_running = self.state()? == State::Running;
+        if was_running
+            && let Phase::Running(vm) = &self.phase
+            && let Some(held_need) = vm.slot_need()
+            && !crate::checkpoint::state::slot_covers_reset(held_need, need)
+        {
+            return Err(Error::InvalidInput(
+                "the held slot does not cover this reset target".into(),
+            ));
+        }
+
+        // Acquire the disk copy guard and stage+fsync the replacement disk BEFORE killing the VM
+        // or deleting any hibernated memory, so any failure (disk full, ENOENT, integrity) leaves
+        // the running VM or hibernated state completely intact.
+        let hold_disk = self.hold_disk()?;
+        let old_ckpt_id = self.manifest.checkpoint_id;
+        let sandbox_id = self.id();
+        let disk = self.manifest.disk;
+        let directory = self.directory.clone();
+        let inner = self.inner.clone();
+
+        let (staging, has_base, next_manifest) = if let Some((ckpt, _)) = &target_ckpt {
+            let ckpt_id = ckpt.id;
+            let ckpt_disk = self.inner.checkpoints.disk_path(ckpt_id);
+            let ckpt_mem = self.inner.checkpoints.memory_dir(ckpt_id);
+            let ckpt_sha256 = ckpt.disk_sha256.clone();
+            let ckpt_disk_bytes = ckpt.disk_bytes;
+            let need_relink = old_ckpt_id != Some(ckpt_id);
+            let ckpt_disk_for_io = ckpt_disk.clone();
+            let dir_for_io = directory.clone();
+            let inner_for_io = inner.clone();
+            let (staging, has_base) = tokio::task::spawn_blocking(move || {
+                let staging = tempfile::Builder::new()
+                    .prefix(".reset-stage-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in(&dir_for_io)?;
+                let mut has_base = false;
+                match disk {
+                    crate::runtime::Disk::Layer => {
+                        let base = dir_for_io.join(crate::layer::BASE_FILE);
+                        if need_relink || !base.exists() {
+                            inner_for_io.verify_pinned(&ckpt_disk_for_io, &ckpt_sha256)?;
+                            let next_base = staging.path().join(crate::layer::BASE_FILE);
+                            inner_for_io.link_or_copy(
+                                |from, to| std::fs::hard_link(from, to),
+                                &ckpt_disk_for_io,
+                                &next_base,
+                            )?;
+                            File::open(&next_base)?.sync_all()?;
+                            has_base = true;
+                        }
+                        let next_layer = staging.path().join(crate::layer::LAYER_FILE);
+                        crate::layer::create(&next_layer, ckpt_disk_bytes)?;
+                        std::fs::set_permissions(
+                            &next_layer,
+                            std::fs::Permissions::from_mode(0o600),
+                        )?;
+                        File::open(&next_layer)?.sync_all()?;
+                    }
+                    crate::runtime::Disk::Raw => {
+                        inner_for_io.verify_pinned(&ckpt_disk_for_io, &ckpt_sha256)?;
+                        let next_raw = staging.path().join("root.raw");
+                        inner_for_io.copy_claimed(
+                            crate::disk_copy::copy_disk,
+                            &ckpt_disk_for_io,
+                            &next_raw,
+                            0,
+                        )?;
+                        std::fs::set_permissions(
+                            &next_raw,
+                            std::fs::Permissions::from_mode(0o600),
+                        )?;
+                        File::open(&next_raw)?.sync_all()?;
+                    }
+                }
+                File::open(staging.path())?.sync_all()?;
+                Ok::<_, Error>((staging, has_base))
+            })
+            .await??;
+
+            let mut next = self.manifest.clone();
+            if old_ckpt_id.is_some() {
+                next.config.image = ckpt_disk;
+            }
+            next.clean = true;
+            next.checkpoint_id = Some(ckpt_id);
+            next.memory = Some(crate::runtime::SavedMemory {
+                directory: ckpt_mem,
+                fork: true,
+                origin: ckpt.origin.clone(),
+                transferred: false,
+                checkpoint_id: Some(ckpt_id),
+            });
+            (staging, has_base, next)
+        } else {
+            let Some(source) = base_source else {
+                return Err(Error::InvalidInput(
+                    "sandbox has no reset source image; specify a checkpoint".into(),
+                ));
+            };
+            let had_ckpt = old_ckpt_id.is_some();
+            let dir_for_io = directory.clone();
+            let inner_for_io = inner.clone();
+            let (staging, has_base) = tokio::task::spawn_blocking(move || {
+                let staging = tempfile::Builder::new()
+                    .prefix(".reset-stage-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in(&dir_for_io)?;
+                let mut has_base = false;
+                match disk {
+                    crate::runtime::Disk::Layer => {
+                        let base = dir_for_io.join(crate::layer::BASE_FILE);
+                        let base_len = if had_ckpt || !base.exists() {
+                            let next_base = staging.path().join(crate::layer::BASE_FILE);
+                            let mut build = |from: &std::path::Path, to: &std::path::Path| {
+                                inner_for_io.copy_claimed(crate::disk_copy::copy_disk, from, to, 0)
+                            };
+                            if inner_for_io.pinned(&source) {
+                                inner_for_io.link_or_copy(
+                                    |from, to| std::fs::hard_link(from, to),
+                                    &source,
+                                    &next_base,
+                                )?;
+                            } else {
+                                inner_for_io
+                                    .bases
+                                    .with_base(&source, &mut build, |cached| {
+                                        inner_for_io.link_or_copy(
+                                            |from, to| std::fs::hard_link(from, to),
+                                            cached,
+                                            &next_base,
+                                        )
+                                    })?;
+                            }
+                            File::open(&next_base)?.sync_all()?;
+                            has_base = true;
+                            std::fs::metadata(&next_base)?.len()
+                        } else {
+                            std::fs::metadata(&base)?.len()
+                        };
+                        let next_layer = staging.path().join(crate::layer::LAYER_FILE);
+                        crate::layer::create(&next_layer, base_len)?;
+                        std::fs::set_permissions(
+                            &next_layer,
+                            std::fs::Permissions::from_mode(0o600),
+                        )?;
+                        File::open(&next_layer)?.sync_all()?;
+                    }
+                    crate::runtime::Disk::Raw => {
+                        let next_raw = staging.path().join("root.raw");
+                        inner_for_io.copy_claimed(
+                            crate::disk_copy::copy_disk,
+                            &source,
+                            &next_raw,
+                            0,
+                        )?;
+                        std::fs::set_permissions(
+                            &next_raw,
+                            std::fs::Permissions::from_mode(0o600),
+                        )?;
+                        File::open(&next_raw)?.sync_all()?;
+                    }
+                }
+                File::open(staging.path())?.sync_all()?;
+                Ok::<_, Error>((staging, has_base))
+            })
+            .await??;
+
+            let mut next = self.manifest.clone();
+            next.clean = true;
+            next.checkpoint_id = None;
+            next.memory = None;
+            (staging, has_base, next)
+        };
+
+        // Hold or acquire the running slot before killing the VM so reset never loses its slot
+        // under contention. Keep the slot guarded across `vm.wait()` so dropping the future
+        // mid-wait returns the slot to the supervisor until the worker exits.
+        let reservation = if was_running {
+            let held_slot = if let Phase::Running(vm) = &mut self.phase {
+                let slot = vm.take_slot();
+                let mut guard = ReturnSlotGuard {
+                    dest: vm.slot.clone(),
+                    slot,
+                };
+                vm.request_kill();
+                let _ = vm.wait().await;
+                guard.slot.take()
+            } else {
+                None
+            };
+            self.end_run();
+            match (held_slot, reservation) {
+                (Some(slot), _) => {
+                    if !crate::checkpoint::state::slot_covers_reset(slot.need(), need) {
+                        return Err(Error::InvalidInput(
+                            "the held slot does not cover this reset target".into(),
+                        ));
+                    }
+                    Reservation::from_slot(slot)
+                }
+                (None, Some(res)) => res,
+                (None, None) => Reservation::from_slot(self.inner.slot(need, None)?),
+            }
+        } else {
+            Reservation::from_slot(self.inner.slot(need, reservation)?)
+        };
+
+        let new_ckpt_id = next_manifest.checkpoint_id;
+        let ref_guard = target_ckpt.map(|(_, guard)| guard);
+        let committed_slot = self.committed_manifest.clone();
+        let (committed_manifest, reservation) = tokio::task::spawn_blocking(move || {
+            let _hold_disk = hold_disk;
+            let _ref_guard = ref_guard;
+            // Register new checkpoint reference BEFORE committing intent/manifest so the target
+            // checkpoint cannot be deleted while this sandbox transitions to it.
+            let registered_new = if new_ckpt_id == old_ckpt_id {
+                None
+            } else if let Some(cid) = new_ckpt_id {
+                inner.checkpoints.register_sandbox(cid, sandbox_id)?;
+                Some(cid)
+            } else {
+                None
+            };
+
+            let staging_name = staging
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| Error::InvalidInput("invalid reset staging directory".into()))?
+                .to_string();
+            let intent = crate::runtime::ResetIntent {
+                staging_dir: staging_name,
+                disk,
+                has_base,
+                next_manifest: next_manifest.clone(),
+            };
+            // Keep the staging directory before persisting the intent so a directory-fsync
+            // failure after `persist` never deletes staging while leaving `reset-intent.json`
+            // behind. Only clean up staging and roll back the ref if `reset-intent.json` was
+            // not written.
+            let staging_path = staging.keep();
+            if let Err(error) = crate::runtime::save_reset_intent(&directory, &intent) {
+                if !directory
+                    .join(crate::runtime::RESET_INTENT_FILE)
+                    .try_exists()
+                    .unwrap_or(true)
+                {
+                    let _ = std::fs::remove_dir_all(&staging_path);
+                    if let Some(cid) = registered_new {
+                        inner.checkpoints.unregister_sandbox(cid, sandbox_id);
+                    }
+                }
+                return Err(error);
+            }
+            let recover_result = crate::runtime::recover_reset_intent(&directory);
+            let intent_cleared = !directory
+                .join(crate::runtime::RESET_INTENT_FILE)
+                .try_exists()
+                .unwrap_or(true);
+            // Publish the committed manifest as soon as the manifest save + intent removal
+            // succeeded (even if the trailing directory fsync failed) so dropping the reset
+            // future or retrying never leaves `self.manifest` pointing at the old checkpoint.
+            if recover_result.is_ok() || intent_cleared {
+                *committed_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(next_manifest.clone());
+                // Only release the old checkpoint reference AFTER the new manifest is durable.
+                if old_ckpt_id != new_ckpt_id
+                    && let Some(old) = old_ckpt_id
+                {
+                    inner.checkpoints.unregister_sandbox(old, sandbox_id);
+                }
+            }
+            recover_result?;
+            Ok::<_, Error>((next_manifest, reservation))
+        })
+        .await??;
+
+        self.manifest = committed_manifest;
+        *self
+            .committed_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.boot(Some(reservation), None).await
+    }
+
     /// Stops (if running) and permanently deletes this sandbox and its disk state.
     ///
     /// # Errors
@@ -1854,6 +2418,14 @@ impl Sandbox {
         let trash = trash_dir.join(self.id().to_string());
         if !matches!(self.phase, Phase::Deleted) {
             self.available()?;
+            self.sync_manifest();
+            let pending_ckpt =
+                std::fs::read(self.directory.join(crate::runtime::RESET_INTENT_FILE))
+                    .ok()
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<crate::runtime::ResetIntent>(&bytes).ok()
+                    })
+                    .and_then(|intent| intent.next_manifest.checkpoint_id);
             // Deleting a stopped save needs neither a working disk nor space
             // to recreate it. Move the complete directory to trash atomically.
             if self.state()? == State::Running {
@@ -1861,6 +2433,14 @@ impl Sandbox {
             }
             std::fs::rename(&self.directory, &trash)?;
             self.phase = Phase::Deleted;
+            if let Some(cid) = self.manifest.checkpoint_id {
+                self.inner.checkpoints.unregister_sandbox(cid, self.id());
+            }
+            if let Some(cid) = pending_ckpt
+                && Some(cid) != self.manifest.checkpoint_id
+            {
+                self.inner.checkpoints.unregister_sandbox(cid, self.id());
+            }
             if let Some(parent) = self.directory.parent() {
                 File::open(parent)?.sync_all()?;
             }
@@ -1954,6 +2534,7 @@ mod tests {
                 desktop: None,
                 egress: crate::egress::PolicySwitch::detached(),
                 untrusted: None,
+                slot: Arc::new(std::sync::Mutex::new(None)),
             },
             killed,
             exit: exit_tx,
@@ -2048,6 +2629,7 @@ mod tests {
             fork: false,
             origin: None,
             transferred: false,
+            checkpoint_id: None,
         });
         save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
         let manifest = sandbox.directory.join("manifest.json");
@@ -2103,6 +2685,7 @@ mod tests {
             fork: false,
             origin: None,
             transferred: false,
+            checkpoint_id: None,
         });
         sandbox.manifest.clean = true;
         save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
@@ -2200,6 +2783,7 @@ exit 125
             fork: false,
             transferred: true,
             origin: None,
+            checkpoint_id: None,
         });
         save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
         let stamp = crate::transfer::Producer::stamp(&sandbox.inner.config).unwrap();
@@ -2254,6 +2838,7 @@ exit 125
             fork: false,
             transferred: true,
             origin: None,
+            checkpoint_id: None,
         });
         save_manifest(&sandbox.directory, &sandbox.manifest).unwrap();
         let before = std::fs::read(sandbox.directory.join("manifest.json")).unwrap();
@@ -2378,6 +2963,7 @@ exit 125
             fork: false,
             origin: None,
             transferred: false,
+            checkpoint_id: None,
         });
         assert!(sandbox.start().await.is_err());
         assert!(sandbox.take_restore_error().is_some());

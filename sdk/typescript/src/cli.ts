@@ -110,9 +110,10 @@ function hoist(tokens: readonly string[]): string[] {
     } else break;
   }
   const group = tokens[index] === "help" ? index + 1 : index;
+  const prefix = tokens[group];
   const sub = tokens[group + 1];
-  if (tokens[group] === "browser" && sub && !sub.startsWith("-"))
-    return hoist([...tokens.slice(0, group), `browser-${sub}`, ...tokens.slice(group + 2)]);
+  if ((prefix === "browser" || prefix === "checkpoint") && sub && !sub.startsWith("-"))
+    return hoist([...tokens.slice(0, group), `${prefix}-${sub}`, ...tokens.slice(group + 2)]);
   if (globals.length === 0) return [...tokens];
   const command = tokens[index];
   if (command === undefined) return [];
@@ -476,9 +477,29 @@ async function invoke(
   checkMissing(spec, parsed, sandbox);
   const { path, body } = prepare(spec, parsed);
   if (spec.output === "terminal") return runTerminal(io, http, path, body);
+  let extraHeaders: Record<string, string> | undefined;
+  if (spec.name === "checkpoint-import") {
+    const token =
+      io.env.KUMOBA_TRANSFER_TOKEN?.trim() ||
+      (() => {
+        const file = io.env.KUMOBA_TRANSFER_TOKEN_FILE || io.env.KUMOBAD_TRANSFER_TOKEN_FILE;
+        if (!file) return "";
+        try {
+          return readFileSync(file, "utf8").trim();
+        } catch (error) {
+          throw new Exit(
+            2,
+            "cli_error",
+            `cannot read transfer token file ${saidPath(file)}: ${(error as Error).message}`
+          );
+        }
+      })();
+    if (token) extraHeaders = { "kumoba-transfer-token": token };
+  }
   const response = await http.open({
     method: spec.method,
     path,
+    ...(extraHeaders === undefined ? {} : { headers: extraHeaders }),
     ...(spec.input === "json" ? { json: body } : {}),
     ...(spec.input === "bytes" ? { body: [parsed.bytes ?? Buffer.alloc(0)] } : {}),
   });
@@ -529,6 +550,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     }
     if (first === "browser" || (first === "help" && topic === "browser")) {
       io.stdout(readFileSync(new URL("./cli-spec/browser-help.txt", import.meta.url), "utf8"));
+      return 0;
+    }
+    if (first === "checkpoint" || (first === "help" && topic === "checkpoint")) {
+      io.stdout(readFileSync(new URL("./cli-spec/checkpoint-help.txt", import.meta.url), "utf8"));
       return 0;
     }
     if (first === "help" && topic === "errors") {

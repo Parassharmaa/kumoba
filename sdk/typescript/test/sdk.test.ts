@@ -2412,3 +2412,84 @@ describe("egress proxy routes", () => {
     });
   });
 });
+
+describe("checkpoints and reset", () => {
+  it("captures, lists, inspects, boots from, resets, exports, imports, and deletes checkpoints", async () => {
+    fake.maxRunning = 4;
+    const source = await kumoba.create({
+      image: "default",
+      labels: { env: "rl" },
+      network: { allow: ["example.com"] },
+    });
+    const ckpt = await source.checkpoint({ name: "base-v1", labels: { stage: "ready" } });
+    expect(ckpt).toMatchObject({
+      name: "base-v1",
+      sourceSandboxId: source.id,
+      image: "default",
+      hasMemory: true,
+      labels: { stage: "ready" },
+      activeRefs: 0,
+      activeMmaps: 0,
+    });
+    expect(ckpt.createdAt).toBeInstanceOf(Date);
+
+    const listed = await kumoba.listCheckpoints();
+    expect(listed.map((c) => c.id)).toContain(ckpt.id);
+    expect((await kumoba.getCheckpoint("base-v1")).id).toBe(ckpt.id);
+    expect((await kumoba.info()).checkpoints).toContainEqual({
+      id: ckpt.id,
+      name: "base-v1",
+      image: "default",
+      cpu: 2,
+      memoryMib: 4096,
+    });
+
+    await expect(kumoba.create({ image: "default", checkpoint: ckpt.id })).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+
+    const clone = await kumoba.create({
+      checkpoint: "base-v1",
+      labels: { worker: "1" },
+      network: { allow: ["api.example.com"] },
+    });
+    expect(clone.info.checkpointId).toBe(ckpt.id);
+    expect(clone.state).toBe("started");
+
+    // Deletion is refused while a sandbox references the checkpoint.
+    await expect(kumoba.deleteCheckpoint(ckpt.id)).rejects.toMatchObject({
+      status: 409,
+      reason: "checkpoint_in_use",
+    });
+
+    // Resetting preserves id, labels, and network and records a reset event.
+    await clone.setSecrets([
+      { name: "tok", value: "secret", hosts: ["api.example.com"], envVars: ["TOK"] },
+    ]);
+    await clone.reset();
+    expect(clone.id).toBe(clone.info.id);
+    expect(clone.labels).toEqual({ worker: "1" });
+    expect(clone.info.network).toEqual({ mode: "allowlist", hosts: ["api.example.com"] });
+    expect(fake.resetCalls.at(-1)).toEqual({ id: clone.id });
+    const events = await kumoba.events();
+    expect(events.events.at(-1)).toMatchObject({ type: "reset", sandboxId: clone.id });
+
+    // Export and import a checkpoint archive.
+    const stream = await kumoba.exportCheckpoint(ckpt.id);
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const archive = Buffer.concat(chunks);
+    expect(archive.toString("utf8")).toContain(ckpt.id);
+    const imported = await kumoba.importCheckpoint(archive, { host: "h2" });
+    expect(imported.labels).toEqual({ from: archive.toString("utf8") });
+    expect(fake.checkpointImports.at(-1)?.host).toBe("h2");
+
+    // Once referencing sandboxes are deleted, checkpoint deletion succeeds.
+    await clone.delete();
+    await kumoba.deleteCheckpoint("base-v1");
+    await expect(kumoba.getCheckpoint(ckpt.id)).rejects.toMatchObject({
+      status: 404,
+      reason: "checkpoint_not_found",
+    });
+  });
+});

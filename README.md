@@ -10,7 +10,7 @@ Each sandbox is a real VM that boots in under a second, and the default image co
 
 [![Release](https://img.shields.io/github/v/release/Parassharmaa/kumoba?sort=semver)](https://github.com/Parassharmaa/kumoba/releases/latest)
 [![CI](https://github.com/Parassharmaa/kumoba/actions/workflows/ci.yml/badge.svg)](https://github.com/Parassharmaa/kumoba/actions/workflows/ci.yml)
-[![Verus](https://img.shields.io/badge/Verus-828%20proofs-brightgreen)](https://kumoba.dev/verification)
+[![Verus](https://img.shields.io/badge/Verus-976%20proofs-brightgreen)](https://kumoba.dev/verification)
 [![npm](https://img.shields.io/npm/v/kumoba?label=npm)](https://www.npmjs.com/package/kumoba)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
@@ -107,7 +107,7 @@ await sandbox.delete();
 | | kumoba | Containers (Docker) | Hosted sandboxes (such as E2B) |
 | --- | --- | --- | --- |
 | Isolation | A VM with its own kernel | One shared kernel | Varies; E2B uses Firecracker VMs |
-| Formal verification | [828 Verus proofs in CI](https://kumoba.dev/verification) (VMM, DMA, egress, secrets) | None | Not published |
+| Formal verification | [976 Verus proofs in CI](https://kumoba.dev/verification) (VMM, DMA, egress, secrets) | None | Not published |
 | Where it runs | Your laptop, servers or cloud | Anywhere Docker runs | The provider's cloud; E2B can also be self-hosted |
 | Desktop an agent can use | Built in, with a live view | Not built in | Some offer one, such as E2B Desktop |
 | macOS sandboxes | Yes, on Apple silicon | No | Not on E2B |
