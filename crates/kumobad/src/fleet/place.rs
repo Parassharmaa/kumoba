@@ -257,6 +257,93 @@ pub fn candidates_with_routes(
     Ok(active)
 }
 
+/// Hosts eligible to hold a warm pool's template. Unlike `candidates_with_routes`,
+/// this ignores current slot occupancy (including full macOS hosts whose own warm
+/// VMs fill their 2-slot cap) so reconciliation never evicts a pool from a busy host.
+pub fn pool_eligible_hosts(
+    hosts: &[Arc<Host>],
+    unhealthy_after: u32,
+    image: &str,
+    placement: &BTreeMap<String, String>,
+    memory_mib: u64,
+    auto_hibernate: bool,
+    required_routes: &[RequiredProxyRoute],
+) -> Result<Vec<Arc<Host>>, Refusal> {
+    let healthy: Vec<&Arc<Host>> = hosts
+        .iter()
+        .filter(|host| matches!(host.state(unhealthy_after), State::Active | State::Draining))
+        .collect();
+    let serves = |host: &&Arc<Host>| host.images().iter().any(|each| each == image);
+    let serving: Vec<&Arc<Host>> = healthy.iter().copied().filter(serves).collect();
+    if serving.is_empty() {
+        if hosts.iter().any(|host| serves(&host)) {
+            return Err(Refusal::ImageUnavailable(image.to_string()));
+        }
+        if healthy.is_empty() {
+            return Err(Refusal::NoHost);
+        }
+        let mut available: Vec<String> = healthy.iter().flat_map(|host| host.images()).collect();
+        available.sort_unstable();
+        available.dedup();
+        return Err(Refusal::NoImage(image.to_string(), available));
+    }
+    let mut matching: Vec<&Arc<Host>> = serving
+        .into_iter()
+        .filter(|host| {
+            let labels = host.labels();
+            placement
+                .iter()
+                .all(|(key, value)| labels.get(key) == Some(value))
+        })
+        .collect();
+    if matching.is_empty() {
+        return Err(Refusal::NoMatch(placement.clone()));
+    }
+    if auto_hibernate {
+        matching.retain(|host| {
+            host.supports_hibernation() && host.image_kind(image).as_deref() != Some("macos")
+        });
+        if matching.is_empty() {
+            return Err(Refusal::NoHibernationHost);
+        }
+    }
+    if !required_routes.is_empty() {
+        let mut route_reasons = Vec::new();
+        let mut route_ok = Vec::new();
+        for host in matching {
+            match host.permits_egress_routes(required_routes) {
+                Ok(()) => route_ok.push(host),
+                Err(reason) => route_reasons.push(reason),
+            }
+        }
+        if route_ok.is_empty() {
+            return Err(Refusal::NoRouteCapableHost(route_reasons));
+        }
+        matching = route_ok;
+    }
+    let mut active: Vec<Arc<Host>> = matching
+        .into_iter()
+        .filter(|host| host.state(unhealthy_after) == State::Active)
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return Err(Refusal::AllDraining);
+    }
+    let macos = |host: &Arc<Host>| host.image_kind(image).as_deref() == Some("macos");
+    let requested = i64::try_from(memory_mib).unwrap_or(i64::MAX).max(1);
+    active.retain(|host| {
+        macos(host)
+            || host
+                .memory_budget_mib()
+                .is_none_or(|budget| budget >= requested)
+    });
+    if active.is_empty() {
+        return Err(Refusal::ExceedsHostMemory(memory_mib));
+    }
+    active.sort_by(|left, right| left.record.host_id.cmp(&right.record.host_id));
+    Ok(active)
+}
+
 fn placement(body: &mut Value) -> ApiResult<BTreeMap<String, String>> {
     match body
         .as_object_mut()

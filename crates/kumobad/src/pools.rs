@@ -249,6 +249,7 @@ pub struct PoolManager {
     service: Weak<Service>,
     pools: Mutex<BTreeMap<String, Arc<PoolState>>>,
     persist_lock: tokio::sync::Mutex<()>,
+    load_failed: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -259,6 +260,7 @@ impl PoolManager {
             service,
             pools: Mutex::new(BTreeMap::new()),
             persist_lock: tokio::sync::Mutex::new(()),
+            load_failed: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
         let path = manager.file_path();
@@ -267,9 +269,11 @@ impl PoolManager {
                 Ok(specs) => {
                     for mut spec in specs {
                         let credentials_missing = spec.has_route_credentials;
-                        if !credentials_missing && !spec.egress_routes_meta.is_empty() {
-                            spec.egress_routes =
-                                reconstruct_non_auth_routes(&spec.egress_routes_meta);
+                        if !credentials_missing {
+                            if !spec.egress_routes_meta.is_empty() {
+                                spec.egress_routes =
+                                    reconstruct_non_auth_routes(&spec.egress_routes_meta);
+                            }
                             spec.egress_routes_fingerprint =
                                 fingerprint_routes(&spec.egress_routes);
                         }
@@ -283,6 +287,7 @@ impl PoolManager {
                     }
                 }
                 Err(error) => {
+                    manager.load_failed.store(true, Ordering::SeqCst);
                     crate::stderr::event(
                         Level::Warn,
                         "pools_load_failed",
@@ -295,6 +300,7 @@ impl PoolManager {
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
+                manager.load_failed.store(true, Ordering::SeqCst);
                 crate::stderr::event(
                     Level::Warn,
                     "pools_load_failed",
@@ -313,6 +319,15 @@ impl PoolManager {
     }
 
     fn write_specs_file(&self, specs: &[PoolSpec]) -> ApiResult<()> {
+        if self.load_failed.load(Ordering::SeqCst) {
+            return Err(ApiError::Status(
+                500,
+                format!(
+                    "refusing to overwrite {} because it could not be loaded at startup; fix or remove it first",
+                    self.file_path().display()
+                ),
+            ));
+        }
         let bytes = serde_json::to_vec(specs).map_err(std::io::Error::other)?;
         let path = self.file_path();
         let mut file = tempfile::NamedTempFile::new_in(&self.state_dir)?;
@@ -436,6 +451,31 @@ impl PoolManager {
         };
 
         let persist = self.persist_lock.lock().await;
+        // Reject stale revisions so an out-of-order fleet reconcile or upsert
+        // cannot overwrite a newer desired pool configuration.
+        if let Some(incoming_rev) = spec.revision {
+            let stale = self
+                .pools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&spec.name)
+                .and_then(|existing| {
+                    existing
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .spec
+                        .revision
+                })
+                .is_some_and(|current_rev| incoming_rev < current_rev);
+            if stale {
+                return Err(ApiError::Reasoned {
+                    status: 409,
+                    reason: "stale_pool_revision",
+                    message: format!("pool {} already has a newer revision", spec.name),
+                });
+            }
+        }
         // Persist the new snapshot before committing in memory so failed saves
         // never leave an unpersisted pool or overwrite out of order.
         let next_specs = self.snapshot_specs_with_change(Some(&spec), None);
@@ -506,8 +546,8 @@ impl PoolManager {
         drop(persist);
 
         pool.deleted.store(true, Ordering::SeqCst);
-        pool.stop_notify.notify_waiters();
-        pool.replenish_notify.notify_waiters();
+        pool.stop_notify.notify_one();
+        pool.replenish_notify.notify_one();
         pool.ready_notify.notify_waiters();
         // Wait for the replenisher (and any in-flight warm_one tasks) to finish
         // cleanly instead of aborting mid-create and leaking VMs.

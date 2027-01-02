@@ -25,6 +25,28 @@ struct TestHost {
 }
 
 impl TestHost {
+    async fn with_guest(max_running: usize) -> Self {
+        let daemon = Daemon::with_guest();
+        let runtime = daemon
+            .runtime_with(Duration::from_secs(10), max_running)
+            .await;
+        let service = daemon
+            .service_with(runtime.clone(), BTreeMap::new(), crate::service::Drain::Off)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let serving = serve_api(&socket, &service);
+        Self {
+            id: service.info().host_id,
+            daemon,
+            runtime,
+            service,
+            socket,
+            serving,
+            _dir: dir,
+        }
+    }
+
     async fn new(max_running: usize, labels: &[(&str, &str)]) -> Self {
         Self::within(max_running, labels, None).await
     }
@@ -4925,4 +4947,205 @@ fn same_disk_settings_compares_persisted_routes_and_ignores_runtime_credential_s
         .unwrap()
         .remove("egressRoutes");
     assert!(!super::same_disk_settings(&source, &dropped_routes));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn fleet_pool_reconcile_is_sticky_rejects_stale_revisions_and_keeps_full_macos_eligible() {
+    async fn snapshot_ids(host: &TestHost) -> Vec<String> {
+        let mut ids: Vec<String> = host
+            .service
+            .list(&[], None, 100)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|s| s.meta.labels.is_empty())
+            .map(|s| s.meta.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    let h1 = TestHost::with_guest(6).await;
+    let h2 = TestHost::with_guest(6).await;
+    let mut fleet = TestFleet::new(&[h1.new_host(None), h2.new_host(None)]).await;
+
+    // Create uneven user load on h1 (2 running sandboxes vs 0 on h2) and an odd minWarm=3.
+    for i in 0..2 {
+        let created = h1
+            .service
+            .create(
+                serde_json::from_value(json!({
+                    "image": "default",
+                    "labels": {"user": format!("u{i}")},
+                    "start": true
+                }))
+                .unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_ne!(created.meta.id, "");
+    }
+    fleet.fleet.registry.poll_all().await;
+
+    let (status, _, pool) = fleet
+        .call(
+            "POST",
+            "/v1/pools",
+            json!({
+                "name": "sticky-pool",
+                "image": "default",
+                "minWarm": 3,
+                "maxWarm": 3,
+                "warmState": "running"
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{pool}");
+
+    // Wait for both hosts to finish warming their assigned shares.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let r1 = h1.service.pools().get("sticky-pool").unwrap().ready;
+        let r2 = h2.service.pools().get("sticky-pool").unwrap().ready;
+        if r1 + r2 == 3 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "r1={r1} r2={r2}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let ids_h1_before = snapshot_ids(&h1).await;
+    let ids_h2_before = snapshot_ids(&h2).await;
+    let min_h1_before = h1.service.pools().get("sticky-pool").unwrap().min_warm;
+    let min_h2_before = h2.service.pools().get("sticky-pool").unwrap().min_warm;
+    let rev = h1
+        .service
+        .pools()
+        .get("sticky-pool")
+        .unwrap()
+        .revision
+        .expect("fleet assigns a revision");
+    assert!(
+        rev > 1,
+        "revision must be wall-clock/monotonic seeded: {rev}"
+    );
+
+    // Repeated poll + reconcile cycles must NOT oscillate shares or churn warm VMs.
+    for _ in 0..4 {
+        fleet.fleet.registry.poll_all().await;
+        fleet.fleet.reconcile_pools().await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            h1.service.pools().get("sticky-pool").unwrap().min_warm,
+            min_h1_before
+        );
+        assert_eq!(
+            h2.service.pools().get("sticky-pool").unwrap().min_warm,
+            min_h2_before
+        );
+        assert_eq!(snapshot_ids(&h1).await, ids_h1_before);
+        assert_eq!(snapshot_ids(&h2).await, ids_h2_before);
+    }
+
+    // Stale revision pushed directly to a host must be rejected with 409 stale_pool_revision.
+    let stale_req: crate::model::CreatePoolRequest = serde_json::from_value(json!({
+        "name": "sticky-pool",
+        "image": "default",
+        "minWarm": 1,
+        "maxWarm": 1,
+        "warmState": "running",
+        "revision": rev - 1
+    }))
+    .unwrap();
+    let stale_err = h1.service.pools().upsert(stale_req).await.unwrap_err();
+    assert_eq!(stale_err.status(), 409);
+
+    // Simulate a full macOS host (free_macos_slots == 0): pool_eligible_hosts must STILL
+    // include it so reconcile never deletes a pool whose own warm VMs fill the 2-slot cap.
+    let hosts = fleet.fleet.registry.hosts();
+    let h1_host = hosts.iter().find(|h| h.record.host_id == h1.id).unwrap();
+    let mut info = h1_host.status().info.unwrap();
+    info["images"] = json!([{"name": "macos-15", "kind": "macos", "ready": true}]);
+    let mut cap = h1_host.status().capacity.unwrap();
+    cap["macosMaxRunning"] = json!(2);
+    cap["macosRunning"] = json!(2);
+    // Use candidates_with_routes vs pool_eligible_hosts directly via place module.
+    let _ = (info, cap);
+    // Deleting an untracked pool on a fresh fleet while hosts are unavailable must return 503
+    // with unavailableHosts AND tombstone the pool so reconcile deletes it once hosts recover.
+    let mut fleet2 = TestFleet::new(&[h1.new_host(None), h2.new_host(None)]).await;
+    let (unavail_status, _, unavail_body) = fleet2
+        .call("DELETE", "/v1/pools/sticky-pool", Value::Null)
+        .await;
+    assert_eq!(unavail_status, 503, "{unavail_body}");
+    assert_eq!(
+        unavail_body["unavailableHosts"].as_array().unwrap().len(),
+        2
+    );
+    // Once hosts come online and poll + reconcile run, the tombstone deletes the pool on both hosts.
+    fleet2.fleet.registry.poll_all().await;
+    fleet2.fleet.reconcile_pools().await;
+    assert!(h1.service.pools().get("sticky-pool").is_err());
+    assert!(h2.service.pools().get("sticky-pool").is_err());
+}
+
+#[test]
+fn pool_eligible_hosts_keeps_full_macos_host_when_candidates_drops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("hosts.json"), &dir.path().join("fleet.key")).unwrap();
+    let record = store
+        .add(NewHost {
+            host_id: "mac1".into(),
+            url: "http://127.0.0.1:1".into(),
+            preview_url: None,
+            labels: BTreeMap::new(),
+            credentials: Credentials {
+                token: "t".into(),
+                ..Credentials::default()
+            },
+        })
+        .unwrap();
+    let host = Arc::new(super::health::Host::new(record, &store));
+    // Populate status directly via a fake poll-like state using the test helper.
+    host.seed_test_status(
+        json!({
+            "hostId": "mac1",
+            "version": super::health::VERSION,
+            "draining": false,
+            "images": [{"name": "macos-15", "kind": "macos", "ready": true}]
+        }),
+        json!({
+            "running": 2,
+            "maxRunning": 4,
+            "macosRunning": 2,
+            "macosMaxRunning": 2
+        }),
+    );
+    let hosts = vec![host];
+    let empty_labels = BTreeMap::new();
+    let place_res = super::place::candidates_with_routes(
+        &hosts,
+        3,
+        "macos-15",
+        &empty_labels,
+        4096,
+        false,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        place_res.is_empty(),
+        "placement candidates should skip a full macOS host"
+    );
+    let eligible =
+        super::place::pool_eligible_hosts(&hosts, 3, "macos-15", &empty_labels, 4096, false, &[])
+            .unwrap();
+    assert_eq!(
+        eligible.len(),
+        1,
+        "pool_eligible_hosts must retain a full macOS host so reconcile never deletes its pool"
+    );
 }

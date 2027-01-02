@@ -138,6 +138,7 @@ pub fn decide_reap(
 ) -> (r: Option<ReapAction>)
     ensures
         state == ReapState::Deleted ==> r is None,
+        (r matches Some(ReapAction::ForceExpire { .. })) <==> hard_reap_due(state, policy, now_ms),
         state == ReapState::Running && max_lifetime_due(policy, now_ms)
             ==> r == Some(ReapAction::ForceExpire {
                 cause: ExpiryCause::MaxLifetime,

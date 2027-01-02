@@ -79,6 +79,7 @@ pub struct HostPoolSnapshot {
     pub min_warm: u64,
     pub max_warm: u64,
     pub revision: Option<u64>,
+    pub credentials_missing: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -180,6 +181,16 @@ impl Host {
         self.update(|status| status.placed += 1);
     }
 
+    #[cfg(test)]
+    pub fn seed_test_status(&self, info: Value, capacity: Value) {
+        self.update(|status| {
+            status.polled = true;
+            status.failures = 0;
+            status.info = Some(info);
+            status.capacity = Some(capacity);
+        });
+    }
+
     pub fn pools(&self) -> BTreeMap<String, HostPoolSnapshot> {
         self.status().pools
     }
@@ -191,6 +202,7 @@ impl Host {
             min_warm: value["minWarm"].as_u64().unwrap_or(0),
             max_warm: value["maxWarm"].as_u64().unwrap_or(0),
             revision: value["revision"].as_u64(),
+            credentials_missing: value["egressRouteCredentials"].as_str() == Some("missing"),
         };
         self.update(|status| {
             status.pools.insert(name.to_string(), snap);
@@ -438,6 +450,8 @@ impl Host {
                                     min_warm: pool["minWarm"].as_u64().unwrap_or(0),
                                     max_warm: pool["maxWarm"].as_u64().unwrap_or(0),
                                     revision: pool["revision"].as_u64(),
+                                    credentials_missing: pool["egressRouteCredentials"].as_str()
+                                        == Some("missing"),
                                 },
                             );
                         }

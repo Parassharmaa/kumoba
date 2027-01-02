@@ -350,6 +350,7 @@ pub struct Entry {
     pub(super) stopped_at_ms: AtomicU64,
     pub(super) expires_at_ms: AtomicU64,
     pub(super) lease_expires_at_ms: AtomicU64,
+    pub(super) delete_on_expiry: AtomicBool,
     pub(super) operations: AtomicUsize,
     pub(super) previews: AtomicUsize,
     pub(super) active_counters: Arc<ActiveCounters>,
@@ -497,6 +498,7 @@ impl Entry {
         let created_at_ms = meta.created_at_ms;
         let expires_at_ms = meta.expires_at_ms.unwrap_or(0);
         let lease_expires_at_ms = meta.lease_expires_at_ms.unwrap_or(0);
+        let delete_on_expiry = meta.delete_on_expiry;
         Arc::new(Self {
             id,
             created_at_ms,
@@ -510,6 +512,7 @@ impl Entry {
             stopped_at_ms: AtomicU64::new(stopped_at_ms),
             expires_at_ms: AtomicU64::new(expires_at_ms),
             lease_expires_at_ms: AtomicU64::new(lease_expires_at_ms),
+            delete_on_expiry: AtomicBool::new(delete_on_expiry),
             operations: AtomicUsize::new(0),
             previews: AtomicUsize::new(0),
             active_counters,
@@ -664,9 +667,14 @@ impl Entry {
             .store(meta.expires_at_ms.unwrap_or(0), Ordering::SeqCst);
         self.lease_expires_at_ms
             .store(meta.lease_expires_at_ms.unwrap_or(0), Ordering::SeqCst);
+        self.delete_on_expiry
+            .store(meta.delete_on_expiry, Ordering::SeqCst);
     }
 
     pub(super) fn hard_deadline_due(&self, now_ms: u64) -> bool {
+        if self.last_state() != State::Running && !self.delete_on_expiry.load(Ordering::SeqCst) {
+            return false;
+        }
         let exp = self.expires_at_ms.load(Ordering::SeqCst);
         let lease = self.lease_expires_at_ms.load(Ordering::SeqCst);
         hard_deadline_elapsed(

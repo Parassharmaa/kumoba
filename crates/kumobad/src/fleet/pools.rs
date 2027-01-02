@@ -31,6 +31,7 @@ struct DesiredPool {
     min_warm: usize,
     max_warm: usize,
     required_routes: Vec<place::RequiredProxyRoute>,
+    shares: BTreeMap<String, (usize, usize)>,
 }
 
 #[derive(Debug, Default)]
@@ -40,8 +41,22 @@ pub(super) struct DesiredPools {
 }
 
 impl DesiredPools {
-    fn alloc_revision(&mut self) -> u64 {
-        self.next_revision = self.next_revision.saturating_add(1);
+    fn alloc_revision(&mut self, hosts: &[Arc<Host>]) -> u64 {
+        let wall_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let max_host_rev = hosts
+            .iter()
+            .flat_map(|host| host.pools().into_values())
+            .filter_map(|snap| snap.revision)
+            .max()
+            .unwrap_or(0);
+        let floor = self.next_revision.max(wall_ms).max(max_host_rev);
+        self.next_revision = floor.saturating_add(1);
         self.next_revision
     }
 }
@@ -178,14 +193,19 @@ fn may_exist_response(error: &ApiError) -> Response<Body> {
     )
 }
 
-fn distribute_warm(candidates: &[Arc<Host>], total: usize) -> Vec<usize> {
+fn distribute_warm(pool_name: &str, candidates: &[Arc<Host>], total: usize) -> Vec<usize> {
     let mut shares = vec![0usize; candidates.len()];
     if candidates.is_empty() || total == 0 {
         return shares;
     }
     let mut remaining: Vec<i64> = candidates
         .iter()
-        .map(|host| host.free_slots().max(0))
+        .map(|host| {
+            let own_warm = host.pools().get(pool_name).map_or(0i64, |snap| {
+                i64::try_from(snap.ready + snap.warming).unwrap_or(0)
+            });
+            host.free_slots().max(0).saturating_add(own_warm)
+        })
         .collect();
     for _ in 0..total {
         let best = (0..candidates.len())
@@ -205,6 +225,25 @@ fn distribute_warm(candidates: &[Arc<Host>], total: usize) -> Vec<usize> {
         remaining[best] -= 1;
     }
     shares
+}
+
+fn compute_shares(
+    pool_name: &str,
+    candidates: &[Arc<Host>],
+    min_warm: usize,
+    max_warm: usize,
+) -> BTreeMap<String, (usize, usize)> {
+    let min_shares = distribute_warm(pool_name, candidates, min_warm);
+    let extra_shares = distribute_warm(pool_name, candidates, max_warm.saturating_sub(min_warm));
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, host)| {
+            let h_min = min_shares[idx];
+            let h_max = h_min + extra_shares[idx];
+            (host.record.host_id.clone(), (h_min, h_max))
+        })
+        .collect()
 }
 
 fn aggregate_pool(entries: Vec<(String, Value)>) -> Value {
@@ -272,7 +311,7 @@ pub async fn create_pool(
         serde_json::to_value(&body).map_err(|e| ApiError::Status(500, e.to_string()))?;
     let required_routes = place::parse_required_proxy_routes(&base_value)?;
     let all_hosts = fleet.registry.hosts();
-    let candidates = place::candidates_with_routes(
+    let candidates = place::pool_eligible_hosts(
         &all_hosts,
         fleet.unhealthy_after,
         &body.image,
@@ -288,32 +327,53 @@ pub async fn create_pool(
             "no active host in this fleet can host this pool".into(),
         ));
     }
-    let revision = {
+    let shares = compute_shares(&body.name, &candidates, body.min_warm, max_warm);
+    let (revision, previous_entry) = {
         let mut store = fleet
             .pools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.alloc_revision()
+        let revision = store.alloc_revision(&all_hosts);
+        if let Some(obj) = base_value.as_object_mut() {
+            obj.remove("placement");
+            obj.insert("revision".into(), revision.into());
+        }
+        let previous = store.entries.get(&body.name).cloned();
+        let should_insert = previous
+            .as_ref()
+            .is_none_or(|existing| existing.revision < revision);
+        if should_insert {
+            store.entries.insert(
+                body.name.clone(),
+                DesiredPool {
+                    revision,
+                    deleted: false,
+                    base_payload: base_value.clone(),
+                    image: body.image.clone(),
+                    placement: placement.clone(),
+                    memory_mib: u64::from(body.memory_mib),
+                    auto_hibernate: body.auto_hibernate_minutes > 0,
+                    min_warm: body.min_warm,
+                    max_warm,
+                    required_routes: required_routes.clone(),
+                    shares: shares.clone(),
+                },
+            );
+        }
+        (revision, previous)
     };
-    if let Some(obj) = base_value.as_object_mut() {
-        obj.remove("placement");
-        obj.insert("revision".into(), revision.into());
-    }
 
-    let min_shares = distribute_warm(&candidates, body.min_warm);
-    let extra_shares = distribute_warm(&candidates, max_warm.saturating_sub(body.min_warm));
     let candidate_ids: HashSet<String> = candidates
         .iter()
         .map(|h| h.record.host_id.clone())
         .collect();
 
     let mut tasks = tokio::task::JoinSet::new();
-    for (idx, host) in candidates.iter().cloned().enumerate() {
+    for host in candidates.iter().cloned() {
         let after = fleet.unhealthy_after;
         let timeout = fleet.read_timeout;
         let mut payload = base_value.clone();
-        let h_min = min_shares[idx];
-        let h_max = h_min + extra_shares[idx];
+        let (h_min, h_max) = shares.get(&host.record.host_id).copied().unwrap_or((0, 0));
         payload["minWarm"] = h_min.into();
         payload["maxWarm"] = h_max.into();
         let name = body.name.clone();
@@ -400,33 +460,28 @@ pub async fn create_pool(
     }
 
     if entries.is_empty() {
-        return Err(last_error.unwrap_or_else(|| {
-            ApiError::Status(503, "no host accepted the pool configuration".into())
-        }));
-    }
-
-    // Record desired pool state so the health poll reconciles recovering or
-    // newly draining hosts to this revision.
-    {
+        // Roll back our desired entry if no newer upsert/delete superseded it.
         let mut store = fleet
             .pools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.entries.insert(
-            body.name.clone(),
-            DesiredPool {
-                revision,
-                deleted: false,
-                base_payload: base_value,
-                image: body.image,
-                placement,
-                memory_mib: u64::from(body.memory_mib),
-                auto_hibernate: body.auto_hibernate_minutes > 0,
-                min_warm: body.min_warm,
-                max_warm,
-                required_routes,
-            },
-        );
+        if store
+            .entries
+            .get(&body.name)
+            .is_some_and(|entry| entry.revision == revision)
+        {
+            match previous_entry {
+                Some(prev) => {
+                    store.entries.insert(body.name.clone(), prev);
+                }
+                None => {
+                    store.entries.remove(&body.name);
+                }
+            }
+        }
+        return Err(last_error.unwrap_or_else(|| {
+            ApiError::Status(503, "no host accepted the pool configuration".into())
+        }));
     }
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -438,6 +493,7 @@ pub async fn create_pool(
     Ok(json_response(200, reply))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn reconcile_pools(fleet: &Arc<Fleet>) {
     let desired: Vec<(String, DesiredPool)> = {
         let store = fleet
@@ -455,13 +511,31 @@ pub(super) async fn reconcile_pools(fleet: &Arc<Fleet>) {
     }
     let all_hosts = fleet.registry.hosts();
     let reachable = reachable_hosts(fleet);
+    let mut tasks = tokio::task::JoinSet::new();
     for (name, pool) in desired {
         if pool.deleted {
-            let path = format!("/v1/pools/{name}");
             for host in &reachable {
-                if host.pools().contains_key(&name)
-                    && let Ok((200 | 404, _)) = call_host(
-                        host,
+                if !host.pools().contains_key(&name) {
+                    continue;
+                }
+                let fleet = fleet.clone();
+                let host = host.clone();
+                let name = name.clone();
+                let rev = pool.revision;
+                tasks.spawn(async move {
+                    let still_deleted = fleet
+                        .pools
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entries
+                        .get(&name)
+                        .is_some_and(|cur| cur.deleted && cur.revision == rev);
+                    if !still_deleted {
+                        return;
+                    }
+                    let path = format!("/v1/pools/{name}");
+                    if let Ok((200 | 404, _)) = call_host(
+                        &host,
                         fleet.unhealthy_after,
                         fleet.read_timeout,
                         Method::DELETE,
@@ -469,13 +543,14 @@ pub(super) async fn reconcile_pools(fleet: &Arc<Fleet>) {
                         None,
                     )
                     .await
-                {
-                    host.remove_pool_status(&name);
-                }
+                    {
+                        host.remove_pool_status(&name);
+                    }
+                });
             }
             continue;
         }
-        let candidates = place::candidates_with_routes(
+        let candidates = match place::pool_eligible_hosts(
             &all_hosts,
             fleet.unhealthy_after,
             &pool.image,
@@ -483,30 +558,73 @@ pub(super) async fn reconcile_pools(fleet: &Arc<Fleet>) {
             pool.memory_mib,
             pool.auto_hibernate,
             &pool.required_routes,
-        )
-        .unwrap_or_default();
+        ) {
+            Ok(candidates) => candidates,
+            // Transiently unreachable fleet/image state must not delete pools.
+            Err(place::Refusal::NoHost | place::Refusal::ImageUnavailable(_)) => continue,
+            // All reachable hosts are explicitly ineligible (e.g., draining or mismatched labels).
+            Err(_) => Vec::new(),
+        };
         let candidate_ids: HashSet<String> = candidates
             .iter()
             .map(|h| h.record.host_id.clone())
             .collect();
-        let min_shares = distribute_warm(&candidates, pool.min_warm);
-        let extra_shares =
-            distribute_warm(&candidates, pool.max_warm.saturating_sub(pool.min_warm));
-        for (idx, host) in candidates.iter().enumerate() {
+        // Keep assigned warm shares sticky while the eligible host set is unchanged
+        // so reconcile never oscillates warm VMs between hosts as free_slots shifts.
+        let shares_match_candidates = pool.shares.len() == candidate_ids.len()
+            && pool.shares.keys().all(|id| candidate_ids.contains(id));
+        let active_shares = if shares_match_candidates {
+            pool.shares.clone()
+        } else {
+            let recomputed = compute_shares(&name, &candidates, pool.min_warm, pool.max_warm);
+            let mut store = fleet
+                .pools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = store.entries.get_mut(&name)
+                && entry.revision == pool.revision
+                && !entry.deleted
+            {
+                entry.shares.clone_from(&recomputed);
+            }
+            recomputed
+        };
+
+        for host in &candidates {
             let cached = host.pools().get(&name).cloned();
-            let h_min = min_shares[idx];
-            let h_max = h_min + extra_shares[idx];
+            let (h_min, h_max) = active_shares
+                .get(&host.record.host_id)
+                .copied()
+                .unwrap_or((0, 0));
             let needs_push = cached.as_ref().is_none_or(|snap| {
                 snap.revision != Some(pool.revision)
                     || snap.min_warm != h_min as u64
                     || snap.max_warm != h_max as u64
+                    || snap.credentials_missing
             });
-            if needs_push {
-                let mut payload = pool.base_payload.clone();
-                payload["minWarm"] = h_min.into();
-                payload["maxWarm"] = h_max.into();
+            if !needs_push {
+                continue;
+            }
+            let fleet = fleet.clone();
+            let host = host.clone();
+            let name = name.clone();
+            let rev = pool.revision;
+            let mut payload = pool.base_payload.clone();
+            payload["minWarm"] = h_min.into();
+            payload["maxWarm"] = h_max.into();
+            tasks.spawn(async move {
+                let still_current = fleet
+                    .pools
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entries
+                    .get(&name)
+                    .is_some_and(|cur| !cur.deleted && cur.revision == rev);
+                if !still_current {
+                    return;
+                }
                 if let Ok((200, status)) = call_host(
-                    host,
+                    &host,
                     fleet.unhealthy_after,
                     fleet.read_timeout,
                     Method::POST,
@@ -517,14 +635,30 @@ pub(super) async fn reconcile_pools(fleet: &Arc<Fleet>) {
                 {
                     host.note_pool_status(&name, &status);
                 }
-            }
+            });
         }
-        let delete_path = format!("/v1/pools/{name}");
         for host in &reachable {
-            if !candidate_ids.contains(&host.record.host_id)
-                && host.pools().contains_key(&name)
-                && let Ok((200 | 404, _)) = call_host(
-                    host,
+            if candidate_ids.contains(&host.record.host_id) || !host.pools().contains_key(&name) {
+                continue;
+            }
+            let fleet = fleet.clone();
+            let host = host.clone();
+            let name = name.clone();
+            let rev = pool.revision;
+            tasks.spawn(async move {
+                let still_current = fleet
+                    .pools
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entries
+                    .get(&name)
+                    .is_some_and(|cur| !cur.deleted && cur.revision == rev);
+                if !still_current {
+                    return;
+                }
+                let delete_path = format!("/v1/pools/{name}");
+                if let Ok((200 | 404, _)) = call_host(
+                    &host,
                     fleet.unhealthy_after,
                     fleet.read_timeout,
                     Method::DELETE,
@@ -532,11 +666,13 @@ pub(super) async fn reconcile_pools(fleet: &Arc<Fleet>) {
                     None,
                 )
                 .await
-            {
-                host.remove_pool_status(&name);
-            }
+                {
+                    host.remove_pool_status(&name);
+                }
+            });
         }
     }
+    while tasks.join_next().await.is_some() {}
 }
 
 pub async fn list_pools(fleet: &Arc<Fleet>) -> ApiResult<Response<Body>> {
@@ -646,10 +782,40 @@ pub async fn get_pool(fleet: &Arc<Fleet>, name: &str) -> ApiResult<Response<Body
     Ok(json_response(200, aggregate_pool(entries)))
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn delete_pool(fleet: &Arc<Fleet>, name: &str) -> ApiResult<Response<Body>> {
     check_pool_name(name).map_err(ApiError::bad_request)?;
     let path = format!("/v1/pools/{name}");
     let all_hosts = fleet.registry.hosts().to_vec();
+
+    // Tombstone FIRST (even for untracked pools after a fleet restart) so any
+    // concurrent reconcile never recreates the pool while host deletes run.
+    let (delete_revision, was_tracked) = {
+        let mut store = fleet
+            .pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let revision = store.alloc_revision(&all_hosts);
+        let existed = store.entries.get(name).is_some_and(|entry| !entry.deleted);
+        store.entries.insert(
+            name.to_string(),
+            DesiredPool {
+                revision,
+                deleted: true,
+                base_payload: Value::Null,
+                image: String::new(),
+                placement: BTreeMap::new(),
+                memory_mib: 0,
+                auto_hibernate: false,
+                min_warm: 0,
+                max_warm: 0,
+                required_routes: Vec::new(),
+                shares: BTreeMap::new(),
+            },
+        );
+        (revision, existed)
+    };
+
     let mut tasks = tokio::task::JoinSet::new();
     let mut unavailable_hosts = Vec::new();
     for host in all_hosts {
@@ -690,22 +856,6 @@ pub async fn delete_pool(fleet: &Arc<Fleet>, name: &str) -> ApiResult<Response<B
     unavailable_hosts.sort();
     unavailable_hosts.dedup();
 
-    // Tombstone the pool if it was known to the fleet or deleted on any host,
-    // so unavailable hosts delete it when they recover.
-    let was_tracked = {
-        let mut store = fleet
-            .pools
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = store.entries.get_mut(name) {
-            let existed = !entry.deleted;
-            entry.deleted = true;
-            existed
-        } else {
-            false
-        }
-    };
-
     if !found && !was_tracked {
         if !unavailable_hosts.is_empty() {
             return Ok(json_response(
@@ -716,6 +866,18 @@ pub async fn delete_pool(fleet: &Arc<Fleet>, name: &str) -> ApiResult<Response<B
                     "unavailableHosts": unavailable_hosts,
                 }),
             ));
+        }
+        // Confirmed absent on every host — remove our speculative tombstone if still current.
+        let mut store = fleet
+            .pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if store
+            .entries
+            .get(name)
+            .is_some_and(|entry| entry.deleted && entry.revision == delete_revision)
+        {
+            store.entries.remove(name);
         }
         return Err(ApiError::Reasoned {
             status: 404,

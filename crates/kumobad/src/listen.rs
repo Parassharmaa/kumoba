@@ -399,22 +399,148 @@ pub trait Handler: Send + Sync + 'static {
 
 pub const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
 
-struct InFlightRequestGuard {
-    _permit: OwnedSemaphorePermit,
-    active_on_conn: Option<(
-        Arc<std::sync::atomic::AtomicUsize>,
-        Arc<tokio::sync::Notify>,
-    )>,
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+struct ActivityStream<S> {
+    inner: S,
+    io_progress: Arc<std::sync::atomic::AtomicU64>,
+    saw_h2: Arc<std::sync::atomic::AtomicBool>,
+    preface_matched: usize,
+    preface_done: bool,
 }
 
-impl Drop for InFlightRequestGuard {
-    fn drop(&mut self) {
-        if let Some((active_on_conn, idle_notify)) = &self.active_on_conn
-            && active_on_conn.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1
-        {
-            idle_notify.notify_one();
+impl<S> ActivityStream<S> {
+    fn new(
+        inner: S,
+        io_progress: Arc<std::sync::atomic::AtomicU64>,
+        saw_h2: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            io_progress,
+            saw_h2,
+            preface_matched: 0,
+            preface_done: false,
         }
     }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let filled = buf.filled();
+            if filled.len() > before {
+                self.io_progress
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !self.preface_done {
+                    for &byte in &filled[before..] {
+                        if byte == H2_PREFACE[self.preface_matched] {
+                            self.preface_matched += 1;
+                            if self.preface_matched == H2_PREFACE.len() {
+                                self.saw_h2.store(true, std::sync::atomic::Ordering::SeqCst);
+                                self.preface_done = true;
+                                break;
+                            }
+                        } else {
+                            self.preface_done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res
+            && *n > 0
+        {
+            self.io_progress
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &res
+            && *n > 0
+        {
+            self.io_progress
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct ConnActivityGuard {
+    active_on_conn: Arc<std::sync::atomic::AtomicUsize>,
+    idle_notify: Arc<tokio::sync::Notify>,
+}
+
+impl ConnActivityGuard {
+    fn enter(
+        active_on_conn: Arc<std::sync::atomic::AtomicUsize>,
+        idle_notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        active_on_conn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        idle_notify.notify_one();
+        Self {
+            active_on_conn,
+            idle_notify,
+        }
+    }
+}
+
+impl Drop for ConnActivityGuard {
+    fn drop(&mut self) {
+        if self
+            .active_on_conn
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.idle_notify.notify_one();
+        }
+    }
+}
+
+struct InFlightRequestGuard {
+    _permit: Option<OwnedSemaphorePermit>,
+    _conn_activity: Option<ConnActivityGuard>,
+}
+
+fn is_healthz(request: &Request<Incoming>) -> bool {
+    request.method() == hyper::Method::GET && request.uri().path() == "/healthz"
 }
 
 struct GuardedBody {
@@ -442,6 +568,7 @@ impl hyper::body::Body for GuardedBody {
     }
 }
 
+#[cfg(test)]
 pub fn serve<S, H: Handler>(stream: S, handler: Arc<H>, listener: http::Listener, limits: Limits)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -450,6 +577,7 @@ where
     serve_with_in_flight(stream, handler, listener, limits, in_flight);
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_with_in_flight<S, H: Handler>(
     stream: S,
     handler: Arc<H>,
@@ -467,13 +595,19 @@ fn serve_with_in_flight<S, H: Handler>(
                 let handler = handler.clone();
                 let in_flight = in_flight.clone();
                 async move {
-                    let permit = in_flight
-                        .acquire_owned()
-                        .await
-                        .expect("in-flight semaphore is never closed");
+                    let permit = if is_healthz(&request) {
+                        None
+                    } else {
+                        Some(
+                            in_flight
+                                .acquire_owned()
+                                .await
+                                .expect("in-flight semaphore is never closed"),
+                        )
+                    };
                     let guard = InFlightRequestGuard {
                         _permit: permit,
-                        active_on_conn: None,
+                        _conn_activity: None,
                     };
                     let response = handler.handle(request, listener).await;
                     let response = response.map(|inner| GuardedBody {
@@ -494,24 +628,37 @@ fn serve_with_in_flight<S, H: Handler>(
 
         let active_on_conn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let idle_notify = Arc::new(tokio::sync::Notify::new());
+        let io_progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let saw_h2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let active_for_service = active_on_conn.clone();
         let notify_for_service = idle_notify.clone();
+        let saw_h2_for_service = saw_h2.clone();
         let handler = service_fn(move |request: Request<Incoming>| {
             let handler = handler.clone();
             let in_flight = in_flight.clone();
             let active_on_conn = active_for_service.clone();
             let idle_notify = notify_for_service.clone();
             let is_h2 = request.version() == Version::HTTP_2;
+            if is_h2 {
+                saw_h2_for_service.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             async move {
-                active_on_conn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                idle_notify.notify_one();
-                let permit = in_flight
-                    .acquire_owned()
-                    .await
-                    .expect("in-flight semaphore is never closed");
+                // Guard active_on_conn before awaiting the semaphore so cancellation
+                // while waiting for a permit never leaks the per-connection counter.
+                let conn_activity = ConnActivityGuard::enter(active_on_conn, idle_notify);
+                let permit = if is_healthz(&request) {
+                    None
+                } else {
+                    Some(
+                        in_flight
+                            .acquire_owned()
+                            .await
+                            .expect("in-flight semaphore is never closed"),
+                    )
+                };
                 let guard = InFlightRequestGuard {
                     _permit: permit,
-                    active_on_conn: Some((active_on_conn, idle_notify)),
+                    _conn_activity: Some(conn_activity),
                 };
                 let mut response = handler.handle(request, listener).await;
                 if is_h2 {
@@ -535,27 +682,44 @@ fn serve_with_in_flight<S, H: Handler>(
             .max_concurrent_streams(Some(HTTP2_MAX_CONCURRENT_STREAMS))
             .keep_alive_interval(Some(Duration::from_secs(15)))
             .keep_alive_timeout(limits.header_timeout);
-        let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), handler);
+        let tracked = ActivityStream::new(stream, io_progress.clone(), saw_h2.clone());
+        let conn = builder.serve_connection_with_upgrades(TokioIo::new(tracked), handler);
+        tokio::pin!(conn);
         let idle_timeout = limits.header_timeout;
         let idle_watchdog = async {
             loop {
-                if active_on_conn.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                if saw_h2.load(std::sync::atomic::Ordering::SeqCst)
+                    && active_on_conn.load(std::sync::atomic::Ordering::SeqCst) == 0
+                {
+                    let progress_before = io_progress.load(std::sync::atomic::Ordering::Relaxed);
                     tokio::select! {
                         () = tokio::time::sleep(idle_timeout) => {
-                            if active_on_conn.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                            let progress_after = io_progress.load(std::sync::atomic::Ordering::Relaxed);
+                            if saw_h2.load(std::sync::atomic::Ordering::SeqCst)
+                                && active_on_conn.load(std::sync::atomic::Ordering::SeqCst) == 0
+                                && progress_after == progress_before
+                            {
                                 break;
                             }
                         }
                         () = idle_notify.notified() => {}
                     }
                 } else {
-                    idle_notify.notified().await;
+                    tokio::select! {
+                        () = idle_notify.notified() => {}
+                        () = tokio::time::sleep(idle_timeout) => {}
+                    }
                 }
             }
         };
         tokio::select! {
-            _ = conn => {}
-            () = idle_watchdog => {}
+            _ = &mut conn => {}
+            () = idle_watchdog => {
+                // Gracefully emit an HTTP/2 GOAWAY frame and allow buffered writes to flush.
+                conn.as_mut().graceful_shutdown();
+                let grace = idle_timeout.min(Duration::from_secs(5));
+                let _ = tokio::time::timeout(grace, &mut conn).await;
+            }
         }
     });
 }
@@ -798,10 +962,11 @@ impl Listening {
     #[allow(clippy::needless_pass_by_value)]
     pub fn serve<H: Handler>(self, handler: Arc<H>, limits: Limits) -> Serving {
         let mut tasks = Vec::new();
-        let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
+        // Give each listener (Unix socket, API TCP, Preview TCP) its own in-flight
+        // semaphore so untrusted preview traffic cannot starve API or local-socket calls.
         if let Some(listener) = self.unix {
             let handler = handler.clone();
-            let in_flight = in_flight.clone();
+            let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             tasks.push(tokio::spawn(async move {
@@ -823,8 +988,8 @@ impl Listening {
         }
         let refusals = Arc::new(RefusalLog::new(REFUSAL_LOG_INTERVAL));
         for tcp in [self.api, self.preview].into_iter().flatten() {
-            let (handler, refusals, in_flight) =
-                (handler.clone(), refusals.clone(), in_flight.clone());
+            let (handler, refusals) = (handler.clone(), refusals.clone());
+            let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             let name = match tcp.kind {
@@ -1007,5 +1172,99 @@ mod tests {
         assert_eq!(log.admit(at(9)), None);
         assert_eq!(log.admit(at(10)), Some(115));
         assert_eq!(log.admit(at(30)), Some(0));
+    }
+
+    #[tokio::test]
+    async fn healthz_bypasses_in_flight_saturation_and_http1_slow_response_completes() {
+        use super::{Handler, Limits, serve_with_in_flight};
+        use crate::http;
+        use hyper::{Request, Response, body::Incoming};
+
+        struct SlowHandler {
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl Handler for SlowHandler {
+            async fn handle(
+                self: Arc<Self>,
+                request: Request<Incoming>,
+                _listener: http::Listener,
+            ) -> Response<http::Body> {
+                if request.uri().path() == "/healthz" {
+                    return http::json_response(200, serde_json::json!({"ok": true}));
+                }
+                if request.uri().path() == "/slow" {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    return http::json_response(200, serde_json::json!({"slow": true}));
+                }
+                self.release.notified().await;
+                http::json_response(200, serde_json::json!({"blocked": true}))
+            }
+        }
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(SlowHandler {
+            release: release.clone(),
+        });
+        let limits = Limits {
+            connections: 8,
+            max_in_flight: 1,
+            header_timeout: Duration::from_millis(120),
+            handshake_timeout: Duration::from_secs(1),
+        };
+        let in_flight = Arc::new(Semaphore::new(1));
+
+        // 1. Hold the only in_flight permit with a blocked request on conn 1.
+        let (s1, mut c1) = tokio::net::UnixStream::pair().unwrap();
+        serve_with_in_flight(
+            s1,
+            handler.clone(),
+            http::Listener::Api,
+            limits,
+            in_flight.clone(),
+        );
+        c1.write_all(b"GET /block HTTP/1.1\r\nhost: k\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(in_flight.available_permits(), 0);
+
+        // 2. /healthz on conn 2 must still answer 200 immediately without waiting.
+        let (s2, mut c2) = tokio::net::UnixStream::pair().unwrap();
+        serve_with_in_flight(
+            s2,
+            handler.clone(),
+            http::Listener::Api,
+            limits,
+            in_flight.clone(),
+        );
+        c2.write_all(b"GET /healthz HTTP/1.1\r\nhost: k\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), c2.read_to_end(&mut resp))
+            .await
+            .expect("/healthz must not stall behind saturated in_flight")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+        release.notify_waiters();
+        let mut blocked_resp = [0u8; 64];
+        let _ = tokio::time::timeout(Duration::from_secs(1), c1.read(&mut blocked_resp)).await;
+
+        // 3. HTTP/1.1 slow response longer than header_timeout must NOT be cut off by H2 watchdog.
+        let (s3, mut c3) = tokio::net::UnixStream::pair().unwrap();
+        serve_with_in_flight(s3, handler, http::Listener::Api, limits, in_flight);
+        c3.write_all(b"GET /slow HTTP/1.1\r\nhost: k\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut slow_resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c3.read_to_end(&mut slow_resp))
+            .await
+            .expect("HTTP/1.1 slow response must complete")
+            .unwrap();
+        let text = String::from_utf8_lossy(&slow_resp);
+        assert!(
+            text.contains("HTTP/1.1 200") && text.contains("\"slow\":true"),
+            "{text}"
+        );
     }
 }

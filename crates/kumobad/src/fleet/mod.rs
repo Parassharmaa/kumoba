@@ -1294,13 +1294,22 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
     }
     crate::stderr::event(Level::Info, "fleet_ready", ready);
     let socket = listening.socket.clone();
+    let reconcile_notify = Arc::new(tokio::sync::Notify::new());
+    let reconciler = fleet.clone();
+    let reconcile_rx = reconcile_notify.clone();
+    tokio::spawn(async move {
+        loop {
+            reconcile_rx.notified().await;
+            reconciler.reconcile_pools().await;
+        }
+    });
     let poller = fleet.clone();
     tokio::spawn(async move {
         let mut states: BTreeMap<String, State> = BTreeMap::new();
         loop {
             tokio::time::sleep(poll).await;
             poller.registry.poll_all().await;
-            poller.reconcile_pools().await;
+            reconcile_notify.notify_one();
             for host in poller.registry.hosts().iter() {
                 let state = host.state(poller.unhealthy_after);
                 if states.insert(host.record.host_id.clone(), state) != Some(state) {

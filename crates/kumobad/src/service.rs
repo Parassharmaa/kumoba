@@ -1310,6 +1310,18 @@ impl Service {
         if entry.deleted.load(Ordering::SeqCst) || entry.last_state() == State::Deleted {
             return Err(ApiError::sandbox_not_found(id));
         }
+        if self
+            .hard_reap_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(id)
+        {
+            return Err(ApiError::Reasoned {
+                status: 409,
+                reason: "sandbox_expired",
+                message: format!("sandbox {id} is already being stopped for expiry"),
+            });
+        }
         let previous = entry.meta();
         let Some(seconds) = override_seconds.or(previous.lease_seconds) else {
             return Err(ApiError::bad_request(

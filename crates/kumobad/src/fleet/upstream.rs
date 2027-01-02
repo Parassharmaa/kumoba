@@ -835,7 +835,7 @@ mod tests {
         host.poll().await;
         host.poll().await;
         assert_eq!(host.state(3), State::Active);
-        assert_eq!(requests.load(Ordering::SeqCst), 6);
+        assert_eq!(requests.load(Ordering::SeqCst), 8);
         assert_eq!(handshakes.load(Ordering::SeqCst), 1);
         server.abort();
     }
