@@ -52,6 +52,7 @@ struct UploadBody<B> {
     remaining: u64,
     exceeded: Arc<AtomicBool>,
     progress: tokio::sync::watch::Sender<tokio::time::Instant>,
+    client_waiting: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     done: Arc<tokio::sync::Notify>,
 }
@@ -62,6 +63,7 @@ impl<B: hyper::body::Body> UploadBody<B> {
         max_bytes: u64,
         exceeded: Arc<AtomicBool>,
         progress: tokio::sync::watch::Sender<tokio::time::Instant>,
+        client_waiting: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         done: Arc<tokio::sync::Notify>,
     ) -> Self {
@@ -75,12 +77,14 @@ impl<B: hyper::body::Body> UploadBody<B> {
             remaining: max_bytes,
             exceeded,
             progress,
+            client_waiting,
             finished,
             done,
         }
     }
 
     fn mark_done(&self) {
+        self.client_waiting.store(false, Ordering::Release);
         if !self.finished.swap(true, Ordering::AcqRel) {
             self.done.notify_waiters();
         }
@@ -101,7 +105,10 @@ where
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                this.client_waiting.store(true, Ordering::Release);
+                Poll::Pending
+            }
             Poll::Ready(None) => {
                 this.mark_done();
                 Poll::Ready(None)
@@ -111,6 +118,7 @@ where
                 Poll::Ready(Some(Err(error.into())))
             }
             Poll::Ready(Some(Ok(frame))) => {
+                this.client_waiting.store(false, Ordering::Release);
                 let _ = this.progress.send(tokio::time::Instant::now());
                 if this.max_bytes.is_some()
                     && let Some(data) = frame.data_ref()
@@ -144,15 +152,17 @@ where
 
 struct GuardedBody<G> {
     inner: Incoming,
+    idle_timeout: Duration,
     idle: Pin<Box<tokio::time::Sleep>>,
     _keep: G,
 }
 
 impl<G> GuardedBody<G> {
-    fn new(inner: Incoming, keep: G) -> Self {
+    fn new(inner: Incoming, keep: G, idle_timeout: Duration) -> Self {
         Self {
             inner,
-            idle: Box::pin(tokio::time::sleep(PROXY_IDLE_TIMEOUT)),
+            idle_timeout,
+            idle: Box::pin(tokio::time::sleep(idle_timeout)),
             _keep: keep,
         }
     }
@@ -171,7 +181,7 @@ impl<G: Unpin> hyper::body::Body for GuardedBody<G> {
             Poll::Ready(Some(Ok(frame))) => {
                 this.idle
                     .as_mut()
-                    .reset(tokio::time::Instant::now() + PROXY_IDLE_TIMEOUT);
+                    .reset(tokio::time::Instant::now() + this.idle_timeout);
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(std::io::Error::other(error)))),
@@ -385,6 +395,7 @@ where
     let (parts, incoming_body) = request.into_parts();
 
     let body_too_large = Arc::new(AtomicBool::new(false));
+    let client_waiting = Arc::new(AtomicBool::new(false));
     let body_finished = Arc::new(AtomicBool::new(upgrading));
     let body_done = Arc::new(tokio::sync::Notify::new());
     let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(tokio::time::Instant::now());
@@ -399,6 +410,7 @@ where
             opts.max_body_bytes,
             body_too_large.clone(),
             progress_tx,
+            client_waiting.clone(),
             body_finished.clone(),
             body_done.clone(),
         )
@@ -439,6 +451,9 @@ where
                         last_progress = *progress_rx.borrow_and_update();
                     }
                     () = tokio::time::sleep_until(deadline) => {
+                        if client_waiting.load(Ordering::Acquire) {
+                            return (408u16, "proxy request upload timed out waiting for client");
+                        }
                         return (504u16, "proxy upload stalled without progress");
                     }
                 }
@@ -472,8 +487,6 @@ where
             return Err(ApiError::Status(status, message.into()));
         }
     };
-    conn_guard.disarm();
-
     let status = guest_response.status();
     let is_101 = status == StatusCode::SWITCHING_PROTOCOLS;
     if is_101 && client_upgrade.is_none() {
@@ -485,6 +498,7 @@ where
     let out_headers = filter_response_headers(guest_response.headers(), is_101, opts.is_wildcard);
 
     if is_101 {
+        conn_guard.disarm();
         let guest_upgrade = hyper::upgrade::on(&mut guest_response);
         if let Some(client_upgrade) = client_upgrade {
             tokio::spawn(async move {
@@ -506,7 +520,18 @@ where
         return Ok(response);
     }
 
-    let mut response = Response::new(GuardedBody::new(guest_response.into_body(), keep).boxed());
+    // Keep `conn_guard` attached to the response body so that if the guest sent
+    // response headers early and stopped reading a large upload, completing or
+    // dropping/timing-out the response aborts the guest connection task instead
+    // of leaking the socket and listener permit.
+    let mut response = Response::new(
+        GuardedBody::new(
+            guest_response.into_body(),
+            (keep, conn_guard),
+            opts.idle_timeout,
+        )
+        .boxed(),
+    );
     *response.status_mut() = status;
     *response.headers_mut() = out_headers;
     Ok(response)
@@ -645,7 +670,7 @@ async fn proxy_to_sandbox(
         .await?;
     let max_body_bytes = service.proxy_max_body_bytes();
     let head_timeout = service.proxy_head_timeout();
-    let idle_timeout = head_timeout.map_or(PROXY_IDLE_TIMEOUT, |ht| ht.min(PROXY_IDLE_TIMEOUT));
+    let idle_timeout = PROXY_IDLE_TIMEOUT;
     let is_https = service.preview_is_https();
     relay_port_request(
         request,
@@ -815,10 +840,7 @@ async fn handle_wildcard_browser_preview(
         }
         let mut last_err = ApiError::Status(403, "preview token is invalid or expired".into());
         let mut verified = false;
-        for cookie_token in candidates
-            .iter()
-            .take(preview_policy::MAX_BOOTSTRAP_COOKIE_CANDIDATES)
-        {
+        for cookie_token in &candidates {
             match verify_token_for_target(&service, cookie_token, &target.sandbox_id, target.port) {
                 Ok(_) => {
                     verified = true;
@@ -2094,5 +2116,189 @@ mod tests {
             0,
             "OperationGuard must be released immediately after stalled upload timeout"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn early_response_from_non_reading_guest_aborts_connection_and_releases_operation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let daemon = Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime).await;
+        let created = service
+            .create(
+                serde_json::from_value(json!({"image":"default","start":false})).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        let id = created.meta.id.clone();
+        service.start(&id).await.unwrap();
+        let entry = service.entry(&id).await.unwrap();
+        let tokens = Tokens::fixed(TEST_TOKEN.as_bytes());
+
+        // Case 1: Guest sends a complete 200 OK early without reading an 8 MiB upload.
+        let (client_end, mut guest_end) = UnixStream::pair().unwrap();
+        let guest_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let _ = guest_end.read(&mut buf).await;
+            guest_end
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            // Wait until the proxy aborts the connection and closes our socket.
+            let mut drain = [0u8; 4096];
+            let closed = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match guest_end.read(&mut drain).await {
+                        Ok(0) | Err(_) => break true,
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await;
+            closed.unwrap_or(false)
+        });
+        let (op, _agent) = service
+            .preview_agent(&id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let big_chunk = Bytes::from(vec![b'y'; 256 * 1024]);
+        let chunks: Vec<Result<Frame<Bytes>, std::io::Error>> = (0..32)
+            .map(|_| Ok(Frame::data(big_chunk.clone())))
+            .collect();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/early")
+            .header(hyper::header::CONTENT_LENGTH, 8 * 1024 * 1024)
+            .body(StreamBody::new(tokio_stream::iter(chunks)))
+            .unwrap();
+        let response = relay_port_request(
+            req,
+            || async move { Ok(client_end) },
+            RelayOptions {
+                guest_path: "/early",
+                port: 9001,
+                auth: AuthMode::BearerToken,
+                max_body_bytes: 0,
+                head_timeout: Some(Duration::from_secs(2)),
+                idle_timeout: Duration::from_millis(400),
+                is_https: false,
+                is_wildcard: false,
+                tokens: &tokens,
+            },
+            op,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body_bytes[..], b"ok");
+        assert_eq!(entry.snapshot().operations, 0);
+        assert!(
+            guest_task.await.unwrap(),
+            "guest socket must close once complete response drops conn_guard"
+        );
+
+        // Case 2: Guest sends open chunked 200 OK and goes silent while not reading upload;
+        // idle_timeout fires on GuardedBody and aborts the guest connection.
+        let (client_end2, mut guest_end2) = UnixStream::pair().unwrap();
+        let guest_task2 = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let _ = guest_end2.read(&mut buf).await;
+            guest_end2
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            let mut drain = [0u8; 4096];
+            let closed = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match guest_end2.read(&mut drain).await {
+                        Ok(0) | Err(_) => break true,
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await;
+            closed.unwrap_or(false)
+        });
+        let (op2, _agent2) = service
+            .preview_agent(&id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let chunks2: Vec<Result<Frame<Bytes>, std::io::Error>> = (0..32)
+            .map(|_| Ok(Frame::data(big_chunk.clone())))
+            .collect();
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("/early-chunked")
+            .header(hyper::header::CONTENT_LENGTH, 8 * 1024 * 1024)
+            .body(StreamBody::new(tokio_stream::iter(chunks2)))
+            .unwrap();
+        let response2 = relay_port_request(
+            req2,
+            || async move { Ok(client_end2) },
+            RelayOptions {
+                guest_path: "/early-chunked",
+                port: 9001,
+                auth: AuthMode::BearerToken,
+                max_body_bytes: 0,
+                head_timeout: Some(Duration::from_secs(2)),
+                idle_timeout: Duration::from_millis(300),
+                is_https: false,
+                is_wildcard: false,
+                tokens: &tokens,
+            },
+            op2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response2.status(), StatusCode::OK);
+        let collected = response2.into_body().collect().await;
+        assert!(
+            collected.is_err(),
+            "silent chunked response must time out at idle_timeout"
+        );
+        assert_eq!(entry.snapshot().operations, 0);
+        assert!(
+            guest_task2.await.unwrap(),
+            "guest socket must close after idle timeout drops GuardedBody"
+        );
+
+        // Case 3: Client stalling its own upload returns 408 Request Timeout.
+        let (client_end3, _guest_end3) = UnixStream::pair().unwrap();
+        let (op3, _agent3) = service
+            .preview_agent(&id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (_tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(1);
+        let stalled_client = StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let req3 = Request::builder()
+            .method(Method::POST)
+            .uri("/client-stall")
+            .header(hyper::header::CONTENT_LENGTH, 1024)
+            .body(stalled_client)
+            .unwrap();
+        let err3 = relay_port_request(
+            req3,
+            || async move { Ok(client_end3) },
+            RelayOptions {
+                guest_path: "/client-stall",
+                port: 9001,
+                auth: AuthMode::BearerToken,
+                max_body_bytes: 0,
+                head_timeout: Some(Duration::from_secs(2)),
+                idle_timeout: Duration::from_millis(250),
+                is_https: false,
+                is_wildcard: false,
+                tokens: &tokens,
+            },
+            op3,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err3.status(), 408);
+        assert_eq!(entry.snapshot().operations, 0);
     }
 }

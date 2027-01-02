@@ -1217,9 +1217,12 @@ pub fn extract_bootstrap_cookies(headers: &hyper::HeaderMap) -> Vec<String> {
             let Ok(val_str) = std::str::from_utf8(val) else {
                 continue;
             };
-            if name.eq_ignore_ascii_case(BOOTSTRAP_SECURE_COOKIE_NAME.as_bytes()) {
+            // Match bootstrap cookie names case-sensitively when extracting so a
+            // sibling sandbox cannot exhaust the candidate cap with mixed-case
+            // names like `Kumoba_preview`, while keeping stripping case-insensitive.
+            if name == BOOTSTRAP_SECURE_COOKIE_NAME.as_bytes() {
                 host_prefixed.push(val_str.to_string());
-            } else if name.eq_ignore_ascii_case(BOOTSTRAP_COOKIE_NAME.as_bytes()) {
+            } else if name == BOOTSTRAP_COOKIE_NAME.as_bytes() {
                 plain.push(val_str.to_string());
             }
         }
