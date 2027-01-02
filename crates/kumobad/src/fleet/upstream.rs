@@ -24,7 +24,7 @@ use tokio_rustls::TlsConnector;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_IDLE_CONNECTIONS: usize = 16;
+const MAX_IDLE_CONNECTIONS: usize = 256;
 // Stay safely below kumobad's 30s server header_read_timeout.
 const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(20);
 

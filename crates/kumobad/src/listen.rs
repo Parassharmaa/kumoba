@@ -1,6 +1,6 @@
 use crate::{http, stderr::Level, tls::Tls};
-use hyper::{Request, Response, body::Incoming, service::service_fn};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper::{Request, Response, Version, body::Incoming, service::service_fn};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -14,6 +14,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UnixListener},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
+use vstd::prelude::*;
 
 pub struct Settings {
     pub prefix: &'static str,
@@ -139,6 +140,79 @@ pub fn network(
     })
 }
 
+verus! {
+
+pub const MIN_CONNECTIONS: usize = 8;
+pub const MAX_AUTO_CONNECTIONS: usize = 32_768;
+pub const MAX_CONNECTIONS_OVERRIDE: usize = 65_536;
+
+#[allow(clippy::manual_clamp)]
+pub fn connection_limit(open_files: u64, override_limit: Option<usize>) -> (r: usize)
+    ensures
+        match override_limit {
+            None => {
+                &&& MIN_CONNECTIONS <= r <= MAX_AUTO_CONNECTIONS
+                &&& (open_files / 8 < MIN_CONNECTIONS as u64 ==> r == MIN_CONNECTIONS)
+                &&& (open_files / 8 > MAX_AUTO_CONNECTIONS as u64 ==> r == MAX_AUTO_CONNECTIONS)
+                &&& (MIN_CONNECTIONS as u64 <= open_files / 8 <= MAX_AUTO_CONNECTIONS as u64
+                    ==> r as u64 == open_files / 8)
+                &&& (open_files >= (MIN_CONNECTIONS as u64) * 8 ==> (r as u64) * 8 <= open_files)
+            }
+            Some(explicit) => {
+                &&& 1 <= r <= MAX_CONNECTIONS_OVERRIDE
+                &&& (1 <= explicit <= MAX_CONNECTIONS_OVERRIDE ==> r == explicit)
+            }
+        },
+{
+    if let Some(explicit) = override_limit {
+        if explicit < 1 {
+            1
+        } else if explicit > MAX_CONNECTIONS_OVERRIDE {
+            MAX_CONNECTIONS_OVERRIDE
+        } else {
+            explicit
+        }
+    } else {
+        let eighth = open_files / 8;
+        if eighth < MIN_CONNECTIONS as u64 {
+            MIN_CONNECTIONS
+        } else if eighth > MAX_AUTO_CONNECTIONS as u64 {
+            MAX_AUTO_CONNECTIONS
+        } else {
+            eighth as usize
+        }
+    }
+}
+
+} // verus!
+
+pub fn max_connections_override(
+    settings: &Settings,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<usize>, String> {
+    let variable = format!("{}_MAX_CONNECTIONS", settings.prefix);
+    let Some(raw) = lookup(&variable) else {
+        return Ok(None);
+    };
+    let text = raw
+        .into_string()
+        .map_err(|_| format!("{variable} is not valid UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = trimmed
+        .parse::<usize>()
+        .ok()
+        .filter(|value| (1..=MAX_CONNECTIONS_OVERRIDE).contains(value))
+        .ok_or_else(|| {
+            format!(
+                "{variable} must be a whole number from 1 to {MAX_CONNECTIONS_OVERRIDE}, not {trimmed:?}"
+            )
+        })?;
+    Ok(Some(parsed))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub connections: usize,
@@ -148,10 +222,12 @@ pub struct Limits {
 
 impl Limits {
     pub fn for_open_files(open_files: u64) -> Self {
+        Self::resolve(open_files, None)
+    }
+
+    pub fn resolve(open_files: u64, override_limit: Option<usize>) -> Self {
         Self {
-            connections: usize::try_from(open_files / 8)
-                .unwrap_or(usize::MAX)
-                .clamp(8, 1024),
+            connections: connection_limit(open_files, override_limit),
             header_timeout: Duration::from_secs(30),
             handshake_timeout: Duration::from_secs(10),
         }
@@ -306,20 +382,35 @@ pub trait Handler: Send + Sync + 'static {
     ) -> impl Future<Output = Response<http::Body>> + Send;
 }
 
+pub const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 8192;
+
 pub fn serve<S, H: Handler>(stream: S, handler: Arc<H>, listener: http::Listener, limits: Limits)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let handler = service_fn(move |request| {
+        let handler = service_fn(move |request: Request<Incoming>| {
             let handler = handler.clone();
-            async move { Ok::<_, std::convert::Infallible>(handler.handle(request, listener).await) }
+            let is_h2 = request.version() == Version::HTTP_2;
+            async move {
+                let mut response = handler.handle(request, listener).await;
+                if is_h2 {
+                    response.headers_mut().remove(hyper::header::CONNECTION);
+                }
+                Ok::<_, std::convert::Infallible>(response)
+            }
         });
-        let _ = hyper::server::conn::http1::Builder::new()
+        let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        builder
+            .http1()
             .timer(TokioTimer::new())
-            .header_read_timeout(limits.header_timeout)
-            .serve_connection(TokioIo::new(stream), handler)
-            .with_upgrades()
+            .header_read_timeout(limits.header_timeout);
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(Some(HTTP2_MAX_CONCURRENT_STREAMS));
+        let _ = builder
+            .serve_connection_with_upgrades(TokioIo::new(stream), handler)
             .await;
     });
 }

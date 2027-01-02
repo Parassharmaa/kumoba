@@ -993,6 +993,11 @@ fn meta(auto_stop_minutes: u32, auto_delete_minutes: Option<u32>) -> Meta {
         auto_stop_minutes,
         auto_hibernate_minutes: 0,
         auto_delete_minutes,
+        max_lifetime_seconds: None,
+        lease_seconds: None,
+        delete_on_expiry: false,
+        expires_at_ms: None,
+        lease_expires_at_ms: None,
         network: crate::model::NetworkSpec::default(),
         egress_routes: Vec::new(),
         created_at_ms: 0,
@@ -1076,6 +1081,9 @@ async fn booting_service(root: &std::path::Path, boot_timeout: Duration) -> (Arc
                 auto_stop_minutes: 1,
                 auto_hibernate_minutes: 0,
                 auto_delete_minutes: Some(1),
+                max_lifetime_seconds: None,
+                lease_seconds: None,
+                delete_on_expiry: false,
                 network: crate::model::NetworkSpec::default(),
                 egress_routes: Vec::new(),
                 start: false,
@@ -1344,7 +1352,7 @@ fn running_sandboxes_stop_only_when_idle_past_their_limit() {
 fn auto_hibernation_overrides_auto_stop_until_disabled_and_keeps_the_delete_clock() {
     let mut m = meta(1, Some(3));
     let update = serde_json::from_str(r#"{"autoHibernateMinutes":2}"#).unwrap();
-    apply_update(&mut m, &update);
+    apply_update(&mut m, &update, 0);
     let archived = crate::model::Archived::of(&m);
     assert_eq!(archived.auto_hibernate_minutes, 2);
     let reap = |m: &Meta, active, now| reap_action(State::Running, m, snapshot(10, 0, active), now);
@@ -1363,6 +1371,7 @@ fn auto_hibernation_overrides_auto_stop_until_disabled_and_keeps_the_delete_cloc
     apply_update(
         &mut m,
         &serde_json::from_str(r#"{"autoHibernateMinutes":0}"#).unwrap(),
+        0,
     );
     assert_eq!(reap(&m, 0, MINUTE + 10), Some(ReapAction::Stop));
 }

@@ -19,20 +19,44 @@ import type {
   AccessEntry,
   AccessLogOptions,
   AccessLogPage,
+  BatchAction,
+  BatchActionOptions,
+  BatchCreateOptions,
+  BatchDeleteResult,
+  BatchFailure,
+  BulkDeleteOptions,
+  BulkDeleteResult,
   CallOptions,
   Capacity,
+  ClaimPoolOptions,
   CreateOptions,
+  CreatePoolOptions,
   DrainOptions,
   EventsOptions,
   EventsPage,
   HostInfo,
   ImportOptions,
   ListOptions,
+  PoolDeleted,
+  PoolStatus,
   PruneOptions,
   PruneResult,
+  RenewLeasesOptions,
+  RenewLeasesResult,
   RunOptions,
   RunResult,
 } from "./types.js";
+
+export type BatchSandboxesResult = {
+  sandboxes: Sandbox[];
+  failed: BatchFailure[];
+};
+
+export type ClaimedPoolSandbox = {
+  sandbox: Sandbox;
+  pool: string;
+  warm: boolean;
+};
 
 export type OneShotOptions = RunOptions &
   Pick<
@@ -290,6 +314,11 @@ export class Kumoba {
           : { autoHibernateMinutes: options.autoHibernateMinutes }),
         autoDeleteMinutes:
           options.autoDeleteMinutes === undefined ? null : options.autoDeleteMinutes,
+        ...(options.maxLifetimeSeconds === undefined
+          ? {}
+          : { maxLifetimeSeconds: options.maxLifetimeSeconds }),
+        ...(options.leaseSeconds === undefined ? {} : { leaseSeconds: options.leaseSeconds }),
+        ...(options.deleteOnExpiry === undefined ? {} : { deleteOnExpiry: options.deleteOnExpiry }),
         network: toNetwork(options.network),
         ...(options.egressRoutes !== undefined ? { egressRoutes: options.egressRoutes } : {}),
       };
@@ -503,5 +532,194 @@ export class Kumoba {
   /** Forget secrets by name across every sandbox. Returns the names that existed. */
   async deleteSecrets(names: readonly string[], options: CallOptions = {}): Promise<string[]> {
     return withDeadline(options, (signal) => this.api.deleteSecrets(names, signal));
+  }
+
+  /** Renew renewable lease deadlines for one or more sandboxes. */
+  async renewLeases(options: RenewLeasesOptions): Promise<RenewLeasesResult> {
+    const result = await withDeadline(options, (signal) =>
+      this.api.renewLeases(options.ids, options.leaseSeconds, signal)
+    );
+    return {
+      renewed: result.renewed.map(({ id, leaseExpiresAtMs }) => ({
+        id,
+        leaseExpiresAt: new Date(leaseExpiresAtMs),
+      })),
+      failed: result.failed,
+    };
+  }
+
+  /** Create up to 256 sandboxes in one request, optionally starting them and merging per-item overrides. */
+  async batchCreate(options: BatchCreateOptions): Promise<BatchSandboxesResult> {
+    const request: Record<string, unknown> = {
+      action: "create",
+      ...(options.count === undefined ? {} : { count: options.count }),
+      ...(options.items === undefined ? {} : { items: options.items }),
+      ...(options.image === undefined ? {} : { image: options.image }),
+      ...(options.labels === undefined ? {} : { labels: options.labels }),
+      ...(options.cpu === undefined ? {} : { cpu: options.cpu }),
+      ...(options.memoryMib === undefined ? {} : { memoryMib: options.memoryMib }),
+      ...(options.autoStopMinutes === undefined
+        ? {}
+        : { autoStopMinutes: options.autoStopMinutes }),
+      ...(options.autoHibernateMinutes === undefined
+        ? {}
+        : { autoHibernateMinutes: options.autoHibernateMinutes }),
+      ...(options.autoDeleteMinutes === undefined
+        ? {}
+        : { autoDeleteMinutes: options.autoDeleteMinutes }),
+      ...(options.maxLifetimeSeconds === undefined
+        ? {}
+        : { maxLifetimeSeconds: options.maxLifetimeSeconds }),
+      ...(options.leaseSeconds === undefined ? {} : { leaseSeconds: options.leaseSeconds }),
+      ...(options.deleteOnExpiry === undefined ? {} : { deleteOnExpiry: options.deleteOnExpiry }),
+      ...(options.network === undefined ? {} : { network: toNetwork(options.network) }),
+      ...(options.egressRoutes === undefined ? {} : { egressRoutes: options.egressRoutes }),
+      ...(options.start === undefined ? {} : { start: options.start }),
+      ...(options.waitMs === undefined ? {} : { waitMs: options.waitMs }),
+      ...(options.placement === undefined ? {} : { placement: options.placement }),
+    };
+    const result = await withDeadline(options, (signal) => this.api.batch(request, signal));
+    return {
+      sandboxes: (result.sandboxes ?? []).map(
+        (summary) => new Sandbox(this.context(options.user), toInfo(summary))
+      ),
+      failed: result.failed,
+    };
+  }
+
+  private async batchLifecycle(
+    action: Exclude<BatchAction, "create" | "delete">,
+    options: BatchActionOptions
+  ): Promise<BatchSandboxesResult> {
+    const result = await withDeadline(options, (signal) =>
+      this.api.batch(
+        {
+          action,
+          ids: [...options.ids],
+          ...(options.ifIdleForMs === undefined ? {} : { ifIdleForMs: options.ifIdleForMs }),
+        },
+        signal
+      )
+    );
+    return {
+      sandboxes: (result.sandboxes ?? []).map(
+        (summary) => new Sandbox(this.context(undefined), toInfo(summary))
+      ),
+      failed: result.failed,
+    };
+  }
+
+  async batchStart(options: BatchActionOptions): Promise<BatchSandboxesResult> {
+    return this.batchLifecycle("start", options);
+  }
+
+  async batchStop(options: BatchActionOptions): Promise<BatchSandboxesResult> {
+    return this.batchLifecycle("stop", options);
+  }
+
+  async batchHibernate(options: BatchActionOptions): Promise<BatchSandboxesResult> {
+    return this.batchLifecycle("hibernate", options);
+  }
+
+  async batchPause(options: BatchActionOptions): Promise<BatchSandboxesResult> {
+    return this.batchLifecycle("pause", options);
+  }
+
+  async batchResume(options: BatchActionOptions): Promise<BatchSandboxesResult> {
+    return this.batchLifecycle("resume", options);
+  }
+
+  async batchDelete(options: BatchActionOptions): Promise<BatchDeleteResult> {
+    const result = await withDeadline(options, (signal) =>
+      this.api.batch({ action: "delete", ids: [...options.ids] }, signal)
+    );
+    return {
+      deleted: result.succeeded.map((item) => item.id),
+      failed: result.failed,
+    };
+  }
+
+  /** Bulk-delete every sandbox matching all given labels (at least one label is required). */
+  async deleteByLabels(options: BulkDeleteOptions): Promise<BulkDeleteResult> {
+    if (Object.keys(options.labels).length === 0) {
+      throw new KumobaError("at least one label filter is required for bulk delete", {
+        code: "invalid_request",
+      });
+    }
+    return withDeadline(options, (signal) =>
+      this.api.bulkDelete(options.labels, options.dryRun ?? false, signal)
+    );
+  }
+
+  /** Create or update a declarative warm sandbox pool. */
+  async createPool(options: CreatePoolOptions): Promise<PoolStatus> {
+    const request: Record<string, unknown> = {
+      name: options.name,
+      minWarm: options.minWarm,
+      ...(options.image === undefined ? {} : { image: options.image }),
+      ...(options.cpu === undefined ? {} : { cpu: options.cpu }),
+      ...(options.memoryMib === undefined ? {} : { memoryMib: options.memoryMib }),
+      ...(options.network === undefined ? {} : { network: toNetwork(options.network) }),
+      ...(options.egressRoutes === undefined ? {} : { egressRoutes: options.egressRoutes }),
+      ...(options.labels === undefined ? {} : { labels: options.labels }),
+      ...(options.autoStopMinutes === undefined
+        ? {}
+        : { autoStopMinutes: options.autoStopMinutes }),
+      ...(options.autoHibernateMinutes === undefined
+        ? {}
+        : { autoHibernateMinutes: options.autoHibernateMinutes }),
+      ...(options.autoDeleteMinutes === undefined
+        ? {}
+        : { autoDeleteMinutes: options.autoDeleteMinutes }),
+      ...(options.maxLifetimeSeconds === undefined
+        ? {}
+        : { maxLifetimeSeconds: options.maxLifetimeSeconds }),
+      ...(options.leaseSeconds === undefined ? {} : { leaseSeconds: options.leaseSeconds }),
+      ...(options.deleteOnExpiry === undefined ? {} : { deleteOnExpiry: options.deleteOnExpiry }),
+      ...(options.maxWarm === undefined ? {} : { maxWarm: options.maxWarm }),
+      ...(options.warmState === undefined ? {} : { warmState: options.warmState }),
+      ...(options.placement === undefined ? {} : { placement: options.placement }),
+    };
+    return withDeadline(options, (signal) => this.api.createPool(request, signal));
+  }
+
+  async listPools(options: CallOptions = {}): Promise<PoolStatus[]> {
+    return withDeadline(options, (signal) => this.api.listPools(signal));
+  }
+
+  async getPool(name: string, options: CallOptions = {}): Promise<PoolStatus> {
+    return withDeadline(options, (signal) => this.api.getPool(name, signal));
+  }
+
+  async deletePool(name: string, options: CallOptions = {}): Promise<PoolDeleted> {
+    return withDeadline(options, (signal) => this.api.deletePool(name, signal));
+  }
+
+  /** Atomically claim a ready warm sandbox from a pool (or fall back to creating one if allowed). */
+  async claimPool(name: string, options: ClaimPoolOptions = {}): Promise<ClaimedPoolSandbox> {
+    const request: Record<string, unknown> = {
+      ...(options.labels === undefined ? {} : { labels: options.labels }),
+      ...(options.maxLifetimeSeconds === undefined
+        ? {}
+        : { maxLifetimeSeconds: options.maxLifetimeSeconds }),
+      ...(options.leaseSeconds === undefined ? {} : { leaseSeconds: options.leaseSeconds }),
+      ...(options.deleteOnExpiry === undefined ? {} : { deleteOnExpiry: options.deleteOnExpiry }),
+      ...(options.autoStopMinutes === undefined
+        ? {}
+        : { autoStopMinutes: options.autoStopMinutes }),
+      ...(options.autoDeleteMinutes === undefined
+        ? {}
+        : { autoDeleteMinutes: options.autoDeleteMinutes }),
+      ...(options.fallbackCreate === undefined ? {} : { fallbackCreate: options.fallbackCreate }),
+      ...(options.waitMs === undefined ? {} : { waitMs: options.waitMs }),
+    };
+    const { pool, warm, ...summary } = await withDeadline(options, (signal) =>
+      this.api.claimPool(name, request, signal)
+    );
+    return {
+      sandbox: new Sandbox(this.context(options.user), toInfo(summary)),
+      pool,
+      warm,
+    };
   }
 }

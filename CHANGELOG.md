@@ -4,6 +4,13 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- Hard wall-clock episode TTLs (`maxLifetimeSeconds`), renewable leases (`leaseSeconds`, `POST /v1/sandboxes/renew-leases`), and `deleteOnExpiry` with unconditional reaping even when active operations or preview WebSockets are open, explicit `max_lifetime`/`lease_expired` event and Prometheus metric reasons, configurable 5 s reaper interval (`KUMOBAD_REAP_INTERVAL_MS`) and parallelism (`KUMOBAD_REAP_PARALLEL`), and Verus formal proofs for reaper deadline invariants and connection-limit scaling (#440).
+- Batch lifecycle API (`POST /v1/sandboxes/batch` for `create`/`start`/`stop`/`hibernate`/`pause`/`resume`/`delete` up to 256 items with per-item overrides) and label-selector bulk teardown (`DELETE /v1/sandboxes?label=k:v`), with capacity-weighted distribution and concurrent fan-out on `kumobad fleet` (#440).
+- Declarative warm sandbox pools (`POST /v1/pools`, `GET /v1/pools`, `GET /v1/pools/{name}`, `DELETE /v1/pools/{name}`, `POST /v1/pools/{name}/claim`) supporting `running` and `paused` warm states, atomic episode label/TTL activation on claim, background replenishment, Prometheus pool gauges, and fleet routing (#440).
+- High-concurrency scaling beyond 1,024 connections (`RLIMIT_NOFILE / 8` up to 32,768 auto, `KUMOBAD_MAX_CONNECTIONS`/`KUMOBA_FLEET_MAX_CONNECTIONS` overrides up to 65,536, `MAX_RUNNING_LIMIT` raised to 8,192) and HTTP/2 (`h2` over TLS ALPN and `h2c` prior knowledge, up to 8,192 concurrent streams per connection) on API and fleet listeners, plus full TypeScript SDK and CLI catalog parity (#440).
+
 ## [0.28.0] - 2026-12-28
 
 ### Added

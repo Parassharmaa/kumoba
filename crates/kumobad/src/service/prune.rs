@@ -1,18 +1,33 @@
 use super::{
-    ApiError, ApiResult, Entry, Pruned, PrunedSandbox, ReapAction, Service, Stale, log, now_ms,
-    reap_action, stopped_since,
+    ApiError, ApiResult, Entry, ExpiryCause, Pruned, PrunedSandbox, ReapAction, Service, Stale,
+    log, now_ms, reap_action, stopped_since,
 };
 use crate::{
     events::{DeleteReason, StopReason},
     model::Meta,
 };
 use kumoba::State;
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
-const REAP_PARALLEL: usize = 16;
+#[cfg(test)]
+const REAP_PARALLEL: usize = 32;
+const MAINTENANCE_INTERVAL_MS: u64 = 30_000;
+const EXPIRY_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Service {
+    #[cfg(test)]
     pub async fn reap(self: &Arc<Self>) {
+        self.reap_inner(REAP_PARALLEL, true).await;
+    }
+
+    pub async fn reap_with_parallelism(self: &Arc<Self>, parallel: usize) {
+        self.reap_inner(parallel.max(1), false).await;
+    }
+
+    async fn run_reap_maintenance(&self) {
         self.beat_async().await;
         self.flush_dropped_markers().await;
         let access_log = self.access_log.clone();
@@ -29,6 +44,97 @@ impl Service {
         if let Ok(Err(error)) = tokio::task::spawn_blocking(move || events.prune(now)).await {
             log("event_log_prune_failed", "", Some(ApiError::Io(error)));
         }
+    }
+
+    async fn reap_entry(self: &Arc<Self>, id: &str, entry: &Arc<Entry>, now: u64) {
+        let mut sandbox = if entry.hard_deadline_due(now) {
+            match tokio::time::timeout(EXPIRY_LOCK_TIMEOUT, entry.sandbox.lock()).await {
+                Ok(guard) => guard,
+                Err(_) => return,
+            }
+        } else {
+            match entry.sandbox.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return,
+            }
+        };
+        let Ok(state) = self.observe_async(entry, &mut sandbox).await else {
+            return;
+        };
+        match reap_action(state, &entry.meta(), entry.snapshot(), now) {
+            Some(ReapAction::ForceExpire { cause, delete }) => {
+                let (stop_reason, delete_reason, stop_event, delete_event) = match cause {
+                    ExpiryCause::MaxLifetime => (
+                        StopReason::MaxLifetime,
+                        DeleteReason::MaxLifetime,
+                        "max_lifetime_stop",
+                        "max_lifetime_delete",
+                    ),
+                    ExpiryCause::LeaseExpired => (
+                        StopReason::LeaseExpired,
+                        DeleteReason::LeaseExpired,
+                        "lease_expired_stop",
+                        "lease_expired_delete",
+                    ),
+                };
+                if state == State::Running {
+                    let result = self.halt(entry, &mut sandbox, stop_reason).await;
+                    let failed = result.is_err();
+                    log(stop_event, id, result.err().map(ApiError::from));
+                    if failed {
+                        return;
+                    }
+                }
+                if delete {
+                    let result = sandbox.delete().await;
+                    if result.is_ok() {
+                        entry.set_last_state(State::Deleted);
+                        self.unmark_running(entry);
+                    }
+                    drop(sandbox);
+                    #[cfg(test)]
+                    let _gate = self.delete_gate.read().await;
+                    if result.is_ok() {
+                        self.forget(id, entry, Some(delete_reason)).await;
+                    }
+                    log(delete_event, id, result.err().map(ApiError::from));
+                }
+                return;
+            }
+            Some(ReapAction::Stop) => {
+                let result = self.halt(entry, &mut sandbox, StopReason::AutoStop).await;
+                log("auto_stop", id, result.err().map(ApiError::from));
+                return;
+            }
+            Some(ReapAction::Hibernate) => {
+                let result = self.hibernate_locked(entry, &mut sandbox).await;
+                log("auto_hibernate", id, result.err());
+                return;
+            }
+            Some(ReapAction::Delete) => {}
+            None => return,
+        }
+        let stopped_at = entry.stopped_at_ms.load(Ordering::SeqCst);
+        drop(sandbox);
+        if let Some(result) = self
+            .delete_if_stopped(id, entry, None, |entry| {
+                entry.stopped_at_ms.load(Ordering::SeqCst) == stopped_at
+                    && reap_action(State::Stopped, &entry.meta(), entry.snapshot(), now)
+                        == Some(ReapAction::Delete)
+            })
+            .await
+        {
+            log("auto_delete", id, result.err());
+        }
+    }
+
+    async fn reap_inner(self: &Arc<Self>, parallel: usize, force_maintenance: bool) {
+        let now = now_ms();
+        let last = self.last_maintenance_ms.load(Ordering::SeqCst);
+        if force_maintenance || last == 0 || now.saturating_sub(last) >= MAINTENANCE_INTERVAL_MS {
+            self.last_maintenance_ms.store(now, Ordering::SeqCst);
+            self.run_reap_maintenance().await;
+        }
         let entries: Vec<(String, Arc<Entry>)> = self
             .entries
             .read()
@@ -36,6 +142,7 @@ impl Service {
             .iter()
             .filter(|(_, entry)| {
                 entry.in_running.load(Ordering::SeqCst)
+                    || entry.has_hard_deadline()
                     || entry
                         .meta
                         .lock()
@@ -46,7 +153,7 @@ impl Service {
             .map(|(id, entry)| (id.clone(), entry.clone()))
             .collect();
         let now = now_ms();
-        let slots = Arc::new(tokio::sync::Semaphore::new(REAP_PARALLEL));
+        let slots = Arc::new(tokio::sync::Semaphore::new(parallel));
         let mut tasks = tokio::task::JoinSet::new();
         for (id, entry) in entries {
             let service = self.clone();
@@ -56,40 +163,7 @@ impl Service {
                     .acquire_owned()
                     .await
                     .expect("reap semaphore is never closed");
-                let Ok(mut sandbox) = entry.sandbox.try_lock() else {
-                    return;
-                };
-                let Ok(state) = service.observe_async(&entry, &mut sandbox).await else {
-                    return;
-                };
-                match reap_action(state, &entry.meta(), entry.snapshot(), now) {
-                    Some(ReapAction::Stop) => {
-                        let result = service
-                            .halt(&entry, &mut sandbox, StopReason::AutoStop)
-                            .await;
-                        log("auto_stop", &id, result.err().map(ApiError::from));
-                        return;
-                    }
-                    Some(ReapAction::Hibernate) => {
-                        let result = service.hibernate_locked(&entry, &mut sandbox).await;
-                        log("auto_hibernate", &id, result.err());
-                        return;
-                    }
-                    Some(ReapAction::Delete) => {}
-                    None => return,
-                }
-                let stopped_at = entry.stopped_at_ms.load(Ordering::SeqCst);
-                drop(sandbox);
-                if let Some(result) = service
-                    .delete_if_stopped(&id, &entry, None, |entry| {
-                        entry.stopped_at_ms.load(Ordering::SeqCst) == stopped_at
-                            && reap_action(State::Stopped, &entry.meta(), entry.snapshot(), now)
-                                == Some(ReapAction::Delete)
-                    })
-                    .await
-                {
-                    log("auto_delete", &id, result.err());
-                }
+                service.reap_entry(&id, &entry, now).await;
             });
         }
         while tasks.join_next().await.is_some() {}

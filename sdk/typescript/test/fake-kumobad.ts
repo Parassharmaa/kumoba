@@ -20,7 +20,13 @@ export type FakeSandbox = {
   autoStopMinutes: number;
   autoHibernateMinutes?: number;
   hibernated?: boolean;
+  paused?: boolean;
   autoDeleteMinutes: number | null;
+  maxLifetimeSeconds?: number;
+  leaseSeconds?: number;
+  deleteOnExpiry?: boolean;
+  expiresAtMs?: number;
+  leaseExpiresAtMs?: number;
   network: { mode: string; hosts: string[] };
   egressRoutes?: {
     name?: string;
@@ -99,6 +105,27 @@ export type FakeKumobad = {
   previewUrl: string | null | undefined;
   token: string;
   sandboxes: Map<string, FakeSandbox>;
+  pools: Map<
+    string,
+    {
+      name: string;
+      image: string;
+      cpu: number;
+      memoryMib: number;
+      network: { mode: string; hosts: string[] };
+      labels: Record<string, string>;
+      autoStopMinutes: number;
+      autoHibernateMinutes: number;
+      autoDeleteMinutes: number | null;
+      maxLifetimeSeconds?: number;
+      leaseSeconds?: number;
+      deleteOnExpiry?: boolean;
+      minWarm: number;
+      maxWarm: number;
+      warmState: "running" | "paused";
+      readyIds: string[];
+    }
+  >;
   fleetRead?: (url: URL) => unknown;
   accessEntries: FakeAccessEntry[];
   accessPageSize: number;
@@ -230,6 +257,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     previewUrl: "http://127.0.0.1:7789",
     token: "fake-token-0123456789abcdef0123456789",
     sandboxes: new Map(),
+    pools: new Map(),
     accessEntries: [],
     accessPageSize: 1000,
     events: [],
@@ -580,6 +608,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           };
         };
         const routeInit = toRouteMeta(raw.egressRoutes);
+        const now = Date.now() + counter;
         const created: FakeSandbox = {
           id: `sbx-${counter}`,
           image: input.image ?? "default",
@@ -589,10 +618,23 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           autoStopMinutes: input.autoStopMinutes ?? 0,
           autoHibernateMinutes: input.autoHibernateMinutes ?? 0,
           autoDeleteMinutes: input.autoDeleteMinutes ?? null,
+          ...(input.maxLifetimeSeconds === undefined
+            ? {}
+            : {
+                maxLifetimeSeconds: input.maxLifetimeSeconds,
+                expiresAtMs: now + input.maxLifetimeSeconds * 1000,
+              }),
+          ...(input.leaseSeconds === undefined
+            ? {}
+            : {
+                leaseSeconds: input.leaseSeconds,
+                leaseExpiresAtMs: now + input.leaseSeconds * 1000,
+              }),
+          ...(input.deleteOnExpiry ? { deleteOnExpiry: true } : {}),
           network: input.network ?? { mode: "open", hosts: [] },
           ...(routeInit.routes === undefined ? {} : { egressRoutes: routeInit.routes }),
           ...(routeInit.creds === undefined ? {} : { egressRouteCredentials: routeInit.creds }),
-          createdAtMs: Date.now() + counter,
+          createdAtMs: now,
           lastActivityAtMs: Date.now(),
           state: raw.start === true ? "started" : "stopped",
           files: new Map(),
@@ -601,6 +643,340 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         fake.sandboxes.set(created.id, created);
         send(response, 200, summary(created));
         return;
+      }
+      if (method === "POST" && url.pathname === "/v1/sandboxes/renew-leases") {
+        const req = JSON.parse((await body(request)).toString()) as {
+          ids: string[];
+          leaseSeconds?: number;
+        };
+        const renewed: { id: string; leaseExpiresAtMs: number }[] = [];
+        const failed: { id: string; status: number; error: string; message: string }[] = [];
+        for (const id of req.ids) {
+          const target = fake.sandboxes.get(id);
+          if (!target) {
+            failed.push({
+              id,
+              status: 404,
+              error: "not_found",
+              message: `sandbox ${id} not found`,
+            });
+            continue;
+          }
+          const secs = req.leaseSeconds ?? target.leaseSeconds;
+          if (secs === undefined) {
+            failed.push({
+              id,
+              status: 400,
+              error: "invalid_request",
+              message: "sandbox has no leaseSeconds",
+            });
+            continue;
+          }
+          target.leaseSeconds = secs;
+          target.leaseExpiresAtMs = Date.now() + secs * 1000;
+          renewed.push({ id, leaseExpiresAtMs: target.leaseExpiresAtMs });
+        }
+        send(response, 200, { renewed, failed });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/sandboxes/batch") {
+        const req = JSON.parse((await body(request)).toString()) as {
+          action: string;
+          ids?: string[];
+          count?: number;
+          items?: {
+            labels?: Record<string, string>;
+            maxLifetimeSeconds?: number;
+            leaseSeconds?: number;
+            deleteOnExpiry?: boolean;
+          }[];
+          image?: string;
+          labels?: Record<string, string>;
+          cpu?: number;
+          memoryMib?: number;
+          autoStopMinutes?: number;
+          autoHibernateMinutes?: number;
+          autoDeleteMinutes?: number | null;
+          maxLifetimeSeconds?: number;
+          leaseSeconds?: number;
+          deleteOnExpiry?: boolean;
+          network?: { mode: string; hosts: string[] };
+          start?: boolean;
+        };
+        if (req.action === "create") {
+          const count = req.count ?? req.items?.length ?? 0;
+          const sandboxes: unknown[] = [];
+          const succeeded: unknown[] = [];
+          for (let i = 0; i < count; i += 1) {
+            counter += 1;
+            const item = req.items?.[i];
+            const now = Date.now() + counter;
+            const maxLife = item?.maxLifetimeSeconds ?? req.maxLifetimeSeconds;
+            const lease = item?.leaseSeconds ?? req.leaseSeconds;
+            const delExp = item?.deleteOnExpiry ?? req.deleteOnExpiry;
+            const created: FakeSandbox = {
+              id: `sbx-${counter}`,
+              image: req.image ?? "default",
+              labels: { ...(req.labels ?? {}), ...(item?.labels ?? {}) },
+              cpu: req.cpu ?? 2,
+              memoryMib: req.memoryMib ?? 4096,
+              autoStopMinutes: req.autoStopMinutes ?? 0,
+              autoHibernateMinutes: req.autoHibernateMinutes ?? 0,
+              autoDeleteMinutes: req.autoDeleteMinutes ?? null,
+              ...(maxLife === undefined
+                ? {}
+                : { maxLifetimeSeconds: maxLife, expiresAtMs: now + maxLife * 1000 }),
+              ...(lease === undefined
+                ? {}
+                : { leaseSeconds: lease, leaseExpiresAtMs: now + lease * 1000 }),
+              ...(delExp ? { deleteOnExpiry: true } : {}),
+              network: req.network ?? { mode: "open", hosts: [] },
+              createdAtMs: now,
+              lastActivityAtMs: now,
+              state: req.start ? "started" : "stopped",
+              files: new Map(),
+              secrets: [],
+            };
+            fake.sandboxes.set(created.id, created);
+            const sum = summary(created);
+            sandboxes.push(sum);
+            succeeded.push({ index: i, id: created.id, sandbox: sum });
+          }
+          send(response, 200, { action: "create", sandboxes, succeeded, failed: [] });
+          return;
+        }
+        const ids = req.ids ?? [];
+        const sandboxes: unknown[] = [];
+        const succeeded: unknown[] = [];
+        const failed: unknown[] = [];
+        for (const [index, id] of ids.entries()) {
+          const target = fake.sandboxes.get(id);
+          if (!target) {
+            failed.push({
+              index,
+              id,
+              status: 404,
+              error: "not_found",
+              message: `sandbox ${id} not found`,
+            });
+            continue;
+          }
+          if (req.action === "delete") {
+            fake.sandboxes.delete(id);
+            succeeded.push({ index, id, deleted: true });
+          } else {
+            if (req.action === "start") target.state = "started";
+            else if (req.action === "stop") target.state = "stopped";
+            else if (req.action === "hibernate") {
+              target.state = "stopped";
+              target.hibernated = true;
+            } else if (req.action === "pause") target.paused = true;
+            else if (req.action === "resume") {
+              target.paused = false;
+              target.hibernated = false;
+              target.state = "started";
+            }
+            const sum = summary(target);
+            sandboxes.push(sum);
+            succeeded.push({ index, id, sandbox: sum });
+          }
+        }
+        send(response, 200, {
+          action: req.action,
+          ...(sandboxes.length > 0 ? { sandboxes } : {}),
+          succeeded,
+          failed,
+        });
+        return;
+      }
+      if (method === "DELETE" && url.pathname === "/v1/sandboxes") {
+        const raw = url.searchParams.getAll("label");
+        if (raw.length === 0) {
+          send(response, 400, {
+            error: "invalid_request",
+            message: "at least one label filter is required for bulk delete",
+          });
+          return;
+        }
+        const filters = raw.map((filter) => {
+          const split = filter.indexOf(":");
+          return [filter.slice(0, split), filter.slice(split + 1)] as const;
+        });
+        const dryRun = url.searchParams.get("dryRun") === "true";
+        const deleted: string[] = [];
+        for (const candidate of [...fake.sandboxes.values()]) {
+          if (filters.every(([key, value]) => candidate.labels[key] === value)) {
+            deleted.push(candidate.id);
+            if (!dryRun) fake.sandboxes.delete(candidate.id);
+          }
+        }
+        send(response, 200, { deleted, failed: [], dryRun });
+        return;
+      }
+      if (url.pathname === "/v1/pools" && method === "POST") {
+        const raw = JSON.parse((await body(request)).toString()) as {
+          name: string;
+          image?: string;
+          cpu?: number;
+          memoryMib?: number;
+          network?: { mode: string; hosts: string[] };
+          labels?: Record<string, string>;
+          autoStopMinutes?: number;
+          autoHibernateMinutes?: number;
+          autoDeleteMinutes?: number | null;
+          maxLifetimeSeconds?: number;
+          leaseSeconds?: number;
+          deleteOnExpiry?: boolean;
+          minWarm: number;
+          maxWarm?: number;
+          warmState?: "running" | "paused";
+        };
+        const readyIds: string[] = [];
+        for (let i = 0; i < raw.minWarm; i += 1) {
+          counter += 1;
+          const now = Date.now() + counter;
+          const warm: FakeSandbox = {
+            id: `sbx-${counter}`,
+            image: raw.image ?? "default",
+            labels: { ...(raw.labels ?? {}) },
+            cpu: raw.cpu ?? 2,
+            memoryMib: raw.memoryMib ?? 4096,
+            autoStopMinutes: 0,
+            autoHibernateMinutes: 0,
+            autoDeleteMinutes: null,
+            network: raw.network ?? { mode: "open", hosts: [] },
+            createdAtMs: now,
+            lastActivityAtMs: now,
+            state: "started",
+            ...(raw.warmState === "paused" ? { paused: true } : {}),
+            files: new Map(),
+            secrets: [],
+          };
+          fake.sandboxes.set(warm.id, warm);
+          readyIds.push(warm.id);
+        }
+        const pool = {
+          name: raw.name,
+          image: raw.image ?? "default",
+          cpu: raw.cpu ?? 2,
+          memoryMib: raw.memoryMib ?? 4096,
+          network: raw.network ?? { mode: "open", hosts: [] },
+          labels: raw.labels ?? {},
+          autoStopMinutes: raw.autoStopMinutes ?? 0,
+          autoHibernateMinutes: raw.autoHibernateMinutes ?? 0,
+          autoDeleteMinutes: raw.autoDeleteMinutes ?? null,
+          ...(raw.maxLifetimeSeconds === undefined
+            ? {}
+            : { maxLifetimeSeconds: raw.maxLifetimeSeconds }),
+          ...(raw.leaseSeconds === undefined ? {} : { leaseSeconds: raw.leaseSeconds }),
+          ...(raw.deleteOnExpiry ? { deleteOnExpiry: true } : {}),
+          minWarm: raw.minWarm,
+          maxWarm: raw.maxWarm ?? raw.minWarm,
+          warmState: raw.warmState ?? "running",
+          readyIds,
+        };
+        fake.pools.set(pool.name, pool);
+        const { readyIds: _ids, ...rest } = pool;
+        send(response, 200, { ...rest, ready: readyIds.length, warming: 0 });
+        return;
+      }
+      if (url.pathname === "/v1/pools" && method === "GET") {
+        const pools = [...fake.pools.values()].map(({ readyIds, ...rest }) => ({
+          ...rest,
+          ready: readyIds.length,
+          warming: 0,
+        }));
+        send(response, 200, { pools });
+        return;
+      }
+      if (parts[0] === "v1" && parts[1] === "pools" && parts[2]) {
+        const poolName = decodeURIComponent(parts[2]);
+        const pool = fake.pools.get(poolName);
+        if (!pool) {
+          send(response, 404, {
+            error: "not_found",
+            reason: "pool_not_found",
+            message: `pool ${poolName} not found`,
+          });
+          return;
+        }
+        if (method === "GET" && parts[3] === undefined) {
+          const { readyIds, ...rest } = pool;
+          send(response, 200, { ...rest, ready: readyIds.length, warming: 0 });
+          return;
+        }
+        if (method === "DELETE" && parts[3] === undefined) {
+          const removedWarm = pool.readyIds.length;
+          for (const id of pool.readyIds) fake.sandboxes.delete(id);
+          fake.pools.delete(poolName);
+          send(response, 200, { deleted: true, name: poolName, removedWarm });
+          return;
+        }
+        if (method === "POST" && parts[3] === "claim") {
+          const raw = JSON.parse((await body(request)).toString() || "{}") as {
+            labels?: Record<string, string>;
+            maxLifetimeSeconds?: number;
+            leaseSeconds?: number;
+            deleteOnExpiry?: boolean;
+            fallbackCreate?: boolean;
+          };
+          const warmId = pool.readyIds.shift();
+          const now = Date.now();
+          const target = warmId ? fake.sandboxes.get(warmId) : undefined;
+          if (target) {
+            target.labels = { ...pool.labels, ...(raw.labels ?? {}) };
+            target.paused = false;
+            const maxLife = raw.maxLifetimeSeconds ?? pool.maxLifetimeSeconds;
+            const lease = raw.leaseSeconds ?? pool.leaseSeconds;
+            if (maxLife !== undefined) {
+              target.maxLifetimeSeconds = maxLife;
+              target.expiresAtMs = now + maxLife * 1000;
+            }
+            if (lease !== undefined) {
+              target.leaseSeconds = lease;
+              target.leaseExpiresAtMs = now + lease * 1000;
+            }
+            if (raw.deleteOnExpiry ?? pool.deleteOnExpiry) target.deleteOnExpiry = true;
+            send(response, 200, { ...summary(target), pool: poolName, warm: true });
+            return;
+          }
+          if (raw.fallbackCreate === false) {
+            send(response, 409, {
+              error: "pool_empty",
+              message: `pool ${poolName} has no ready warm sandboxes`,
+            });
+            return;
+          }
+          counter += 1;
+          const maxLife = raw.maxLifetimeSeconds ?? pool.maxLifetimeSeconds;
+          const lease = raw.leaseSeconds ?? pool.leaseSeconds;
+          const created: FakeSandbox = {
+            id: `sbx-${counter}`,
+            image: pool.image,
+            labels: { ...pool.labels, ...(raw.labels ?? {}) },
+            cpu: pool.cpu,
+            memoryMib: pool.memoryMib,
+            autoStopMinutes: pool.autoStopMinutes,
+            autoHibernateMinutes: pool.autoHibernateMinutes,
+            autoDeleteMinutes: pool.autoDeleteMinutes,
+            ...(maxLife === undefined
+              ? {}
+              : { maxLifetimeSeconds: maxLife, expiresAtMs: now + maxLife * 1000 }),
+            ...(lease === undefined
+              ? {}
+              : { leaseSeconds: lease, leaseExpiresAtMs: now + lease * 1000 }),
+            ...((raw.deleteOnExpiry ?? pool.deleteOnExpiry) ? { deleteOnExpiry: true } : {}),
+            network: pool.network,
+            createdAtMs: now,
+            lastActivityAtMs: now,
+            state: "started",
+            files: new Map(),
+            secrets: [],
+          };
+          fake.sandboxes.set(created.id, created);
+          send(response, 200, { ...summary(created), pool: poolName, warm: false });
+          return;
+        }
       }
       if (method === "GET" && url.pathname === "/v1/sandboxes") {
         const raw = url.searchParams.getAll("label");
@@ -686,6 +1062,27 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         if (patch.autoHibernateMinutes !== undefined)
           sandbox.autoHibernateMinutes = patch.autoHibernateMinutes;
         if (patch.autoStopMinutes !== undefined) sandbox.autoStopMinutes = patch.autoStopMinutes;
+        if ("maxLifetimeSeconds" in patch) {
+          const val = (patch as { maxLifetimeSeconds?: number | null }).maxLifetimeSeconds;
+          if (val === null) {
+            delete sandbox.maxLifetimeSeconds;
+            delete sandbox.expiresAtMs;
+          } else if (val !== undefined) {
+            sandbox.maxLifetimeSeconds = val;
+            sandbox.expiresAtMs = Date.now() + val * 1000;
+          }
+        }
+        if ("leaseSeconds" in patch) {
+          const val = (patch as { leaseSeconds?: number | null }).leaseSeconds;
+          if (val === null) {
+            delete sandbox.leaseSeconds;
+            delete sandbox.leaseExpiresAtMs;
+          } else if (val !== undefined) {
+            sandbox.leaseSeconds = val;
+            sandbox.leaseExpiresAtMs = Date.now() + val * 1000;
+          }
+        }
+        if (patch.deleteOnExpiry !== undefined) sandbox.deleteOnExpiry = patch.deleteOnExpiry;
         if ("egressRoutes" in patch) {
           const rawRoutes = (patch as { egressRoutes?: unknown }).egressRoutes;
           if (rawRoutes === null || (Array.isArray(rawRoutes) && rawRoutes.length === 0)) {

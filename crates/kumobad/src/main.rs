@@ -14,6 +14,7 @@ mod max_running;
 mod metrics;
 mod model;
 mod pairing;
+mod pools;
 mod preview;
 mod service;
 mod stderr;
@@ -53,6 +54,9 @@ struct Options {
     labels: BTreeMap<String, String>,
     drain: service::Drain,
     disk_mode: Option<kumoba::DiskMode>,
+    max_connections: Option<usize>,
+    reap_interval: Duration,
+    reap_parallel: usize,
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -336,7 +340,45 @@ fn options() -> Result<Options, String> {
         labels: host::host_labels(std::env::var_os("KUMOBAD_HOST_LABELS"))?,
         drain: drain_on_start(std::env::var("KUMOBAD_DRAIN_ON_START").ok().as_deref())?,
         disk_mode: disk_mode(std::env::var("KUMOBAD_DISK_MODE").ok().as_deref())?,
+        max_connections: listen::max_connections_override(&listen::KUMOBAD, |name| {
+            std::env::var_os(name)
+        })?,
+        reap_interval: Duration::from_millis(parse_reap_interval_ms(
+            std::env::var("KUMOBAD_REAP_INTERVAL_MS").ok().as_deref(),
+        )?),
+        reap_parallel: parse_reap_parallel(std::env::var("KUMOBAD_REAP_PARALLEL").ok().as_deref())?,
     })
+}
+
+pub(crate) const DEFAULT_REAP_INTERVAL_MS: u64 = 5_000;
+pub(crate) const DEFAULT_REAP_PARALLEL: usize = 32;
+
+fn parse_reap_interval_ms(value: Option<&str>) -> Result<u64, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_REAP_INTERVAL_MS),
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| (100..=300_000).contains(ms))
+            .ok_or_else(|| {
+                format!(
+                    "KUMOBAD_REAP_INTERVAL_MS must be a whole number from 100 to 300000, not {raw:?}"
+                )
+            }),
+    }
+}
+
+fn parse_reap_parallel(value: Option<&str>) -> Result<usize, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_REAP_PARALLEL),
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=1024).contains(n))
+            .ok_or_else(|| {
+                format!("KUMOBAD_REAP_PARALLEL must be a whole number from 1 to 1024, not {raw:?}")
+            }),
+    }
 }
 
 fn disk_mode(value: Option<&str>) -> Result<Option<kumoba::DiskMode>, String> {
@@ -455,6 +497,12 @@ Environment, all optional:
                         shared copy of its image on macOS and on Linux filesystems that can't
                         clone files, and a clone of that copy on XFS and Btrfs; copy makes a
                         full copy for every sandbox, as kumobad 0.10 did
+  KUMOBAD_MAX_CONNECTIONS  maximum concurrent connections per listener (default: RLIMIT_NOFILE / 8,
+                        clamped to 8..=32768; explicit override 1..=65536). TCP/TLS API listeners
+                        support HTTP/1.1 and HTTP/2 multiplexing
+  KUMOBAD_REAP_INTERVAL_MS  how often kumobad checks hard TTLs, leases and idle timers, in
+                        milliseconds (100 to 300000, default 5000)
+  KUMOBAD_REAP_PARALLEL  maximum sandboxes reaped concurrently per pass (1 to 1024, default 32)
   KUMOBAD_LIBKRUNFW     Linux guest kernel payload (libkrunfw) to load (default: ../lib next to kumobad, then the system)
 ";
 
@@ -723,11 +771,13 @@ async fn run() -> Result<(), String> {
     let socket = listening.socket.clone();
 
     let reaper = service.clone();
+    let reap_interval = options.reap_interval;
+    let reap_parallel = options.reap_parallel;
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        let mut interval = tokio::time::interval(reap_interval);
         loop {
             interval.tick().await;
-            reaper.reap().await;
+            reaper.reap_with_parallelism(reap_parallel).await;
         }
     });
 
@@ -738,7 +788,7 @@ async fn run() -> Result<(), String> {
             service: service.clone(),
             tokens,
         }),
-        listen::Limits::for_open_files(open_files),
+        listen::Limits::resolve(open_files, options.max_connections),
     );
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
@@ -1466,8 +1516,14 @@ mod tests {
         assert_eq!(connections(128), 16);
         assert_eq!(connections(1024), 128);
         assert_eq!(connections(32), 8);
-        assert_eq!(connections(1 << 20), 1024);
-        assert_eq!(connections(u64::MAX), 1024);
+        assert_eq!(connections(65_536), 8_192);
+        assert_eq!(connections(131_072), 16_384);
+        assert_eq!(connections(1 << 20), crate::listen::MAX_AUTO_CONNECTIONS);
+        assert_eq!(connections(u64::MAX), crate::listen::MAX_AUTO_CONNECTIONS);
+        assert_eq!(
+            crate::listen::Limits::resolve(1024, Some(4096)).connections,
+            4096
+        );
     }
 
     #[tokio::test]

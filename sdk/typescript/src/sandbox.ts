@@ -201,6 +201,9 @@ export class Sandbox implements AsyncDisposable {
       autoStopMinutes,
       autoHibernateMinutes,
       autoDeleteMinutes,
+      maxLifetimeSeconds,
+      leaseSeconds,
+      deleteOnExpiry,
       network,
       dropUnreachableSecrets,
       egressRoutes,
@@ -210,6 +213,9 @@ export class Sandbox implements AsyncDisposable {
       ...(autoStopMinutes === undefined ? {} : { autoStopMinutes }),
       ...(autoHibernateMinutes === undefined ? {} : { autoHibernateMinutes }),
       ...(autoDeleteMinutes === undefined ? {} : { autoDeleteMinutes }),
+      ...(maxLifetimeSeconds === undefined ? {} : { maxLifetimeSeconds }),
+      ...(leaseSeconds === undefined ? {} : { leaseSeconds }),
+      ...(deleteOnExpiry === undefined ? {} : { deleteOnExpiry }),
       ...(network === undefined ? {} : { network: toNetwork(network) }),
       ...(dropUnreachableSecrets === undefined ? {} : { dropUnreachableSecrets }),
       ...(egressRoutes === undefined ? {} : { egressRoutes }),
@@ -219,6 +225,28 @@ export class Sandbox implements AsyncDisposable {
     );
     this.current = toInfo(summary);
     return droppedSecrets === undefined ? this.current : { ...this.current, droppedSecrets };
+  }
+
+  /** Extend this sandbox's lease deadline. Returns the new expiry date. */
+  async renewLease(leaseSeconds?: number, options: CallOptions = {}): Promise<Date> {
+    const result = await withDeadline(options, (signal) =>
+      this.context.api.renewLeases([this.id], leaseSeconds, signal)
+    );
+    const renewed = result.renewed.find((item) => item.id === this.id);
+    if (!renewed) {
+      const failure = result.failed[0];
+      throw new KumobaError(failure?.message ?? `lease renewal failed for ${this.id}`, {
+        status: failure?.status ?? 500,
+        code: (failure?.error as import("./errors.js").KumobaErrorCode | undefined) ?? "internal",
+      });
+    }
+    const leaseExpiresAt = new Date(renewed.leaseExpiresAtMs);
+    this.current = {
+      ...this.current,
+      leaseExpiresAt,
+      ...(leaseSeconds === undefined ? {} : { leaseSeconds }),
+    };
+    return leaseExpiresAt;
   }
 
   /**

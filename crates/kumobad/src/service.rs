@@ -3,14 +3,17 @@ mod error;
 mod lifecycle;
 mod live;
 mod prune;
+pub(crate) mod reap_policy;
 mod secrets;
 #[cfg(test)]
 mod tests;
 pub(crate) mod transfer;
+#[cfg(test)]
+mod ttl_tests;
 
 pub use entry::{
-    DroppedRecords, Entry, OperationGuard, Pruned, PrunedSandbox, ReapAction, ServiceConfig,
-    now_ms, reap_action,
+    DroppedRecords, Entry, ExpiryCause, OperationGuard, Pruned, PrunedSandbox, ReapAction,
+    ServiceConfig, deadline_from_seconds, now_ms, reap_action,
 };
 #[cfg(test)]
 pub use entry::{EntrySnapshot, UPLOAD_SLOTS};
@@ -44,7 +47,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -66,11 +69,13 @@ pub struct Service {
     config: ServiceConfig,
     public_url: std::sync::RwLock<Option<String>>,
     pairing: std::sync::OnceLock<Arc<crate::pairing::Pairing>>,
+    pools: std::sync::OnceLock<Arc<crate::pools::PoolManager>>,
     entries: RwLock<Registry>,
     running_entries: std::sync::RwLock<HashMap<String, Arc<Entry>>>,
     active_counters: Arc<ActiveCounters>,
     shutting_down: AtomicBool,
     disk_unreadable: AtomicBool,
+    last_maintenance_ms: AtomicU64,
     host_id: String,
     digests: crate::host::ImageDigests,
     warmer: Arc<crate::warm::Warmer>,
@@ -119,8 +124,8 @@ impl Service {
         runtime: Runtime,
         store: SecretStore,
         config: ServiceConfig,
-        mut access: tokio::sync::mpsc::Receiver<(kumoba::SandboxId, kumoba::AccessRecord)>,
-        mut exits: tokio::sync::mpsc::UnboundedReceiver<kumoba::SandboxId>,
+        access: tokio::sync::mpsc::Receiver<(kumoba::SandboxId, kumoba::AccessRecord)>,
+        exits: tokio::sync::mpsc::UnboundedReceiver<kumoba::SandboxId>,
         dropped: DroppedRecords,
     ) -> ApiResult<Arc<Self>> {
         std::fs::create_dir_all(config.state_dir.join("meta"))?;
@@ -161,11 +166,13 @@ impl Service {
             config,
             public_url: std::sync::RwLock::new(None),
             pairing: std::sync::OnceLock::new(),
+            pools: std::sync::OnceLock::new(),
             entries: RwLock::new(Registry::default()),
             running_entries: std::sync::RwLock::new(HashMap::new()),
             active_counters: Arc::new(ActiveCounters::default()),
             shutting_down: AtomicBool::new(false),
             disk_unreadable: AtomicBool::new(false),
+            last_maintenance_ms: AtomicU64::new(0),
             host_id,
             digests,
             warmer,
@@ -186,8 +193,21 @@ impl Service {
             secret_writes: AtomicUsize::new(0),
         });
         service.reconcile().await?;
+        let _ = service.pools.set(crate::pools::PoolManager::open(
+            service.config.state_dir.clone(),
+            Arc::downgrade(&service),
+        ));
         service.beat();
-        let watcher = Arc::downgrade(&service);
+        service.spawn_watchers(access, exits);
+        Ok(service)
+    }
+
+    fn spawn_watchers(
+        self: &Arc<Self>,
+        mut access: tokio::sync::mpsc::Receiver<(kumoba::SandboxId, kumoba::AccessRecord)>,
+        mut exits: tokio::sync::mpsc::UnboundedReceiver<kumoba::SandboxId>,
+    ) {
+        let watcher = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(id) = exits.recv().await {
                 let Some(service) = watcher.upgrade() else {
@@ -196,7 +216,7 @@ impl Service {
                 tokio::spawn(async move { service.exited(&id.to_string()).await });
             }
         });
-        let recorder = service.clone();
+        let recorder = self.clone();
         tokio::spawn(async move {
             while let Some((id, record)) = access.recv().await {
                 let id = id.to_string();
@@ -214,7 +234,6 @@ impl Service {
                 }
             }
         });
-        Ok(service)
     }
 
     pub(super) fn new_entry(&self, meta: Meta, sandbox: Sandbox, stopped_at_ms: u64) -> Arc<Entry> {
@@ -882,6 +901,88 @@ impl Service {
         self.pairing.get().cloned()
     }
 
+    pub fn pools(&self) -> &Arc<crate::pools::PoolManager> {
+        self.pools
+            .get()
+            .expect("pools initialized in Service::open")
+    }
+
+    pub(crate) fn validate_pool_template(
+        &self,
+        probe: &CreateRequest,
+    ) -> ApiResult<Vec<kumoba::EgressRouteMeta>> {
+        let _ = self.sandbox_config(probe)?;
+        let (_, persisted) = self.compile_egress_routes(&probe.egress_routes, None)?;
+        Ok(persisted)
+    }
+
+    pub(crate) async fn is_warm_alive(&self, id: &str) -> bool {
+        let Ok(entry) = self.entry(id).await else {
+            return false;
+        };
+        let Ok(mut sandbox) = entry.sandbox.try_lock() else {
+            return entry.last_state() == State::Running;
+        };
+        matches!(
+            self.observe_async(&entry, &mut sandbox).await,
+            Ok(State::Running)
+        )
+    }
+
+    pub(crate) async fn activate_warm_sandbox(
+        &self,
+        id: &str,
+        spec: &crate::pools::PoolSpec,
+        claim: &crate::model::ClaimPoolRequest,
+    ) -> ApiResult<Option<Summary>> {
+        let Ok(entry) = self.entry(id).await else {
+            return Ok(None);
+        };
+        {
+            let mut sandbox = entry.sandbox.lock().await;
+            let state = self.observe_async(&entry, &mut sandbox).await?;
+            if state != State::Running {
+                drop(sandbox);
+                let _ = self.delete(id).await;
+                return Ok(None);
+            }
+            if sandbox.needs_resume() {
+                sandbox.resume().await?;
+                self.observe_async(&entry, &mut sandbox).await?;
+                self.record_memory_async(&entry, EventKind::Resumed).await;
+            }
+            let now = now_ms();
+            let previous = entry.meta();
+            let mut next = previous.clone();
+            next.labels = spec.labels.clone();
+            next.labels.extend(claim.labels.clone());
+            next.auto_stop_minutes = claim.auto_stop_minutes.unwrap_or(spec.auto_stop_minutes);
+            next.auto_hibernate_minutes = spec.auto_hibernate_minutes;
+            next.auto_delete_minutes = claim.auto_delete_minutes.or(spec.auto_delete_minutes);
+            next.max_lifetime_seconds = claim.max_lifetime_seconds.or(spec.max_lifetime_seconds);
+            next.lease_seconds = claim.lease_seconds.or(spec.lease_seconds);
+            next.delete_on_expiry = claim.delete_on_expiry.unwrap_or(spec.delete_on_expiry);
+            next.expires_at_ms = next
+                .max_lifetime_seconds
+                .map(|seconds| deadline_from_seconds(now, seconds));
+            next.lease_expires_at_ms = next
+                .lease_seconds
+                .map(|seconds| deadline_from_seconds(now, u64::from(seconds)));
+            self.save_meta_async(id, &next, &previous).await?;
+            let labels_changed = previous.labels != next.labels;
+            if labels_changed {
+                let mut entries = self.entries.write().await;
+                *entry.meta.lock().expect("meta lock") = next.clone();
+                entries.update_labels(id, entry.created_at_ms, &previous.labels, &next.labels);
+            } else {
+                *entry.meta.lock().expect("meta lock") = next.clone();
+            }
+            entry.sync_deadlines(&next);
+            entry.touch();
+        }
+        Ok(Some(self.summary(&entry)?))
+    }
+
     pub fn set_public_url(&self, url: Option<String>) {
         *self.public_url.write().expect("public url lock") =
             url.map(|url| url.trim_end_matches('/').to_string());
@@ -1129,12 +1230,151 @@ impl Service {
     fn sandbox_config(&self, request: &CreateRequest) -> ApiResult<SandboxConfig> {
         check_label_keys(&request.labels).map_err(ApiError::bad_request)?;
         check_auto_hibernate(request.auto_hibernate_minutes)?;
+        check_deadlines(request.max_lifetime_seconds, request.lease_seconds)?;
         let _ = self.compile_egress_routes(&request.egress_routes, None)?;
         let mut config = SandboxConfig::new(self.image_path(&request.image)?);
         config.vcpus = request.cpu;
         config.memory_mib = request.memory_mib;
         config.network = network_policy(&request.network)?;
         Ok(config)
+    }
+
+    pub async fn renew_leases(
+        &self,
+        request: crate::model::RenewLeasesRequest,
+    ) -> ApiResult<crate::model::RenewLeasesResponse> {
+        if request.ids.is_empty() || request.ids.len() > crate::model::MAX_RENEW_LEASES {
+            return Err(ApiError::bad_request(format!(
+                "ids must contain 1 to {} sandbox ids",
+                crate::model::MAX_RENEW_LEASES
+            )));
+        }
+        if request.lease_seconds == Some(0) {
+            return Err(ApiError::bad_request("leaseSeconds must be at least 1"));
+        }
+        let mut renewed = Vec::with_capacity(request.ids.len());
+        let mut failed = Vec::new();
+        for id in request.ids {
+            let entry = match self.entry(&id).await {
+                Ok(entry) => entry,
+                Err(error) => {
+                    failed.push(crate::model::LeaseFailure {
+                        id,
+                        status: error.status(),
+                        error: error.code().to_string(),
+                        message: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let mut sandbox = entry.sandbox.lock().await;
+            if matches!(sandbox.state(), Ok(State::Deleted)) {
+                let error = ApiError::sandbox_not_found(&id);
+                failed.push(crate::model::LeaseFailure {
+                    id,
+                    status: error.status(),
+                    error: error.code().to_string(),
+                    message: error.to_string(),
+                });
+                continue;
+            }
+            let previous = entry.meta();
+            let Some(seconds) = request.lease_seconds.or(previous.lease_seconds) else {
+                failed.push(crate::model::LeaseFailure {
+                    id,
+                    status: 400,
+                    error: "invalid_request".into(),
+                    message: "sandbox has no leaseSeconds configured and none was provided".into(),
+                });
+                continue;
+            };
+            let lease_expires_at_ms = deadline_from_seconds(now_ms(), u64::from(seconds));
+            let mut next = previous.clone();
+            next.lease_seconds = Some(seconds);
+            next.lease_expires_at_ms = Some(lease_expires_at_ms);
+            if let Err(error) = self.save_meta_async(&id, &next, &previous).await {
+                failed.push(crate::model::LeaseFailure {
+                    id,
+                    status: error.status(),
+                    error: error.code().to_string(),
+                    message: error.to_string(),
+                });
+                continue;
+            }
+            *entry.meta.lock().expect("meta lock") = next.clone();
+            entry.sync_deadlines(&next);
+            drop(sandbox);
+            renewed.push(crate::model::RenewedLease {
+                id,
+                lease_expires_at_ms,
+            });
+        }
+        Ok(crate::model::RenewLeasesResponse { renewed, failed })
+    }
+
+    pub async fn bulk_delete_by_label(
+        self: &Arc<Self>,
+        filter: &[(String, String)],
+        dry_run: bool,
+    ) -> ApiResult<crate::model::BulkDeleteResponse> {
+        if filter.is_empty() {
+            return Err(ApiError::bad_request(
+                "at least one label filter is required for bulk delete",
+            ));
+        }
+        let ids: Vec<String> = self
+            .entries
+            .read()
+            .await
+            .list_page(filter, usize::MAX)
+            .0
+            .into_iter()
+            .map(|entry| entry.id.clone())
+            .collect();
+        if dry_run {
+            return Ok(crate::model::BulkDeleteResponse {
+                deleted: ids,
+                failed: Vec::new(),
+                dry_run: true,
+            });
+        }
+        let slots = Arc::new(tokio::sync::Semaphore::new(32));
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in ids {
+            let service = self.clone();
+            let slots = slots.clone();
+            tasks.spawn(async move {
+                let _permit = slots
+                    .acquire_owned()
+                    .await
+                    .expect("bulk delete semaphore is never closed");
+                let result = service.delete(&id).await;
+                (id, result)
+            });
+        }
+        let mut deleted = Vec::new();
+        let mut failed = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok((id, result)) = joined {
+                match result {
+                    Ok(()) => deleted.push(id),
+                    Err(error) => failed.push(crate::model::BatchFailure {
+                        index: None,
+                        id: Some(id),
+                        status: error.status(),
+                        error: error.code().to_string(),
+                        message: error.to_string(),
+                    }),
+                }
+            }
+        }
+        deleted.sort();
+        failed.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(crate::model::BulkDeleteResponse {
+            deleted,
+            failed,
+            dry_run: false,
+        })
     }
 
     pub fn drain(&self) -> Drain {
@@ -1229,6 +1469,10 @@ impl Service {
         if let Some(minutes) = request.auto_hibernate_minutes {
             check_auto_hibernate(minutes)?;
         }
+        check_deadlines(
+            request.max_lifetime_seconds.flatten(),
+            request.lease_seconds.flatten(),
+        )?;
         let route_update = match &request.egress_routes {
             None => None,
             Some(None) => Some((kumoba::RouteTable::default(), Vec::new())),
@@ -1243,7 +1487,7 @@ impl Service {
         let Some(network) = &request.network else {
             let previous = entry.meta();
             let mut next = previous.clone();
-            apply_update(&mut next, &request);
+            apply_update(&mut next, &request, now_ms());
             if let Some((_, persisted)) = &route_update {
                 next.egress_routes = persisted.clone();
             }
@@ -1269,6 +1513,7 @@ impl Service {
             } else {
                 *entry.meta.lock().expect("meta lock") = next.clone();
             }
+            entry.sync_deadlines(&next);
             let settled = (revoked_routes > 0).then(|| sandbox.network_settled());
             drop(sandbox);
             let summary = self.summary(&entry)?;
@@ -1305,7 +1550,7 @@ impl Service {
         let at_ms = now_ms();
         let previous = entry.meta();
         let mut next = previous.clone();
-        apply_update(&mut next, request);
+        apply_update(&mut next, request, at_ms);
         if let Some((_, persisted)) = &route_update {
             next.egress_routes = persisted.clone();
         }
@@ -1355,6 +1600,7 @@ impl Service {
         } else {
             *entry.meta.lock().expect("meta lock") = next.clone();
         }
+        entry.sync_deadlines(&next);
         let _ = &mut revoked;
         if changed {
             self.record_async(Event::network_changed(
@@ -1424,7 +1670,19 @@ fn check_auto_hibernate(minutes: u32) -> ApiResult<()> {
     Ok(())
 }
 
-fn apply_update(meta: &mut Meta, request: &UpdateRequest) {
+fn check_deadlines(max_lifetime_seconds: Option<u64>, lease_seconds: Option<u32>) -> ApiResult<()> {
+    if max_lifetime_seconds == Some(0) {
+        return Err(ApiError::bad_request(
+            "maxLifetimeSeconds must be at least 1",
+        ));
+    }
+    if lease_seconds == Some(0) {
+        return Err(ApiError::bad_request("leaseSeconds must be at least 1"));
+    }
+    Ok(())
+}
+
+fn apply_update(meta: &mut Meta, request: &UpdateRequest, now_ms: u64) {
     if let Some(labels) = &request.labels {
         meta.labels.clone_from(labels);
     }
@@ -1439,6 +1697,19 @@ fn apply_update(meta: &mut Meta, request: &UpdateRequest) {
     }
     if let Some(minutes) = request.auto_delete_minutes {
         meta.auto_delete_minutes = minutes;
+    }
+    if let Some(max_lifetime_seconds) = request.max_lifetime_seconds {
+        meta.max_lifetime_seconds = max_lifetime_seconds;
+        meta.expires_at_ms =
+            max_lifetime_seconds.map(|seconds| deadline_from_seconds(now_ms, seconds));
+    }
+    if let Some(lease_seconds) = request.lease_seconds {
+        meta.lease_seconds = lease_seconds;
+        meta.lease_expires_at_ms =
+            lease_seconds.map(|seconds| deadline_from_seconds(now_ms, u64::from(seconds)));
+    }
+    if let Some(delete_on_expiry) = request.delete_on_expiry {
+        meta.delete_on_expiry = delete_on_expiry;
     }
 }
 

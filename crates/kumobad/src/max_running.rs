@@ -362,7 +362,7 @@ pub fn effective_cpus(available: u64, cgroup_cpus: Option<u64>) -> HostCpus {
 verus! {
 
 const MIB: u64 = 1024 * 1024;
-pub const MAX_RUNNING_LIMIT: usize = 1024;
+pub const MAX_RUNNING_LIMIT: usize = 8192;
 
 pub fn auto_limit(
     host_memory_mib: u64,
@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn refuses_a_limit_that_is_neither_a_count_nor_auto() {
-        for value in ["abc", "0", "-1", "2.5", "1025", "four"] {
+        for value in ["abc", "0", "-1", "2.5", "8193", "four"] {
             let error =
                 resolve(env(&[("KUMOBAD_MAX_RUNNING", value)]), no_memory, no_cpus).unwrap_err();
             assert!(error.contains("KUMOBAD_MAX_RUNNING"), "{value}: {error}");

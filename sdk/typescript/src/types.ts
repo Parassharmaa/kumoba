@@ -78,6 +78,16 @@ export type SandboxInfo = {
   /** Idle minutes before hibernation. A positive value takes precedence over auto-stop. */
   autoHibernateMinutes?: number;
   autoDeleteMinutes: number | null;
+  /** Hard wall-clock lifetime in seconds from creation/claim, if set. */
+  maxLifetimeSeconds?: number;
+  /** Renewable lease duration in seconds, if set. */
+  leaseSeconds?: number;
+  /** True when TTL or lease expiry also deletes the sandbox immediately. */
+  deleteOnExpiry?: boolean;
+  /** Wall-clock deadline when the sandbox will be unconditionally reaped, if set. */
+  expiresAt?: Date;
+  /** Current renewable lease deadline, if set. */
+  leaseExpiresAt?: Date;
   network: Network;
   /** Ordered per-sandbox egress proxy routes, if configured (passwords are never returned). */
   egressRoutes?: EgressRouteInfo[];
@@ -141,6 +151,12 @@ export type CreateOptions = CallOptions & {
   autoHibernateMinutes?: number;
   /** Minutes a stopped sandbox is kept before kumobad deletes it. `null` keeps it forever. */
   autoDeleteMinutes?: number | null;
+  /** Hard wall-clock lifetime in seconds; unconditionally reaps even with active operations or previews. */
+  maxLifetimeSeconds?: number;
+  /** Renewable lease duration in seconds; renew via `renewLeases()` or the sandbox is reaped on expiry. */
+  leaseSeconds?: number;
+  /** Delete the sandbox immediately when `maxLifetimeSeconds` or `leaseSeconds` expires. */
+  deleteOnExpiry?: boolean;
   network?: NetworkOption;
   /** Ordered per-sandbox upstream proxy routes (first match wins). */
   egressRoutes?: EgressRouteInput[];
@@ -293,6 +309,12 @@ export type UpdateOptions = CallOptions & {
   autoHibernateMinutes?: number;
   /** Minutes to retain the stopped sandbox, including saved memory. Pass null to clear the timer. */
   autoDeleteMinutes?: number | null;
+  /** Set or clear hard wall-clock lifetime in seconds from now. Pass null to clear or omit to keep it. */
+  maxLifetimeSeconds?: number | null;
+  /** Set or clear renewable lease duration in seconds from now. Pass null to clear or omit to keep it. */
+  leaseSeconds?: number | null;
+  /** Set whether TTL or lease expiry also deletes the sandbox immediately. */
+  deleteOnExpiry?: boolean;
   /**
    * New network policy. On a started sandbox it applies at once, whatever mode it started with:
    * new connections follow it and open connections it no longer allows are closed.
@@ -460,13 +482,21 @@ export type AccessEntry = {
  * those come through as plain strings.
  */
 export type StopReason =
-  "api" | "auto_stop" | "guest_exit" | "crash" | "shutdown" | "hibernated" | (string & {});
+  | "api"
+  | "auto_stop"
+  | "guest_exit"
+  | "crash"
+  | "shutdown"
+  | "hibernated"
+  | "max_lifetime"
+  | "lease_expired"
+  | (string & {});
 
 /**
  * Why kumobad deleted a sandbox by itself. Newer daemons may report values this SDK does
  * not know yet; those come through as plain strings.
  */
-export type DeleteReason = "disk_pressure" | (string & {});
+export type DeleteReason = "disk_pressure" | "max_lifetime" | "lease_expired" | (string & {});
 
 /** Why kumobad resumed a paused or hibernated sandbox. */
 export type ResumeReason = "preview" | (string & {});
@@ -593,4 +623,144 @@ export type AccessLogPage = FleetLogStatus & {
   /** The time window used, including any defaults. */
   since: Date;
   until: Date;
+};
+
+export type RenewLeasesOptions = CallOptions & {
+  ids: readonly string[];
+  leaseSeconds?: number;
+};
+
+export type RenewedLease = {
+  id: string;
+  leaseExpiresAt: Date;
+};
+
+export type LeaseFailure = {
+  id: string;
+  status: number;
+  error: string;
+  message: string;
+};
+
+export type RenewLeasesResult = {
+  renewed: RenewedLease[];
+  failed: LeaseFailure[];
+};
+
+export type BatchAction = "create" | "start" | "stop" | "hibernate" | "pause" | "resume" | "delete";
+
+export type BatchCreateItem = {
+  labels?: Record<string, string>;
+  maxLifetimeSeconds?: number;
+  leaseSeconds?: number;
+  deleteOnExpiry?: boolean;
+  placement?: Record<string, string>;
+};
+
+export type BatchCreateOptions = CallOptions &
+  Omit<CreateOptions, "start"> & {
+    count?: number;
+    items?: BatchCreateItem[];
+    start?: boolean;
+    placement?: Record<string, string>;
+  };
+
+export type BatchActionOptions = CallOptions & {
+  ids: readonly string[];
+  ifIdleForMs?: number;
+};
+
+export type BatchFailure = {
+  index?: number | undefined;
+  id?: string | undefined;
+  status: number;
+  error: string;
+  message: string;
+};
+
+export type BatchDeleteResult = {
+  deleted: string[];
+  failed: BatchFailure[];
+};
+
+export type BulkDeleteOptions = CallOptions & {
+  labels: Record<string, string>;
+  dryRun?: boolean;
+};
+
+export type BulkDeleteResult = {
+  deleted: string[];
+  failed: BatchFailure[];
+  dryRun: boolean;
+  unavailableHosts?: string[] | undefined;
+};
+
+export type WarmState = "running" | "paused";
+
+export type CreatePoolOptions = CallOptions & {
+  name: string;
+  image?: string;
+  cpu?: number;
+  memoryMib?: number;
+  network?: NetworkOption;
+  egressRoutes?: EgressRouteInput[];
+  labels?: Record<string, string>;
+  autoStopMinutes?: number;
+  autoHibernateMinutes?: number;
+  autoDeleteMinutes?: number | null;
+  maxLifetimeSeconds?: number;
+  leaseSeconds?: number;
+  deleteOnExpiry?: boolean;
+  minWarm: number;
+  maxWarm?: number;
+  warmState?: WarmState;
+  placement?: Record<string, string>;
+};
+
+export type PoolHostStatus = {
+  hostId: string;
+  minWarm: number;
+  maxWarm: number;
+  ready: number;
+  warming: number;
+};
+
+export type PoolStatus = {
+  name: string;
+  image: string;
+  cpu: number;
+  memoryMib: number;
+  network: Network;
+  egressRoutes?: EgressRouteInfo[] | undefined;
+  labels: Record<string, string>;
+  autoStopMinutes: number;
+  autoHibernateMinutes?: number | undefined;
+  autoDeleteMinutes: number | null;
+  maxLifetimeSeconds?: number | undefined;
+  leaseSeconds?: number | undefined;
+  deleteOnExpiry?: boolean | undefined;
+  minWarm: number;
+  maxWarm: number;
+  warmState: WarmState;
+  ready: number;
+  warming: number;
+  hosts?: PoolHostStatus[] | undefined;
+};
+
+export type ClaimPoolOptions = CallOptions & {
+  labels?: Record<string, string>;
+  maxLifetimeSeconds?: number;
+  leaseSeconds?: number;
+  deleteOnExpiry?: boolean;
+  autoStopMinutes?: number;
+  autoDeleteMinutes?: number;
+  fallbackCreate?: boolean;
+  waitMs?: number;
+  user?: string;
+};
+
+export type PoolDeleted = {
+  deleted: boolean;
+  name: string;
+  removedWarm: number;
 };

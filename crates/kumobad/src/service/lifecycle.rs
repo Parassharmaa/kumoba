@@ -1,6 +1,7 @@
 use super::{
     ApiError, ApiResult, Entry, OperationGuard, SHUTDOWN_DEADLINE, SHUTDOWN_PARALLEL,
-    SHUTDOWN_STOP, Service, Stale, idle_for, log, log_error, network_policy, now_ms, settled_since,
+    SHUTDOWN_STOP, Service, Stale, deadline_from_seconds, idle_for, log, log_error, network_policy,
+    now_ms, settled_since,
 };
 use crate::{
     events::{DeleteReason, Event, EventKind, ResumeReason, StopReason},
@@ -30,6 +31,13 @@ impl Service {
             let id = sandbox.id().to_string();
             return Err(self.abandon(sandbox, &id, error.into()).await);
         }
+        let created_at_ms = now_ms();
+        let expires_at_ms = request
+            .max_lifetime_seconds
+            .map(|seconds| deadline_from_seconds(created_at_ms, seconds));
+        let lease_expires_at_ms = request
+            .lease_seconds
+            .map(|seconds| deadline_from_seconds(created_at_ms, u64::from(seconds)));
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: request.image,
@@ -39,9 +47,14 @@ impl Service {
             auto_stop_minutes: request.auto_stop_minutes,
             auto_hibernate_minutes: request.auto_hibernate_minutes,
             auto_delete_minutes: request.auto_delete_minutes,
+            max_lifetime_seconds: request.max_lifetime_seconds,
+            lease_seconds: request.lease_seconds,
+            delete_on_expiry: request.delete_on_expiry,
+            expires_at_ms,
+            lease_expires_at_ms,
             network: request.network,
             egress_routes,
-            created_at_ms: now_ms(),
+            created_at_ms,
             started_at_ms: None,
             stopped_at_ms: None,
             ephemeral,
@@ -157,6 +170,11 @@ impl Service {
             auto_stop_minutes: archived.auto_stop_minutes,
             auto_hibernate_minutes: archived.auto_hibernate_minutes,
             auto_delete_minutes: archived.auto_delete_minutes,
+            max_lifetime_seconds: archived.max_lifetime_seconds,
+            lease_seconds: archived.lease_seconds,
+            delete_on_expiry: archived.delete_on_expiry,
+            expires_at_ms: None,
+            lease_expires_at_ms: None,
             network: archived.network,
             egress_routes: archived.egress_routes,
             created_at_ms: archived.created_at_ms.unwrap_or(now).min(now),
@@ -409,6 +427,13 @@ impl Service {
         let mut summaries = Vec::with_capacity(children.len());
         let mut children = children.into_iter();
         while let Some(child) = children.next() {
+            let created_at_ms = now_ms();
+            let expires_at_ms = parent
+                .max_lifetime_seconds
+                .map(|seconds| deadline_from_seconds(created_at_ms, seconds));
+            let lease_expires_at_ms = parent
+                .lease_seconds
+                .map(|seconds| deadline_from_seconds(created_at_ms, u64::from(seconds)));
             let meta = Meta {
                 id: child.id().to_string(),
                 image: parent.image.clone(),
@@ -418,9 +443,14 @@ impl Service {
                 auto_stop_minutes: parent.auto_stop_minutes,
                 auto_hibernate_minutes: parent.auto_hibernate_minutes,
                 auto_delete_minutes: parent.auto_delete_minutes,
+                max_lifetime_seconds: parent.max_lifetime_seconds,
+                lease_seconds: parent.lease_seconds,
+                delete_on_expiry: parent.delete_on_expiry,
+                expires_at_ms,
+                lease_expires_at_ms,
                 network: parent.network.clone(),
                 egress_routes: parent.egress_routes.clone(),
-                created_at_ms: now_ms(),
+                created_at_ms,
                 started_at_ms: None,
                 stopped_at_ms: None,
                 ephemeral: false,
@@ -676,6 +706,7 @@ impl Service {
 
     pub async fn stop_all_within(self: &Arc<Self>, deadline: Duration) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.pools().shutdown();
         let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
         for entry in &entries {
             entry.intend_unless_set(StopReason::Shutdown);

@@ -1,3 +1,5 @@
+use super::reap_policy::{DeadlinePolicy, ReapState, compute_deadline_ms, decide_reap};
+pub use super::reap_policy::{EntrySnapshot, ExpiryCause, ReapAction, idle_for};
 use super::{ApiError, ApiResult, Drain, state_name};
 use crate::{
     events::StopReason,
@@ -343,6 +345,9 @@ pub struct Entry {
     pub sandbox: Arc<Mutex<Sandbox>>,
     pub(super) activity_ms: AtomicU64,
     pub(super) stopped_at_ms: AtomicU64,
+    pub(super) expires_at_ms: AtomicU64,
+    pub(super) lease_expires_at_ms: AtomicU64,
+    pub(super) delete_on_expiry: AtomicBool,
     pub(super) operations: AtomicUsize,
     pub(super) previews: AtomicUsize,
     pub(super) active_counters: Arc<ActiveCounters>,
@@ -381,47 +386,30 @@ fn decode_route_credentials(raw: u8) -> Option<kumoba::RouteCredentialsStatus> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EntrySnapshot {
-    pub activity_ms: u64,
-    pub stopped_at_ms: u64,
-    pub operations: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReapAction {
-    Stop,
-    Hibernate,
-    Delete,
-}
-
 pub fn reap_action(
     state: State,
     meta: &Meta,
     snapshot: EntrySnapshot,
     now_ms: u64,
 ) -> Option<ReapAction> {
-    let minutes = |value: u32| u64::from(value) * 60_000;
-    if snapshot.operations > 0 {
-        return None;
-    }
-    match state {
-        State::Running if meta.auto_hibernate_minutes > 0 => {
-            idle_for(snapshot, now_ms, minutes(meta.auto_hibernate_minutes))
-                .then_some(ReapAction::Hibernate)
-        }
-        State::Running => (meta.auto_stop_minutes > 0
-            && idle_for(snapshot, now_ms, minutes(meta.auto_stop_minutes)))
-        .then_some(ReapAction::Stop),
-        State::Stopped => meta
-            .auto_delete_minutes
-            .filter(|delete_after| {
-                snapshot.stopped_at_ms > 0
-                    && now_ms.saturating_sub(snapshot.stopped_at_ms) >= minutes(*delete_after)
-            })
-            .map(|_| ReapAction::Delete),
-        State::Deleted => None,
-    }
+    let reap_state = match state {
+        State::Running => ReapState::Running,
+        State::Stopped => ReapState::Stopped,
+        State::Deleted => ReapState::Deleted,
+    };
+    let policy = DeadlinePolicy {
+        auto_stop_minutes: meta.auto_stop_minutes,
+        auto_hibernate_minutes: meta.auto_hibernate_minutes,
+        auto_delete_minutes: meta.auto_delete_minutes,
+        expires_at_ms: meta.expires_at_ms,
+        lease_expires_at_ms: meta.lease_expires_at_ms,
+        delete_on_expiry: meta.delete_on_expiry,
+    };
+    decide_reap(reap_state, policy, snapshot, now_ms)
+}
+
+pub fn deadline_from_seconds(now_ms: u64, seconds: u64) -> u64 {
+    compute_deadline_ms(now_ms, seconds)
 }
 
 pub struct OperationGuard {
@@ -451,10 +439,6 @@ impl Drop for OperationGuard {
             .operations
             .fetch_sub(1, Ordering::SeqCst);
     }
-}
-
-pub fn idle_for(snapshot: EntrySnapshot, now_ms: u64, idle_ms: u64) -> bool {
-    snapshot.operations == 0 && now_ms.saturating_sub(snapshot.activity_ms) >= idle_ms
 }
 
 pub(super) fn listed_idle(summary: &Summary, now_ms: u64, idle_ms: u64) -> bool {
@@ -509,6 +493,9 @@ impl Entry {
         let stopped_disk_bytes = AtomicU64::new(stopped_disk_bytes);
         let id = meta.id.clone();
         let created_at_ms = meta.created_at_ms;
+        let expires_at_ms = meta.expires_at_ms.unwrap_or(0);
+        let lease_expires_at_ms = meta.lease_expires_at_ms.unwrap_or(0);
+        let delete_on_expiry = meta.delete_on_expiry;
         Arc::new(Self {
             id,
             created_at_ms,
@@ -519,6 +506,9 @@ impl Entry {
             sandbox: Arc::new(Mutex::new(sandbox)),
             activity_ms: AtomicU64::new(now_ms()),
             stopped_at_ms: AtomicU64::new(stopped_at_ms),
+            expires_at_ms: AtomicU64::new(expires_at_ms),
+            lease_expires_at_ms: AtomicU64::new(lease_expires_at_ms),
+            delete_on_expiry: AtomicBool::new(delete_on_expiry),
             operations: AtomicUsize::new(0),
             previews: AtomicUsize::new(0),
             active_counters,
@@ -666,6 +656,29 @@ impl Entry {
 
     pub fn meta(&self) -> Meta {
         self.meta.lock().expect("meta lock").clone()
+    }
+
+    pub(super) fn sync_deadlines(&self, meta: &Meta) {
+        self.expires_at_ms
+            .store(meta.expires_at_ms.unwrap_or(0), Ordering::SeqCst);
+        self.lease_expires_at_ms
+            .store(meta.lease_expires_at_ms.unwrap_or(0), Ordering::SeqCst);
+        self.delete_on_expiry
+            .store(meta.delete_on_expiry, Ordering::SeqCst);
+    }
+
+    pub(super) fn has_hard_deadline(&self) -> bool {
+        self.expires_at_ms.load(Ordering::SeqCst) > 0
+            || self.lease_expires_at_ms.load(Ordering::SeqCst) > 0
+    }
+
+    pub(super) fn hard_deadline_due(&self, now_ms: u64) -> bool {
+        let exp = self.expires_at_ms.load(Ordering::SeqCst);
+        if exp > 0 && now_ms >= exp {
+            return true;
+        }
+        let lease = self.lease_expires_at_ms.load(Ordering::SeqCst);
+        lease > 0 && now_ms >= lease
     }
 }
 

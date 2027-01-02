@@ -36,12 +36,16 @@ pub enum StopReason {
     Crash,
     Shutdown,
     Hibernated,
+    MaxLifetime,
+    LeaseExpired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeleteReason {
     DiskPressure,
+    MaxLifetime,
+    LeaseExpired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,8 +147,23 @@ impl Event {
     }
 
     pub fn stop_reason(&self) -> Option<StopReason> {
+        if self.kind != EventKind::Stopped {
+            return None;
+        }
         match self.reason {
             Some(Reason::Stop(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub fn delete_reason(&self) -> Option<DeleteReason> {
+        if self.kind != EventKind::Deleted {
+            return None;
+        }
+        match self.reason {
+            Some(Reason::Delete(reason)) => Some(reason),
+            Some(Reason::Stop(StopReason::MaxLifetime)) => Some(DeleteReason::MaxLifetime),
+            Some(Reason::Stop(StopReason::LeaseExpired)) => Some(DeleteReason::LeaseExpired),
             _ => None,
         }
     }

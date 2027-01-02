@@ -128,6 +128,23 @@ pub struct CreateRequest {
     #[schemars(description = "Delete this many minutes after stopping")]
     pub auto_delete_minutes: Option<u32>,
     #[serde(default)]
+    #[schemars(
+        description = "Hard wall-clock lifetime in seconds from creation; unconditionally reaps even with active operations or open previews",
+        range(min = 1)
+    )]
+    pub max_lifetime_seconds: Option<u64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Renewable lease duration in seconds; renew via POST /v1/sandboxes/renew-leases or the sandbox is unconditionally reaped on expiry",
+        range(min = 1)
+    )]
+    pub lease_seconds: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Delete the sandbox immediately when maxLifetimeSeconds or leaseSeconds expires"
+    )]
+    pub delete_on_expiry: bool,
+    #[serde(default)]
     #[schemars(description = "Outbound network policy")]
     pub network: NetworkSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -209,6 +226,33 @@ pub struct UpdateRequest {
     pub auto_delete_minutes: Option<Option<u32>>,
     #[serde(
         default,
+        deserialize_with = "optional_u64_patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        description = "Set or clear hard wall-clock lifetime in seconds from now. Pass null to clear or omit to keep it",
+        range(min = 1)
+    )]
+    #[allow(clippy::option_option)] // PATCH tri-state: omitted vs explicit null vs value
+    pub max_lifetime_seconds: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "delete_timer",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        description = "Set or clear renewable lease duration in seconds from now. Pass null to clear or omit to keep it",
+        range(min = 1)
+    )]
+    #[allow(clippy::option_option)] // PATCH tri-state: omitted vs explicit null vs value
+    pub lease_seconds: Option<Option<u32>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set whether maxLifetimeSeconds or leaseSeconds expiry also deletes the sandbox immediately"
+    )]
+    pub delete_on_expiry: Option<bool>,
+    #[serde(
+        default,
         deserialize_with = "egress_routes_patch",
         skip_serializing_if = "Option::is_none"
     )]
@@ -228,6 +272,13 @@ fn delete_timer<'de, D: serde::Deserializer<'de>>(
 }
 
 #[allow(clippy::option_option)]
+fn optional_u64_patch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
+
+#[allow(clippy::option_option)]
 fn egress_routes_patch<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<Vec<EgressRouteSpec>>>, D::Error> {
@@ -243,7 +294,7 @@ pub struct Updated {
 impl Serialize for Updated {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("Updated", 24)?;
+        let mut state = serializer.serialize_struct("Updated", 29)?;
         serialize_summary_fields(&self.summary, &mut state)?;
         if let Some(dropped_secrets) = &self.dropped_secrets {
             state.serialize_field("droppedSecrets", dropped_secrets)?;
@@ -264,6 +315,16 @@ pub struct Meta {
     #[serde(default)]
     pub auto_hibernate_minutes: u32,
     pub auto_delete_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_on_expiry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<u64>,
     pub network: NetworkSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_routes: Vec<kumoba::EgressRouteMeta>,
@@ -304,6 +365,12 @@ pub struct Archived {
     pub auto_hibernate_minutes: u32,
     #[serde(default)]
     pub auto_delete_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_on_expiry: bool,
     #[serde(default)]
     pub network: NetworkSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -329,6 +396,9 @@ impl Archived {
             auto_stop_minutes: meta.auto_stop_minutes,
             auto_hibernate_minutes: meta.auto_hibernate_minutes,
             auto_delete_minutes: meta.auto_delete_minutes,
+            max_lifetime_seconds: meta.max_lifetime_seconds,
+            lease_seconds: meta.lease_seconds,
+            delete_on_expiry: meta.delete_on_expiry,
             network: meta.network.clone(),
             egress_routes: meta.egress_routes.clone(),
             created_at_ms: Some(meta.created_at_ms),
@@ -367,6 +437,21 @@ fn serialize_summary_fields<S: serde::ser::SerializeStruct>(
     state.serialize_field("autoStopMinutes", &meta.auto_stop_minutes)?;
     state.serialize_field("autoHibernateMinutes", &meta.auto_hibernate_minutes)?;
     state.serialize_field("autoDeleteMinutes", &meta.auto_delete_minutes)?;
+    if let Some(max_lifetime_seconds) = &meta.max_lifetime_seconds {
+        state.serialize_field("maxLifetimeSeconds", max_lifetime_seconds)?;
+    }
+    if let Some(lease_seconds) = &meta.lease_seconds {
+        state.serialize_field("leaseSeconds", lease_seconds)?;
+    }
+    if meta.delete_on_expiry {
+        state.serialize_field("deleteOnExpiry", &meta.delete_on_expiry)?;
+    }
+    if let Some(expires_at_ms) = &meta.expires_at_ms {
+        state.serialize_field("expiresAtMs", expires_at_ms)?;
+    }
+    if let Some(lease_expires_at_ms) = &meta.lease_expires_at_ms {
+        state.serialize_field("leaseExpiresAtMs", lease_expires_at_ms)?;
+    }
     state.serialize_field("network", &meta.network)?;
     if !meta.egress_routes.is_empty() {
         state.serialize_field("egressRoutes", &meta.egress_routes)?;
@@ -412,7 +497,7 @@ fn serialize_summary_fields<S: serde::ser::SerializeStruct>(
 impl Serialize for Summary {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("Summary", 23)?;
+        let mut state = serializer.serialize_struct("Summary", 28)?;
         serialize_summary_fields(self, &mut state)?;
         state.end()
     }
@@ -505,6 +590,9 @@ impl RunRequest {
                 auto_stop_minutes: 0,
                 auto_hibernate_minutes: 0,
                 auto_delete_minutes: None,
+                max_lifetime_seconds: None,
+                lease_seconds: None,
+                delete_on_expiry: false,
                 network: self.network,
                 egress_routes: self.egress_routes,
                 start: true,
@@ -782,6 +870,414 @@ pub struct KeyRequest {
 
 pub const DESKTOP_USER: &str = "Guest user to act as (default: the user who started the desktop)";
 
+pub const MAX_BATCH_SIZE: usize = 256;
+pub const MAX_RENEW_LEASES: usize = 1024;
+pub const MAX_POOL_WARM: usize = 256;
+pub const MAX_POOL_NAME: usize = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenewLeasesRequest {
+    #[schemars(description = "Sandbox IDs whose leases to renew (1 to 1024)")]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "New lease duration in seconds from now; omits to reuse each sandbox's configured leaseSeconds",
+        range(min = 1)
+    )]
+    pub lease_seconds: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenewedLease {
+    pub id: String,
+    pub lease_expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseFailure {
+    pub id: String,
+    pub status: u16,
+    pub error: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenewLeasesResponse {
+    pub renewed: Vec<RenewedLease>,
+    pub failed: Vec<LeaseFailure>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchAction {
+    Create,
+    Start,
+    Stop,
+    Hibernate,
+    Pause,
+    Resume,
+    Delete,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BatchCreateItem {
+    #[serde(default)]
+    #[schemars(
+        description = "Per-sandbox labels merged on top of the batch's shared labels",
+        extend("propertyNames" = {"pattern": "^[^:]+$"})
+    )]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Override maxLifetimeSeconds for this sandbox",
+        range(min = 1)
+    )]
+    pub max_lifetime_seconds: Option<u64>,
+    #[serde(default)]
+    #[schemars(description = "Override leaseSeconds for this sandbox", range(min = 1))]
+    pub lease_seconds: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Override deleteOnExpiry for this sandbox")]
+    pub delete_on_expiry: Option<bool>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[schemars(description = "Override fleet placement labels for this sandbox")]
+    pub placement: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BatchRequest {
+    #[schemars(description = "Lifecycle action to run across sandboxes")]
+    pub action: BatchAction,
+    #[serde(default)]
+    #[schemars(
+        description = "Sandbox IDs for start, stop, hibernate, pause, resume, or delete (up to 256)"
+    )]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Number of sandboxes to create (1 to 256); defaults to items.len() when items is given",
+        range(min = 1, max = 256)
+    )]
+    pub count: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Optional per-sandbox overrides for batch create")]
+    pub items: Vec<BatchCreateItem>,
+    #[serde(default)]
+    #[schemars(description = "Image name for batch create (default: \"default\")")]
+    pub image: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Shared labels applied to every created sandbox",
+        extend("propertyNames" = {"pattern": "^[^:]+$"})
+    )]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    #[schemars(description = "Virtual CPUs for batch create (default: 2)")]
+    pub cpu: Option<u8>,
+    #[serde(default)]
+    #[schemars(description = "Memory in MiB for batch create (default: 4096)")]
+    pub memory_mib: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Idle auto-stop minutes for batch create (default: 0)")]
+    pub auto_stop_minutes: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Idle auto-hibernate minutes for batch create (default: 0)")]
+    pub auto_hibernate_minutes: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Auto-delete minutes after stop for batch create")]
+    pub auto_delete_minutes: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Hard wall-clock lifetime in seconds for batch create",
+        range(min = 1)
+    )]
+    pub max_lifetime_seconds: Option<u64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Renewable lease duration in seconds for batch create",
+        range(min = 1)
+    )]
+    pub lease_seconds: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Delete created sandboxes immediately on TTL or lease expiry")]
+    pub delete_on_expiry: bool,
+    #[serde(default)]
+    #[schemars(description = "Outbound network policy for batch create")]
+    pub network: Option<NetworkSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(description = "Optional per-sandbox upstream proxy routes for batch create")]
+    pub egress_routes: Vec<EgressRouteSpec>,
+    #[serde(default)]
+    #[schemars(description = "Boot created sandboxes right away")]
+    pub start: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "With start, wait up to this many milliseconds per sandbox for a running slot",
+        range(max = 600_000)
+    )]
+    pub wait_ms: u64,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[schemars(description = "Fleet placement labels for batch create")]
+    pub placement: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    #[schemars(
+        description = "With stop or hibernate, act only on sandboxes idle at least this many milliseconds"
+    )]
+    pub if_idle_for_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSuccess {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<Summary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchFailure {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub status: u16,
+    pub error: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchResponse {
+    pub action: BatchAction,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sandboxes: Vec<Summary>,
+    pub succeeded: Vec<BatchSuccess>,
+    pub failed: Vec<BatchFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkDeleteResponse {
+    pub deleted: Vec<String>,
+    pub failed: Vec<BatchFailure>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WarmState {
+    #[default]
+    Running,
+    Paused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreatePoolRequest {
+    #[schemars(description = "Unique pool name (1 to 64 ASCII letters, digits, '-' or '_')")]
+    pub name: String,
+    #[serde(default = "default_image")]
+    #[schemars(description = "Image to pre-boot, one of the names `images` lists")]
+    pub image: String,
+    #[serde(default = "default_cpu")]
+    #[schemars(description = "Virtual CPUs")]
+    pub cpu: u8,
+    #[serde(default = "default_memory")]
+    #[schemars(description = "Memory in MiB")]
+    pub memory_mib: u32,
+    #[serde(default)]
+    #[schemars(description = "Outbound network policy")]
+    pub network: NetworkSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(description = "Optional ordered per-sandbox upstream proxy routes")]
+    pub egress_routes: Vec<EgressRouteSpec>,
+    #[serde(default)]
+    #[schemars(
+        description = "Base labels attached to sandboxes in this pool",
+        extend("propertyNames" = {"pattern": "^[^:]+$"})
+    )]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    #[schemars(description = "Idle auto-stop minutes applied once a sandbox is claimed")]
+    pub auto_stop_minutes: u32,
+    #[serde(default)]
+    #[schemars(description = "Idle auto-hibernate minutes applied once a sandbox is claimed")]
+    pub auto_hibernate_minutes: u32,
+    #[serde(default)]
+    #[schemars(description = "Auto-delete minutes after stop applied once a sandbox is claimed")]
+    pub auto_delete_minutes: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Hard wall-clock lifetime in seconds started when a sandbox is claimed",
+        range(min = 1)
+    )]
+    pub max_lifetime_seconds: Option<u64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Renewable lease duration in seconds started when a sandbox is claimed",
+        range(min = 1)
+    )]
+    pub lease_seconds: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Delete claimed sandboxes immediately on TTL or lease expiry")]
+    pub delete_on_expiry: bool,
+    #[schemars(
+        description = "Target number of pre-booted warm sandboxes to keep ready (0 to 256)",
+        range(max = 256)
+    )]
+    pub min_warm: usize,
+    #[serde(default)]
+    #[schemars(
+        description = "Maximum warm sandboxes to keep ready (defaults to minWarm)",
+        range(max = 256)
+    )]
+    pub max_warm: Option<usize>,
+    #[serde(default)]
+    #[schemars(
+        description = "State of warm sandboxes while waiting to be claimed: running or paused"
+    )]
+    pub warm_state: WarmState,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[schemars(description = "Fleet placement labels for pool hosts")]
+    pub placement: serde_json::Map<String, serde_json::Value>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClaimPoolRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Per-episode labels merged on top of the pool's base labels",
+        extend("propertyNames" = {"pattern": "^[^:]+$"})
+    )]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Override maxLifetimeSeconds for the claimed sandbox",
+        range(min = 1)
+    )]
+    pub max_lifetime_seconds: Option<u64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Override leaseSeconds for the claimed sandbox",
+        range(min = 1)
+    )]
+    pub lease_seconds: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Override deleteOnExpiry for the claimed sandbox")]
+    pub delete_on_expiry: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Override autoStopMinutes for the claimed sandbox")]
+    pub auto_stop_minutes: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "Override autoDeleteMinutes for the claimed sandbox")]
+    pub auto_delete_minutes: Option<u32>,
+    #[serde(default = "default_true")]
+    #[schemars(
+        description = "Create and boot a sandbox on demand if no warm slot is ready (default true)"
+    )]
+    pub fallback_create: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Wait up to this many milliseconds for a warming slot before falling back or failing",
+        range(max = 600_000)
+    )]
+    pub wait_ms: u64,
+}
+
+impl Default for ClaimPoolRequest {
+    fn default() -> Self {
+        Self {
+            labels: BTreeMap::new(),
+            max_lifetime_seconds: None,
+            lease_seconds: None,
+            delete_on_expiry: None,
+            auto_stop_minutes: None,
+            auto_delete_minutes: None,
+            fallback_create: true,
+            wait_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolStatus {
+    pub name: String,
+    pub image: String,
+    pub cpu: u8,
+    pub memory_mib: u32,
+    pub network: NetworkSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_routes: Vec<kumoba::EgressRouteMeta>,
+    pub labels: BTreeMap<String, String>,
+    pub auto_stop_minutes: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub auto_hibernate_minutes: u32,
+    pub auto_delete_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_on_expiry: bool,
+    pub min_warm: usize,
+    pub max_warm: usize,
+    pub warm_state: WarmState,
+    pub ready: usize,
+    pub warming: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimedSandbox {
+    pub summary: Summary,
+    pub pool: String,
+    pub warm: bool,
+}
+
+impl Serialize for ClaimedSandbox {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ClaimedSandbox", 30)?;
+        serialize_summary_fields(&self.summary, &mut state)?;
+        state.serialize_field("pool", &self.pool)?;
+        state.serialize_field("warm", &self.warm)?;
+        state.end()
+    }
+}
+
+pub fn check_pool_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_POOL_NAME {
+        return Err(format!(
+            "pool name {name:?} must be 1 to {MAX_POOL_NAME} characters"
+        ));
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(format!(
+            "pool name {name:?} may contain only ASCII letters, digits, `-` and `_`"
+        ));
+    }
+    Ok(())
+}
+
 pub fn labels_match(labels: &BTreeMap<String, String>, filter: &[(String, String)]) -> bool {
     filter
         .iter()
@@ -894,6 +1390,11 @@ mod tests {
             auto_stop_minutes: 15,
             auto_hibernate_minutes: 0,
             auto_delete_minutes: None,
+            max_lifetime_seconds: Some(300),
+            lease_seconds: Some(60),
+            delete_on_expiry: true,
+            expires_at_ms: Some(300_100),
+            lease_expires_at_ms: Some(60_100),
             network: NetworkSpec::default(),
             egress_routes: Vec::new(),
             created_at_ms: 100,
@@ -931,6 +1432,11 @@ mod tests {
         assert_eq!(summary_json["lastActivityAtMs"], 104);
         assert_eq!(summary_json["activeOperations"], 2);
         assert_eq!(summary_json["openPreviews"], 1);
+        assert_eq!(summary_json["maxLifetimeSeconds"], 300);
+        assert_eq!(summary_json["leaseSeconds"], 60);
+        assert_eq!(summary_json["deleteOnExpiry"], true);
+        assert_eq!(summary_json["expiresAtMs"], 300_100);
+        assert_eq!(summary_json["leaseExpiresAtMs"], 60_100);
 
         let updated = Updated {
             summary,

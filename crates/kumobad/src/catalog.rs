@@ -1,7 +1,8 @@
 use crate::model::{
-    ClickRequest, CreateRequest, DeleteSecretsRequest, DesktopRequest, DragRequest, ExecRequest,
-    ForkRequest, HoverRequest, KeyRequest, PreviewRequest, RunRequest, ScrollRequest,
-    SecretsRequest, ShellRequest, TypeRequest, UpdateRequest,
+    BatchRequest, ClaimPoolRequest, ClickRequest, CreatePoolRequest, CreateRequest,
+    DeleteSecretsRequest, DesktopRequest, DragRequest, ExecRequest, ForkRequest, HoverRequest,
+    KeyRequest, PreviewRequest, RenewLeasesRequest, RunRequest, ScrollRequest, SecretsRequest,
+    ShellRequest, TypeRequest, UpdateRequest,
 };
 use hyper::Method;
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -20,6 +21,14 @@ pub enum Operation {
     Events,
     Create,
     List,
+    Batch,
+    BulkDelete,
+    RenewLeases,
+    CreatePool,
+    ListPools,
+    GetPool,
+    DeletePool,
+    ClaimPool,
     Get,
     Update,
     Delete,
@@ -298,6 +307,113 @@ pub static SPECS: &[Spec] = &[
             ),
         ],
         input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::BulkDelete,
+        name: "bulk-delete",
+        summary: "Delete every sandbox matching the given label filters (at least one label filter is required)",
+        method: Method::DELETE,
+        path: "/v1/sandboxes",
+        query: &[
+            required(
+                "label",
+                Kind::LabelFilters,
+                "Delete sandboxes with this label, written key:value; repeat to require several",
+            ),
+            param(
+                "dryRun",
+                Kind::Boolean,
+                "List matching sandbox ids without deleting them",
+            ),
+        ],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::Batch,
+        name: "batch",
+        summary: "Run a lifecycle action (create, start, stop, hibernate, pause, resume, delete) across up to 256 sandboxes in one request",
+        method: Method::POST,
+        path: "/v1/sandboxes/batch",
+        query: &[],
+        input: Input::Json(body::<BatchRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::RenewLeases,
+        name: "renew-leases",
+        summary: "Extend leaseSeconds deadlines for one or more sandboxes",
+        method: Method::POST,
+        path: "/v1/sandboxes/renew-leases",
+        query: &[],
+        input: Input::Json(body::<RenewLeasesRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::CreatePool,
+        name: "pool-create",
+        summary: "Create or update a declarative warm sandbox pool",
+        method: Method::POST,
+        path: "/v1/pools",
+        query: &[],
+        input: Input::Json(body::<CreatePoolRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::ListPools,
+        name: "pool-list",
+        summary: "List declarative warm sandbox pools and their warm counts",
+        method: Method::GET,
+        path: "/v1/pools",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::GetPool,
+        name: "pool-get",
+        summary: "Show one warm sandbox pool and its ready/warming counts",
+        method: Method::GET,
+        path: "/v1/pools/{name}",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::DeletePool,
+        name: "pool-delete",
+        summary: "Delete a warm sandbox pool and tear down its unclaimed warm sandboxes",
+        method: Method::DELETE,
+        path: "/v1/pools/{name}",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::ClaimPool,
+        name: "pool-claim",
+        summary: "Atomically claim a ready warm sandbox from a pool, merging episode labels and deadlines",
+        method: Method::POST,
+        path: "/v1/pools/{name}/claim",
+        query: &[],
+        input: Input::Json(body::<ClaimPoolRequest>),
         output: Output::Json,
         rest: None,
         cli: PLAIN,
@@ -991,6 +1107,8 @@ fn describe(spec: &Spec) -> Value {
                 Kind::String,
                 if name == "tabId" {
                     "Chromium tab id"
+                } else if name == "name" {
+                    "Pool name"
                 } else {
                     "Sandbox id"
                 },
@@ -1106,13 +1224,20 @@ mod tests {
     #[test]
     fn every_template_resolves_to_its_own_operation() {
         for spec in SPECS {
-            let concrete = spec.path.replace("{id}", "sbx-1");
+            let concrete = spec
+                .path
+                .replace("{id}", "sbx-1")
+                .replace("{name}", "pool-1");
             let resolved = resolve(&spec.method, &concrete).expect(spec.name);
             assert_eq!(resolved.operation, spec.operation, "{}", spec.name);
-            assert_eq!(
-                resolved.id.as_deref(),
-                spec.path.contains("{id}").then_some("sbx-1")
-            );
+            let expected = if spec.path.contains("{id}") {
+                Some("sbx-1")
+            } else if spec.path.contains("{name}") {
+                Some("pool-1")
+            } else {
+                None
+            };
+            assert_eq!(resolved.id.as_deref(), expected);
         }
         assert!(resolve(&Method::GET, "/v1/sandboxes/a/b").is_none());
         assert!(resolve(&Method::POST, "/v1/images").is_none());

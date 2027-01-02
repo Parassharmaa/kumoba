@@ -485,7 +485,7 @@ impl Snapshot {
     }
 }
 
-pub const MAX_RUNNING_LIMIT: usize = 1024;
+pub const MAX_RUNNING_LIMIT: usize = 8192;
 pub(crate) const MACOS_VM_LIMIT: usize = 2;
 pub const MACHINE_FILES: [&str; 3] = ["root.raw", "aux.img", "machine.json"];
 
