@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "kumoba"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "kumoba-guest"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "base64",
  "kumoba-protocol",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "kumoba-protocol"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "kumoba-view"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "base64",
  "kumoba-protocol",
@@ -774,21 +774,21 @@ dependencies = [
 
 [[package]]
 name = "kumoba-view-codec"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "kumoba-view-wasm"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "kumoba-view-codec",
 ]
 
 [[package]]
 name = "kumoba-vmm"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "acpi_tables",
  "imago",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "kumobad"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "base64",
  "block2",

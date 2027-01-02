@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.29.0] - 2027-01-02
+
 ### Added
 
 - Persistent reusable VM checkpoints (`POST/GET /v1/checkpoints`, `GET/DELETE /v1/checkpoints/{id}`, `GET /v1/checkpoints/{id}/export`, transfer-authenticated `POST /v1/checkpoints/import`) with read-only (`0400`) backing disks and `MAP_PRIVATE`-shared memory snapshots consuming zero running slots when idle, booting new isolated sandboxes directly from checkpoints (`POST /v1/sandboxes` with `"checkpoint"`), crash-safe slot-preserving in-place episode resets (`POST /v1/sandboxes/{id}/reset`, `reset` events, `kumobad_reset_seconds` histogram), Verus-verified checkpoint reference-counting, delete-safety and reset slot-reuse soundness proofs, fleet checkpoint advertisement, name-collision protection and placement routing, CLI (`kumoba checkpoint ...`, `kumoba reset`), and TypeScript SDK support (#439).
@@ -645,7 +647,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/Parassharmaa/kumoba/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/Parassharmaa/kumoba/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/Parassharmaa/kumoba/compare/v0.26.1...v0.27.0
 [0.26.1]: https://github.com/Parassharmaa/kumoba/compare/v0.26.0...v0.26.1
