@@ -6,7 +6,7 @@ description: Upgrade kumoba with the installer while your sandboxes stay, drain 
 ## Before stopping the daemon
 
 > [!WARNING]
-> **Resume hibernated sandboxes with the current runtime and save work to disk first.** Upgrading from 0.21 to 0.22 changes the Linux memory snapshot format. An older local snapshot can fall back to booting from the existing disk. Unsaved edits, running processes and files in `tmpfs` are then lost. A host with zero running sandboxes can still have saved guests.
+> **Resume hibernated sandboxes with the current runtime and save work to disk first.** Upgrading from 0.21 to 0.22 changes the Linux memory snapshot format. An older local snapshot can fall back to booting from the existing disk. Unsaved edits, running processes and files in `tmpfs` are then lost. A host with zero running sandboxes can still have saved guests. Persistent checkpoints are also bound to the host worker binary and firmware hashes; after an upgrade that changes `kumoba-worker` or `libkrunfw`, existing checkpoints are refused (`400`) and should be re-captured from a fresh sandbox.
 
 1. Check each sandbox summary for `"hibernated": true`. A hibernated sandbox also reports `"state": "stopped"`.
 2. Resume each guest whose memory you need, one at a time if slots are limited. Use the original host and runtime. A strict drain blocks restores.

@@ -353,16 +353,25 @@ impl CheckpointStore {
                 if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
-                let _ = crate::runtime::recover_reset_intent(&entry.path());
-                let Ok(bytes) = fs::read(entry.path().join("manifest.json")) else {
-                    continue;
-                };
-                let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
-                    continue;
-                };
-                if let Some(cid) = manifest.checkpoint_id
+                let recovered = crate::runtime::recover_reset_intent(&entry.path());
+                if let Ok(bytes) = fs::read(entry.path().join("manifest.json"))
+                    && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
+                    && let Some(cid) = manifest.checkpoint_id
                     && let Some(ckpt) = store.entries.get_mut(&cid)
                     && ckpt.sandboxes.insert(manifest.id)
+                {
+                    let _ = ckpt.state.acquire_ref();
+                }
+                // If recovery failed (e.g. transient ENOSPC), also pin the pending intent's
+                // target checkpoint so it cannot be deleted before recovery succeeds later.
+                if recovered.is_err()
+                    && let Ok(bytes) =
+                        fs::read(entry.path().join(crate::runtime::RESET_INTENT_FILE))
+                    && let Ok(intent) =
+                        serde_json::from_slice::<crate::runtime::ResetIntent>(&bytes)
+                    && let Some(cid) = intent.next_manifest.checkpoint_id
+                    && let Some(ckpt) = store.entries.get_mut(&cid)
+                    && ckpt.sandboxes.insert(intent.next_manifest.id)
                 {
                     let _ = ckpt.state.acquire_ref();
                 }

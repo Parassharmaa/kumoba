@@ -921,7 +921,7 @@
       "inputSchema": {
         "properties": {
           "checkpoint": {
-            "description": "Checkpoint id or name to reset to; omit to reset to the sandbox's original checkpoint or base image",
+            "description": "Checkpoint id or name to reset to; omit to reset to the sandbox's current checkpoint or base image",
             "type": ["string", "null"]
           },
           "id": {

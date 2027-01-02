@@ -244,6 +244,11 @@ export type ExportCheckpointOptions = CallOptions & {
 export type ImportCheckpointOptions = CallOptions & {
   /** Under a fleet, import onto this host. */
   host?: string | undefined;
+  /**
+   * Private transfer token matching the target daemon's `KUMOBAD_TRANSFER_TOKEN_FILE`
+   * (sent as `kumoba-transfer-token` over a Unix socket or mutual TLS).
+   */
+  transferToken?: string | undefined;
 };
 
 export type ResetOptions = CallOptions & {

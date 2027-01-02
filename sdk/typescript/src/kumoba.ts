@@ -560,7 +560,7 @@ export class Kumoba {
   ): Promise<CheckpointInfo> {
     const body = archive instanceof Uint8Array ? [archive] : archive;
     const summary = await withDeadline(options, (signal) =>
-      this.api.importCheckpoint(body, options.host, signal)
+      this.api.importCheckpoint(body, options.host, options.transferToken, signal)
     );
     return toCheckpointInfo(summary);
   }

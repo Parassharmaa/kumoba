@@ -477,9 +477,29 @@ async function invoke(
   checkMissing(spec, parsed, sandbox);
   const { path, body } = prepare(spec, parsed);
   if (spec.output === "terminal") return runTerminal(io, http, path, body);
+  let extraHeaders: Record<string, string> | undefined;
+  if (spec.name === "checkpoint-import") {
+    const token =
+      io.env.KUMOBA_TRANSFER_TOKEN?.trim() ||
+      (() => {
+        const file = io.env.KUMOBA_TRANSFER_TOKEN_FILE || io.env.KUMOBAD_TRANSFER_TOKEN_FILE;
+        if (!file) return "";
+        try {
+          return readFileSync(file, "utf8").trim();
+        } catch (error) {
+          throw new Exit(
+            2,
+            "cli_error",
+            `cannot read transfer token file ${saidPath(file)}: ${(error as Error).message}`
+          );
+        }
+      })();
+    if (token) extraHeaders = { "kumoba-transfer-token": token };
+  }
   const response = await http.open({
     method: spec.method,
     path,
+    ...(extraHeaders === undefined ? {} : { headers: extraHeaders }),
     ...(spec.input === "json" ? { json: body } : {}),
     ...(spec.input === "bytes" ? { body: [parsed.bytes ?? Buffer.alloc(0)] } : {}),
   });

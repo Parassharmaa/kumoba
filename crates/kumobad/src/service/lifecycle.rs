@@ -449,7 +449,7 @@ impl Service {
                 imported_at_ms: None,
                 network_changed_at_ms: None,
                 forked_from: Some(id.to_string()),
-                checkpoint_id: None,
+                checkpoint_id: child.checkpoint_id().map(|cid| cid.to_string()),
             };
             if let Err(error) = self.persist_async(&meta).await {
                 for mut rest in children {

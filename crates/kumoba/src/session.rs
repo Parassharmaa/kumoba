@@ -65,6 +65,7 @@ pub struct Sandbox {
     inner: Arc<Inner>,
     directory: PathBuf,
     pub(crate) manifest: Manifest,
+    committed_manifest: Arc<std::sync::Mutex<Option<Manifest>>>,
     lock: File,
     phase: Phase,
     copying: Arc<AtomicBool>,
@@ -217,6 +218,7 @@ impl Sandbox {
             inner,
             directory,
             manifest,
+            committed_manifest: Arc::new(std::sync::Mutex::new(None)),
             bindings,
             routes: Arc::new(crate::RouteTable::default()),
             lock,
@@ -265,7 +267,55 @@ impl Sandbox {
     }
     #[must_use]
     pub fn checkpoint_id(&self) -> Option<crate::CheckpointId> {
+        if let Some(manifest) = self
+            .committed_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return manifest.checkpoint_id;
+        }
         self.manifest.checkpoint_id
+    }
+
+    fn sync_manifest(&mut self) {
+        if let Some(manifest) = self
+            .committed_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            self.manifest = manifest;
+        }
+    }
+
+    pub(crate) fn ensure_reset_settled(&mut self) -> Result<()> {
+        self.sync_manifest();
+        let intent_path = self.directory.join(crate::runtime::RESET_INTENT_FILE);
+        if !intent_path.try_exists()? {
+            return Ok(());
+        }
+        let intent: crate::runtime::ResetIntent =
+            serde_json::from_slice(&std::fs::read(&intent_path)?)?;
+        let old_ckpt_id = self.manifest.checkpoint_id;
+        let new_ckpt_id = intent.next_manifest.checkpoint_id;
+        if old_ckpt_id != new_ckpt_id
+            && let Some(cid) = new_ckpt_id
+        {
+            self.inner
+                .checkpoints
+                .register_sandbox(cid, self.manifest.id)?;
+        }
+        crate::runtime::recover_reset_intent(&self.directory)?;
+        self.manifest = intent.next_manifest;
+        if old_ckpt_id != new_ckpt_id
+            && let Some(old) = old_ckpt_id
+        {
+            self.inner
+                .checkpoints
+                .unregister_sandbox(old, self.manifest.id);
+        }
+        Ok(())
     }
     /// Returns the current lifecycle [`State`] of the sandbox, refreshing exit status if running.
     ///
@@ -353,7 +403,27 @@ impl Sandbox {
     }
     #[must_use]
     pub fn is_hibernated(&self) -> bool {
-        matches!(self.phase, Phase::Stopped) && self.manifest.memory.is_some()
+        if !matches!(self.phase, Phase::Stopped) {
+            return false;
+        }
+        if let Some(manifest) = self
+            .committed_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return manifest.memory.is_some();
+        }
+        let intent_path = self.directory.join(crate::runtime::RESET_INTENT_FILE);
+        if intent_path.try_exists().unwrap_or(false) {
+            return std::fs::read(&intent_path)
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<crate::runtime::ResetIntent>(&bytes).ok()
+                })
+                .is_some_and(|intent| intent.next_manifest.memory.is_some());
+        }
+        self.manifest.memory.is_some()
     }
     pub fn take_restore_error(&mut self) -> Option<String> {
         self.restore_error.take()
@@ -363,6 +433,9 @@ impl Sandbox {
         reservation: Option<Reservation>,
         expected: Option<&crate::transfer::Producer>,
     ) -> Result<()> {
+        // Finish any committed-but-unsettled reset before booting so old RAM
+        // can never be restored onto a replaced disk.
+        self.ensure_reset_settled()?;
         // Native saves need neither libkrun nor its preparation handshake.
         if self.manifest.version == crate::runtime::MACOS_SAVED {
             return self.restore_native(reservation).await;
@@ -1819,6 +1892,7 @@ impl Sandbox {
     /// or copying the disk fails.
     pub async fn snapshot(&mut self) -> Result<Snapshot> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput(
                 "snapshots of macOS sandboxes are not supported yet".into(),
@@ -1857,6 +1931,7 @@ impl Sandbox {
         host: serde_json::Map<String, serde_json::Value>,
     ) -> Result<Export> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput(
                 "exports of macOS sandboxes are not supported yet".into(),
@@ -1931,6 +2006,7 @@ impl Sandbox {
         reservation: Option<Reservation>,
     ) -> Result<()> {
         self.available()?;
+        self.ensure_reset_settled()?;
         if crate::runtime::is_machine(&self.directory) {
             return Err(Error::InvalidInput(
                 "resetting macOS sandboxes is not supported".into(),
@@ -1973,6 +2049,12 @@ impl Sandbox {
             }
             None => match self.manifest.checkpoint_id {
                 Some(cid) => {
+                    if !self.manifest.config.mounts.is_empty() {
+                        return Err(Error::InvalidInput(
+                            "resetting to a checkpoint is not supported for sandboxes with host mounts"
+                                .into(),
+                        ));
+                    }
                     self.memory_supported("restoring")?;
                     let (manifest, guard) = self.inner.checkpoints.acquire_ref(&cid.to_string())?;
                     manifest.validate_compatible()?;
@@ -2235,6 +2317,7 @@ impl Sandbox {
 
         let new_ckpt_id = next_manifest.checkpoint_id;
         let ref_guard = target_ckpt.map(|(_, guard)| guard);
+        let committed_slot = self.committed_manifest.clone();
         let (committed_manifest, reservation) = tokio::task::spawn_blocking(move || {
             let _hold_disk = hold_disk;
             let _ref_guard = ref_guard;
@@ -2261,16 +2344,30 @@ impl Sandbox {
                 has_base,
                 next_manifest: next_manifest.clone(),
             };
+            // Keep the staging directory before persisting the intent so a directory-fsync
+            // failure after `persist` never deletes staging while leaving `reset-intent.json`
+            // behind. Only clean up staging and roll back the ref if `reset-intent.json` was
+            // not written.
+            let staging_path = staging.keep();
             if let Err(error) = crate::runtime::save_reset_intent(&directory, &intent) {
-                if let Some(cid) = registered_new {
-                    inner.checkpoints.unregister_sandbox(cid, sandbox_id);
+                if !directory
+                    .join(crate::runtime::RESET_INTENT_FILE)
+                    .try_exists()
+                    .unwrap_or(true)
+                {
+                    let _ = std::fs::remove_dir_all(&staging_path);
+                    if let Some(cid) = registered_new {
+                        inner.checkpoints.unregister_sandbox(cid, sandbox_id);
+                    }
                 }
                 return Err(error);
             }
-            // Intent is durable on disk; keep the staging directory so crash recovery can
-            // finish the atomic swap if we exit before `recover_reset_intent` completes.
-            let _staging_path = staging.keep();
             crate::runtime::recover_reset_intent(&directory)?;
+            // Publish the committed manifest before returning so dropping the async reset future
+            // after commit never leaves `self.manifest` pointing at the old checkpoint.
+            *committed_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next_manifest.clone());
             // Only release the old checkpoint reference AFTER the new manifest is durable.
             if old_ckpt_id != new_ckpt_id
                 && let Some(old) = old_ckpt_id
@@ -2282,6 +2379,10 @@ impl Sandbox {
         .await??;
 
         self.manifest = committed_manifest;
+        *self
+            .committed_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.boot(Some(reservation), None).await
     }
 
@@ -2296,6 +2397,14 @@ impl Sandbox {
         let trash = trash_dir.join(self.id().to_string());
         if !matches!(self.phase, Phase::Deleted) {
             self.available()?;
+            self.sync_manifest();
+            let pending_ckpt =
+                std::fs::read(self.directory.join(crate::runtime::RESET_INTENT_FILE))
+                    .ok()
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<crate::runtime::ResetIntent>(&bytes).ok()
+                    })
+                    .and_then(|intent| intent.next_manifest.checkpoint_id);
             // Deleting a stopped save needs neither a working disk nor space
             // to recreate it. Move the complete directory to trash atomically.
             if self.state()? == State::Running {
@@ -2304,6 +2413,11 @@ impl Sandbox {
             std::fs::rename(&self.directory, &trash)?;
             self.phase = Phase::Deleted;
             if let Some(cid) = self.manifest.checkpoint_id {
+                self.inner.checkpoints.unregister_sandbox(cid, self.id());
+            }
+            if let Some(cid) = pending_ckpt
+                && Some(cid) != self.manifest.checkpoint_id
+            {
                 self.inner.checkpoints.unregister_sandbox(cid, self.id());
             }
             if let Some(parent) = self.directory.parent() {

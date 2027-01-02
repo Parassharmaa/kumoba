@@ -765,9 +765,9 @@ async fn sixty_four_sandboxes_from_one_checkpoint_stay_isolated() {
     }
     assert_eq!(runtime.get_checkpoint("scale-64").unwrap().active_refs, 64);
 
-    // Boot 8 concurrent sandboxes at a time to exercise MAP_PRIVATE + NewIdentity across all 64,
-    // mutating each sandbox's writable qcow2 layer with a unique marker and confirming zero
-    // cross-contamination of siblings or the immutable checkpoint.
+    // Boot 8 concurrent sandboxes at a time across all 64 (8 waves x 8 = 64) to exercise
+    // MAP_PRIVATE + NewIdentity concurrently, mutating each sandbox's writable qcow2 layer with a
+    // unique marker, resetting a wave concurrently, and confirming zero cross-contamination.
     let ckpt_dir = harness
         .root
         .path()
@@ -775,20 +775,87 @@ async fn sixty_four_sandboxes_from_one_checkpoint_stay_isolated() {
         .join(CHECKPOINT_DIR)
         .join(ckpt.id.to_string());
     let mut layer_paths = Vec::with_capacity(64);
-    for (idx, sb) in sandboxes.iter().enumerate() {
-        let p = harness
-            .root
-            .path()
-            .join("state-64")
-            .join("sandboxes")
-            .join(sb.id().to_string())
-            .join(layer::LAYER_FILE);
-        let mut data = fs::read(&p).unwrap();
-        data.extend_from_slice(&[u8::try_from(idx).unwrap(); 16]);
-        fs::write(&p, &data).unwrap();
-        layer_paths.push(p);
+    for wave_idx in 0..8 {
+        let wave: Vec<Sandbox> = sandboxes.drain(0..8).collect();
+        let mut starts = tokio::task::JoinSet::new();
+        for (offset, mut sb) in wave.into_iter().enumerate() {
+            starts.spawn(async move {
+                sb.start().await.unwrap();
+                (offset, sb)
+            });
+        }
+        let mut started = Vec::with_capacity(8);
+        while let Some(res) = starts.join_next().await {
+            started.push(res.unwrap());
+        }
+        started.sort_by_key(|(offset, _)| *offset);
+        assert_eq!(runtime.get_checkpoint("scale-64").unwrap().active_mmaps, 8);
+
+        let mut stops = tokio::task::JoinSet::new();
+        for (offset, mut sb) in started {
+            stops.spawn(async move {
+                sb.stop().await.unwrap();
+                (offset, sb)
+            });
+        }
+        let mut stopped = Vec::with_capacity(8);
+        while let Some(res) = stops.join_next().await {
+            stopped.push(res.unwrap());
+        }
+        stopped.sort_by_key(|(offset, _)| *offset);
+        assert_eq!(runtime.get_checkpoint("scale-64").unwrap().active_mmaps, 0);
+
+        for (offset, sb) in stopped {
+            let idx = wave_idx * 8 + offset;
+            let p = harness
+                .root
+                .path()
+                .join("state-64")
+                .join("sandboxes")
+                .join(sb.id().to_string())
+                .join(layer::LAYER_FILE);
+            let mut data = fs::read(&p).unwrap();
+            data.extend_from_slice(&[u8::try_from(idx).unwrap(); 16]);
+            fs::write(&p, &data).unwrap();
+            layer_paths.push(p);
+            sandboxes.push(sb);
+        }
     }
-    for (idx, p) in layer_paths.iter().enumerate() {
+    // Concurrently reset the first wave of 8 sandboxes in place and verify they cleanly restore.
+    {
+        let wave: Vec<Sandbox> = sandboxes.drain(0..8).collect();
+        let mut resets = tokio::task::JoinSet::new();
+        for (offset, mut sb) in wave.into_iter().enumerate() {
+            resets.spawn(async move {
+                sb.reset(None, None).await.unwrap();
+                (offset, sb)
+            });
+        }
+        let mut reset_done = Vec::with_capacity(8);
+        while let Some(res) = resets.join_next().await {
+            reset_done.push(res.unwrap());
+        }
+        reset_done.sort_by_key(|(offset, _)| *offset);
+        assert_eq!(runtime.get_checkpoint("scale-64").unwrap().active_mmaps, 8);
+
+        let mut stops = tokio::task::JoinSet::new();
+        for (offset, mut sb) in reset_done {
+            stops.spawn(async move {
+                sb.stop().await.unwrap();
+                (offset, sb)
+            });
+        }
+        let mut stopped = Vec::with_capacity(8);
+        while let Some(res) = stops.join_next().await {
+            stopped.push(res.unwrap());
+        }
+        stopped.sort_by_key(|(offset, _)| *offset);
+        assert_eq!(runtime.get_checkpoint("scale-64").unwrap().active_mmaps, 0);
+        for (_, sb) in stopped {
+            sandboxes.push(sb);
+        }
+    }
+    for (idx, p) in layer_paths.iter().enumerate().skip(8) {
         let data = fs::read(p).unwrap();
         assert_eq!(
             &data[data.len() - 16..],
@@ -813,4 +880,86 @@ async fn sixty_four_sandboxes_from_one_checkpoint_stay_isolated() {
     }
     assert_eq!(runtime.get_checkpoint("scale-64").unwrap().active_refs, 0);
     runtime.delete_checkpoint("scale-64").await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_reset_intent_is_settled_before_boot_and_cannot_restore_stale_memory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new();
+    let runtime = harness.open("state-pending", 8).await;
+    let mut sb = runtime
+        .create(SandboxConfig::new(harness.image()))
+        .await
+        .unwrap();
+    sb.start().await.unwrap();
+    sb.hibernate().await.unwrap();
+    assert!(sb.is_hibernated());
+
+    // Simulate an in-process reset that wrote `reset-intent.json` (switching to a clean
+    // non-hibernated manifest) and staged the replacement layer, then failed before `save_manifest`.
+    let sb_dir = harness
+        .root
+        .path()
+        .join("state-pending")
+        .join("sandboxes")
+        .join(sb.id().to_string());
+    let staging = sb_dir.join(".reset-stage-fault");
+    fs::create_dir_all(&staging).unwrap();
+    let base_len = fs::metadata(sb_dir.join(layer::BASE_FILE)).unwrap().len();
+    layer::create(&staging.join(layer::LAYER_FILE), base_len).unwrap();
+    let mut next_manifest = sb.manifest.clone();
+    next_manifest.clean = true;
+    next_manifest.memory = None;
+    let intent = crate::runtime::ResetIntent {
+        staging_dir: ".reset-stage-fault".into(),
+        disk: Disk::Layer,
+        has_base: false,
+        next_manifest,
+    };
+    crate::runtime::save_reset_intent(&sb_dir, &intent).unwrap();
+
+    // `is_hibernated()` must immediately reflect the committed intent (not stale old RAM).
+    assert!(!sb.is_hibernated());
+
+    // Make the sandbox directory read-only so `recover_reset_intent` fails: `start()` MUST refuse
+    // to boot instead of silently booting old hibernated RAM onto a mismatched disk.
+    fs::set_permissions(&sb_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = sb.start().await;
+    assert!(
+        refused.is_err(),
+        "start() must fail when pending reset intent cannot be settled"
+    );
+
+    // Restore write permissions: `start()` now finishes settling the intent, removes local
+    // `memory/`, updates `sb.manifest`, and boots cleanly without stale memory.
+    fs::set_permissions(&sb_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    sb.start().await.unwrap();
+    assert!(!sb_dir.join(crate::runtime::RESET_INTENT_FILE).exists());
+    assert!(!sb_dir.join(MEMORY_DIR).exists());
+    assert!(sb.manifest.memory.is_none());
+    sb.delete().await.unwrap();
+}
+
+#[tokio::test]
+async fn trash_sweep_removes_interrupted_checkpoint_deletions() {
+    let harness = Harness::new();
+    let runtime = harness.open("state-trash", 8).await;
+    drop(runtime);
+
+    let trash_ckpt = harness
+        .root
+        .path()
+        .join("state-trash")
+        .join("trash")
+        .join(format!("ckpt-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&trash_ckpt).unwrap();
+    fs::write(trash_ckpt.join("root.raw"), b"stale").unwrap();
+    assert!(trash_ckpt.exists());
+
+    let _runtime = harness.open("state-trash", 8).await;
+    assert!(
+        !trash_ckpt.exists(),
+        "Runtime::open must sweep leftover trash/ckpt-<uuid> directories"
+    );
 }

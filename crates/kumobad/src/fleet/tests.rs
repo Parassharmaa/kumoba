@@ -192,6 +192,14 @@ impl ApiServer {
 }
 
 fn serve_api(socket: &std::path::Path, service: &Arc<Service>) -> ApiServer {
+    serve_api_on(socket, service, Listener::Api)
+}
+
+fn serve_api_on(
+    socket: &std::path::Path,
+    service: &Arc<Service>,
+    listener_kind: Listener,
+) -> ApiServer {
     let listener = UnixListener::bind(socket).unwrap();
     let api = Arc::new(crate::http::Api {
         service: service.clone(),
@@ -207,7 +215,7 @@ fn serve_api(socket: &std::path::Path, service: &Arc<Service>) -> ApiServer {
                     let api = api.clone();
                     async move {
                         Ok::<_, std::convert::Infallible>(
-                            crate::listen::Handler::handle(api, request, Listener::Api).await,
+                            crate::listen::Handler::handle(api, request, listener_kind).await,
                         )
                     }
                 });
@@ -4944,7 +4952,7 @@ async fn fleet_routes_checkpoint_creates_and_replicates_checkpoints_between_host
             .await;
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("api.sock");
-        let serving = serve_api(&socket, &service);
+        let serving = serve_api_on(&socket, &service, Listener::SecureApi);
         TestHost {
             id: service.info().host_id,
             daemon,
@@ -5042,6 +5050,55 @@ async fn fleet_routes_checkpoint_creates_and_replicates_checkpoints_between_host
         })
         .await;
     assert_eq!(import_resp.status().as_u16(), 403);
+
+    // Authorized import over SecureApi with transfer token + KUMOBA_FLEET_TRANSFER_DIR
+    // peeks the archive header, validates uniqueness, and forwards to h2.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_guard = crate::http::transfer::TEST_ENV_LOCK.lock().await;
+        let td = tempfile::tempdir().unwrap();
+        let fleet_token_path = td.path().join("fleet-transfer-token");
+        let host_dir = td.path().join("host-tokens");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let transfer_secret = "fleet-checkpoint-transfer-secret-0123456789abcdef";
+        std::fs::write(&fleet_token_path, transfer_secret).unwrap();
+        std::fs::set_permissions(&fleet_token_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let host_token_path = host_dir.join(&h2.id);
+        std::fs::write(&host_token_path, transfer_secret).unwrap();
+        std::fs::set_permissions(&host_token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // SAFETY: serialized by TEST_ENV_LOCK and restored before dropping guard.
+        unsafe {
+            std::env::set_var("KUMOBAD_TRANSFER_TOKEN_FILE", &fleet_token_path);
+            std::env::set_var("KUMOBA_FLEET_TRANSFER_DIR", &host_dir);
+        }
+        let mut secure_sender = connect(fleet.fleet.clone(), Listener::SecureApi).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri(&import_path)
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .header(crate::http::transfer::TOKEN, transfer_secret)
+            .header("content-type", crate::http::CHECKPOINT_ARCHIVE_TYPE)
+            .body(Full::new(archive.clone()))
+            .unwrap();
+        let resp = secure_sender.send_request(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        // SAFETY: restoring test env vars while holding TEST_ENV_LOCK.
+        unsafe {
+            std::env::remove_var("KUMOBAD_TRANSFER_TOKEN_FILE");
+            std::env::remove_var("KUMOBA_FLEET_TRANSFER_DIR");
+        }
+        assert_ne!(
+            status,
+            403,
+            "authorized fleet import must not be rejected with 403: {}",
+            String::from_utf8_lossy(&body)
+        );
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        }
+    }
 
     // Creating a second checkpoint with the same name through the fleet is rejected with 409.
     let created_on_h2 = h2

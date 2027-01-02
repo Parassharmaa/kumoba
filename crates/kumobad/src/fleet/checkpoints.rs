@@ -620,10 +620,13 @@ pub async fn import(
         Ok(parsed) => parsed,
         Err(error) => return Ok(crate::http::refuse_upload(incoming, error).await),
     };
-    if let Some(name) = ckpt_name.as_deref()
-        && let Err(error) = check_name_unique(fleet, name, ckpt_id.as_deref()).await
-    {
-        return Ok(crate::http::refuse_upload(incoming, error).await);
+    if let Some(name) = ckpt_name.as_deref() {
+        if let Err(error) = kumoba::validate_checkpoint_name(name) {
+            return Ok(crate::http::refuse_upload(incoming, ApiError::from(error)).await);
+        }
+        if let Err(error) = check_name_unique(fleet, name, ckpt_id.as_deref()).await {
+            return Ok(crate::http::refuse_upload(incoming, error).await);
+        }
     }
 
     let upstream = host.upstream(fleet.unhealthy_after)?;

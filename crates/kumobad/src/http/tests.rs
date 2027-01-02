@@ -4852,10 +4852,51 @@ async fn checkpoints_api_boot_reset_metrics_events_and_export_import() {
         .uri("/v1/checkpoints/import")
         .header("authorization", "Bearer token")
         .header("content-type", crate::http::CHECKPOINT_ARCHIVE_TYPE)
-        .body(Full::new(exported_bytes))
+        .body(Full::new(exported_bytes.clone()))
         .unwrap();
     let (status, _, refused_secure) = reply(&mut sender2_secure, import_req_no_transfer).await;
     assert_eq!(status, 403, "{refused_secure}");
+
+    // With a valid private mode-0600 transfer token on SecureApi, authorization succeeds
+    // and streams into Runtime::import_checkpoint (200 on x86_64 Linux; 400 on macOS where
+    // x86_64 Linux host profiles are unavailable).
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_guard = crate::http::transfer::TEST_ENV_LOCK.lock().await;
+        let token_dir = tempfile::tempdir().unwrap();
+        let token_path = token_dir.path().join("transfer-token");
+        let transfer_secret = "private-checkpoint-transfer-token-0123456789abcdef";
+        std::fs::write(&token_path, transfer_secret).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // SAFETY: isolated to this test block and restored before leaving scope.
+        unsafe {
+            std::env::set_var("KUMOBAD_TRANSFER_TOKEN_FILE", &token_path);
+        }
+        // `refuse_upload` closes the previous HTTP/1.1 connection; open a fresh SecureApi sender.
+        let (mut sender2_authed, _conn2_authed) =
+            connect_listener(service2.clone(), super::Listener::SecureApi).await;
+        let import_req_authed = Request::builder()
+            .method("POST")
+            .uri("/v1/checkpoints/import")
+            .header("authorization", "Bearer token")
+            .header(crate::http::transfer::TOKEN, transfer_secret)
+            .header("content-type", crate::http::CHECKPOINT_ARCHIVE_TYPE)
+            .body(Full::new(exported_bytes))
+            .unwrap();
+        let (status, _, authed_reply) = reply(&mut sender2_authed, import_req_authed).await;
+        // SAFETY: restoring test env var.
+        unsafe {
+            std::env::remove_var("KUMOBAD_TRANSFER_TOKEN_FILE");
+        }
+        assert_ne!(
+            status, 403,
+            "valid SecureApi transfer token must pass authorization: {authed_reply}"
+        );
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(status, 200, "{authed_reply}");
+            assert_eq!(authed_reply["id"], ckpt_id);
+        }
+    }
 
     // 8. Delete clone sandbox, then DELETE /v1/checkpoints/env-v1 succeeds!
     let (status, _, _) = reply(

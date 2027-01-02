@@ -681,13 +681,17 @@ export class Api {
   async importCheckpoint(
     body: Body,
     host: string | undefined,
+    transferToken: string | undefined,
     signal?: AbortSignal
   ): Promise<CheckpointSummary> {
     const query = host === undefined ? "" : `?host=${encodeURIComponent(host)}`;
+    const headers =
+      transferToken === undefined ? undefined : { "kumoba-transfer-token": transferToken };
     return this.http.json(checkpointSchema, {
       method: "POST",
       path: `/v1/checkpoints/import${query}`,
       body,
+      ...(headers === undefined ? {} : { headers }),
       signal,
     });
   }

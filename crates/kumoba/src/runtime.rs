@@ -676,13 +676,12 @@ impl Runtime {
         private_dir(&trash)?;
         for entry in std::fs::read_dir(&trash)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                    .is_some()
-            {
+            let is_trash_entry = entry.file_type()?.is_dir()
+                && entry.file_name().to_str().is_some_and(|s| {
+                    let raw = s.strip_prefix("ckpt-").unwrap_or(s);
+                    uuid::Uuid::parse_str(raw).is_ok()
+                });
+            if is_trash_entry {
                 remove_trash(&entry.path())?;
             }
         }

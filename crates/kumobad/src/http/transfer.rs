@@ -16,6 +16,9 @@ pub const REVISION: &str = "kumoba-source-revision";
 pub const TYPE: &str = "application/vnd.kumoba.memory";
 pub const PREFIX: &str = "/internal/memory/";
 
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub fn credentials(path: PathBuf) -> ApiResult<crate::tokens::Tokens> {
     let tokens = crate::tokens::Tokens::open(path, false, None)
         .map_err(|_| ApiError::Status(403, "missing or invalid transfer token file".into()))?;

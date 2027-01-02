@@ -140,6 +140,8 @@ kumobad fleet: one kumobad API in front of many kumobad hosts
 Environment, all optional:
   KUMOBA_FLEET_HOSTS     hosts file (default $KUMOBA_HOME/fleet/hosts.json)
   KUMOBA_FLEET_TRANSFER_DIR  private memory transfer tokens named by host id (default off)
+  KUMOBAD_TRANSFER_TOKEN_FILE  private transfer token authorizing inbound checkpoint
+                         imports to the fleet over Unix socket or mTLS (default off)
   KUMOBA_FLEET_KEY_FILE  key that encrypts the host credentials in the hosts file
                          (default $KUMOBA_HOME/fleet/key, created)
   KUMOBA_FLEET_TOKEN_FILE  bearer token of the fleet API (default

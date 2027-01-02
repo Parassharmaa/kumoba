@@ -5,4 +5,4 @@ Usage: kumoba checkpoint <action> [arguments]
   get      ID                                             Show one checkpoint by id or name
   delete   ID [--host HOST]                               Delete an unused checkpoint
   export   ID [-o FILE] [--host HOST]                     Stream a checkpoint archive
-  import   @FILE [--host HOST]                            Import a checkpoint archive onto a host
+  import   @FILE [--host HOST]                            Import a checkpoint archive (needs KUMOBA_TRANSFER_TOKEN_FILE)

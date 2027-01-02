@@ -292,6 +292,7 @@ pub struct Connection {
     endpoint: Endpoint,
     pool: Arc<Pool>,
     token: String,
+    transfer_token: Option<String>,
     pub display: String,
     pub token_source: String,
     pub home: PathBuf,
@@ -372,11 +373,30 @@ impl Connection {
                 (token, source)
             }
         };
+        let transfer_token = match text("KUMOBA_TRANSFER_TOKEN") {
+            Some(token) if !token.trim().is_empty() => Some(token.trim().to_string()),
+            _ => lookup("KUMOBA_TRANSFER_TOKEN_FILE")
+                .or_else(|| lookup("KUMOBAD_TRANSFER_TOKEN_FILE"))
+                .map(PathBuf::from)
+                .map(|path| {
+                    std::fs::read_to_string(&path)
+                        .map(|t| t.trim().to_string())
+                        .map_err(|error| {
+                            Failure::config(format!(
+                                "cannot read transfer token file {}: {error}",
+                                path.display()
+                            ))
+                        })
+                })
+                .transpose()?
+                .filter(|t| !t.is_empty()),
+        };
         Ok(Self {
             display: shown_url(&url),
             endpoint,
             pool: Arc::new(Pool::default()),
             token,
+            transfer_token,
             token_source,
             home,
         })
@@ -504,6 +524,12 @@ impl Connection {
             .uri(path)
             .header("host", &host)
             .header("authorization", format!("Bearer {}", self.token));
+        if method == "POST"
+            && path.starts_with("/v1/checkpoints/import")
+            && let Some(transfer_token) = &self.transfer_token
+        {
+            request = request.header("kumoba-transfer-token", transfer_token);
+        }
         let payload = match body {
             Some((content_type, payload)) => {
                 request = request.header("content-type", content_type);
@@ -922,6 +948,7 @@ mod tests {
             endpoint: endpoint(url, &|name: &str| env.get(name).cloned())?,
             pool: Arc::new(super::Pool::default()),
             token: "token".into(),
+            transfer_token: None,
             display: super::shown_url(url),
             token_source: "KUMOBA_TOKEN".into(),
             home: std::path::PathBuf::from("/nonexistent-home"),

@@ -125,6 +125,14 @@ Only x86_64 Linux supports hibernation and fork with host folders (requires an u
 ### Connections and export
 
 - **Connections.** A pause keeps connections open unless a peer times out. After a restore or fork, listening sockets survive, but clients must reconnect (the parent keeps its connections). Close live views before hibernating because a preview reconnect can wake the guest. See [Pause, hibernate and fork](/http-api#pause-hibernate-and-fork).
+- **Moving between hosts.** For live memory moves, use a [fleet memory transfer](/guide/fleet#fork-or-move-with-memory). To move only the disk and settings, stop the sandbox, export it, and import it on the destination:
+
+```sh
+kumoba export "$id" -o sandbox.kumoba
+KUMOBA_URL=https://other-host:7788 kumoba import content=@sandbox.kumoba
+```
+
+The archive contains the disk, labels, and settings; the imported sandbox starts stopped with a new ID. Under a [fleet](/guide/fleet#move-sandboxes-between-hosts), `kumobad fleet move` handles export, import, and cleanup in one step.
 
 ## Persistent checkpoints and fast resets
 
@@ -148,18 +156,7 @@ kumoba reset "$s1"
 - **Zero idle overhead.** A checkpoint lives read-only (`0400`) on disk and consumes zero running slots and zero live VM RAM while idle.
 - **Copy-on-write isolation.** Every sandbox booted or reset from a checkpoint gets a fresh writable `root.qcow2` layer over the checkpoint's read-only disk and maps `memory.img` with `MAP_PRIVATE`, plus a rotated VMGenID, fresh guest entropy and updated clock. Writes in one sandbox never mutate the checkpoint or leak to siblings.
 - **Slot-preserving reset.** `kumoba reset` stops the worker while holding the sandbox's running slot, resets the disk layer, clears stale desktop observation state IDs, and restores the checkpoint immediately—keeping the sandbox ID, labels, network policy, egress routes and attached secrets intact.
-- **Safe cleanup and replication.** `kumoba checkpoint delete` refuses while any sandbox still links the checkpoint's backing disk or maps its memory image. Export and import checkpoints (`kumoba checkpoint export` / `kumoba checkpoint import`) to replicate them across hosts; `kumobad fleet` automatically routes `--checkpoint` creates to hosts advertising that checkpoint.
-
-### Moving between hosts
-
-- **Moving between hosts.** For live memory moves, use a [fleet memory transfer](/guide/fleet#fork-or-move-with-memory). To move only the disk and settings, stop the sandbox, export it, and import it on the destination:
-
-```sh
-kumoba export "$id" -o sandbox.kumoba
-KUMOBA_URL=https://other-host:7788 kumoba import content=@sandbox.kumoba
-```
-
-The archive contains the disk, labels, and settings; the imported sandbox starts stopped with a new ID. Under a [fleet](/guide/fleet#move-sandboxes-between-hosts), `kumobad fleet move` handles export, import, and cleanup in one step.
+- **Safe cleanup and replication.** `kumoba checkpoint delete` refuses while any sandbox still links the checkpoint's backing disk or maps its memory image. Export and import checkpoints (`kumoba checkpoint export` / `KUMOBA_TRANSFER_TOKEN_FILE=... kumoba checkpoint import`) over a Unix socket or mutual TLS to replicate them across compatible x86_64 Linux hosts; `kumobad fleet` automatically routes `--checkpoint` creates to hosts advertising that checkpoint.
 
 To delete every sandbox:
 
