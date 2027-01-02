@@ -343,6 +343,8 @@ pub struct Meta {
     pub network_changed_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_owner: Option<String>,
 }
 
 impl Meta {
@@ -371,6 +373,8 @@ pub struct Archived {
     pub lease_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delete_on_expiry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     #[serde(default)]
     pub network: NetworkSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -399,6 +403,7 @@ impl Archived {
             max_lifetime_seconds: meta.max_lifetime_seconds,
             lease_seconds: meta.lease_seconds,
             delete_on_expiry: meta.delete_on_expiry,
+            expires_at_ms: meta.expires_at_ms,
             network: meta.network.clone(),
             egress_routes: meta.egress_routes.clone(),
             created_at_ms: Some(meta.created_at_ms),
@@ -1054,6 +1059,8 @@ pub struct BatchFailure {
     pub status: u16,
     pub error: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_exist: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1151,6 +1158,9 @@ pub struct CreatePoolRequest {
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     #[schemars(description = "Fleet placement labels for pool hosts")]
     pub placement: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub revision: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -1225,6 +1235,8 @@ pub struct PoolStatus {
     pub network: NetworkSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_routes: Vec<kumoba::EgressRouteMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_route_credentials: Option<kumoba::RouteCredentialsStatus>,
     pub labels: BTreeMap<String, String>,
     pub auto_stop_minutes: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1241,6 +1253,8 @@ pub struct PoolStatus {
     pub warm_state: WarmState,
     pub ready: usize,
     pub warming: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1405,6 +1419,7 @@ mod tests {
             imported_at_ms: Some(102),
             network_changed_at_ms: Some(103),
             forked_from: Some("parent".into()),
+            pool_owner: None,
         };
         let summary = Summary {
             meta,

@@ -76,6 +76,7 @@ pub struct Service {
     shutting_down: AtomicBool,
     disk_unreadable: AtomicBool,
     last_maintenance_ms: AtomicU64,
+    hard_reap_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
     host_id: String,
     digests: crate::host::ImageDigests,
     warmer: Arc<crate::warm::Warmer>,
@@ -173,6 +174,7 @@ impl Service {
             shutting_down: AtomicBool::new(false),
             disk_unreadable: AtomicBool::new(false),
             last_maintenance_ms: AtomicU64::new(0),
+            hard_reap_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             host_id,
             digests,
             warmer,
@@ -411,6 +413,7 @@ impl Service {
 
     async fn record_stop_async(&self, entry: &Entry, at_ms: u64, reason: StopReason) {
         entry.desktop_epoch.fetch_add(1, Ordering::SeqCst);
+        let meta_write = entry.meta_write.lock().await;
         let updated = {
             let mut meta = entry.meta.lock().expect("meta lock");
             if meta.running() {
@@ -424,6 +427,7 @@ impl Service {
             if let Err(error) = self.persist_async(&meta).await {
                 log("meta_persist_failed", &meta.id, Some(error));
             }
+            drop(meta_write);
             self.record_async(Event::stopped(&meta.id, meta.labels, at_ms, reason))
                 .await;
         }
@@ -457,15 +461,19 @@ impl Service {
         entry.stopped_disk_bytes.store(0, Ordering::SeqCst);
         self.mark_running(entry);
         let (meta_snapshot, at_ms) = {
-            let mut meta = entry.meta.lock().expect("meta lock");
-            let at_ms = now_ms();
-            meta.started_at_ms = Some(at_ms);
-            meta.stopped_at_ms = None;
-            (meta.clone(), at_ms)
+            let _meta_write = entry.meta_write.lock().await;
+            let (meta_snapshot, at_ms) = {
+                let mut meta = entry.meta.lock().expect("meta lock");
+                let at_ms = now_ms();
+                meta.started_at_ms = Some(at_ms);
+                meta.stopped_at_ms = None;
+                (meta.clone(), at_ms)
+            };
+            if let Err(error) = self.persist_async(&meta_snapshot).await {
+                log("meta_persist_failed", &meta_snapshot.id, Some(error));
+            }
+            (meta_snapshot, at_ms)
         };
-        if let Err(error) = self.persist_async(&meta_snapshot).await {
-            log("meta_persist_failed", &meta_snapshot.id, Some(error));
-        }
         let event = Event::new(
             EventKind::Started,
             &meta_snapshot.id,
@@ -951,9 +959,12 @@ impl Service {
                 self.observe_async(&entry, &mut sandbox).await?;
                 self.record_memory_async(&entry, EventKind::Resumed).await;
             }
+            let _meta_write = entry.meta_write.lock().await;
             let now = now_ms();
             let previous = entry.meta();
             let mut next = previous.clone();
+            next.ephemeral = false;
+            next.pool_owner = None;
             next.labels = spec.labels.clone();
             next.labels.extend(claim.labels.clone());
             next.auto_stop_minutes = claim.auto_stop_minutes.unwrap_or(spec.auto_stop_minutes);
@@ -1240,7 +1251,7 @@ impl Service {
     }
 
     pub async fn renew_leases(
-        &self,
+        self: &Arc<Self>,
         request: crate::model::RenewLeasesRequest,
     ) -> ApiResult<crate::model::RenewLeasesResponse> {
         if request.ids.is_empty() || request.ids.len() > crate::model::MAX_RENEW_LEASES {
@@ -1252,64 +1263,67 @@ impl Service {
         if request.lease_seconds == Some(0) {
             return Err(ApiError::bad_request("leaseSeconds must be at least 1"));
         }
-        let mut renewed = Vec::with_capacity(request.ids.len());
-        let mut failed = Vec::new();
-        for id in request.ids {
-            let entry = match self.entry(&id).await {
-                Ok(entry) => entry,
-                Err(error) => {
-                    failed.push(crate::model::LeaseFailure {
-                        id,
-                        status: error.status(),
-                        error: error.code().to_string(),
-                        message: error.to_string(),
-                    });
-                    continue;
-                }
-            };
-            let mut sandbox = entry.sandbox.lock().await;
-            if matches!(sandbox.state(), Ok(State::Deleted)) {
-                let error = ApiError::sandbox_not_found(&id);
-                failed.push(crate::model::LeaseFailure {
-                    id,
-                    status: error.status(),
-                    error: error.code().to_string(),
-                    message: error.to_string(),
-                });
-                continue;
-            }
-            let previous = entry.meta();
-            let Some(seconds) = request.lease_seconds.or(previous.lease_seconds) else {
-                failed.push(crate::model::LeaseFailure {
-                    id,
-                    status: 400,
-                    error: "invalid_request".into(),
-                    message: "sandbox has no leaseSeconds configured and none was provided".into(),
-                });
-                continue;
-            };
-            let lease_expires_at_ms = deadline_from_seconds(now_ms(), u64::from(seconds));
-            let mut next = previous.clone();
-            next.lease_seconds = Some(seconds);
-            next.lease_expires_at_ms = Some(lease_expires_at_ms);
-            if let Err(error) = self.save_meta_async(&id, &next, &previous).await {
-                failed.push(crate::model::LeaseFailure {
-                    id,
-                    status: error.status(),
-                    error: error.code().to_string(),
-                    message: error.to_string(),
-                });
-                continue;
-            }
-            *entry.meta.lock().expect("meta lock") = next.clone();
-            entry.sync_deadlines(&next);
-            drop(sandbox);
-            renewed.push(crate::model::RenewedLease {
-                id,
-                lease_expires_at_ms,
+        let slots = Arc::new(tokio::sync::Semaphore::new(32));
+        let mut tasks = tokio::task::JoinSet::new();
+        let lease_seconds = request.lease_seconds;
+        for (index, id) in request.ids.into_iter().enumerate() {
+            let service = self.clone();
+            let slots = slots.clone();
+            tasks.spawn(async move {
+                let _permit = slots
+                    .acquire_owned()
+                    .await
+                    .expect("renew leases semaphore is never closed");
+                let result = service.renew_one_lease(&id, lease_seconds).await;
+                (index, id, result)
             });
         }
+        let mut outcomes = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(item) = joined {
+                outcomes.push(item);
+            }
+        }
+        outcomes.sort_by_key(|(index, _, _)| *index);
+        let mut renewed = Vec::with_capacity(outcomes.len());
+        let mut failed = Vec::new();
+        for (_, id, outcome) in outcomes {
+            match outcome {
+                Ok(lease_expires_at_ms) => renewed.push(crate::model::RenewedLease {
+                    id,
+                    lease_expires_at_ms,
+                }),
+                Err(error) => failed.push(crate::model::LeaseFailure {
+                    id,
+                    status: error.status(),
+                    error: error.code().to_string(),
+                    message: error.to_string(),
+                }),
+            }
+        }
         Ok(crate::model::RenewLeasesResponse { renewed, failed })
+    }
+
+    async fn renew_one_lease(&self, id: &str, override_seconds: Option<u32>) -> ApiResult<u64> {
+        let entry = self.entry(id).await?;
+        let _meta_write = entry.meta_write.lock().await;
+        if entry.deleted.load(Ordering::SeqCst) || entry.last_state() == State::Deleted {
+            return Err(ApiError::sandbox_not_found(id));
+        }
+        let previous = entry.meta();
+        let Some(seconds) = override_seconds.or(previous.lease_seconds) else {
+            return Err(ApiError::bad_request(
+                "sandbox has no leaseSeconds configured and none was provided",
+            ));
+        };
+        let lease_expires_at_ms = deadline_from_seconds(now_ms(), u64::from(seconds));
+        let mut next = previous.clone();
+        next.lease_seconds = Some(seconds);
+        next.lease_expires_at_ms = Some(lease_expires_at_ms);
+        self.save_meta_async(id, &next, &previous).await?;
+        *entry.meta.lock().expect("meta lock") = next.clone();
+        entry.sync_deadlines(&next);
+        Ok(lease_expires_at_ms)
     }
 
     pub async fn bulk_delete_by_label(
@@ -1329,6 +1343,7 @@ impl Service {
             .list_page(filter, usize::MAX)
             .0
             .into_iter()
+            .filter(|entry| entry.meta.lock().expect("meta lock").pool_owner.is_none())
             .map(|entry| entry.id.clone())
             .collect();
         if dry_run {
@@ -1364,6 +1379,7 @@ impl Service {
                         status: error.status(),
                         error: error.code().to_string(),
                         message: error.to_string(),
+                        may_exist: false,
                     }),
                 }
             }
@@ -1386,7 +1402,7 @@ impl Service {
         drain.log("api");
     }
 
-    fn admit_new(&self) -> ApiResult<()> {
+    pub(crate) fn admit_new(&self) -> ApiResult<()> {
         if self.drain().is_on() {
             return Err(ApiError::draining(DRAINING));
         }
@@ -1411,7 +1427,7 @@ impl Service {
         }
     }
 
-    fn admit_lifecycle(&self) -> ApiResult<()> {
+    pub(crate) fn admit_lifecycle(&self) -> ApiResult<()> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(ApiError::Status(503, "kumobad is shutting down".into()));
         }
@@ -1485,6 +1501,7 @@ impl Service {
             return Err(ApiError::sandbox_not_found(id));
         }
         let Some(network) = &request.network else {
+            let _meta_write = entry.meta_write.lock().await;
             let previous = entry.meta();
             let mut next = previous.clone();
             apply_update(&mut next, &request, now_ms());
@@ -1548,6 +1565,7 @@ impl Service {
         let previous_mode = network_mode(&sandbox.config().network);
         let changed = policy != sandbox.config().network;
         let at_ms = now_ms();
+        let _meta_write = entry.meta_write.lock().await;
         let previous = entry.meta();
         let mut next = previous.clone();
         apply_update(&mut next, request, at_ms);

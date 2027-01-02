@@ -16,15 +16,162 @@ use std::{
 const REAP_PARALLEL: usize = 32;
 const MAINTENANCE_INTERVAL_MS: u64 = 30_000;
 const EXPIRY_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const EXPIRY_GRACE_STOP: Duration = Duration::from_secs(5);
+
+struct InFlightGuard<'a> {
+    set: &'a std::sync::Mutex<std::collections::HashSet<String>>,
+    id: String,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
 
 impl Service {
     #[cfg(test)]
     pub async fn reap(self: &Arc<Self>) {
-        self.reap_inner(REAP_PARALLEL, true).await;
+        self.reap_hard_deadlines_awaited(REAP_PARALLEL).await;
+        self.reap_idle_inner(REAP_PARALLEL, true).await;
     }
 
     pub async fn reap_with_parallelism(self: &Arc<Self>, parallel: usize) {
-        self.reap_inner(parallel.max(1), false).await;
+        self.reap_idle_inner(parallel.max(1), false).await;
+    }
+
+    pub fn reap_hard_deadlines(self: &Arc<Self>, parallel: usize) {
+        let service = self.clone();
+        let parallel = parallel.max(1);
+        tokio::spawn(async move {
+            service.spawn_hard_deadline_reaps(parallel, false).await;
+        });
+    }
+
+    #[cfg(test)]
+    async fn reap_hard_deadlines_awaited(self: &Arc<Self>, parallel: usize) {
+        self.spawn_hard_deadline_reaps(parallel.max(1), true).await;
+    }
+
+    async fn spawn_hard_deadline_reaps(self: &Arc<Self>, parallel: usize, wait: bool) {
+        let now = now_ms();
+        let due: Vec<(String, Arc<Entry>)> = self
+            .entries
+            .read()
+            .await
+            .iter()
+            .filter(|(_, entry)| entry.hard_deadline_due(now))
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let slots = Arc::new(tokio::sync::Semaphore::new(parallel));
+        let mut tasks = tokio::task::JoinSet::new();
+        for (id, entry) in due {
+            {
+                let mut in_flight = self
+                    .hard_reap_in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !in_flight.insert(id.clone()) {
+                    continue;
+                }
+            }
+            let service = self.clone();
+            let slots = slots.clone();
+            let fut = async move {
+                let _guard = InFlightGuard {
+                    set: &service.hard_reap_in_flight,
+                    id: id.clone(),
+                };
+                let _permit = slots
+                    .acquire_owned()
+                    .await
+                    .expect("hard reap semaphore is never closed");
+                service.reap_hard_entry(&id, &entry, now).await;
+            };
+            if wait {
+                tasks.spawn(fut);
+            } else {
+                tokio::spawn(fut);
+            }
+        }
+        if wait {
+            while tasks.join_next().await.is_some() {}
+        }
+    }
+
+    async fn stop_for_expiry(
+        &self,
+        entry: &Entry,
+        sandbox: &mut kumoba::Sandbox,
+        reason: StopReason,
+    ) -> kumoba::Result<State> {
+        let graceful =
+            tokio::time::timeout(EXPIRY_GRACE_STOP, self.halt(entry, sandbox, reason)).await;
+        if let Ok(Ok(state)) = graceful {
+            Ok(state)
+        } else {
+            if matches!(sandbox.state(), Ok(State::Running)) {
+                sandbox.force_stop().await?;
+            }
+            self.stopped_async(entry, sandbox, reason).await
+        }
+    }
+
+    async fn reap_hard_entry(self: &Arc<Self>, id: &str, entry: &Arc<Entry>, now: u64) {
+        let Ok(mut sandbox) = tokio::time::timeout(EXPIRY_LOCK_TIMEOUT, entry.sandbox.lock()).await
+        else {
+            return;
+        };
+        let Ok(state) = self.observe_async(entry, &mut sandbox).await else {
+            return;
+        };
+        let Some(ReapAction::ForceExpire { cause, delete }) =
+            reap_action(state, &entry.meta(), entry.snapshot(), now)
+        else {
+            return;
+        };
+        let (stop_reason, delete_reason, stop_event, delete_event) = match cause {
+            ExpiryCause::MaxLifetime => (
+                StopReason::MaxLifetime,
+                DeleteReason::MaxLifetime,
+                "max_lifetime_stop",
+                "max_lifetime_delete",
+            ),
+            ExpiryCause::LeaseExpired => (
+                StopReason::LeaseExpired,
+                DeleteReason::LeaseExpired,
+                "lease_expired_stop",
+                "lease_expired_delete",
+            ),
+        };
+        if state == State::Running {
+            let result = self.stop_for_expiry(entry, &mut sandbox, stop_reason).await;
+            let failed = result.is_err();
+            log(stop_event, id, result.err().map(ApiError::from));
+            if failed {
+                return;
+            }
+        }
+        if delete {
+            let result = sandbox.delete().await;
+            if result.is_ok() {
+                entry.set_last_state(State::Deleted);
+                self.unmark_running(entry);
+            }
+            drop(sandbox);
+            #[cfg(test)]
+            let _gate = self.delete_gate.read().await;
+            if result.is_ok() {
+                self.forget(id, entry, Some(delete_reason)).await;
+            }
+            log(delete_event, id, result.err().map(ApiError::from));
+        }
     }
 
     async fn run_reap_maintenance(&self) {
@@ -47,58 +194,16 @@ impl Service {
     }
 
     async fn reap_entry(self: &Arc<Self>, id: &str, entry: &Arc<Entry>, now: u64) {
-        let mut sandbox = if entry.hard_deadline_due(now) {
-            match tokio::time::timeout(EXPIRY_LOCK_TIMEOUT, entry.sandbox.lock()).await {
-                Ok(guard) => guard,
-                Err(_) => return,
-            }
-        } else {
-            match entry.sandbox.try_lock() {
-                Ok(guard) => guard,
-                Err(_) => return,
-            }
+        let Ok(mut sandbox) = entry.sandbox.try_lock() else {
+            return;
         };
         let Ok(state) = self.observe_async(entry, &mut sandbox).await else {
             return;
         };
         match reap_action(state, &entry.meta(), entry.snapshot(), now) {
-            Some(ReapAction::ForceExpire { cause, delete }) => {
-                let (stop_reason, delete_reason, stop_event, delete_event) = match cause {
-                    ExpiryCause::MaxLifetime => (
-                        StopReason::MaxLifetime,
-                        DeleteReason::MaxLifetime,
-                        "max_lifetime_stop",
-                        "max_lifetime_delete",
-                    ),
-                    ExpiryCause::LeaseExpired => (
-                        StopReason::LeaseExpired,
-                        DeleteReason::LeaseExpired,
-                        "lease_expired_stop",
-                        "lease_expired_delete",
-                    ),
-                };
-                if state == State::Running {
-                    let result = self.halt(entry, &mut sandbox, stop_reason).await;
-                    let failed = result.is_err();
-                    log(stop_event, id, result.err().map(ApiError::from));
-                    if failed {
-                        return;
-                    }
-                }
-                if delete {
-                    let result = sandbox.delete().await;
-                    if result.is_ok() {
-                        entry.set_last_state(State::Deleted);
-                        self.unmark_running(entry);
-                    }
-                    drop(sandbox);
-                    #[cfg(test)]
-                    let _gate = self.delete_gate.read().await;
-                    if result.is_ok() {
-                        self.forget(id, entry, Some(delete_reason)).await;
-                    }
-                    log(delete_event, id, result.err().map(ApiError::from));
-                }
+            Some(ReapAction::ForceExpire { .. }) => {
+                drop(sandbox);
+                self.reap_hard_entry(id, entry, now).await;
                 return;
             }
             Some(ReapAction::Stop) => {
@@ -128,7 +233,7 @@ impl Service {
         }
     }
 
-    async fn reap_inner(self: &Arc<Self>, parallel: usize, force_maintenance: bool) {
+    async fn reap_idle_inner(self: &Arc<Self>, parallel: usize, force_maintenance: bool) {
         let now = now_ms();
         let last = self.last_maintenance_ms.load(Ordering::SeqCst);
         if force_maintenance || last == 0 || now.saturating_sub(last) >= MAINTENANCE_INTERVAL_MS {
@@ -142,7 +247,6 @@ impl Service {
             .iter()
             .filter(|(_, entry)| {
                 entry.in_running.load(Ordering::SeqCst)
-                    || entry.has_hard_deadline()
                     || entry
                         .meta
                         .lock()

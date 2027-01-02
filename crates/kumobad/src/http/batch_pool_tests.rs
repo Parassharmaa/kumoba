@@ -522,3 +522,205 @@ async fn http2_multiplexes_4096_concurrent_streams_over_tcp_and_tls() {
     h2_task.abort();
     accept_tls.abort();
 }
+
+#[tokio::test]
+async fn pool_warm_sandboxes_are_ephemeral_excluded_from_bulk_delete_and_refuse_claim_while_draining()
+ {
+    let daemon = Daemon::with_guest();
+    let runtime = daemon.runtime_with(Duration::from_secs(5), 6).await;
+    let service = daemon.service(runtime).await;
+
+    let (status, _) = send_json(
+        &service,
+        "POST",
+        "/v1/pools",
+        json!({
+            "name": "isolated-pool",
+            "image": "default",
+            "labels": {"project": "rl-shared"},
+            "minWarm": 2,
+            "warmState": "running"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, pool) = send_json(&service, "GET", "/v1/pools/isolated-pool", Value::Null).await;
+        if pool["ready"].as_u64().unwrap_or(0) >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pool did not warm: {pool}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Bulk label delete must NOT touch unclaimed warm pool sandboxes.
+    let (status, dry) = send_json(
+        &service,
+        "DELETE",
+        "/v1/sandboxes?label=project:rl-shared&dryRun=true",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        dry["deleted"].as_array().unwrap().is_empty(),
+        "bulk delete matched unclaimed warm sandboxes: {dry}"
+    );
+
+    // Draining must reject pool claims.
+    service.set_drain(crate::service::Drain::On { strict: false });
+    let (status, draining_reply) =
+        send_json(&service, "POST", "/v1/pools/isolated-pool/claim", json!({})).await;
+    assert_eq!(status, 409, "{draining_reply}");
+    assert_eq!(draining_reply["error"], "draining");
+    service.set_drain(crate::service::Drain::Off);
+
+    // Claiming clears ephemeral and pool_owner so bulk delete now sees only the claimed sandbox.
+    let (status, claimed) = send_json(
+        &service,
+        "POST",
+        "/v1/pools/isolated-pool/claim",
+        json!({"labels": {"episode": "1"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{claimed}");
+    assert_eq!(claimed["warm"], true);
+    assert!(claimed.get("ephemeral").is_none());
+
+    let (status, deleted) = send_json(
+        &service,
+        "DELETE",
+        "/v1/sandboxes?label=project:rl-shared",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{deleted}");
+    assert_eq!(
+        deleted["deleted"].as_array().unwrap(),
+        &vec![claimed["id"].clone()]
+    );
+
+    // Delete pool cleans up all remaining warm sandboxes cleanly.
+    let (status, _) = send_json(&service, "DELETE", "/v1/pools/isolated-pool", Value::Null).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn idle_http2_api_connection_closes_and_preview_rejects_h2c() {
+    let daemon = Daemon::new();
+    let runtime = daemon.runtime_with(Duration::from_secs(5), 4).await;
+    let service = daemon.service(runtime).await;
+    let api = Arc::new(Api {
+        service,
+        tokens: Arc::new(Tokens::fixed(TOKEN.as_bytes())),
+    });
+    let limits = Limits {
+        connections: 8,
+        max_in_flight: 16,
+        header_timeout: Duration::from_millis(250),
+        handshake_timeout: Duration::from_millis(250),
+    };
+
+    // Idle HTTP/2 connection on API listener must close after header_timeout.
+    let (server, client) = UnixStream::pair().unwrap();
+    crate::listen::serve(server, api.clone(), Listener::Api, limits);
+    let (_sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake::<_, Empty<Bytes>>(TokioIo::new(client))
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), conn).await;
+    assert!(closed.is_ok(), "idle HTTP/2 connection never closed");
+
+    // Preview listener serves HTTP/1.1 only, so an h2c preface closes instead of staying open.
+    let (server, client) = UnixStream::pair().unwrap();
+    crate::listen::serve(server, api, Listener::Browser, limits);
+    let h2_on_preview = tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake::<_, Empty<Bytes>>(TokioIo::new(client))
+            .await
+            .map_err(|_| ())?;
+        let task = tokio::spawn(conn);
+        let req = Request::builder()
+            .method("GET")
+            .uri("/healthz")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let res = sender.send_request(req).await;
+        let _ = task.await;
+        res.map_err(|_| ())
+    })
+    .await;
+    assert!(
+        matches!(h2_on_preview, Ok(Err(()))),
+        "preview listener unexpectedly served HTTP/2"
+    );
+}
+
+#[tokio::test]
+async fn pools_json_never_persists_egress_route_passwords() {
+    let daemon = Daemon::new();
+    let runtime = daemon.runtime_with(Duration::from_secs(5), 4).await;
+    let proxy_policy = kumoba::ProxyPolicyHandle::new(
+        kumoba::ProxyPolicy::from_json(
+            br#"{"proxies":[{"url":"http://127.0.0.1:8888","allowWildcard":true}]}"#,
+        )
+        .unwrap(),
+    );
+    let service = daemon
+        .open_service_configured(runtime, kumoba::SecretStore::new(), |config| {
+            config.proxy_policy = proxy_policy;
+        })
+        .await;
+    let secret = "super-secret-proxy-password-98765";
+    let (status, pool) = send_json(
+        &service,
+        "POST",
+        "/v1/pools",
+        json!({
+            "name": "proxy-pool",
+            "image": "default",
+            "minWarm": 0,
+            "egressRoutes": [{
+                "hosts": ["*"],
+                "action": "proxy",
+                "proxy": "http://127.0.0.1:8888",
+                "auth": {
+                    "type": "basic",
+                    "username": "alice",
+                    "password": secret
+                }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{pool}");
+    assert_eq!(pool["egressRouteCredentials"], "loaded");
+    let raw = std::fs::read_to_string(service.state_dir().join("pools.json")).unwrap();
+    assert!(
+        !raw.contains(secret),
+        "pools.json leaked proxy password in plaintext: {raw}"
+    );
+    // Reopening PoolManager on the same state_dir marks credentials missing and refuses claims.
+    let reopened = crate::pools::PoolManager::open(
+        service.state_dir().to_path_buf(),
+        Arc::downgrade(&service),
+    );
+    let status_after = reopened.get("proxy-pool").unwrap();
+    assert_eq!(
+        status_after.egress_route_credentials,
+        Some(kumoba::RouteCredentialsStatus::Missing)
+    );
+    let err = reopened
+        .claim("proxy-pool", crate::model::ClaimPoolRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 409);
+    assert_eq!(err.code(), "egress_route_credentials_missing");
+    reopened.shutdown();
+    service.pools().shutdown();
+}

@@ -194,6 +194,7 @@ async fn execute_batch_create(
     body: BatchRequest,
 ) -> ApiResult<BatchResponse> {
     let requests = expand_create_requests(body)?;
+    let count = requests.len();
     let slots = Arc::new(tokio::sync::Semaphore::new(BATCH_PARALLEL));
     let mut tasks = tokio::task::JoinSet::new();
     for (index, request) in requests.into_iter().enumerate() {
@@ -207,10 +208,25 @@ async fn execute_batch_create(
             (index, create_one(&service, request).await)
         });
     }
-    let mut outcomes = Vec::new();
+    let mut outcomes = Vec::with_capacity(count);
+    let mut seen = vec![false; count];
     while let Some(joined) = tasks.join_next().await {
-        if let Ok(item) = joined {
-            outcomes.push(item);
+        if let Ok((index, outcome)) = joined {
+            if let Some(slot) = seen.get_mut(index) {
+                *slot = true;
+            }
+            outcomes.push((index, outcome));
+        }
+    }
+    for (index, completed) in seen.into_iter().enumerate() {
+        if !completed {
+            outcomes.push((
+                index,
+                Err(ApiError::Status(
+                    500,
+                    "batch create task panicked before completing".into(),
+                )),
+            ));
         }
     }
     outcomes.sort_by_key(|(index, _)| *index);
@@ -235,6 +251,7 @@ async fn execute_batch_create(
                 status: error.status(),
                 error: error.code().to_string(),
                 message: error.to_string(),
+                may_exist: false,
             }),
         }
     }
@@ -246,6 +263,7 @@ async fn execute_batch_create(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_batch_existing(
     service: &Arc<Service>,
     body: BatchRequest,
@@ -269,9 +287,10 @@ async fn execute_batch_existing(
         )));
     }
     let idle_ms = body.if_idle_for_ms;
+    let ids = body.ids;
     let slots = Arc::new(tokio::sync::Semaphore::new(BATCH_PARALLEL));
     let mut tasks = tokio::task::JoinSet::new();
-    for (index, id) in body.ids.into_iter().enumerate() {
+    for (index, id) in ids.iter().cloned().enumerate() {
         let service = service.clone();
         let slots = slots.clone();
         tasks.spawn(async move {
@@ -294,10 +313,26 @@ async fn execute_batch_existing(
             (index, id, outcome)
         });
     }
-    let mut outcomes = Vec::new();
+    let mut outcomes = Vec::with_capacity(ids.len());
+    let mut seen = vec![false; ids.len()];
     while let Some(joined) = tasks.join_next().await {
-        if let Ok(item) = joined {
-            outcomes.push(item);
+        if let Ok((index, id, outcome)) = joined {
+            if let Some(slot) = seen.get_mut(index) {
+                *slot = true;
+            }
+            outcomes.push((index, id, outcome));
+        }
+    }
+    for (index, completed) in seen.into_iter().enumerate() {
+        if !completed {
+            outcomes.push((
+                index,
+                ids[index].clone(),
+                Err(ApiError::Status(
+                    500,
+                    "batch action task panicked before completing".into(),
+                )),
+            ));
         }
     }
     outcomes.sort_by_key(|(index, _, _)| *index);
@@ -329,6 +364,7 @@ async fn execute_batch_existing(
                 status: error.status(),
                 error: error.code().to_string(),
                 message: error.to_string(),
+                may_exist: false,
             }),
         }
     }

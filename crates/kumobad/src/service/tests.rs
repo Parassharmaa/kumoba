@@ -1008,6 +1008,7 @@ fn meta(auto_stop_minutes: u32, auto_delete_minutes: Option<u32>) -> Meta {
         imported_at_ms: None,
         network_changed_at_ms: None,
         forked_from: None,
+        pool_owner: None,
     }
 }
 

@@ -32,6 +32,7 @@ fn base_meta() -> Meta {
         imported_at_ms: None,
         network_changed_at_ms: None,
         forked_from: None,
+        pool_owner: None,
     }
 }
 
@@ -300,4 +301,106 @@ async fn patch_update_sets_and_clears_hard_ttl_and_lease() {
     assert!(cleared.summary.meta.lease_seconds.is_none());
     assert!(cleared.summary.meta.lease_expires_at_ms.is_none());
     assert!(!cleared.summary.meta.delete_on_expiry);
+}
+
+#[tokio::test]
+async fn lease_renewal_does_not_block_on_another_busy_sandbox_lock() {
+    let daemon = Daemon::new();
+    let runtime = daemon.runtime_with(Duration::from_secs(5), 4).await;
+    let service = daemon.service(runtime).await;
+
+    let make = || CreateRequest {
+        image: "default".into(),
+        labels: BTreeMap::new(),
+        cpu: 1,
+        memory_mib: 512,
+        auto_stop_minutes: 0,
+        auto_hibernate_minutes: 0,
+        auto_delete_minutes: None,
+        max_lifetime_seconds: None,
+        lease_seconds: Some(30),
+        delete_on_expiry: false,
+        network: NetworkSpec::default(),
+        egress_routes: Vec::new(),
+        start: false,
+        wait_ms: 0,
+        placement: serde_json::Map::new(),
+    };
+    let a = service.create(make(), false).await.unwrap().meta.id;
+    let b = service.create(make(), false).await.unwrap().meta.id;
+
+    // Hold the VM lock on `a` as if a long boot/export/control call were running.
+    let entry_a = service.entry(&a).await.unwrap();
+    let _busy_vm_lock = entry_a.sandbox.lock().await;
+
+    let renewed = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.renew_leases(RenewLeasesRequest {
+            ids: vec![a.clone(), b.clone()],
+            lease_seconds: Some(120),
+        }),
+    )
+    .await
+    .expect("renew_leases must not block on entry.sandbox lock")
+    .unwrap();
+    assert_eq!(renewed.renewed.len(), 2);
+    assert!(renewed.failed.is_empty());
+}
+
+#[tokio::test]
+async fn starting_expired_sandbox_returns_409_and_import_preserves_deadlines() {
+    let daemon = Daemon::new();
+    let runtime = daemon.runtime_with(Duration::from_secs(5), 4).await;
+    let service = daemon.service(runtime).await;
+
+    let created = service
+        .create(
+            CreateRequest {
+                image: "default".into(),
+                labels: BTreeMap::from([("run".into(), "exp".into())]),
+                cpu: 1,
+                memory_mib: 512,
+                auto_stop_minutes: 0,
+                auto_hibernate_minutes: 0,
+                auto_delete_minutes: None,
+                max_lifetime_seconds: Some(600),
+                lease_seconds: Some(120),
+                delete_on_expiry: true,
+                network: NetworkSpec::default(),
+                egress_routes: Vec::new(),
+                start: false,
+                wait_ms: 0,
+                placement: serde_json::Map::new(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let id = created.meta.id.clone();
+    let orig_expires = created.meta.expires_at_ms.unwrap();
+
+    // Export and import: expiresAtMs is preserved and leaseExpiresAtMs is re-armed.
+    let (mut export, _guard, _) = service.export(&id).await.unwrap();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = export.next().await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    let imported = service.import(&bytes[..], None).await.unwrap();
+    assert_eq!(imported.meta.expires_at_ms, Some(orig_expires));
+    assert!(imported.meta.lease_expires_at_ms.is_some());
+    assert_eq!(imported.meta.max_lifetime_seconds, Some(600));
+    assert_eq!(imported.meta.lease_seconds, Some(120));
+    assert!(imported.meta.delete_on_expiry);
+
+    // Expire the stopped sandbox and verify start returns 409 sandbox_expired.
+    let entry = service.entry(&id).await.unwrap();
+    let past = now_ms().saturating_sub(1_000);
+    {
+        let mut meta = entry.meta.lock().expect("meta lock");
+        meta.expires_at_ms = Some(past);
+    }
+    entry.expires_at_ms.store(past, Ordering::SeqCst);
+    let err = service.start(&id).await.unwrap_err();
+    assert_eq!(err.status(), 409);
+    assert_eq!(err.reason(), Some("sandbox_expired"));
 }

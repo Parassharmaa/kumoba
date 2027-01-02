@@ -705,6 +705,7 @@ async fn open_runtime(
     Ok((runtime, store, access_rx, exit_rx, dropped))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run() -> Result<(), String> {
     let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|error| error.to_string())?;
@@ -770,9 +771,19 @@ async fn run() -> Result<(), String> {
     );
     let socket = listening.socket.clone();
 
+    let hard_reaper = service.clone();
+    let hard_interval = options.reap_interval.min(Duration::from_secs(1));
+    let reap_parallel = options.reap_parallel;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(hard_interval);
+        loop {
+            interval.tick().await;
+            hard_reaper.reap_hard_deadlines(reap_parallel);
+        }
+    });
+
     let reaper = service.clone();
     let reap_interval = options.reap_interval;
-    let reap_parallel = options.reap_parallel;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(reap_interval);
         loop {
@@ -1530,6 +1541,7 @@ mod tests {
     async fn connections_over_a_listeners_cap_wait_while_the_socket_and_other_listener_serve() {
         let limits = crate::listen::Limits {
             connections: 2,
+            max_in_flight: 256,
             header_timeout: Duration::from_secs(30),
             handshake_timeout: Duration::from_secs(30),
         };
@@ -1578,6 +1590,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let limits = crate::listen::Limits {
             connections: 8,
+            max_in_flight: 256,
             header_timeout: Duration::from_millis(300),
             handshake_timeout: Duration::from_millis(300),
         };
@@ -1624,6 +1637,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let limits = crate::listen::Limits {
             connections: 8,
+            max_in_flight: 256,
             header_timeout: Duration::from_millis(300),
             handshake_timeout: Duration::from_millis(300),
         };

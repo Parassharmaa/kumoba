@@ -676,6 +676,7 @@ export type BatchFailure = {
   status: number;
   error: string;
   message: string;
+  mayExist?: boolean | undefined;
 };
 
 export type BatchDeleteResult = {
@@ -732,6 +733,7 @@ export type PoolStatus = {
   memoryMib: number;
   network: Network;
   egressRoutes?: EgressRouteInfo[] | undefined;
+  egressRouteCredentials?: "loaded" | "missing" | undefined;
   labels: Record<string, string>;
   autoStopMinutes: number;
   autoHibernateMinutes?: number | undefined;
@@ -744,7 +746,9 @@ export type PoolStatus = {
   warmState: WarmState;
   ready: number;
   warming: number;
+  revision?: number | undefined;
   hosts?: PoolHostStatus[] | undefined;
+  failedHosts?: Array<{ hostId: string; status: number; message: string }> | undefined;
 };
 
 export type ClaimPoolOptions = CallOptions & {
@@ -763,4 +767,5 @@ export type PoolDeleted = {
   deleted: boolean;
   name: string;
   removedWarm: number;
+  unavailableHosts?: string[] | undefined;
 };

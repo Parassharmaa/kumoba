@@ -75,6 +75,41 @@ pub open spec fn idle_due(snapshot: EntrySnapshot, now_ms: u64, idle_ms: u64) ->
     snapshot.operations == 0 && elapsed >= idle_ms as int
 }
 
+pub open spec fn stopped_delete_due(snapshot: EntrySnapshot, policy: DeadlinePolicy, now_ms: u64) -> bool {
+    match policy.auto_delete_minutes {
+        Some(delete_after) => {
+            let threshold = (delete_after as u64) * 60_000;
+            let elapsed = if now_ms >= snapshot.stopped_at_ms {
+                (now_ms - snapshot.stopped_at_ms) as int
+            } else {
+                0int
+            };
+            snapshot.operations == 0 && snapshot.stopped_at_ms > 0 && elapsed >= threshold as int
+        }
+        None => false,
+    }
+}
+
+pub fn hard_deadline_elapsed(
+    expires_at_ms: Option<u64>,
+    lease_expires_at_ms: Option<u64>,
+    now_ms: u64,
+) -> (r: bool)
+    ensures
+        r <==> ((expires_at_ms matches Some(exp) && now_ms >= exp)
+            || (lease_expires_at_ms matches Some(exp) && now_ms >= exp)),
+{
+    let exp_due = match expires_at_ms {
+        Some(exp) => now_ms >= exp,
+        None => false,
+    };
+    let lease_due = match lease_expires_at_ms {
+        Some(exp) => now_ms >= exp,
+        None => false,
+    };
+    exp_due || lease_due
+}
+
 pub fn compute_deadline_ms(now_ms: u64, duration_seconds: u64) -> (r: u64)
     ensures
         r >= now_ms,
@@ -130,6 +165,24 @@ pub fn decide_reap(
                 cause: ExpiryCause::LeaseExpired,
                 delete: true,
             }),
+        (r == Some(ReapAction::Hibernate)) <==> (
+            state == ReapState::Running
+            && !hard_reap_due(state, policy, now_ms)
+            && policy.auto_hibernate_minutes > 0
+            && idle_due(snapshot, now_ms, ((policy.auto_hibernate_minutes as u64) * 60_000u64) as u64)
+        ),
+        (r == Some(ReapAction::Stop)) <==> (
+            state == ReapState::Running
+            && !hard_reap_due(state, policy, now_ms)
+            && policy.auto_hibernate_minutes == 0
+            && policy.auto_stop_minutes > 0
+            && idle_due(snapshot, now_ms, ((policy.auto_stop_minutes as u64) * 60_000u64) as u64)
+        ),
+        (r == Some(ReapAction::Delete)) <==> (
+            state == ReapState::Stopped
+            && !hard_reap_due(state, policy, now_ms)
+            && stopped_delete_due(snapshot, policy, now_ms)
+        ),
         matches!(r, Some(ReapAction::Stop | ReapAction::Hibernate | ReapAction::Delete))
             ==> snapshot.operations == 0,
         snapshot.operations > 0 && !hard_reap_due(state, policy, now_ms)

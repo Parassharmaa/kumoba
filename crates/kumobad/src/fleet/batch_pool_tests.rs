@@ -302,3 +302,86 @@ async fn fleet_warm_pools_distribute_claim_and_teardown_across_hosts() {
     host_a.service.pools().shutdown();
     host_b.service.pools().shutdown();
 }
+
+#[tokio::test]
+async fn fleet_pool_update_clears_draining_host_and_never_claims_stale_revision() {
+    let host_a = HostNode::new(4, true).await;
+    let host_b = HostNode::new(4, true).await;
+    let (fleet, _dir) = make_fleet(&[&host_a, &host_b]).await;
+
+    // Create pool across both hosts with 512 MiB and minWarm 2.
+    let (status, created) = call(
+        &fleet,
+        "POST",
+        "/v1/pools",
+        json!({
+            "name": "rev-pool",
+            "image": "default",
+            "memoryMib": 512,
+            "minWarm": 2,
+            "warmState": "running"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+
+    // Drain host_a, re-poll so fleet sees host_a draining, and update pool to 1024 MiB.
+    host_a
+        .service
+        .set_drain(crate::service::Drain::On { strict: false });
+    fleet.registry.poll_all().await;
+
+    let (status, updated) = call(
+        &fleet,
+        "POST",
+        "/v1/pools",
+        json!({
+            "name": "rev-pool",
+            "image": "default",
+            "memoryMib": 1024,
+            "minWarm": 2,
+            "warmState": "running"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["minWarm"], 2);
+    assert_eq!(updated["memoryMib"], 1024);
+    assert_eq!(updated["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(updated["hosts"][0]["hostId"], host_b.id);
+
+    // host_a must no longer hold the stale pool.
+    assert!(host_a.service.pools().get("rev-pool").is_err());
+
+    // Wait for host_b to warm 1024 MiB sandboxes and verify claim returns 1024 MiB from host_b.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        fleet.registry.poll_all().await;
+        let (status, pool) = call(&fleet, "GET", "/v1/pools/rev-pool", Value::Null).await;
+        assert_eq!(status, 200, "{pool}");
+        assert_eq!(pool["minWarm"], 2);
+        if pool["ready"].as_u64().unwrap_or(0) >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "updated pool never warmed: {pool}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (status, claimed) = call(&fleet, "POST", "/v1/pools/rev-pool/claim", json!({})).await;
+    assert_eq!(status, 200, "{claimed}");
+    assert_eq!(claimed["memoryMib"], 1024);
+    assert!(
+        claimed["id"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{}.", host_b.id))
+    );
+
+    let (status, _) = call(&fleet, "DELETE", "/v1/pools/rev-pool", Value::Null).await;
+    assert_eq!(status, 200);
+    host_a.service.pools().shutdown();
+    host_b.service.pools().shutdown();
+}

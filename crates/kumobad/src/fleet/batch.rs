@@ -8,9 +8,17 @@ use crate::{
     },
     service::{ApiError, ApiResult},
 };
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, body::Incoming};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 async fn send_json(
     host: &Host,
@@ -23,6 +31,116 @@ async fn send_json(
     let upstream = host.upstream(after)?;
     host.guard(after, upstream.json(method, path, body, timeout))
         .await
+}
+
+struct MutationError {
+    reached: bool,
+    error: ApiError,
+}
+
+async fn send_mutation_json(
+    host: &Host,
+    after: u32,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value), MutationError> {
+    let upstream = match host.upstream(after) {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            return Err(MutationError {
+                reached: false,
+                error,
+            });
+        }
+    };
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    let request = match Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(payload)))
+    {
+        Ok(request) => request,
+        Err(error) => {
+            return Err(MutationError {
+                reached: false,
+                error: ApiError::Status(500, error.to_string()),
+            });
+        }
+    };
+    let connected = AtomicBool::new(false);
+    let response = match host
+        .guard(after, async {
+            Ok(upstream.send_watched(request, &connected).await)
+        })
+        .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(failure)) => {
+            return Err(MutationError {
+                reached: failure.reached,
+                error: failure.error,
+            });
+        }
+        Err(error) => {
+            return Err(MutationError {
+                reached: connected.load(Ordering::SeqCst),
+                error,
+            });
+        }
+    };
+    let status = response.status().as_u16();
+    let bytes = match host
+        .guard(after, async {
+            response
+                .into_body()
+                .collect()
+                .await
+                .map(http_body_util::Collected::to_bytes)
+                .map_err(|error| {
+                    super::upstream::unavailable(
+                        &host.record.host_id,
+                        &format!("its answer broke off: {error}"),
+                    )
+                })
+        })
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(MutationError {
+                reached: true,
+                error,
+            });
+        }
+    };
+    let value = serde_json::from_slice(&bytes).map_err(|_| MutationError {
+        reached: true,
+        error: super::upstream::unavailable(
+            &host.record.host_id,
+            &format!("sent an unreadable reply (HTTP {status})"),
+        ),
+    })?;
+    Ok((status, value))
+}
+
+fn outcome_unknown_failure(
+    index: Option<usize>,
+    id: Option<String>,
+    host_id: &str,
+    error: &ApiError,
+) -> BatchFailure {
+    BatchFailure {
+        index,
+        id,
+        status: 503,
+        error: "outcome_unknown".into(),
+        message: format!(
+            "{error}; the request reached host {host_id} so the sandbox operation may have completed"
+        ),
+        may_exist: true,
+    }
 }
 
 pub async fn renew_leases(
@@ -100,9 +218,9 @@ pub async fn renew_leases(
 }
 
 type HostJsonReply = ApiResult<(u16, Value)>;
+type HostMutationReply = Result<(u16, Value), MutationError>;
 type RenewTask = (String, Vec<String>, HostJsonReply);
-type CreateTask = (String, Vec<usize>, HostJsonReply);
-type ExistingTask = (String, Vec<(usize, String)>, HostJsonReply);
+type ExistingTask = (String, Vec<(usize, String)>, HostMutationReply);
 
 async fn collect_renew_results(
     mut tasks: tokio::task::JoinSet<RenewTask>,
@@ -204,10 +322,9 @@ pub async fn bulk_delete(
     let mut tasks = tokio::task::JoinSet::new();
     for host in hosts {
         let after = fleet.unhealthy_after;
-        let timeout = fleet.read_timeout;
         let path = path.clone();
         tasks.spawn(async move {
-            let result = send_json(&host, after, timeout, Method::DELETE, &path, None).await;
+            let result = send_mutation_json(&host, after, Method::DELETE, &path, None).await;
             (host.record.host_id.clone(), result)
         });
     }
@@ -237,6 +354,7 @@ pub async fn bulk_delete(
                             .as_str()
                             .unwrap_or("delete failed")
                             .to_string(),
+                        may_exist: item["mayExist"].as_bool().unwrap_or(false),
                     });
                 }
             }
@@ -347,19 +465,25 @@ fn validate_batch_create(body: &BatchRequest) -> ApiResult<usize> {
     Ok(count)
 }
 
-type HostCreatePlan = (
-    BTreeMap<String, Vec<(usize, BatchCreateItem)>>,
-    Vec<BatchFailure>,
-);
+struct PendingCreateItem {
+    index: usize,
+    item: BatchCreateItem,
+    placement: BTreeMap<String, String>,
+    excluded_hosts: HashSet<String>,
+    last_failure: Option<BatchFailure>,
+}
 
-fn assign_batch_create_items(
+fn is_retryable_create_failure(status: u16, code: &str) -> bool {
+    status == 429 || status == 507 || (status == 409 && code == "draining")
+}
+
+fn assign_pending_items(
     candidates: &[Arc<Host>],
-    items: Vec<BatchCreateItem>,
-    count: usize,
+    pending: Vec<PendingCreateItem>,
     image: &str,
     memory_mib: u64,
     start: bool,
-) -> ApiResult<HostCreatePlan> {
+) -> (BTreeMap<String, Vec<PendingCreateItem>>, Vec<BatchFailure>) {
     let mut remaining: BTreeMap<String, i64> = candidates
         .iter()
         .map(|host| {
@@ -370,38 +494,37 @@ fn assign_batch_create_items(
         })
         .collect();
     let mut assigned_count: BTreeMap<String, usize> = BTreeMap::new();
-    let mut per_host: BTreeMap<String, Vec<(usize, BatchCreateItem)>> = BTreeMap::new();
+    let mut per_host: BTreeMap<String, Vec<PendingCreateItem>> = BTreeMap::new();
     let mut failed: Vec<BatchFailure> = Vec::new();
-    let mut items_iter = items.into_iter();
-    for index in 0..count {
-        let mut item = items_iter.next().unwrap_or_default();
-        check_label_keys(&item.labels).map_err(ApiError::bad_request)?;
-        if item.max_lifetime_seconds == Some(0) {
-            return Err(ApiError::bad_request(
-                "maxLifetimeSeconds must be at least 1",
-            ));
-        }
-        if item.lease_seconds == Some(0) {
-            return Err(ApiError::bad_request("leaseSeconds must be at least 1"));
-        }
-        let item_placement = parse_placement_map(&item.placement)?;
-        item.placement.clear();
-
+    for entry in pending {
         let eligible: Vec<&Arc<Host>> = candidates
             .iter()
             .filter(|host| {
-                let labels = host.labels();
-                item_placement.iter().all(|(k, v)| labels.get(k) == Some(v))
+                !entry.excluded_hosts.contains(&host.record.host_id) && {
+                    let labels = host.labels();
+                    entry
+                        .placement
+                        .iter()
+                        .all(|(k, v)| labels.get(k) == Some(v))
+                }
             })
             .collect();
         if eligible.is_empty() {
-            failed.push(BatchFailure {
-                index: Some(index),
-                id: None,
-                status: 409,
-                error: "conflict".into(),
-                message: format!("no available host matches item placement {item_placement:?}"),
-            });
+            if let Some(failure) = entry.last_failure {
+                failed.push(failure);
+            } else {
+                failed.push(BatchFailure {
+                    index: Some(entry.index),
+                    id: None,
+                    status: 409,
+                    error: "conflict".into(),
+                    message: format!(
+                        "no available host matches item placement {:?}",
+                        entry.placement
+                    ),
+                    may_exist: false,
+                });
+            }
             continue;
         }
         let chosen = eligible
@@ -424,104 +547,12 @@ fn assign_batch_create_items(
             *slot -= 1;
         }
         *assigned_count.entry(host_id.clone()).or_default() += 1;
-        per_host.entry(host_id).or_default().push((index, item));
+        per_host.entry(host_id).or_default().push(entry);
     }
-    Ok((per_host, failed))
+    (per_host, failed)
 }
 
-async fn collect_batch_create_results(
-    mut tasks: tokio::task::JoinSet<CreateTask>,
-    mut failed: Vec<BatchFailure>,
-) -> Response<Body> {
-    let mut succeeded_pairs: Vec<(usize, Value, Value)> = Vec::new();
-    while let Some(joined) = tasks.join_next().await {
-        let Ok((host_id, indices, result)) = joined else {
-            continue;
-        };
-        match result {
-            Ok((200, reply)) => {
-                for item in reply["succeeded"].as_array().cloned().unwrap_or_default() {
-                    let local_idx = item["index"]
-                        .as_u64()
-                        .and_then(|v| usize::try_from(v).ok())
-                        .unwrap_or(0);
-                    let orig_idx = indices.get(local_idx).copied().unwrap_or(local_idx);
-                    let mut entry = item;
-                    entry["index"] = orig_idx.into();
-                    route::tag(&host_id, &mut entry, "id");
-                    if let Some(sandbox) = entry.get_mut("sandbox") {
-                        route::tag(&host_id, sandbox, "id");
-                        let summary = sandbox.clone();
-                        succeeded_pairs.push((orig_idx, summary, entry));
-                    }
-                }
-                for item in reply["failed"].as_array().into_iter().flatten() {
-                    let local_idx = item["index"]
-                        .as_u64()
-                        .and_then(|v| usize::try_from(v).ok())
-                        .unwrap_or(0);
-                    let orig_idx = indices.get(local_idx).copied().unwrap_or(local_idx);
-                    failed.push(BatchFailure {
-                        index: Some(orig_idx),
-                        id: None,
-                        status: u16::try_from(item["status"].as_u64().unwrap_or(500))
-                            .unwrap_or(500),
-                        error: item["error"].as_str().unwrap_or("internal").to_string(),
-                        message: item["message"]
-                            .as_str()
-                            .unwrap_or("batch create failed")
-                            .to_string(),
-                    });
-                }
-            }
-            Ok((status, reply)) => {
-                let code = reply["error"].as_str().unwrap_or("unavailable").to_string();
-                let message = reply["message"]
-                    .as_str()
-                    .unwrap_or("host refused batch create")
-                    .to_string();
-                for orig_idx in indices {
-                    failed.push(BatchFailure {
-                        index: Some(orig_idx),
-                        id: None,
-                        status,
-                        error: code.clone(),
-                        message: message.clone(),
-                    });
-                }
-            }
-            Err(error) => {
-                for orig_idx in indices {
-                    failed.push(BatchFailure {
-                        index: Some(orig_idx),
-                        id: None,
-                        status: error.status(),
-                        error: error.code().to_string(),
-                        message: error.to_string(),
-                    });
-                }
-            }
-        }
-    }
-    succeeded_pairs.sort_by_key(|(idx, _, _)| *idx);
-    failed.sort_by_key(|item| item.index.unwrap_or(usize::MAX));
-    let mut sandboxes = Vec::with_capacity(succeeded_pairs.len());
-    let mut succeeded = Vec::with_capacity(succeeded_pairs.len());
-    for (_, summary, entry) in succeeded_pairs {
-        sandboxes.push(summary);
-        succeeded.push(entry);
-    }
-    let mut reply = json!({
-        "action": "create",
-        "succeeded": succeeded,
-        "failed": failed,
-    });
-    if !sandboxes.is_empty() {
-        reply["sandboxes"] = sandboxes.into();
-    }
-    json_response(200, reply)
-}
-
+#[allow(clippy::too_many_lines)]
 async fn batch_create(fleet: &Arc<Fleet>, body: BatchRequest) -> ApiResult<Response<Body>> {
     let count = validate_batch_create(&body)?;
     let image = body.image.clone().unwrap_or_else(|| "default".into());
@@ -550,14 +581,30 @@ async fn batch_create(fleet: &Arc<Fleet>, body: BatchRequest) -> ApiResult<Respo
         ));
     }
 
-    let (per_host, failed) = assign_batch_create_items(
-        &candidates,
-        body.items,
-        count,
-        &image,
-        memory_mib,
-        body.start,
-    )?;
+    let mut items_iter = body.items.into_iter();
+    let mut pending = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut item = items_iter.next().unwrap_or_default();
+        check_label_keys(&item.labels).map_err(ApiError::bad_request)?;
+        if item.max_lifetime_seconds == Some(0) {
+            return Err(ApiError::bad_request(
+                "maxLifetimeSeconds must be at least 1",
+            ));
+        }
+        if item.lease_seconds == Some(0) {
+            return Err(ApiError::bad_request("leaseSeconds must be at least 1"));
+        }
+        let item_placement = parse_placement_map(&item.placement)?;
+        item.placement.clear();
+        pending.push(PendingCreateItem {
+            index,
+            item,
+            placement: item_placement,
+            excluded_hosts: HashSet::new(),
+            last_failure: None,
+        });
+    }
+
     let mut base_payload = body_value;
     if let Some(obj) = base_payload.as_object_mut() {
         obj.remove("placement");
@@ -565,48 +612,194 @@ async fn batch_create(fleet: &Arc<Fleet>, body: BatchRequest) -> ApiResult<Respo
         obj.remove("items");
     }
 
-    let mut tasks = tokio::task::JoinSet::new();
-    for (host_id, entries) in per_host {
-        let Some(host) = fleet.registry.host(&host_id) else {
-            continue;
-        };
-        let after = fleet.unhealthy_after;
-        let timeout = fleet
-            .read_timeout
-            .max(std::time::Duration::from_millis(body.wait_ms + 30_000));
-        let mut payload = base_payload.clone();
-        let indices: Vec<usize> = entries.iter().map(|(i, _)| *i).collect();
-        let host_items: Vec<BatchCreateItem> = entries.into_iter().map(|(_, item)| item).collect();
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("count".into(), host_items.len().into());
-            obj.insert(
-                "items".into(),
-                serde_json::to_value(&host_items).expect("batch items serialize"),
-            );
+    let mut succeeded_pairs: Vec<(usize, Value, Value)> = Vec::new();
+    let mut failed: Vec<BatchFailure> = Vec::new();
+
+    while !pending.is_empty() {
+        let (per_host, unplaceable) =
+            assign_pending_items(&candidates, pending, &image, memory_mib, body.start);
+        failed.extend(unplaceable);
+        if per_host.is_empty() {
+            break;
         }
-        let start = body.start;
-        tasks.spawn(async move {
-            let result = send_json(
-                &host,
-                after,
-                timeout,
-                Method::POST,
-                "/v1/sandboxes/batch",
-                Some(&payload),
-            )
-            .await;
-            if start && let Ok((200, ref reply)) = result {
-                let created = reply["succeeded"].as_array().map_or(0, Vec::len);
-                for _ in 0..created {
-                    host.note_placed();
+        let mut tasks = tokio::task::JoinSet::new();
+        for (host_id, entries) in per_host {
+            let Some(host) = fleet.registry.host(&host_id) else {
+                for entry in entries {
+                    failed.push(BatchFailure {
+                        index: Some(entry.index),
+                        id: None,
+                        status: 503,
+                        error: "host_unavailable".into(),
+                        message: format!("host {host_id} is no longer in this fleet"),
+                        may_exist: false,
+                    });
+                }
+                continue;
+            };
+            let after = fleet.unhealthy_after;
+            let mut payload = base_payload.clone();
+            let host_items: Vec<BatchCreateItem> =
+                entries.iter().map(|entry| entry.item.clone()).collect();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("count".into(), host_items.len().into());
+                obj.insert(
+                    "items".into(),
+                    serde_json::to_value(&host_items).expect("batch items serialize"),
+                );
+            }
+            let start = body.start;
+            tasks.spawn(async move {
+                let result = send_mutation_json(
+                    &host,
+                    after,
+                    Method::POST,
+                    "/v1/sandboxes/batch",
+                    Some(&payload),
+                )
+                .await;
+                if start && let Ok((200, ref reply)) = result {
+                    let created = reply["succeeded"].as_array().map_or(0, Vec::len);
+                    for _ in 0..created {
+                        host.note_placed();
+                    }
+                }
+                (host_id, entries, result)
+            });
+        }
+
+        let mut next_pending = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            let Ok((host_id, entries, result)) = joined else {
+                continue;
+            };
+            match result {
+                Ok((200, reply)) => {
+                    let mut entry_slots: Vec<Option<PendingCreateItem>> =
+                        entries.into_iter().map(Some).collect();
+                    for item in reply["succeeded"].as_array().cloned().unwrap_or_default() {
+                        let local_idx = item["index"]
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(0);
+                        let orig_idx = entry_slots
+                            .get_mut(local_idx)
+                            .and_then(Option::take)
+                            .map_or(local_idx, |entry| entry.index);
+                        let mut out = item;
+                        out["index"] = orig_idx.into();
+                        route::tag(&host_id, &mut out, "id");
+                        if let Some(sandbox) = out.get_mut("sandbox") {
+                            route::tag(&host_id, sandbox, "id");
+                            let summary = sandbox.clone();
+                            succeeded_pairs.push((orig_idx, summary, out));
+                        }
+                    }
+                    for item in reply["failed"].as_array().into_iter().flatten() {
+                        let local_idx = item["index"]
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(0);
+                        let status =
+                            u16::try_from(item["status"].as_u64().unwrap_or(500)).unwrap_or(500);
+                        let code = item["error"].as_str().unwrap_or("internal").to_string();
+                        let message = item["message"]
+                            .as_str()
+                            .unwrap_or("batch create failed")
+                            .to_string();
+                        if let Some(mut entry) =
+                            entry_slots.get_mut(local_idx).and_then(Option::take)
+                        {
+                            let failure = BatchFailure {
+                                index: Some(entry.index),
+                                id: None,
+                                status,
+                                error: code.clone(),
+                                message,
+                                may_exist: item["mayExist"].as_bool().unwrap_or(false),
+                            };
+                            if is_retryable_create_failure(status, &code) {
+                                entry.excluded_hosts.insert(host_id.clone());
+                                entry.last_failure = Some(failure);
+                                next_pending.push(entry);
+                            } else {
+                                failed.push(failure);
+                            }
+                        }
+                    }
+                }
+                Ok((status, reply)) => {
+                    let code = reply["error"].as_str().unwrap_or("unavailable").to_string();
+                    let message = reply["message"]
+                        .as_str()
+                        .unwrap_or("host refused batch create")
+                        .to_string();
+                    for mut entry in entries {
+                        let failure = BatchFailure {
+                            index: Some(entry.index),
+                            id: None,
+                            status,
+                            error: code.clone(),
+                            message: message.clone(),
+                            may_exist: false,
+                        };
+                        if is_retryable_create_failure(status, &code) {
+                            entry.excluded_hosts.insert(host_id.clone());
+                            entry.last_failure = Some(failure);
+                            next_pending.push(entry);
+                        } else {
+                            failed.push(failure);
+                        }
+                    }
+                }
+                Err(error) => {
+                    for mut entry in entries {
+                        if error.reached {
+                            failed.push(outcome_unknown_failure(
+                                Some(entry.index),
+                                None,
+                                &host_id,
+                                &error.error,
+                            ));
+                        } else {
+                            entry.excluded_hosts.insert(host_id.clone());
+                            entry.last_failure = Some(BatchFailure {
+                                index: Some(entry.index),
+                                id: None,
+                                status: error.error.status(),
+                                error: error.error.code().to_string(),
+                                message: error.error.to_string(),
+                                may_exist: false,
+                            });
+                            next_pending.push(entry);
+                        }
+                    }
                 }
             }
-            (host_id, indices, result)
-        });
+        }
+        pending = next_pending;
     }
-    Ok(collect_batch_create_results(tasks, failed).await)
+
+    succeeded_pairs.sort_by_key(|(idx, _, _)| *idx);
+    failed.sort_by_key(|item| item.index.unwrap_or(usize::MAX));
+    let mut sandboxes = Vec::with_capacity(succeeded_pairs.len());
+    let mut succeeded = Vec::with_capacity(succeeded_pairs.len());
+    for (_, summary, entry) in succeeded_pairs {
+        sandboxes.push(summary);
+        succeeded.push(entry);
+    }
+    let mut reply = json!({
+        "action": "create",
+        "succeeded": succeeded,
+        "failed": failed,
+    });
+    if !sandboxes.is_empty() {
+        reply["sandboxes"] = sandboxes.into();
+    }
+    Ok(json_response(200, reply))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn collect_batch_existing_results(
     action: BatchAction,
     mut tasks: tokio::task::JoinSet<ExistingTask>,
@@ -651,6 +844,7 @@ async fn collect_batch_existing_results(
                             .as_str()
                             .unwrap_or("batch action failed")
                             .to_string(),
+                        may_exist: item["mayExist"].as_bool().unwrap_or(false),
                     });
                 }
             }
@@ -667,18 +861,30 @@ async fn collect_batch_existing_results(
                         status,
                         error: code.clone(),
                         message: message.clone(),
+                        may_exist: false,
                     });
                 }
             }
             Err(error) => {
                 for (orig_idx, local_id) in indices {
-                    failed.push(BatchFailure {
-                        index: Some(orig_idx),
-                        id: Some(route::join(&host_id, &local_id)),
-                        status: error.status(),
-                        error: error.code().to_string(),
-                        message: error.to_string(),
-                    });
+                    let tagged_id = Some(route::join(&host_id, &local_id));
+                    if error.reached {
+                        failed.push(outcome_unknown_failure(
+                            Some(orig_idx),
+                            tagged_id,
+                            &host_id,
+                            &error.error,
+                        ));
+                    } else {
+                        failed.push(BatchFailure {
+                            index: Some(orig_idx),
+                            id: tagged_id,
+                            status: error.error.status(),
+                            error: error.error.code().to_string(),
+                            message: error.error.to_string(),
+                            may_exist: false,
+                        });
+                    }
                 }
             }
         }
@@ -733,6 +939,7 @@ async fn batch_existing(fleet: &Arc<Fleet>, body: BatchRequest) -> ApiResult<Res
                 status: 404,
                 error: "not_found".into(),
                 message: format!("sandbox {id} not found"),
+                may_exist: false,
             });
             continue;
         };
@@ -743,6 +950,7 @@ async fn batch_existing(fleet: &Arc<Fleet>, body: BatchRequest) -> ApiResult<Res
                 status: 404,
                 error: "not_found".into(),
                 message: format!("sandbox {id} not found: no host {host_id} in this fleet"),
+                may_exist: false,
             });
             continue;
         }
@@ -760,7 +968,6 @@ async fn batch_existing(fleet: &Arc<Fleet>, body: BatchRequest) -> ApiResult<Res
             continue;
         };
         let after = fleet.unhealthy_after;
-        let timeout = fleet.read_timeout;
         let local_ids: Vec<String> = entries.iter().map(|(_, id)| id.clone()).collect();
         tasks.spawn(async move {
             let mut payload = json!({
@@ -770,10 +977,9 @@ async fn batch_existing(fleet: &Arc<Fleet>, body: BatchRequest) -> ApiResult<Res
             if let Some(ms) = idle_ms {
                 payload["ifIdleForMs"] = ms.into();
             }
-            let result = send_json(
+            let result = send_mutation_json(
                 &host,
                 after,
-                timeout,
                 Method::POST,
                 "/v1/sandboxes/batch",
                 Some(&payload),

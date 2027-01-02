@@ -49,6 +49,7 @@ import type {
 
 export type BatchSandboxesResult = {
   sandboxes: Sandbox[];
+  succeeded?: Array<{ index?: number | undefined; sandbox: Sandbox }> | undefined;
   failed: BatchFailure[];
 };
 
@@ -579,10 +580,17 @@ export class Kumoba {
       ...(options.placement === undefined ? {} : { placement: options.placement }),
     };
     const result = await withDeadline(options, (signal) => this.api.batch(request, signal));
+    const succeeded = result.succeeded
+      .filter((item): item is typeof item & { sandbox: NonNullable<typeof item.sandbox> } =>
+        Boolean(item.sandbox)
+      )
+      .map((item) => ({
+        ...(item.index === undefined ? {} : { index: item.index }),
+        sandbox: new Sandbox(this.context(options.user), toInfo(item.sandbox)),
+      }));
     return {
-      sandboxes: (result.sandboxes ?? []).map(
-        (summary) => new Sandbox(this.context(options.user), toInfo(summary))
-      ),
+      sandboxes: succeeded.map((item) => item.sandbox),
+      succeeded,
       failed: result.failed,
     };
   }
@@ -630,6 +638,11 @@ export class Kumoba {
   }
 
   async batchDelete(options: BatchActionOptions): Promise<BatchDeleteResult> {
+    if (options.ifIdleForMs !== undefined) {
+      throw new KumobaError("ifIdleForMs is only supported with stop or hibernate", {
+        code: "invalid_request",
+      });
+    }
     const result = await withDeadline(options, (signal) =>
       this.api.batch({ action: "delete", ids: [...options.ids] }, signal)
     );

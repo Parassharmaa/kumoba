@@ -43,6 +43,7 @@ pub struct Fleet {
     read_timeout: Duration,
     public_url: RwLock<Option<String>>,
     refused: std::sync::atomic::AtomicU64,
+    pools: std::sync::Mutex<pools::DesiredPools>,
 }
 
 impl Fleet {
@@ -54,7 +55,12 @@ impl Fleet {
             read_timeout: upstream::READ_TIMEOUT,
             public_url: RwLock::new(None),
             refused: std::sync::atomic::AtomicU64::new(0),
+            pools: std::sync::Mutex::new(pools::DesiredPools::default()),
         }
+    }
+
+    pub(super) async fn reconcile_pools(self: &Arc<Self>) {
+        pools::reconcile_pools(self).await;
     }
 
     fn public_link(&self, path: &str) -> Option<String> {
@@ -1294,6 +1300,7 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
         loop {
             tokio::time::sleep(poll).await;
             poller.registry.poll_all().await;
+            poller.reconcile_pools().await;
             for host in poller.registry.hosts().iter() {
                 let state = host.state(poller.unhealthy_after);
                 if states.insert(host.record.host_id.clone(), state) != Some(state) {

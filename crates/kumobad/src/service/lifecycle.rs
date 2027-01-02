@@ -17,6 +17,24 @@ use tokio::sync::Semaphore;
 
 impl Service {
     pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
+        self.create_inner(request, ephemeral, None).await
+    }
+
+    pub(crate) async fn create_pool_warm(
+        &self,
+        request: CreateRequest,
+        pool_name: &str,
+    ) -> ApiResult<Summary> {
+        self.create_inner(request, true, Some(pool_name.to_string()))
+            .await
+    }
+
+    async fn create_inner(
+        &self,
+        request: CreateRequest,
+        ephemeral: bool,
+        pool_owner: Option<String>,
+    ) -> ApiResult<Summary> {
         self.admit_lifecycle()?;
         self.admit_new()?;
         let (routes_table, egress_routes) =
@@ -62,6 +80,7 @@ impl Service {
             imported_at_ms: None,
             network_changed_at_ms: None,
             forked_from: None,
+            pool_owner,
         };
         if let Err(error) = self.persist_async(&meta).await {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -106,6 +125,7 @@ impl Service {
         Ok((export, operation, crate::model::stop_marker(&meta)))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn import<R: tokio::io::AsyncRead + Unpin>(
         &self,
         archive: R,
@@ -160,7 +180,16 @@ impl Service {
             return Err(self.abandon(sandbox, &id, error.into()).await);
         }
         let now = now_ms();
+        let created_at_ms = archived.created_at_ms.unwrap_or(now).min(now);
         let stopped_at_ms = archived.stopped_at_ms.map(|at| at.min(now));
+        let expires_at_ms = archived.expires_at_ms.or_else(|| {
+            archived
+                .max_lifetime_seconds
+                .map(|seconds| deadline_from_seconds(created_at_ms, seconds))
+        });
+        let lease_expires_at_ms = archived
+            .lease_seconds
+            .map(|seconds| deadline_from_seconds(now, u64::from(seconds)));
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: archived.image,
@@ -173,11 +202,11 @@ impl Service {
             max_lifetime_seconds: archived.max_lifetime_seconds,
             lease_seconds: archived.lease_seconds,
             delete_on_expiry: archived.delete_on_expiry,
-            expires_at_ms: None,
-            lease_expires_at_ms: None,
+            expires_at_ms,
+            lease_expires_at_ms,
             network: archived.network,
             egress_routes: archived.egress_routes,
-            created_at_ms: archived.created_at_ms.unwrap_or(now).min(now),
+            created_at_ms,
             started_at_ms: stopped_at_ms.and_then(|_| archived.started_at_ms.map(|at| at.min(now))),
             stopped_at_ms,
             ephemeral: false,
@@ -185,6 +214,7 @@ impl Service {
             imported_at_ms: Some(now),
             network_changed_at_ms: None,
             forked_from: None,
+            pool_owner: None,
         };
         if let Err(error) = self.persist_async(&meta).await {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -207,6 +237,7 @@ impl Service {
     pub async fn keep(&self, id: &str) -> ApiResult<()> {
         let entry = self.entry(id).await?;
         let _sandbox = entry.sandbox.lock().await;
+        let _meta_write = entry.meta_write.lock().await;
         let previous = entry.meta();
         let mut next = previous.clone();
         next.ephemeral = false;
@@ -263,6 +294,13 @@ impl Service {
                 return Err(ApiError::draining(
                     "kumobad is draining strictly and starts no stopped sandboxes",
                 ));
+            }
+            if entry.hard_deadline_due(now_ms()) {
+                return Err(ApiError::Reasoned {
+                    status: 409,
+                    reason: "sandbox_expired",
+                    message: "the sandbox's maxLifetimeSeconds or leaseSeconds deadline has passed; renew the lease or update the deadline with PATCH before starting it".into(),
+                });
             }
             let config = sandbox.config();
             if matches!(config.network, Network::Disabled) && !config.secrets.is_empty() {
@@ -458,6 +496,7 @@ impl Service {
                 imported_at_ms: None,
                 network_changed_at_ms: None,
                 forked_from: Some(id.to_string()),
+                pool_owner: None,
             };
             if let Err(error) = self.persist_async(&meta).await {
                 for mut rest in children {

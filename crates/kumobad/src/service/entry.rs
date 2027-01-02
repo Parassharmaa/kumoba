@@ -1,4 +1,6 @@
-use super::reap_policy::{DeadlinePolicy, ReapState, compute_deadline_ms, decide_reap};
+use super::reap_policy::{
+    DeadlinePolicy, ReapState, compute_deadline_ms, decide_reap, hard_deadline_elapsed,
+};
 pub use super::reap_policy::{EntrySnapshot, ExpiryCause, ReapAction, idle_for};
 use super::{ApiError, ApiResult, Drain, state_name};
 use crate::{
@@ -339,6 +341,7 @@ pub struct Entry {
     pub(super) id: String,
     pub(super) created_at_ms: u64,
     pub meta: std::sync::Mutex<Meta>,
+    pub(super) meta_write: Mutex<()>,
     pub desktop: Mutex<Option<crate::desktop::Observation>>,
     pub desktop_epoch: AtomicU64,
     pub(super) restored: tokio::sync::watch::Sender<()>,
@@ -347,7 +350,6 @@ pub struct Entry {
     pub(super) stopped_at_ms: AtomicU64,
     pub(super) expires_at_ms: AtomicU64,
     pub(super) lease_expires_at_ms: AtomicU64,
-    pub(super) delete_on_expiry: AtomicBool,
     pub(super) operations: AtomicUsize,
     pub(super) previews: AtomicUsize,
     pub(super) active_counters: Arc<ActiveCounters>,
@@ -495,11 +497,11 @@ impl Entry {
         let created_at_ms = meta.created_at_ms;
         let expires_at_ms = meta.expires_at_ms.unwrap_or(0);
         let lease_expires_at_ms = meta.lease_expires_at_ms.unwrap_or(0);
-        let delete_on_expiry = meta.delete_on_expiry;
         Arc::new(Self {
             id,
             created_at_ms,
             meta: std::sync::Mutex::new(meta),
+            meta_write: Mutex::new(()),
             desktop: Mutex::new(None),
             desktop_epoch: AtomicU64::new(0),
             restored: tokio::sync::watch::channel(()).0,
@@ -508,7 +510,6 @@ impl Entry {
             stopped_at_ms: AtomicU64::new(stopped_at_ms),
             expires_at_ms: AtomicU64::new(expires_at_ms),
             lease_expires_at_ms: AtomicU64::new(lease_expires_at_ms),
-            delete_on_expiry: AtomicBool::new(delete_on_expiry),
             operations: AtomicUsize::new(0),
             previews: AtomicUsize::new(0),
             active_counters,
@@ -663,22 +664,16 @@ impl Entry {
             .store(meta.expires_at_ms.unwrap_or(0), Ordering::SeqCst);
         self.lease_expires_at_ms
             .store(meta.lease_expires_at_ms.unwrap_or(0), Ordering::SeqCst);
-        self.delete_on_expiry
-            .store(meta.delete_on_expiry, Ordering::SeqCst);
-    }
-
-    pub(super) fn has_hard_deadline(&self) -> bool {
-        self.expires_at_ms.load(Ordering::SeqCst) > 0
-            || self.lease_expires_at_ms.load(Ordering::SeqCst) > 0
     }
 
     pub(super) fn hard_deadline_due(&self, now_ms: u64) -> bool {
         let exp = self.expires_at_ms.load(Ordering::SeqCst);
-        if exp > 0 && now_ms >= exp {
-            return true;
-        }
         let lease = self.lease_expires_at_ms.load(Ordering::SeqCst);
-        lease > 0 && now_ms >= lease
+        hard_deadline_elapsed(
+            (exp > 0).then_some(exp),
+            (lease > 0).then_some(lease),
+            now_ms,
+        )
     }
 }
 
