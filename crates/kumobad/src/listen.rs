@@ -40,6 +40,7 @@ pub struct Network {
     pub listen_is_default: bool,
     pub preview_listen: Option<String>,
     pub preview_url: Option<String>,
+    pub preview_wildcard_domain: Option<String>,
     pub tls: Option<crate::tls::TlsFiles>,
 }
 
@@ -127,6 +128,10 @@ pub fn network(
             "{prefix}_PREVIEW_LISTEN {address} listens on every address, so {name} can't tell browsers which one to open: set {prefix}_PREVIEW_URL to the URL they reach it at"
         ));
     }
+    let preview_wildcard_domain = text("PREVIEW_WILDCARD_DOMAIN")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| crate::preview_policy::normalize_wildcard_domain(&value))
+        .transpose()?;
     let preview_listen =
         preview_listen.or_else(|| listen_is_default.then(|| settings.preview_listen.to_string()));
     Ok(Network {
@@ -135,6 +140,7 @@ pub fn network(
         listen_is_default,
         preview_listen,
         preview_url,
+        preview_wildcard_domain,
         tls,
     })
 }
@@ -434,6 +440,7 @@ pub struct Listening {
     pub listen: Option<String>,
     pub preview_listen: Option<String>,
     pub preview_url: Option<String>,
+    pub preview_wildcard_domain: Option<String>,
     pub tls: Option<&'static str>,
     pub pairing: bool,
 }
@@ -535,6 +542,7 @@ async fn bind(network: Network, tls: Option<Arc<Tls>>) -> Result<Listening, Stri
                 .as_ref()
                 .map(|address| format!("{scheme}://{address}"))
         }),
+        preview_wildcard_domain: network.preview_wildcard_domain,
         preview_listen,
         pairing: tls.as_ref().is_some_and(|tls| tls.acceptors().pairing),
         tls: tls.map(|tls| {

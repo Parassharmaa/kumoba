@@ -517,6 +517,7 @@ impl Upstream {
         &self,
         mut request: Request<B>,
         connected: &AtomicBool,
+        inject_bearer: bool,
     ) -> Result<(Response<Incoming>, PooledSender, bool), Failure>
     where
         B: hyper::body::Body + Send + 'static,
@@ -532,10 +533,12 @@ impl Upstream {
                 .map_err(|error| unreached(ApiError::Status(500, error.to_string())))
         };
         let host = header(self.api.authority())?;
-        let authorization = header(&format!("Bearer {}", self.token))?;
         let headers = request.headers_mut();
         headers.insert(hyper::header::HOST, host);
-        headers.insert(hyper::header::AUTHORIZATION, authorization);
+        if inject_bearer {
+            let authorization = header(&format!("Bearer {}", self.token))?;
+            headers.insert(hyper::header::AUTHORIZATION, authorization);
+        }
 
         let req_keep_alive = is_request_keep_alive(request.headers());
         let retry_head = (request.method() == hyper::Method::GET
@@ -646,7 +649,27 @@ impl Upstream {
         B::Data: Send,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (response, sender, keep_alive) = self.send_raw(request, connected).await?;
+        let (response, sender, keep_alive) = self.send_raw(request, connected, true).await?;
+        if keep_alive {
+            Pool::release(self.api.pool.clone(), sender);
+        }
+        Ok(response)
+    }
+
+    /// Forward a request to the host API without injecting the fleet's bearer token.
+    /// Used when the client authenticates with a host-signed `X-Kumoba-Preview-Token`
+    /// so the host verifies the preview token and receives the client's `Authorization` untouched.
+    pub async fn send_without_bearer<B>(
+        &self,
+        request: Request<B>,
+        connected: &AtomicBool,
+    ) -> Result<Response<Incoming>, Failure>
+    where
+        B: hyper::body::Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (response, sender, keep_alive) = self.send_raw(request, connected, false).await?;
         if keep_alive {
             Pool::release(self.api.pool.clone(), sender);
         }
@@ -684,7 +707,7 @@ impl Upstream {
             .body(Full::new(Bytes::from(payload)))
             .map_err(|error| ApiError::Status(500, error.to_string()))?;
         let (response, mut sender, keep_alive) = self
-            .send_raw(request, &AtomicBool::new(false))
+            .send_raw(request, &AtomicBool::new(false), true)
             .await
             .map_err(ApiError::from)?;
         let status = response.status().as_u16();

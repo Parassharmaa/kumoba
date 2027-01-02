@@ -3,6 +3,7 @@ mod desktop;
 mod exec;
 mod files;
 mod pair;
+pub(crate) mod port_proxy;
 mod preview;
 #[cfg(test)]
 mod tests;
@@ -288,6 +289,7 @@ impl crate::listen::Handler for Api {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn handle(
     request: Request<Incoming>,
     service: Arc<Service>,
@@ -307,6 +309,33 @@ pub async fn handle(
             Listener::Api | Listener::SecureApi | Listener::Browser => None,
         };
         return Ok(closing(pair::pair(request, service, tokens, peer).await));
+    }
+    if listener == Listener::Browser && port_proxy::is_wildcard_browser_request(&request, &service)
+    {
+        return Ok(port_proxy::handle_browser_preview(request, service, &tokens)
+            .await
+            .unwrap_or_else(|| {
+                closing(json_response(
+                    404,
+                    json!({"error": "not_found", "message": "this listener serves previews only"}),
+                ))
+            }));
+    }
+    if listener == Listener::Browser
+        && request
+            .headers()
+            .contains_key(crate::preview_policy::PREVIEW_TOKEN_HEADER)
+        && !request.uri().path().starts_with("/v1/preview/")
+        && !request.uri().path().starts_with("/v1/dashboard/")
+    {
+        return Ok(port_proxy::handle_browser_preview(request, service, &tokens)
+            .await
+            .unwrap_or_else(|| {
+                closing(json_response(
+                    404,
+                    json!({"error": "not_found", "message": "this listener serves previews only"}),
+                ))
+            }));
     }
     if request.uri().path() == "/healthz" {
         return Ok(closing(json_bytes_response(
@@ -334,13 +363,25 @@ pub async fn handle(
         ));
     }
     if listener == Listener::Browser {
+        if let Some(response) = port_proxy::handle_browser_preview(request, service, &tokens).await
+        {
+            return Ok(response);
+        }
         return Ok(closing(json_response(
             404,
             json!({"error": "not_found", "message": "this listener serves previews only"}),
         )));
     }
+    if crate::preview_policy::parse_port_proxy_route(request.uri().path()).is_some() {
+        return Ok(port_proxy::handle_api_port_proxy(request, service, &tokens).await);
+    }
     if !authorized(&request, &tokens) {
         return Ok(closing(json_response(401, unauthorized_body())));
+    }
+    if request.uri().path() == "/v1/preview-verify" {
+        return Ok(port_proxy::handle_preview_verify(request, service)
+            .await
+            .unwrap_or_else(error_response));
     }
     if listener == Listener::SecureApi && request.uri().path().starts_with(transfer::PREFIX) {
         return Ok(transfer::handle(service, request, &tokens)
@@ -579,7 +620,7 @@ async fn handle_expose(
     service.entry(&id).await?.touch();
     let exp_ms = crate::service::now_ms() + u64::from(body.ttl_seconds.clamp(1, 3600)) * 1000;
     let token = service.preview_key.sign(&crate::preview::PreviewClaims {
-        sandbox_id: id,
+        sandbox_id: id.clone(),
         port: body.port,
         exp_ms,
         host_view: false,
@@ -587,10 +628,30 @@ async fn handle_expose(
         access: crate::preview::Access::Control,
     });
     let path = format!("/v1/preview/{token}/");
-    Ok(json_response(
-        200,
-        json!({"url": service.public_link(&path), "path": path, "expiresAtMs": exp_ms}),
-    ))
+    let proxy_path = format!("/v1/sandboxes/{id}/ports/{}/proxy/", body.port);
+    let mut payload = json!({
+        "url": service.public_link(&path),
+        "path": path,
+        "token": token,
+        "proxyPath": proxy_path,
+        "expiresAtMs": exp_ms,
+    });
+    if let Some(domain) = service.preview_wildcard_domain() {
+        let label = format!("{}-{id}", body.port);
+        if crate::preview_policy::parse_port_sandbox_label(label.as_bytes()).is_some() {
+            let origin = crate::preview_policy::wildcard_origin(
+                service.public_url().as_deref(),
+                &domain,
+                &label,
+            );
+            payload["wildcardUrl"] = json!(format!("{origin}/"));
+            payload["bootstrapUrl"] = json!(format!(
+                "{origin}{}?token={token}",
+                crate::preview_policy::BOOTSTRAP_PATH
+            ));
+        }
+    }
+    Ok(json_response(200, payload))
 }
 
 async fn dispatch_daemon(
@@ -757,6 +818,7 @@ async fn dispatch_sandbox(
             Ok(json_response(200, json!({"mountedEnvVars": mounted})))
         }
         Operation::Expose => handle_expose(request, &service, id).await,
+        Operation::PortProxy => Err(ApiError::Status(404, "route not found".into())),
         operation @ (Operation::BrowserTabs
         | Operation::BrowserOpen
         | Operation::BrowserActivate

@@ -93,8 +93,26 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    let (sender, _handle) = handshake_abortable(stream).await?;
+    Ok(sender)
+}
+
+pub async fn handshake_abortable<S, B>(
+    stream: S,
+) -> hyper::Result<(
+    hyper::client::conn::http1::SendRequest<B>,
+    tokio::task::JoinHandle<()>,
+)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let (sender, connection) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
-    tokio::spawn(connection.with_upgrades());
-    Ok(sender)
+    let handle = tokio::spawn(async move {
+        let _ = connection.with_upgrades().await;
+    });
+    Ok((sender, handle))
 }

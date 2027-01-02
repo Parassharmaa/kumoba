@@ -4,6 +4,13 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- Header-authenticated per-port HTTP/1.1 streaming and WebSocket proxy (`ALL /v1/sandboxes/{id}/ports/{port}/proxy[/{*path}]`) on both standalone `kumobad` and `kumobad fleet` (`<hostId>.<sandboxId>`), accepting `Authorization: Bearer` (with optional `X-Kumoba-Forwarded-Authorization`) or `X-Kumoba-Preview-Token` without tokens in URLs, working even when `network.mode` is `blocked`, preserving guest status codes, `Content-Type`, `Cookie`, multiple `Set-Cookie`, `Origin`, `Range`, `ETag`, `If-None-Match`, `X-CSRF-Token`, and custom `X-*` headers, with configurable `KUMOBAD_PROXY_MAX_BODY_BYTES` streaming body limit (default 256 MiB) (#442).
+- Header-authenticated (`X-Kumoba-Preview-Token`) root-path previews and optional wildcard subdomain routing (`KUMOBAD_PREVIEW_WILDCARD_DOMAIN` / `KUMOBA_FLEET_PREVIEW_WILDCARD_DOMAIN`) with strictly host-only `HttpOnly; SameSite=Lax` (`Secure` over HTTPS) bootstrap cookies (`/_kumoba/auth` and `?_kumoba_token=...` redirect handoff) so root-relative SPAs and WebSockets run cleanly at `/` with cross-sandbox isolation (#442).
+- Verus formal proofs in `kumobad` (`preview_policy.rs`) verifying credential-header stripping, hop-by-hop filtering, canonical wildcard subdomain parsing and non-aliasing, host-only bootstrap cookie scoping (no `Domain=` attribute), and token-to-target binding (#442).
+- TypeScript SDK `sandbox.proxy()` / `sandbox.proxyPath()` methods and extended `Exposed` metadata (`token`, `proxyPath`, `wildcardUrl`, `bootstrapUrl`) (#442).
+
 ## [0.28.0] - 2026-12-28
 
 ### Added

@@ -32,6 +32,7 @@ pub enum Operation {
     SetSecrets,
     DeleteSecrets,
     Expose,
+    PortProxy,
     Dashboard,
     Desktop,
     Exec,
@@ -565,6 +566,18 @@ pub static SPECS: &[Spec] = &[
         cli: PLAIN,
     },
     Spec {
+        operation: Operation::PortProxy,
+        name: "port-proxy",
+        summary: "Proxy HTTP/1.1 or WebSocket traffic to a TCP port inside the sandbox using header authentication",
+        method: Method::GET,
+        path: "/v1/sandboxes/{id}/ports/{port}/proxy",
+        query: &[],
+        input: Input::None,
+        output: Output::Bytes,
+        rest: None,
+        cli: NOT_A_TOOL,
+    },
+    Spec {
         operation: Operation::Dashboard,
         name: "dashboard",
         summary: "Watch active desktops on this daemon in one grid, with optional control (--open to launch)",
@@ -949,6 +962,8 @@ pub fn resolve(method: &Method, path: &str) -> Option<Resolved> {
                 }
                 if *expected == "{tabId}" {
                     tab_id = Some((*actual).to_string());
+                } else if *expected == "{port}" {
+                    crate::preview_policy::parse_port_str(actual)?;
                 } else {
                     id = Some((*actual).to_string());
                 }
@@ -985,17 +1000,12 @@ fn describe(spec: &Spec) -> Value {
     let mut required = Vec::new();
     let mut positional = Vec::new();
     for name in path_params(spec.path) {
-        properties.insert(
-            name.into(),
-            kind_schema(
-                Kind::String,
-                if name == "tabId" {
-                    "Chromium tab id"
-                } else {
-                    "Sandbox id"
-                },
-            ),
-        );
+        let (kind, desc) = match name {
+            "tabId" => (Kind::String, "Chromium tab id"),
+            "port" => (Kind::Integer, "Guest TCP port (1 to 65535)"),
+            _ => (Kind::String, "Sandbox id"),
+        };
+        properties.insert(name.into(), kind_schema(kind, desc));
         locations.insert(name.into(), "path".into());
         required.push(Value::from(name));
         positional.push(Value::from(name));
@@ -1106,7 +1116,7 @@ mod tests {
     #[test]
     fn every_template_resolves_to_its_own_operation() {
         for spec in SPECS {
-            let concrete = spec.path.replace("{id}", "sbx-1");
+            let concrete = spec.path.replace("{id}", "sbx-1").replace("{port}", "8080");
             let resolved = resolve(&spec.method, &concrete).expect(spec.name);
             assert_eq!(resolved.operation, spec.operation, "{}", spec.name);
             assert_eq!(
@@ -1161,7 +1171,7 @@ mod tests {
         let write = commands.iter().find(|c| c["name"] == "write-file").unwrap();
         assert_eq!(write["in"]["content"], "bytes");
         assert_eq!(write["in"]["path"], "query");
-        for kept_out in ["commands", "export", "import"] {
+        for kept_out in ["commands", "export", "import", "port-proxy"] {
             let spec = commands.iter().find(|c| c["name"] == kept_out).unwrap();
             assert_eq!(spec["mcp"], false, "{kept_out}");
         }

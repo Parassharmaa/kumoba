@@ -65,6 +65,8 @@ pub struct Service {
     store: SecretStore,
     config: ServiceConfig,
     public_url: std::sync::RwLock<Option<String>>,
+    preview_wildcard_domain: std::sync::RwLock<Option<String>>,
+    preview_tls: AtomicBool,
     pairing: std::sync::OnceLock<Arc<crate::pairing::Pairing>>,
     entries: RwLock<Registry>,
     running_entries: std::sync::RwLock<HashMap<String, Arc<Entry>>>,
@@ -160,6 +162,8 @@ impl Service {
             store,
             config,
             public_url: std::sync::RwLock::new(None),
+            preview_wildcard_domain: std::sync::RwLock::new(None),
+            preview_tls: AtomicBool::new(false),
             pairing: std::sync::OnceLock::new(),
             entries: RwLock::new(Registry::default()),
             running_entries: std::sync::RwLock::new(HashMap::new()),
@@ -887,12 +891,53 @@ impl Service {
             url.map(|url| url.trim_end_matches('/').to_string());
     }
 
+    pub fn public_url(&self) -> Option<String> {
+        self.public_url.read().expect("public url lock").clone()
+    }
+
     pub fn public_link(&self, path: &str) -> Option<String> {
         self.public_url
             .read()
             .expect("public url lock")
             .as_ref()
             .map(|base| format!("{base}{path}"))
+    }
+
+    pub fn set_preview_wildcard_domain(&self, domain: Option<String>) {
+        *self
+            .preview_wildcard_domain
+            .write()
+            .expect("preview wildcard domain lock") = domain;
+    }
+
+    pub fn preview_wildcard_domain(&self) -> Option<String> {
+        self.preview_wildcard_domain
+            .read()
+            .expect("preview wildcard domain lock")
+            .clone()
+    }
+
+    pub fn set_preview_tls(&self, tls: bool) {
+        self.preview_tls.store(tls, Ordering::Relaxed);
+    }
+
+    pub fn preview_is_https(&self) -> bool {
+        self.preview_tls.load(Ordering::Relaxed)
+            || self
+                .public_url
+                .read()
+                .expect("public url lock")
+                .as_deref()
+                .is_some_and(|url| url.starts_with("https://"))
+    }
+
+    pub fn proxy_max_body_bytes(&self) -> u64 {
+        self.config.proxy_max_body_bytes
+    }
+
+    pub fn proxy_head_timeout(&self) -> Option<Duration> {
+        let secs = self.config.proxy_head_timeout_seconds;
+        (secs > 0).then(|| Duration::from_secs(secs))
     }
 
     pub fn state_dir(&self) -> &std::path::Path {
