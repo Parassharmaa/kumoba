@@ -2002,7 +2002,7 @@ impl Sandbox {
             receiver,
         })
     }
-    /// Resets this sandbox in place to a clean state from `checkpoint` (or its origin
+    /// Resets this sandbox in place to a clean state from `checkpoint` (or its current
     /// checkpoint / base image if omitted), preserving its ID, network policy, egress routes,
     /// secrets, and running-slot reservation while rotating `VMGenID`, guest RNG, and guest clock.
     ///

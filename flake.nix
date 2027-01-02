@@ -142,7 +142,8 @@
             postPatch = ''
               substituteInPlace crates/kumobad/src/testing.rs \
                 --replace-fail '/bin/sleep' '${pkgs.coreutils}/bin/sleep' \
-                --replace-fail '/bin/cat' '${pkgs.coreutils}/bin/cat'
+                --replace-fail '/bin/cat' '${pkgs.coreutils}/bin/cat' \
+                --replace-fail 'PATH=/usr/bin:/bin' 'PATH=${pkgs.coreutils}/bin:${pkgs.gnused}/bin'
               substituteInPlace crates/kumobad/src/service/tests.rs \
                 --replace-fail '/bin/sleep' '${pkgs.coreutils}/bin/sleep'
               substituteInPlace crates/kumobad/src/warm.rs \
