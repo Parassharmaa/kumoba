@@ -52,9 +52,9 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
       title: (
         <>
           <svg aria-hidden="true" width="22" height="22" viewBox="0 0 32 32">
-            <rect x="3" y="3" width="26" height="26" rx="7" fill="var(--color-fd-primary)" />
-            <rect x="9" y="9" width="14" height="14" rx="3" fill="none" stroke="var(--color-fd-primary-foreground)" strokeWidth="2.5" />
-            <circle cx="16" cy="16" r="2.5" fill="var(--color-fd-primary-foreground)" />
+            <polygon points="4.5,12 16,18.6 16,29.5 4.5,22.9" fill="currentColor" opacity="0.34" />
+            <polygon points="16,18.6 27.5,12 27.5,22.9 16,29.5" fill="currentColor" opacity="0.88" />
+            <polygon points="16,2.5 27.5,9.1 16,15.7 4.5,9.1" fill="var(--k-accent)" />
           </svg>
           <span className="font-semibold tracking-tight">kumoba</span>
         </>

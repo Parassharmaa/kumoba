@@ -36,9 +36,9 @@ function Terminal({ browser }: { browser: boolean }) {
         <rect x="18" y="32" width="25" height="16" rx="3" fill="var(--k-left)" />
       </g>
       <g transform="matrix(1 .5 0 1 -4 -38)">
-        <rect y="-76" width="82" height="78" rx="6" fill="#06383b" stroke="var(--k-accent)" strokeWidth="2" />
+        <rect y="-76" width="82" height="78" rx="6" fill="var(--k-right)" stroke="var(--k-accent)" strokeWidth="2" />
         {[10, 17, 24].map((x) => (
-          <circle key={x} cx={x} cy="-66" r="2" fill="#5eead4" />
+          <circle key={x} cx={x} cy="-66" r="2" fill="var(--k-accent)" />
         ))}
         {browser ? (
           <>
@@ -46,7 +46,7 @@ function Terminal({ browser }: { browser: boolean }) {
             <path d="M13-13V-36H23V-13ZM30-13V-29H40V-13ZM47-13V-46H57V-13Z" fill="var(--k-accent)" />
           </>
         ) : (
-          <path d="M11 -47l9 7-9 7 M27-32h15 M11-17h45" stroke="#5eead4" strokeWidth="3" fill="none" />
+          <path d="M11 -47l9 7-9 7 M27-32h15 M11-17h45" stroke="var(--k-accent)" strokeWidth="3" fill="none" />
         )}
       </g>
     </g>
@@ -70,8 +70,8 @@ function Network({ route, ja }: { route: number; ja: boolean }) {
       <g transform="translate(280 124) scale(.76)">
         <use href="#network-plate" />
         <use href="#network-blade" y="-34" />
-        <path d="M-28-35 0-49 28-35 0-21Z" fill="none" stroke="#80fae7" strokeWidth="3" />
-        <circle cy="-35" r="5" fill="#80fae7" />
+        <path d="M-28-35 0-49 28-35 0-21Z" fill="none" stroke="var(--k-accent)" strokeWidth="3" />
+        <circle cy="-35" r="5" fill="var(--k-accent)" />
       </g>
       {egress ? (
         <g transform="translate(105 211)">
