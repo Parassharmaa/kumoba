@@ -30,13 +30,28 @@ const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 struct UploadBody<B> {
     inner: B,
     max_bytes: Option<u64>,
     remaining: u64,
     exceeded: Arc<AtomicBool>,
-    timed_out: Arc<AtomicBool>,
-    idle: Pin<Box<tokio::time::Sleep>>,
+    progress: tokio::sync::watch::Sender<tokio::time::Instant>,
     finished: Arc<AtomicBool>,
     done: Arc<tokio::sync::Notify>,
 }
@@ -46,7 +61,7 @@ impl<B: hyper::body::Body> UploadBody<B> {
         inner: B,
         max_bytes: u64,
         exceeded: Arc<AtomicBool>,
-        timed_out: Arc<AtomicBool>,
+        progress: tokio::sync::watch::Sender<tokio::time::Instant>,
         finished: Arc<AtomicBool>,
         done: Arc<tokio::sync::Notify>,
     ) -> Self {
@@ -59,8 +74,7 @@ impl<B: hyper::body::Body> UploadBody<B> {
             max_bytes: (max_bytes > 0).then_some(max_bytes),
             remaining: max_bytes,
             exceeded,
-            timed_out,
-            idle: Box::pin(tokio::time::sleep(PROXY_IDLE_TIMEOUT)),
+            progress,
             finished,
             done,
         }
@@ -87,17 +101,7 @@ where
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Pending => match this.idle.as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    this.timed_out.store(true, Ordering::Release);
-                    this.mark_done();
-                    Poll::Ready(Some(Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "proxy request body upload timed out",
-                    )))))
-                }
-                Poll::Pending => Poll::Pending,
-            },
+            Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
                 this.mark_done();
                 Poll::Ready(None)
@@ -107,9 +111,7 @@ where
                 Poll::Ready(Some(Err(error.into())))
             }
             Poll::Ready(Some(Ok(frame))) => {
-                this.idle
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + PROXY_IDLE_TIMEOUT);
+                let _ = this.progress.send(tokio::time::Instant::now());
                 if this.max_bytes.is_some()
                     && let Some(data) = frame.data_ref()
                 {
@@ -259,9 +261,9 @@ fn build_guest_headers(
             }
             RequestHeaderDecision::Forward => {
                 if name == hyper::header::COOKIE {
-                    if let Ok(text) = value.to_str()
-                        && let Some(filtered) = preview_policy::strip_bootstrap_cookie_value(text)
-                        && let Ok(header_val) = HeaderValue::from_str(&filtered)
+                    if let Some(filtered) =
+                        preview_policy::strip_bootstrap_cookie_bytes(value.as_bytes())
+                        && let Ok(header_val) = HeaderValue::from_bytes(&filtered)
                     {
                         out.append(hyper::header::COOKIE, header_val);
                     }
@@ -304,9 +306,9 @@ fn filter_response_headers(incoming: &HeaderMap, is_101: bool, is_wildcard: bool
         let in_conn = conn_tokens.iter().any(|token| token == lower);
         if preview_policy::should_forward_response_header(lower.as_bytes(), is_101, in_conn) {
             if is_wildcard && name == hyper::header::SET_COOKIE {
-                if let Ok(text) = value.to_str()
-                    && let Some(sanitized) = preview_policy::sanitize_guest_set_cookie(text)
-                    && let Ok(header_val) = HeaderValue::from_str(&sanitized)
+                if let Some(sanitized) =
+                    preview_policy::sanitize_guest_set_cookie_bytes(value.as_bytes())
+                    && let Ok(header_val) = HeaderValue::from_bytes(&sanitized)
                 {
                     out.append(hyper::header::SET_COOKIE, header_val);
                 }
@@ -334,6 +336,7 @@ pub(super) struct RelayOptions<'a> {
     pub auth: AuthMode,
     pub max_body_bytes: u64,
     pub head_timeout: Option<Duration>,
+    pub idle_timeout: Duration,
     pub is_https: bool,
     pub is_wildcard: bool,
     pub tokens: &'a crate::tokens::Tokens,
@@ -382,9 +385,9 @@ where
     let (parts, incoming_body) = request.into_parts();
 
     let body_too_large = Arc::new(AtomicBool::new(false));
-    let body_timed_out = Arc::new(AtomicBool::new(false));
     let body_finished = Arc::new(AtomicBool::new(upgrading));
     let body_done = Arc::new(tokio::sync::Notify::new());
+    let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(tokio::time::Instant::now());
     let guest_body: http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError> = if upgrading {
         body_done.notify_waiters();
         Empty::<Bytes>::new()
@@ -395,7 +398,7 @@ where
             incoming_body,
             opts.max_body_bytes,
             body_too_large.clone(),
-            body_timed_out.clone(),
+            progress_tx,
             body_finished.clone(),
             body_done.clone(),
         )
@@ -409,23 +412,44 @@ where
     *guest_req.headers_mut() = guest_headers;
 
     let tunnel = connect().await?;
-    let mut sender = crate::dial::handshake(tunnel)
+    let (mut sender, conn_handle) = crate::dial::handshake_abortable(tunnel)
         .await
         .map_err(|error| ApiError::Status(502, format!("guest proxy handshake failed: {error}")))?;
+    let mut conn_guard = AbortOnDrop(Some(conn_handle));
 
     let send_fut = sender.send_request(guest_req);
-    let head_timer = async {
-        match opts.head_timeout {
-            Some(timeout) => {
-                if !body_finished.load(Ordering::Acquire) {
-                    let notified = body_done.notified();
-                    if !body_finished.load(Ordering::Acquire) {
-                        notified.await;
+    let watchdog = async {
+        if !body_finished.load(Ordering::Acquire) {
+            let mut last_progress = *progress_rx.borrow_and_update();
+            loop {
+                if body_finished.load(Ordering::Acquire) {
+                    break;
+                }
+                let deadline = last_progress + opts.idle_timeout;
+                tokio::select! {
+                    () = body_done.notified() => {
+                        if body_finished.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    changed = progress_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        last_progress = *progress_rx.borrow_and_update();
+                    }
+                    () = tokio::time::sleep_until(deadline) => {
+                        return (504u16, "proxy upload stalled without progress");
                     }
                 }
-                tokio::time::sleep(timeout).await;
             }
-            None => std::future::pending::<()>().await,
+        }
+        match opts.head_timeout {
+            Some(timeout) => {
+                tokio::time::sleep(timeout).await;
+                (504u16, "guest proxy did not respond in time")
+            }
+            None => std::future::pending::<(u16, &'static str)>().await,
         }
     };
 
@@ -436,22 +460,19 @@ where
                 if body_too_large.load(Ordering::Acquire) {
                     return Err(ApiError::Status(413, "proxy request body too large".into()));
                 }
-                if body_timed_out.load(Ordering::Acquire) {
-                    return Err(ApiError::Status(408, "proxy request body upload timed out".into()));
-                }
                 return Err(ApiError::Status(
                     502,
                     format!("guest proxy failed: {error}"),
                 ));
             }
         },
-        () = head_timer => {
-            return Err(ApiError::Status(
-                504,
-                "guest proxy did not respond in time".into(),
-            ));
+        (status, message) = watchdog => {
+            // `conn_guard` aborts the guest connection task on drop, releasing the socket and
+            // `keep` (`OperationGuard`) immediately.
+            return Err(ApiError::Status(status, message.into()));
         }
     };
+    conn_guard.disarm();
 
     let status = guest_response.status();
     let is_101 = status == StatusCode::SWITCHING_PROTOCOLS;
@@ -594,7 +615,7 @@ struct VerifyPreviewTokenRequest {
     port: u16,
 }
 
-/// Handle authenticated `POST /v1/preview/verify` (used by `kumobad fleet` to cryptographically
+/// Handle authenticated `POST /v1/preview-verify` (used by `kumobad fleet` to cryptographically
 /// verify preview token signatures on the owning host before issuing wildcard bootstrap cookies).
 pub(super) async fn handle_preview_verify(
     request: Request<Incoming>,
@@ -624,6 +645,7 @@ async fn proxy_to_sandbox(
         .await?;
     let max_body_bytes = service.proxy_max_body_bytes();
     let head_timeout = service.proxy_head_timeout();
+    let idle_timeout = head_timeout.map_or(PROXY_IDLE_TIMEOUT, |ht| ht.min(PROXY_IDLE_TIMEOUT));
     let is_https = service.preview_is_https();
     relay_port_request(
         request,
@@ -634,6 +656,7 @@ async fn proxy_to_sandbox(
             auth,
             max_body_bytes,
             head_timeout,
+            idle_timeout,
             is_https,
             is_wildcard,
             tokens,
@@ -792,7 +815,10 @@ async fn handle_wildcard_browser_preview(
         }
         let mut last_err = ApiError::Status(403, "preview token is invalid or expired".into());
         let mut verified = false;
-        for cookie_token in &candidates {
+        for cookie_token in candidates
+            .iter()
+            .take(preview_policy::MAX_BOOTSTRAP_COOKIE_CANDIDATES)
+        {
             match verify_token_for_target(&service, cookie_token, &target.sandbox_id, target.port) {
                 Ok(_) => {
                     verified = true;
@@ -807,24 +833,17 @@ async fn handle_wildcard_browser_preview(
         let needs_origin_check =
             preview_policy::is_websocket_upgrade_request(request.method(), request.headers())
                 || !request.method().is_safe();
-        if needs_origin_check {
-            let origin_ok = request
-                .headers()
-                .get(hyper::header::ORIGIN)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|origin| {
-                    preview_policy::origin_matches_host(
-                        origin,
-                        host_header,
-                        service.preview_is_https(),
-                    )
-                });
-            if !origin_ok {
-                return closing(super::error_response(ApiError::Status(
-                    403,
-                    "cross-origin cookie request on preview origin is forbidden".into(),
-                )));
-            }
+        if needs_origin_check
+            && !preview_policy::cookie_request_origin_allowed(
+                request.headers(),
+                host_header,
+                service.preview_is_https(),
+            )
+        {
+            return closing(super::error_response(ApiError::Status(
+                403,
+                "cross-origin cookie request on preview origin is forbidden".into(),
+            )));
         }
         AuthMode::BootstrapCookie
     };
@@ -998,7 +1017,9 @@ mod tests {
                         for (name, value) in req.headers() {
                             headers_map.insert(
                                 name.as_str().to_string(),
-                                json!(value.to_str().unwrap_or("<non-utf8>")),
+                                json!(
+                                    std::str::from_utf8(value.as_bytes()).unwrap_or("<non-utf8>")
+                                ),
                             );
                         }
                         let body_bytes = req
@@ -1680,7 +1701,9 @@ mod tests {
                         for (name, value) in req.headers() {
                             headers_map.insert(
                                 name.as_str().to_string(),
-                                json!(value.to_str().unwrap_or("<non-utf8>")),
+                                json!(
+                                    std::str::from_utf8(value.as_bytes()).unwrap_or("<non-utf8>")
+                                ),
                             );
                         }
                         let body_bytes = req
@@ -1915,6 +1938,161 @@ mod tests {
                 .unwrap()
                 .status(),
             StatusCode::FORBIDDEN
+        );
+
+        // 9. Non-ASCII sibling cookie must NOT lock out wildcard cookie auth, and must NOT be
+        //    dropped in header-auth mode (nor drop non-ASCII guest Set-Cookie headers).
+        let (mut browser, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Browser).await;
+        let non_ascii_cookie = HeaderValue::from_bytes(
+            format!("sess=abc; name=caf\u{00e9}; __Host-kumoba_preview={token}").as_bytes(),
+        )
+        .unwrap();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/non-ascii")
+            .header(hyper::header::HOST, &wild_host)
+            .header(hyper::header::COOKIE, non_ascii_cookie.clone())
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = browser.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            body["headers"]["cookie"].as_str(),
+            Some("sess=abc; name=caf\u{00e9}")
+        );
+
+        let (mut api, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Api).await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/sandboxes/{id}/ports/9001/proxy/non-ascii"))
+            .header(PREVIEW_TOKEN_HEADER, &token)
+            .header(hyper::header::COOKIE, non_ascii_cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = api.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            body["headers"]["cookie"].as_str(),
+            Some("sess=abc; name=caf\u{00e9}")
+        );
+
+        // 10. Same-origin form POST with `Origin: null` + `Sec-Fetch-Site: same-origin` is allowed,
+        //     while `Origin: null` + `Sec-Fetch-Site: same-site` (sibling subdomain) is rejected.
+        let (mut browser, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Browser).await;
+        let same_origin_null = Request::builder()
+            .method(Method::POST)
+            .uri("/form-post")
+            .header(hyper::header::HOST, &wild_host)
+            .header(hyper::header::ORIGIN, "null")
+            .header("sec-fetch-site", "same-origin")
+            .header(
+                hyper::header::COOKIE,
+                format!("__Host-kumoba_preview={token}"),
+            )
+            .body(Full::new(Bytes::from_static(b"a=1")))
+            .unwrap();
+        assert_eq!(
+            browser
+                .send_request(same_origin_null)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let (mut browser, _driver) =
+            connect_listener::<Full<Bytes>>(service.clone(), Listener::Browser).await;
+        let same_site_null = Request::builder()
+            .method(Method::POST)
+            .uri("/form-post")
+            .header(hyper::header::HOST, &wild_host)
+            .header(hyper::header::ORIGIN, "null")
+            .header("sec-fetch-site", "same-site")
+            .header(
+                hyper::header::COOKIE,
+                format!("__Host-kumoba_preview={token}"),
+            )
+            .body(Full::new(Bytes::from_static(b"a=1")))
+            .unwrap();
+        assert_eq!(
+            browser.send_request(same_site_null).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_large_upload_to_non_reading_guest_times_out_and_releases_operation() {
+        let daemon = Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime).await;
+        let created = service
+            .create(
+                serde_json::from_value(json!({"image":"default","start":false})).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        let id = created.meta.id.clone();
+        service.start(&id).await.unwrap();
+
+        // Use a UnixStream pair where the guest end accepts and NEVER reads a single byte, while
+        // the client sends an 8 MiB body that overflows OS socket buffers.
+        let (client_end, _never_reading_guest) = UnixStream::pair().unwrap();
+        let entry = service.entry(&id).await.unwrap();
+        let (op, _agent) = service
+            .preview_agent(&id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(entry.snapshot().operations, 1);
+
+        let big_chunk = Bytes::from(vec![b'x'; 256 * 1024]);
+        let chunks: Vec<Result<Frame<Bytes>, std::io::Error>> = (0..32)
+            .map(|_| Ok(Frame::data(big_chunk.clone())))
+            .collect();
+        let body = StreamBody::new(tokio_stream::iter(chunks));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .header(hyper::header::CONTENT_LENGTH, 8 * 1024 * 1024)
+            .body(body)
+            .unwrap();
+
+        let tokens = Tokens::fixed(TEST_TOKEN.as_bytes());
+        let started = std::time::Instant::now();
+        let result = relay_port_request(
+            req,
+            || async move { Ok(client_end) },
+            RelayOptions {
+                guest_path: "/upload",
+                port: 9001,
+                auth: AuthMode::BearerToken,
+                max_body_bytes: 0,
+                head_timeout: Some(Duration::from_millis(400)),
+                idle_timeout: Duration::from_millis(400),
+                is_https: false,
+                is_wildcard: false,
+                tokens: &tokens,
+            },
+            op,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "stalled 8 MiB upload must time out promptly, took {elapsed:?}"
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.status(), 504);
+        assert_eq!(
+            entry.snapshot().operations,
+            0,
+            "OperationGuard must be released immediately after stalled upload timeout"
         );
     }
 }

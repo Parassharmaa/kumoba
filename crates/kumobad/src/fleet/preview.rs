@@ -299,9 +299,8 @@ fn sanitize_wildcard_response_cookies(response: &mut Response<Body>) {
         .headers()
         .get_all(hyper::header::SET_COOKIE)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(crate::preview_policy::sanitize_guest_set_cookie)
-        .filter_map(|s| hyper::header::HeaderValue::from_str(&s).ok())
+        .filter_map(|v| crate::preview_policy::sanitize_guest_set_cookie_bytes(v.as_bytes()))
+        .filter_map(|bytes| hyper::header::HeaderValue::from_bytes(&bytes).ok())
         .collect();
     response.headers_mut().remove(hyper::header::SET_COOKIE);
     for val in sanitized {
@@ -377,31 +376,27 @@ pub async fn forward_wildcard(
             request.method(),
             request.headers(),
         ) || !request.method().is_safe();
-        if needs_origin_check {
-            let origin_ok = request
-                .headers()
-                .get(hyper::header::ORIGIN)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|origin| {
-                    crate::preview_policy::origin_matches_host(
-                        origin,
-                        &host_header,
-                        fleet.preview_is_https(),
-                    )
-                });
-            if !origin_ok {
-                return Some(Err(ApiError::Status(
-                    403,
-                    "cross-origin cookie request on preview origin is forbidden".into(),
-                )));
-            }
+        if needs_origin_check
+            && !crate::preview_policy::cookie_request_origin_allowed(
+                request.headers(),
+                &host_header,
+                fleet.preview_is_https(),
+            )
+        {
+            return Some(Err(ApiError::Status(
+                403,
+                "cross-origin cookie request on preview origin is forbidden".into(),
+            )));
         }
         if candidates.len() == 1 {
             candidates.into_iter().next().unwrap()
         } else {
             let mut matched = None;
             let mut last_err = ApiError::Status(403, "preview token is invalid or expired".into());
-            for cand in candidates {
+            for cand in candidates
+                .into_iter()
+                .take(crate::preview_policy::MAX_BOOTSTRAP_COOKIE_CANDIDATES)
+            {
                 match verify_token_on_host(fleet, &cand, &target).await {
                     Ok(_) => {
                         matched = Some(cand);

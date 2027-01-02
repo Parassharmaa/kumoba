@@ -1192,29 +1192,35 @@ pub fn format_bootstrap_cookie(token: &str, max_age_seconds: u64, secure: bool) 
     String::from_utf8(bytes).ok()
 }
 
+/// Maximum number of `kumoba_preview` / `__Host-kumoba_preview` cookie candidates verified per
+/// request (caps unauthenticated verification work against cookie-stuffing amplification).
+pub const MAX_BOOTSTRAP_COOKIE_CANDIDATES: usize = 4;
+
 /// Extract all candidate values of `__Host-kumoba_preview` and `kumoba_preview` cookies from
 /// incoming `Cookie` headers, prioritizing `__Host-kumoba_preview` first so a tossed non-host
-/// cookie cannot shadow a valid secure bootstrap cookie.
+/// cookie cannot shadow a valid secure bootstrap cookie. Parses raw bytes so non-ASCII bytes in
+/// an unrelated application cookie never lock out preview authentication.
 pub fn extract_bootstrap_cookies(headers: &hyper::HeaderMap) -> Vec<String> {
     let mut host_prefixed = Vec::new();
     let mut plain = Vec::new();
     for value in headers.get_all(hyper::header::COOKIE) {
-        let Ok(text) = value.to_str() else {
-            continue;
-        };
-        for pair in text.split(';') {
-            let Some((name, val)) = pair.trim().split_once('=') else {
+        for pair in value.as_bytes().split(|&b| b == b';') {
+            let trimmed = trim_ascii_bytes(pair);
+            let Some(eq) = trimmed.iter().position(|&b| b == b'=') else {
                 continue;
             };
-            let trimmed_name = name.trim();
-            let val = val.trim();
+            let name = trim_ascii_bytes(&trimmed[..eq]);
+            let val = trim_ascii_bytes(&trimmed[eq + 1..]);
             if val.is_empty() {
                 continue;
             }
-            if trimmed_name.eq_ignore_ascii_case(BOOTSTRAP_SECURE_COOKIE_NAME) {
-                host_prefixed.push(val.to_string());
-            } else if trimmed_name.eq_ignore_ascii_case(BOOTSTRAP_COOKIE_NAME) {
-                plain.push(val.to_string());
+            let Ok(val_str) = std::str::from_utf8(val) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(BOOTSTRAP_SECURE_COOKIE_NAME.as_bytes()) {
+                host_prefixed.push(val_str.to_string());
+            } else if name.eq_ignore_ascii_case(BOOTSTRAP_COOKIE_NAME.as_bytes()) {
+                plain.push(val_str.to_string());
             }
         }
     }
@@ -1222,29 +1228,41 @@ pub fn extract_bootstrap_cookies(headers: &hyper::HeaderMap) -> Vec<String> {
     host_prefixed
 }
 
-/// Sanitize a guest `Set-Cookie` header value on wildcard preview origins:
+/// Sanitize a guest `Set-Cookie` header value (raw bytes) on wildcard preview origins:
 /// - Drops any cookie attempting to set `kumoba_preview` or `__Host-kumoba_preview`.
 /// - Strips any `Domain=...` attribute so a guest app cannot toss cookies onto sibling sandboxes.
-pub fn sanitize_guest_set_cookie(set_cookie: &str) -> Option<String> {
-    let mut parts = set_cookie.split(';');
-    let first = parts.next()?.trim();
-    let (name, _) = first.split_once('=')?;
-    if is_bootstrap_cookie_name(name.trim().as_bytes()) {
+/// - Preserves non-ASCII bytes in application cookie values rather than dropping the header.
+pub fn sanitize_guest_set_cookie_bytes(set_cookie: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = set_cookie.split(|&b| b == b';');
+    let first = trim_ascii_bytes(parts.next()?);
+    let eq = first.iter().position(|&b| b == b'=')?;
+    let name = trim_ascii_bytes(&first[..eq]);
+    if is_bootstrap_cookie_name(name) {
         return None;
     }
-    let mut out = vec![first.to_string()];
+    let mut out = first.to_vec();
     for attr in parts {
-        let trimmed = attr.trim();
+        let trimmed = trim_ascii_bytes(attr);
         if trimmed.is_empty() {
             continue;
         }
-        let attr_name = trimmed.split_once('=').map_or(trimmed, |(k, _)| k).trim();
-        if attr_name.eq_ignore_ascii_case("domain") {
+        let attr_name = match trimmed.iter().position(|&b| b == b'=') {
+            Some(pos) => trim_ascii_bytes(&trimmed[..pos]),
+            None => trimmed,
+        };
+        if attr_name.eq_ignore_ascii_case(b"domain") {
             continue;
         }
-        out.push(trimmed.to_string());
+        out.extend_from_slice(b"; ");
+        out.extend_from_slice(trimmed);
     }
-    Some(out.join("; "))
+    Some(out)
+}
+
+#[cfg(test)]
+pub fn sanitize_guest_set_cookie(set_cookie: &str) -> Option<String> {
+    sanitize_guest_set_cookie_bytes(set_cookie.as_bytes())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 /// Returns true only for a genuine WebSocket upgrade request: `GET` with `Upgrade: websocket`
@@ -1299,6 +1317,33 @@ pub fn origin_matches_host(origin: &str, host_header: &str, is_https: bool) -> b
     origin_host.eq_ignore_ascii_case(req_host) && origin_port == req_port
 }
 
+/// Check whether a cookie-authenticated upgrade or unsafe method has an acceptable origin.
+/// Requires `Origin` matching `host_header`, except when `Origin: null` is paired with
+/// `Sec-Fetch-Site: same-origin` (sent by browsers on same-origin form posts from pages with
+/// `Referrer-Policy: no-referrer`, while still rejecting sibling-subdomain `same-site` requests).
+pub fn cookie_request_origin_allowed(
+    headers: &hyper::HeaderMap,
+    host_header: &str,
+    is_https: bool,
+) -> bool {
+    let Some(origin) = headers
+        .get(hyper::header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    if origin_matches_host(origin, host_header, is_https) {
+        return true;
+    }
+    if origin.trim().eq_ignore_ascii_case("null") {
+        return headers
+            .get("sec-fetch-site")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|site| site.trim().eq_ignore_ascii_case("same-origin"));
+    }
+    false
+}
+
 fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = bytes.split_first() {
         if first.is_ascii_whitespace() {
@@ -1317,23 +1362,34 @@ fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// Remove only the `kumoba_preview` / `__Host-kumoba_preview` cookie from a `Cookie` header
-/// value, preserving all other application cookies intact. Returns `None` if no cookies remain.
+/// Remove only the `kumoba_preview` / `__Host-kumoba_preview` cookie from a raw `Cookie` header
+/// byte slice, preserving all other application cookies (including non-ASCII bytes) intact.
+/// Returns `None` if no cookies remain.
+pub fn strip_bootstrap_cookie_bytes(cookie_header: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for pair in cookie_header.split(|&b| b == b';') {
+        let trimmed = trim_ascii_bytes(pair);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(eq) = trimmed.iter().position(|&b| b == b'=') {
+            let name = trim_ascii_bytes(&trimmed[..eq]);
+            if is_bootstrap_cookie_name(name) {
+                continue;
+            }
+        }
+        if !out.is_empty() {
+            out.extend_from_slice(b"; ");
+        }
+        out.extend_from_slice(trimmed);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
 pub fn strip_bootstrap_cookie_value(cookie_header: &str) -> Option<String> {
-    let kept: Vec<&str> = cookie_header
-        .split(';')
-        .map(str::trim)
-        .filter(|pair| {
-            if pair.is_empty() {
-                return false;
-            }
-            match pair.split_once('=') {
-                Some((name, _)) => !is_bootstrap_cookie_name(name.trim().as_bytes()),
-                None => true,
-            }
-        })
-        .collect();
-    (!kept.is_empty()).then(|| kept.join("; "))
+    strip_bootstrap_cookie_bytes(cookie_header.as_bytes())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 /// Collect lowercased header names nominated in all `Connection` headers, parsing raw bytes so
@@ -1624,5 +1680,58 @@ mod tests {
             sanitize_guest_set_cookie("__Host-kumoba_preview=evil; Path=/; Secure"),
             None
         );
+
+        // Non-ASCII sibling cookies must never break extraction, stripping, or Set-Cookie sanitization.
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            hyper::header::COOKIE,
+            hyper::header::HeaderValue::from_bytes(
+                "sess=abc; name=caf\u{00e9}; __Host-kumoba_preview=tok.sig".as_bytes(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(extract_bootstrap_cookies(&headers), vec!["tok.sig"]);
+        assert_eq!(
+            strip_bootstrap_cookie_bytes(
+                "sess=abc; name=caf\u{00e9}; __Host-kumoba_preview=tok.sig".as_bytes()
+            ),
+            Some("sess=abc; name=caf\u{00e9}".as_bytes().to_vec())
+        );
+        assert_eq!(
+            sanitize_guest_set_cookie_bytes(
+                "name=caf\u{00e9}; Domain=preview.example.com; Path=/".as_bytes()
+            ),
+            Some("name=caf\u{00e9}; Path=/".as_bytes().to_vec())
+        );
+
+        // Origin: null is accepted only when Sec-Fetch-Site: same-origin is present.
+        let mut origin_headers = hyper::HeaderMap::new();
+        origin_headers.insert(
+            hyper::header::ORIGIN,
+            hyper::header::HeaderValue::from_static("null"),
+        );
+        assert!(!cookie_request_origin_allowed(
+            &origin_headers,
+            "9001-s1.preview.example.com",
+            true
+        ));
+        origin_headers.insert(
+            "sec-fetch-site",
+            hyper::header::HeaderValue::from_static("same-site"),
+        );
+        assert!(!cookie_request_origin_allowed(
+            &origin_headers,
+            "9001-s1.preview.example.com",
+            true
+        ));
+        origin_headers.insert(
+            "sec-fetch-site",
+            hyper::header::HeaderValue::from_static("same-origin"),
+        );
+        assert!(cookie_request_origin_allowed(
+            &origin_headers,
+            "9001-s1.preview.example.com",
+            true
+        ));
     }
 }

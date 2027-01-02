@@ -221,9 +221,8 @@ pub(super) fn strip_bootstrap_cookies_from_headers(headers: &mut hyper::HeaderMa
     let filtered: Vec<hyper::header::HeaderValue> = headers
         .get_all(hyper::header::COOKIE)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(crate::preview_policy::strip_bootstrap_cookie_value)
-        .filter_map(|s| hyper::header::HeaderValue::from_str(&s).ok())
+        .filter_map(|v| crate::preview_policy::strip_bootstrap_cookie_bytes(v.as_bytes()))
+        .filter_map(|bytes| hyper::header::HeaderValue::from_bytes(&bytes).ok())
         .collect();
     headers.remove(hyper::header::COOKIE);
     for val in filtered {
