@@ -108,7 +108,6 @@ for (let episode = 0; episode < 5; episode++) {
 const all = await kumoba.listCheckpoints();
 const info = await kumoba.getCheckpoint(ckpt.id);
 await pipeline(await kumoba.exportCheckpoint(ckpt.id), createWriteStream("warm-py.ckpt"));
-await other.importCheckpoint(createReadStream("warm-py.ckpt"), { name: "warm-py" });
 await worker.delete();
 await kumoba.deleteCheckpoint(ckpt.id);
 ```

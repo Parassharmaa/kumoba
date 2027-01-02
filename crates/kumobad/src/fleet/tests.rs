@@ -5013,7 +5013,7 @@ async fn fleet_routes_checkpoint_creates_and_replicates_checkpoints_between_host
     assert_eq!(reset_reply["id"], cloned_id);
     assert_eq!(reset_reply["state"], "started");
 
-    // Replicate checkpoint from h1 to h2 via export + import?host=h2.
+    // Export from h1 works through fleet.
     let export_path = format!("/v1/checkpoints/{ckpt_id}/export");
     let export_resp = fleet
         .send(|| {
@@ -5028,6 +5028,7 @@ async fn fleet_routes_checkpoint_creates_and_replicates_checkpoints_between_host
     assert_eq!(export_resp.status().as_u16(), 200);
     let archive = export_resp.into_body().collect().await.unwrap().to_bytes();
 
+    // Public API-token-only import through fleet MUST be refused with 403.
     let import_path = format!("/v1/checkpoints/import?host={}", h2.id);
     let import_resp = fleet
         .send(|| {
@@ -5040,32 +5041,88 @@ async fn fleet_routes_checkpoint_creates_and_replicates_checkpoints_between_host
                 .unwrap()
         })
         .await;
-    let status = import_resp.status().as_u16();
-    let imported_bytes = import_resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&imported_bytes));
+    assert_eq!(import_resp.status().as_u16(), 403);
 
-    // GET /v1/checkpoints/{id} now reports both hosts!
-    let (status, _, info) = fleet
-        .call("GET", &format!("/v1/checkpoints/{ckpt_id}"), Value::Null)
+    // Creating a second checkpoint with the same name through the fleet is rejected with 409.
+    let created_on_h2 = h2
+        .service
+        .create(
+            serde_json::from_value(json!({
+                "image": "default",
+                "cpu": 1,
+                "memoryMib": 512,
+                "start": false
+            }))
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    h2.service.start(&created_on_h2.meta.id).await.unwrap();
+    let full_h2_source = super::route::join(&h2.id, &created_on_h2.meta.id);
+    let (status, _, dup_err) = fleet
+        .call(
+            "POST",
+            "/v1/checkpoints",
+            json!({"sandboxId": full_h2_source, "name": "fleet-snap"}),
+        )
         .await;
-    assert_eq!(status, 200, "{info}");
-    let mut expected_hosts = vec![h1.id.clone(), h2.id.clone()];
-    expected_hosts.sort();
-    assert_eq!(info["hosts"], json!(expected_hosts));
+    assert_eq!(status, 409, "{dup_err}");
+    assert_eq!(dup_err["reason"], "checkpoint_name_exists");
 
-    // Now h1 is full (2/2) and h2 has free slots (0/4) + the replicated checkpoint -> fleet routes to h2!
-    let (status, _, on_h2) = fleet
+    // If two hosts independently create distinct checkpoints with the same name ("same"),
+    // fleet GET, create-from-checkpoint, and DELETE by name MUST all return 409
+    // `ambiguous_checkpoint_name` and leave BOTH checkpoints intact.
+    let c1 = h1
+        .service
+        .create_checkpoint(crate::model::CreateCheckpointRequest {
+            sandbox_id: created_on_h1.meta.id.clone(),
+            name: Some("same".into()),
+            labels: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let c2 = h2
+        .service
+        .create_checkpoint(crate::model::CreateCheckpointRequest {
+            sandbox_id: created_on_h2.meta.id.clone(),
+            name: Some("same".into()),
+            labels: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert_ne!(c1.id, c2.id);
+    fleet.poll().await;
+
+    let (status, _, ambig_get) = fleet.call("GET", "/v1/checkpoints/same", Value::Null).await;
+    assert_eq!(status, 409, "{ambig_get}");
+    assert_eq!(ambig_get["reason"], "ambiguous_checkpoint_name");
+
+    let (status, _, ambig_create) = fleet
         .call(
             "POST",
             "/v1/sandboxes",
-            json!({"checkpoint": "fleet-snap", "start": true}),
+            json!({"checkpoint": "same", "start": false}),
         )
         .await;
-    assert_eq!(status, 200, "{on_h2}");
-    assert_eq!(
-        super::route::split(on_h2["id"].as_str().unwrap())
-            .unwrap()
-            .0,
-        h2.id
-    );
+    assert_eq!(status, 409, "{ambig_create}");
+    assert_eq!(ambig_create["reason"], "ambiguous_checkpoint_name");
+
+    let (status, _, ambig_del) = fleet
+        .call("DELETE", "/v1/checkpoints/same", Value::Null)
+        .await;
+    assert_eq!(status, 409, "{ambig_del}");
+    assert_eq!(ambig_del["reason"], "ambiguous_checkpoint_name");
+
+    // Both checkpoints still exist; deleting by UUID removes only c1 and leaves c2 intact.
+    assert!(h1.service.get_checkpoint(&c1.id).is_ok());
+    assert!(h2.service.get_checkpoint(&c2.id).is_ok());
+    let (status, _, del_c1) = fleet
+        .call("DELETE", &format!("/v1/checkpoints/{}", c1.id), Value::Null)
+        .await;
+    assert_eq!(status, 200, "{del_c1}");
+    assert_eq!(del_c1["deleted"], true);
+    assert_eq!(del_c1["deletedHosts"], json!([h1.id]));
+    assert!(h1.service.get_checkpoint(&c1.id).is_err());
+    assert!(h2.service.get_checkpoint(&c2.id).is_ok());
 }

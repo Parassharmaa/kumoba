@@ -57,11 +57,17 @@ impl crate::listen::Handler for Fleet {
         if path == "/metrics" && request.method() == hyper::Method::GET {
             return super::merge::metrics(&self).await;
         }
-        route(&self, request).await.unwrap_or_else(error_response)
+        route(&self, request, listener)
+            .await
+            .unwrap_or_else(error_response)
     }
 }
 
-async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Response<Body>> {
+async fn route(
+    fleet: &Arc<Fleet>,
+    request: Request<Incoming>,
+    listener: Listener,
+) -> ApiResult<Response<Body>> {
     if request.uri().path() == "/v1/fleet/hosts" {
         if request.method() != hyper::Method::GET {
             return Err(ApiError::Status(404, "route not found".into()));
@@ -96,7 +102,7 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         Operation::GetCheckpoint => super::checkpoints::get(fleet, &id).await,
         Operation::DeleteCheckpoint => super::checkpoints::delete(fleet, &request, &id).await,
         Operation::ExportCheckpoint => super::checkpoints::export(fleet, &request, &id).await,
-        Operation::ImportCheckpoint => super::checkpoints::import(fleet, request).await,
+        Operation::ImportCheckpoint => super::checkpoints::import(fleet, request, listener).await,
         operation @ (Operation::Get
         | Operation::Update
         | Operation::Delete

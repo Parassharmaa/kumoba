@@ -134,7 +134,7 @@ When many tasks or evaluation episodes share the same warmed-up state (installed
 # 1. Warm up a sandbox and capture an immutable checkpoint (memory + CoW disk)
 id=$(kumoba create --image default --start -q)
 kumoba exec "$id" -- pip install pytest numpy
-ckpt=$(kumoba checkpoint create "$id" --name py-warm -q)
+ckpt=$(kumoba checkpoint create --sandbox-id "$id" --name py-warm -q)
 kumoba delete "$id"   # the checkpoint stands on its own and uses zero running slots
 
 # 2. Boot any number of isolated sandboxes from the checkpoint

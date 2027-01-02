@@ -249,11 +249,10 @@ kumoba export "$id" -o sandbox.kumoba && kumoba delete "$id"
 kumoba import content=@sandbox.kumoba             # back as a new stopped sandbox
 
 # Persistent reusable checkpoints and sub-second episode resets
-ckpt=$(kumoba checkpoint create "$id" --name warm-py -q)
+ckpt=$(kumoba checkpoint create --sandbox-id "$id" --name warm-py -q)
 ep=$(kumoba create --checkpoint "$ckpt" --start -q)
 kumoba exec "$ep" -- python3 run_episode.py
 kumoba reset "$ep"                                # clean disk + restored RAM, same slot & secrets
 kumoba checkpoint export "$ckpt" -o warm-py.ckpt
-kumoba checkpoint import content=@warm-py.ckpt --name warm-py
 kumoba delete "$ep" && kumoba checkpoint delete "$ckpt"
 ```

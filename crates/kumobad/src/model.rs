@@ -602,7 +602,7 @@ pub struct CreateCheckpointRequest {
 pub struct ResetRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Checkpoint id or name to reset to; omit to reset to the sandbox's original checkpoint or base image"
+        description = "Checkpoint id or name to reset to; omit to reset to the sandbox's current checkpoint or base image"
     )]
     pub checkpoint: Option<String>,
 }

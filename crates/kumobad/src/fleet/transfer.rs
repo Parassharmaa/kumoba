@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const DEADLINE: Duration = Duration::from_mins(30);
 
-fn private(host: &Host, operation: &str) -> ApiResult<hyper::http::request::Builder> {
+pub(super) fn transfer_token_header(host: &Host) -> ApiResult<hyper::header::HeaderValue> {
     let record = &host.record;
     let id = &record.host_id;
     if !crate::host::valid_host_id(id)
@@ -41,6 +41,11 @@ fn private(host: &Host, operation: &str) -> ApiResult<hyper::http::request::Buil
     let mut header = hyper::header::HeaderValue::from_bytes(&token.current())
         .map_err(|_| ApiError::Status(403, "invalid transfer token".into()))?;
     header.set_sensitive(true);
+    Ok(header)
+}
+
+fn private(host: &Host, operation: &str) -> ApiResult<hyper::http::request::Builder> {
+    let header = transfer_token_header(host)?;
     Ok(Request::post(format!("{PREFIX}{operation}")).header(TOKEN, header))
 }
 

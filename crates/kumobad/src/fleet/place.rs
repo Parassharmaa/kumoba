@@ -64,6 +64,7 @@ pub enum Refusal {
     NoImage(String, Vec<String>),
     CheckpointUnavailable(String),
     NoCheckpoint(String),
+    AmbiguousCheckpoint(String, Vec<String>),
     NoMatch(BTreeMap<String, String>),
     NoHibernationHost,
     NoRouteCapableHost(Vec<String>),
@@ -111,6 +112,14 @@ impl Refusal {
                 status: 404,
                 reason: "checkpoint_not_found",
                 message: format!("checkpoint {checkpoint} not found on any available host"),
+            },
+            Self::AmbiguousCheckpoint(checkpoint, ids) => ApiError::Reasoned {
+                status: 409,
+                reason: "ambiguous_checkpoint_name",
+                message: format!(
+                    "checkpoint name {checkpoint:?} matches multiple checkpoints across hosts ({}); specify a checkpoint ID",
+                    ids.join(", ")
+                ),
             },
             Self::NoMatch(labels) => ApiError::Reasoned {
                 status: 409,
@@ -271,6 +280,7 @@ pub fn candidates_with_routes(
     Ok(active)
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn checkpoint_candidates_with_routes(
     hosts: &[Arc<Host>],
     unhealthy_after: u32,
@@ -278,7 +288,7 @@ pub fn checkpoint_candidates_with_routes(
     placement: &BTreeMap<String, String>,
     auto_hibernate: bool,
     required_routes: &[RequiredProxyRoute],
-) -> Result<(Vec<Arc<Host>>, u64), Refusal> {
+) -> Result<(Vec<Arc<Host>>, u64, String), Refusal> {
     let healthy: Vec<&Arc<Host>> = hosts
         .iter()
         .filter(|host| matches!(host.state(unhealthy_after), State::Active | State::Draining))
@@ -300,8 +310,28 @@ pub fn checkpoint_candidates_with_routes(
         }
         return Err(Refusal::NoCheckpoint(checkpoint.to_string()));
     }
+    let mut matched_ids: Vec<String> = carrying
+        .iter()
+        .filter_map(|host| {
+            host.checkpoint(checkpoint)
+                .and_then(|ckpt| ckpt["id"].as_str().map(str::to_string))
+        })
+        .collect();
+    matched_ids.sort();
+    matched_ids.dedup();
+    if matched_ids.len() > 1 {
+        return Err(Refusal::AmbiguousCheckpoint(
+            checkpoint.to_string(),
+            matched_ids,
+        ));
+    }
+    let canonical_id = matched_ids
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| checkpoint.to_string());
     let memory_mib = carrying[0]
-        .checkpoint(checkpoint)
+        .checkpoint(&canonical_id)
+        .or_else(|| carrying[0].checkpoint(checkpoint))
         .and_then(|ckpt| ckpt["memoryMib"].as_u64())
         .unwrap_or_else(|| u64::from(crate::model::DEFAULT_MEMORY_MIB));
     let mut matching: Vec<&Arc<Host>> = carrying
@@ -365,7 +395,7 @@ pub fn checkpoint_candidates_with_routes(
             .then_with(|| free(right).cmp(&free(left)))
             .then_with(|| left.record.host_id.cmp(&right.record.host_id))
     });
-    Ok((active, memory_mib))
+    Ok((active, memory_mib, canonical_id))
 }
 
 fn placement(body: &mut Value) -> ApiResult<BTreeMap<String, String>> {
@@ -582,7 +612,7 @@ pub async fn create(
     loop {
         let hosts = fleet.registry.hosts();
         let candidates = if let Some(checkpoint) = &checkpoint {
-            let (candidates, ckpt_memory_mib) = checkpoint_candidates_with_routes(
+            let (candidates, ckpt_memory_mib, canonical_id) = checkpoint_candidates_with_routes(
                 &hosts,
                 fleet.unhealthy_after,
                 checkpoint,
@@ -592,6 +622,9 @@ pub async fn create(
             )
             .map_err(Refusal::error)?;
             memory_mib = ckpt_memory_mib;
+            if let Some(object) = body.as_object_mut() {
+                object.insert("checkpoint".into(), Value::String(canonical_id));
+            }
             candidates
         } else {
             candidates_with_routes(

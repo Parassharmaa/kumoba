@@ -4813,7 +4813,8 @@ async fn checkpoints_api_boot_reset_metrics_events_and_export_import() {
         "expected kumobad_reset_seconds_count 1 in {metrics_text}"
     );
 
-    // 7. Export checkpoint and import into a second daemon.
+    // 7. Export checkpoint; verify POST /v1/checkpoints/import refuses API-token-only requests
+    //    (both on plain TCP Listener::Api and on SecureApi without a distinct transfer token).
     sender.ready().await.unwrap();
     let export_resp = sender
         .send_request(json_request(
@@ -4833,18 +4834,28 @@ async fn checkpoints_api_boot_reset_metrics_events_and_export_import() {
     let daemon2 = crate::testing::Daemon::with_checkpoint_guest();
     let runtime2 = daemon2.runtime().await;
     let service2 = daemon2.service(runtime2).await;
-    let (mut sender2, _conn2) = connect(service2.clone()).await;
-    let import_req = Request::builder()
+    let (mut sender2_api, _conn2_api) = connect(service2.clone()).await;
+    let import_req_api = Request::builder()
+        .method("POST")
+        .uri("/v1/checkpoints/import")
+        .header("authorization", "Bearer token")
+        .header("content-type", crate::http::CHECKPOINT_ARCHIVE_TYPE)
+        .body(Full::new(exported_bytes.clone()))
+        .unwrap();
+    let (status, _, refused_api) = reply(&mut sender2_api, import_req_api).await;
+    assert_eq!(status, 403, "{refused_api}");
+
+    let (mut sender2_secure, _conn2_secure) =
+        connect_listener(service2.clone(), super::Listener::SecureApi).await;
+    let import_req_no_transfer = Request::builder()
         .method("POST")
         .uri("/v1/checkpoints/import")
         .header("authorization", "Bearer token")
         .header("content-type", crate::http::CHECKPOINT_ARCHIVE_TYPE)
         .body(Full::new(exported_bytes))
         .unwrap();
-    let (status, _, imported) = reply(&mut sender2, import_req).await;
-    assert_eq!(status, 200, "{imported}");
-    assert_eq!(imported["id"], ckpt_id);
-    assert_eq!(imported["name"], "env-v1");
+    let (status, _, refused_secure) = reply(&mut sender2_secure, import_req_no_transfer).await;
+    assert_eq!(status, 403, "{refused_secure}");
 
     // 8. Delete clone sandbox, then DELETE /v1/checkpoints/env-v1 succeeds!
     let (status, _, _) = reply(

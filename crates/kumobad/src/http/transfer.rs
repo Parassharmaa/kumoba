@@ -28,11 +28,10 @@ pub fn credentials(path: PathBuf) -> ApiResult<crate::tokens::Tokens> {
     Ok(tokens)
 }
 
-pub async fn handle(
-    service: Arc<Service>,
-    request: Request<Incoming>,
+pub fn authorize_transfer(
+    request: &Request<Incoming>,
     api: &crate::tokens::Tokens,
-) -> ApiResult<Response<Body>> {
+) -> ApiResult<()> {
     let forbidden = || ApiError::Status(403, "memory transfer is disabled or unauthorized".into());
     let token = request
         .headers()
@@ -40,11 +39,23 @@ pub async fn handle(
         .ok_or_else(forbidden)?
         .as_bytes();
     let path = std::env::var_os("KUMOBAD_TRANSFER_TOKEN_FILE").ok_or_else(forbidden)?;
-    if api.accepts(token)
-        || !credentials(path.into())?.accepts(token)
-        || request.method() != hyper::Method::POST
-    {
+    if api.accepts(token) || !credentials(path.into())?.accepts(token) {
         return Err(forbidden());
+    }
+    Ok(())
+}
+
+pub async fn handle(
+    service: Arc<Service>,
+    request: Request<Incoming>,
+    api: &crate::tokens::Tokens,
+) -> ApiResult<Response<Body>> {
+    authorize_transfer(&request, api)?;
+    if request.method() != hyper::Method::POST {
+        return Err(ApiError::Status(
+            403,
+            "memory transfer is disabled or unauthorized".into(),
+        ));
     }
     match request.uri().path().strip_prefix(PREFIX) {
         Some("probe") => {

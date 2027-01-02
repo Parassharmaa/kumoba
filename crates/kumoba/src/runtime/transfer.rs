@@ -27,7 +27,7 @@ const MAX_STATE: u64 = 64 << 20;
 // Record the files before starting a worker. Hash them lazily on transfer
 // only if they still identify the same build. This avoids adding a full
 // firmware read on every ordinary boot and refuses a live package upgrade.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Producer([(u64, u64, i64, i64); 2]);
 
 impl Producer {
@@ -318,16 +318,19 @@ impl Runtime {
             if !sandbox.is_hibernated() {
                 return Err(invalid("sandbox is no longer hibernated"));
             }
-            let origin = sandbox
+            let saved = sandbox
                 .manifest
                 .memory
                 .as_ref()
-                .and_then(|m| m.origin.clone())
-                .ok_or_else(|| {
-                    invalid(
-                        "no producer fingerprint; resume and hibernate again on the original host",
-                    )
-                })?;
+                .ok_or_else(|| invalid("sandbox is no longer hibernated"))?;
+            if saved.fork || saved.checkpoint_id.is_some() {
+                return Err(invalid(
+                    "unstarted checkpoint sandboxes cannot be moved with memory; start and hibernate first, or create from the checkpoint on the target host",
+                ));
+            }
+            let origin = saved.origin.clone().ok_or_else(|| {
+                invalid("no producer fingerprint; resume and hibernate again on the original host")
+            })?;
             (None, Some(sandbox.hold_disk()?), Some(origin))
         };
         let inner = self.inner.clone();

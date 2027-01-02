@@ -106,7 +106,14 @@ impl Service {
             }
             entry.desktop_epoch.fetch_add(1, Ordering::SeqCst);
             *entry.desktop.lock().await = None;
-            sandbox.reset(request.checkpoint.as_deref(), None).await?;
+            entry.intend(Some(StopReason::Api));
+            if let Err(error) = sandbox.reset(request.checkpoint.as_deref(), None).await {
+                if sandbox.state().ok() == Some(State::Running) {
+                    entry.intend(None);
+                }
+                let _ = self.observe_async(&entry, &mut sandbox).await;
+                return Err(error.into());
+            }
             self.metrics.reset_completed(started.elapsed());
 
             let at_ms = now_ms();

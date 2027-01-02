@@ -159,17 +159,12 @@ impl CheckpointManifest {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate_structure(&self) -> Result<()> {
         if self.version != CHECKPOINT_FORMAT_VERSION {
             return Err(Error::InvalidInput(format!(
                 "unsupported checkpoint format version {}",
                 self.version
             )));
-        }
-        if self.guest_protocol != kumoba_protocol::VERSION {
-            return Err(Error::InvalidInput(
-                "checkpoint guest protocol does not match this host".into(),
-            ));
         }
         if !matches!(self.architecture.as_str(), "aarch64" | "x86_64") {
             return Err(Error::InvalidInput(
@@ -183,9 +178,10 @@ impl CheckpointManifest {
                 "checkpoint vcpus or memory_mib out of range".into(),
             ));
         }
-        if self.disk_bytes == 0 || !self.has_memory || self.memory_bytes == 0 {
+        let expected_ram = u64::from(self.memory_mib) << 20;
+        if self.disk_bytes == 0 || !self.has_memory || self.memory_bytes != expected_ram {
             return Err(Error::InvalidInput(
-                "checkpoint disk and memory sizes must be positive".into(),
+                "checkpoint disk must be positive and memory size must match memory_mib".into(),
             ));
         }
         if let Some(name) = &self.name {
@@ -199,6 +195,21 @@ impl CheckpointManifest {
             {
                 return Err(Error::InvalidInput("invalid checkpoint digest".into()));
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_compatible(&self) -> Result<()> {
+        self.validate_structure()?;
+        if self.architecture != std::env::consts::ARCH {
+            return Err(Error::InvalidInput(
+                "checkpoint architecture does not match this host".into(),
+            ));
+        }
+        if self.guest_protocol != kumoba_protocol::VERSION {
+            return Err(Error::InvalidInput(
+                "checkpoint guest protocol does not match this host".into(),
+            ));
         }
         Ok(())
     }
@@ -264,6 +275,7 @@ impl StoreInner {
 pub(crate) struct CheckpointStore {
     root: PathBuf,
     inner: Mutex<StoreInner>,
+    verified_origins: Mutex<HashSet<(CheckpointId, transfer::Producer)>>,
 }
 
 pub(crate) struct CheckpointRefGuard {
@@ -319,7 +331,7 @@ impl CheckpointStore {
             let Ok(manifest) = serde_json::from_slice::<CheckpointManifest>(&bytes) else {
                 continue;
             };
-            if manifest.id != id || manifest.validate().is_err() {
+            if manifest.id != id || manifest.validate_structure().is_err() {
                 continue;
             }
             if let Some(label_name) = &manifest.name {
@@ -334,13 +346,14 @@ impl CheckpointStore {
                 },
             );
         }
-        // Rebuild persistent sandbox references from existing sandbox manifests.
+        // Recover any interrupted in-place resets before scanning persistent sandbox references.
         let sandboxes_dir = state_dir.join("sandboxes");
         if let Ok(entries) = fs::read_dir(&sandboxes_dir) {
             for entry in entries.flatten() {
                 if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
+                let _ = crate::runtime::recover_reset_intent(&entry.path());
                 let Ok(bytes) = fs::read(entry.path().join("manifest.json")) else {
                     continue;
                 };
@@ -358,7 +371,39 @@ impl CheckpointStore {
         Ok(Arc::new(Self {
             root,
             inner: Mutex::new(store),
+            verified_origins: Mutex::new(HashSet::new()),
         }))
+    }
+
+    pub(crate) fn verify_origin(
+        &self,
+        config: &crate::RuntimeConfig,
+        ckpt: &CheckpointManifest,
+    ) -> Result<Option<transfer::Producer>> {
+        let Some(origin) = &ckpt.origin else {
+            return Ok(None);
+        };
+        let stamp = transfer::Producer::stamp(config)?;
+        {
+            let verified = self
+                .verified_origins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if verified.contains(&(ckpt.id, stamp.clone())) {
+                return Ok(Some(stamp));
+            }
+        }
+        let profile = stamp.profile(config)?;
+        let mut shape = SandboxConfig::new(self.disk_path(ckpt.id));
+        shape.vcpus = ckpt.vcpus;
+        shape.memory_mib = ckpt.memory_mib;
+        origin.verify(profile, &self.memory_dir(ckpt.id), &shape)?;
+        let mut verified = self
+            .verified_origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        verified.insert((ckpt.id, stamp.clone()));
+        Ok(Some(stamp))
     }
 
     pub(crate) fn directory(&self, id: CheckpointId) -> PathBuf {
@@ -531,7 +576,7 @@ impl CheckpointStore {
         }
     }
 
-    pub(crate) fn try_delete(&self, id_or_name: &str) -> Result<CheckpointId> {
+    pub(crate) fn try_delete(&self, id_or_name: &str) -> Result<CheckpointManifest> {
         let mut store = self.lock();
         let id = store
             .resolve(id_or_name)
@@ -549,12 +594,36 @@ impl CheckpointStore {
                 active_refs: entry.state.active_refs,
             });
         }
-        let name = entry.manifest.name.clone();
-        if let Some(name) = name {
-            store.by_name.remove(&name);
+        let manifest = entry.manifest.clone();
+        if let Some(name) = &manifest.name {
+            store.by_name.remove(name);
         }
         store.entries.remove(&id);
-        Ok(id)
+        drop(store);
+        let mut verified = self
+            .verified_origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        verified.retain(|(cid, _)| *cid != id);
+        Ok(manifest)
+    }
+
+    pub(crate) fn restore_deleted(&self, manifest: CheckpointManifest) {
+        let mut store = self.lock();
+        if store.entries.contains_key(&manifest.id) {
+            return;
+        }
+        if let Some(name) = &manifest.name {
+            store.by_name.entry(name.clone()).or_insert(manifest.id);
+        }
+        store.entries.insert(
+            manifest.id,
+            CheckpointEntry {
+                manifest,
+                state: CheckpointState::published(),
+                sandboxes: HashSet::new(),
+            },
+        );
     }
 }
 
@@ -716,7 +785,7 @@ impl Runtime {
         };
 
         let inner = self.inner.clone();
-        let manifest = tokio::task::spawn_blocking(move || -> Result<CheckpointManifest> {
+        let info = tokio::task::spawn_blocking(move || -> Result<CheckpointInfo> {
             let disk_path = staging.path().join("root.raw");
             let memory_dir = staging.path().join(MEMORY_DIR);
             for file in MEMORY_FILES {
@@ -756,7 +825,7 @@ impl Runtime {
                 labels,
                 host,
             };
-            manifest.validate()?;
+            manifest.validate_compatible()?;
             write_manifest_readonly(staging.path(), &manifest)?;
             File::open(staging.path())?.sync_all()?;
             let final_dir = inner.checkpoints.directory(id);
@@ -764,17 +833,15 @@ impl Runtime {
             let _ = staging.keep();
             File::open(inner.config.state_dir.join(CHECKPOINT_DIR))?.sync_all()?;
             inner.record_digest(&final_dir.join("root.raw"), &manifest.disk_sha256);
-            Ok(manifest)
+            match inner.checkpoints.insert_published(manifest) {
+                Ok(info) => Ok(info),
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&final_dir);
+                    Err(error)
+                }
+            }
         })
         .await??;
-
-        let info = match self.inner.checkpoints.insert_published(manifest) {
-            Ok(info) => info,
-            Err(error) => {
-                let _ = fs::remove_dir_all(self.inner.checkpoints.directory(id));
-                return Err(error);
-            }
-        };
         Ok(info)
     }
 
@@ -802,7 +869,8 @@ impl Runtime {
     /// still link its base disk.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn delete_checkpoint(&self, id_or_name: &str) -> Result<()> {
-        let id = self.inner.checkpoints.try_delete(id_or_name)?;
+        let manifest = self.inner.checkpoints.try_delete(id_or_name)?;
+        let id = manifest.id;
         let dir = self.inner.checkpoints.directory(id);
         let trash_dir = self.inner.config.state_dir.join("trash");
         let trash = trash_dir.join(format!("ckpt-{id}"));
@@ -813,7 +881,10 @@ impl Runtime {
                 remove_trash(&trash)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => remove_trash(&trash),
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                self.inner.checkpoints.restore_deleted(manifest);
+                Err(error.into())
+            }
         }
     }
 
@@ -850,16 +921,7 @@ impl Runtime {
         mut config: SandboxConfig,
     ) -> Result<Sandbox> {
         let (ckpt, _ref_guard) = self.inner.checkpoints.acquire_ref(id_or_name)?;
-        if ckpt.architecture != std::env::consts::ARCH {
-            return Err(Error::InvalidInput(
-                "checkpoint architecture does not match this host".into(),
-            ));
-        }
-        if ckpt.guest_protocol != kumoba_protocol::VERSION {
-            return Err(Error::InvalidInput(
-                "checkpoint guest protocol does not match this host".into(),
-            ));
-        }
+        ckpt.validate_compatible()?;
         if !config.mounts.is_empty() {
             return Err(Error::InvalidInput(
                 "host mounts are not supported when booting from a checkpoint".into(),
@@ -878,6 +940,7 @@ impl Runtime {
         let memory_dir = inner.checkpoints.memory_dir(ckpt_id);
         let origin = ckpt.origin.clone();
         let sandbox = tokio::task::spawn_blocking(move || -> Result<Sandbox> {
+            inner.checkpoints.verify_origin(&inner.config, &ckpt)?;
             let source = inner.checkpoints.disk_path(ckpt_id);
             let id = SandboxId(uuid::Uuid::new_v4());
             let parent = inner.config.state_dir.join("sandboxes");
@@ -1014,11 +1077,22 @@ impl Runtime {
     /// Returns an error if the archive header or format is invalid, architecture or host profile
     /// is incompatible, the checkpoint ID or name already exists, disk space is insufficient, or
     /// integrity checks fail.
-    #[allow(clippy::too_many_lines)]
     pub async fn import_checkpoint<R: AsyncRead + Unpin>(
         &self,
         reader: R,
         disk_limit: u64,
+    ) -> Result<CheckpointInfo> {
+        let profile = self.transfer_profile().await?;
+        self.import_checkpoint_with_profile(reader, disk_limit, profile)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn import_checkpoint_with_profile<R: AsyncRead + Unpin>(
+        &self,
+        reader: R,
+        disk_limit: u64,
+        profile: transfer::Profile,
     ) -> Result<CheckpointInfo> {
         let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, reader);
         let mut magic = [0u8; ARCHIVE_MAGIC.len()];
@@ -1036,12 +1110,7 @@ impl Runtime {
         reader.read_exact(&mut header_bytes).await?;
         let header: ArchiveHeader = serde_json::from_slice(&header_bytes)?;
         let manifest = header.manifest;
-        manifest.validate()?;
-        if manifest.architecture != std::env::consts::ARCH {
-            return Err(Error::InvalidInput(
-                "checkpoint architecture does not match this host".into(),
-            ));
-        }
+        manifest.validate_compatible()?;
         if !self.inner.checkpoints.id_available(manifest.id) {
             return Err(Error::InvalidInput(format!(
                 "checkpoint {} already exists on this host",
@@ -1062,11 +1131,10 @@ impl Runtime {
                 manifest.disk_bytes
             )));
         }
-        if let Some(origin) = &manifest.origin
-            && let Ok(profile) = self.transfer_profile().await
-        {
-            origin.check_profile(&profile)?;
-        }
+        let origin = manifest.origin.as_ref().ok_or_else(|| {
+            Error::InvalidInput("checkpoint archive is missing host origin metadata".into())
+        })?;
+        origin.check_profile(&profile)?;
 
         let checkpoints_root = self.inner.config.state_dir.join(CHECKPOINT_DIR);
         let staging = tempfile::Builder::new()
@@ -1081,7 +1149,7 @@ impl Runtime {
         let parts: [(&str, u64); 4] = [
             ("memory/manifest.json", MAX_VMM_MANIFEST),
             ("memory/vmstate.json", MAX_VMSTATE),
-            ("memory/memory.img", ram.max(manifest.memory_bytes)),
+            ("memory/memory.img", ram),
             ("root.raw", disk_limit.min(archive::MAX_DISK_BYTES)),
         ];
         for (name, max) in parts {
@@ -1115,53 +1183,49 @@ impl Runtime {
         }
 
         let inner = self.inner.clone();
-        let published_manifest =
-            tokio::task::spawn_blocking(move || -> Result<CheckpointManifest> {
-                let disk_path = staging.path().join("root.raw");
-                let memory_dir = staging.path().join(MEMORY_DIR);
-                if fs::metadata(&disk_path)?.len() != manifest.disk_bytes
-                    || fs::metadata(memory_dir.join("memory.img"))?.len() != manifest.memory_bytes
-                {
-                    return Err(Error::Integrity);
-                }
-                if hash_file(&disk_path)? != manifest.disk_sha256
-                    || hash_file(&memory_dir.join("memory.img"))? != manifest.memory_sha256
-                {
-                    return Err(Error::Integrity);
-                }
-                if let Some(origin) = &manifest.origin
-                    && let Ok(profile) = transfer::Profile::read(&inner.config)
-                {
-                    let mut shape = SandboxConfig::new(&disk_path);
-                    shape.vcpus = manifest.vcpus;
-                    shape.memory_mib = manifest.memory_mib;
-                    origin.verify(profile, &memory_dir, &shape)?;
-                }
-                for file in MEMORY_FILES {
-                    set_readonly_and_sync(&memory_dir.join(file))?;
-                }
-                set_readonly_and_sync(&disk_path)?;
-                File::open(&memory_dir)?.sync_all()?;
-                write_manifest_readonly(staging.path(), &manifest)?;
-                File::open(staging.path())?.sync_all()?;
-                let final_dir = inner.checkpoints.directory(manifest.id);
-                fs::rename(staging.path(), &final_dir)?;
-                let _ = staging.keep();
-                File::open(inner.config.state_dir.join(CHECKPOINT_DIR))?.sync_all()?;
-                inner.record_digest(&final_dir.join("root.raw"), &manifest.disk_sha256);
-                drop(claim);
-                Ok(manifest)
-            })
-            .await??;
-
-        let id = published_manifest.id;
-        match self.inner.checkpoints.insert_published(published_manifest) {
-            Ok(info) => Ok(info),
-            Err(error) => {
-                let _ = fs::remove_dir_all(self.inner.checkpoints.directory(id));
-                Err(error)
+        let info = tokio::task::spawn_blocking(move || -> Result<CheckpointInfo> {
+            let disk_path = staging.path().join("root.raw");
+            let memory_dir = staging.path().join(MEMORY_DIR);
+            if fs::metadata(&disk_path)?.len() != manifest.disk_bytes
+                || fs::metadata(memory_dir.join("memory.img"))?.len() != manifest.memory_bytes
+            {
+                return Err(Error::Integrity);
             }
-        }
+            if hash_file(&disk_path)? != manifest.disk_sha256
+                || hash_file(&memory_dir.join("memory.img"))? != manifest.memory_sha256
+            {
+                return Err(Error::Integrity);
+            }
+            let origin = manifest.origin.as_ref().ok_or_else(|| {
+                Error::InvalidInput("checkpoint archive is missing host origin metadata".into())
+            })?;
+            let mut shape = SandboxConfig::new(&disk_path);
+            shape.vcpus = manifest.vcpus;
+            shape.memory_mib = manifest.memory_mib;
+            origin.verify(profile, &memory_dir, &shape)?;
+            for file in MEMORY_FILES {
+                set_readonly_and_sync(&memory_dir.join(file))?;
+            }
+            set_readonly_and_sync(&disk_path)?;
+            File::open(&memory_dir)?.sync_all()?;
+            write_manifest_readonly(staging.path(), &manifest)?;
+            File::open(staging.path())?.sync_all()?;
+            let final_dir = inner.checkpoints.directory(manifest.id);
+            fs::rename(staging.path(), &final_dir)?;
+            let _ = staging.keep();
+            File::open(inner.config.state_dir.join(CHECKPOINT_DIR))?.sync_all()?;
+            inner.record_digest(&final_dir.join("root.raw"), &manifest.disk_sha256);
+            drop(claim);
+            match inner.checkpoints.insert_published(manifest) {
+                Ok(info) => Ok(info),
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&final_dir);
+                    Err(error)
+                }
+            }
+        })
+        .await??;
+        Ok(info)
     }
 }
 

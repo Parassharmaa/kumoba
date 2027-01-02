@@ -93,12 +93,32 @@ pub(super) async fn export(service: Arc<Service>, id: &str) -> ApiResult<Respons
 pub(super) async fn import(
     request: Request<Incoming>,
     service: Arc<Service>,
+    listener: super::Listener,
+    tokens: &crate::tokens::Tokens,
 ) -> ApiResult<Response<Body>> {
-    let (reader, draining) = files::body_reader(request.into_body());
-    match service.import_checkpoint(reader).await {
+    if listener != super::Listener::SecureApi {
+        return Ok(super::refuse_upload(
+            request.into_body(),
+            ApiError::Status(
+                403,
+                "checkpoint import requires a Unix socket or mutual TLS with a transfer token"
+                    .into(),
+            ),
+        )
+        .await);
+    }
+    if let Err(error) = super::transfer::authorize_transfer(&request, tokens) {
+        return Ok(super::refuse_upload(request.into_body(), error).await);
+    }
+    let (reader, task) = files::body_reader(request.into_body());
+    let result = detached(service, move |service| async move {
+        service.import_checkpoint(reader).await
+    })
+    .await;
+    match result {
         Ok(summary) => Ok(json_typed_response(200, &summary)),
         Err(error) => {
-            let _ = tokio::time::timeout(files::UPLOAD_IDLE, draining).await;
+            task.abort();
             Ok(closing(error_response(error)))
         }
     }

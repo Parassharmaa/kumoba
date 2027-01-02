@@ -1,6 +1,8 @@
 use crate::admission::limits::Need;
 #[cfg(verus_keep_ghost)]
-use crate::admission::limits::{Limits, Usage, sound};
+use crate::admission::limits::{
+    Limits, Usage, a_release_of_a_held_slot_never_underflows, macos_of, memory_of, returned, sound,
+};
 use vstd::prelude::*;
 
 verus! {
@@ -195,41 +197,93 @@ pub(crate) proof fn deleted_checkpoint_cannot_be_reused(s: CheckpointState)
 {
 }
 
-pub(crate) proof fn idle_checkpoint_consumes_zero_slots(
-    limits: Limits,
-    usage: Usage,
-    held: Seq<Need>,
-    s: CheckpointState,
-)
+pub(crate) proof fn acquire_then_release_ref_restores_deletable(s: CheckpointState)
     requires
-        sound(limits, usage, held),
         valid(s),
-        !in_use(s),
+        can_delete(s),
     ensures
-        sound(limits, usage, held),
-        usage.running == held.len(),
+        ({
+            let s1 = CheckpointState { active_refs: (s.active_refs + 1) as usize, ..s };
+            let s2 = CheckpointState { active_refs: (s1.active_refs - 1) as usize, ..s1 };
+            valid(s1) && !can_delete(s1) && s2 == s && can_delete(s2)
+        }),
 {
 }
 
-pub(crate) proof fn reset_preserves_slot_reservation(
+pub(crate) proof fn acquire_then_release_mmap_restores_deletable(s: CheckpointState)
+    requires
+        valid(s),
+        can_delete(s),
+    ensures
+        ({
+            let s1 = CheckpointState { active_mmaps: (s.active_mmaps + 1) as usize, ..s };
+            let s2 = CheckpointState { active_mmaps: (s1.active_mmaps - 1) as usize, ..s1 };
+            valid(s1) && !can_delete(s1) && s2 == s && can_delete(s2)
+        }),
+{
+}
+
+proof fn replace_slot_usage(held: Seq<Need>, i: int, target: Need)
+    requires
+        0 <= i < held.len(),
+        held[i].macos == target.macos,
+        held[i].memory_mib >= target.memory_mib,
+    ensures
+        held.update(i, target).len() == held.len(),
+        macos_of(held.update(i, target)) == macos_of(held),
+        memory_of(held.update(i, target)) == memory_of(held) - held[i].memory_mib + target.memory_mib,
+        memory_of(held.update(i, target)) <= memory_of(held),
+    decreases held.len(),
+{
+    let updated = held.update(i, target);
+    if i == held.len() - 1 {
+        assert(updated.drop_last() =~= held.drop_last());
+        assert(updated.last() == target);
+    } else {
+        replace_slot_usage(held.drop_last(), i, target);
+        assert(updated.drop_last() =~= held.drop_last().update(i, target));
+        assert(updated.last() == held.last());
+    }
+}
+
+pub(crate) proof fn reset_reusing_slot_preserves_soundness(
     limits: Limits,
     usage: Usage,
     held: Seq<Need>,
     i: int,
     target: Need,
+    after: Usage,
 )
     requires
         sound(limits, usage, held),
         0 <= i < held.len(),
         held[i].macos == target.macos,
         held[i].memory_mib >= target.memory_mib,
+        after.running == usage.running,
+        after.macos == usage.macos,
+        after.memory_mib == usage.memory_mib - held[i].memory_mib + target.memory_mib,
     ensures
-        sound(limits, usage, held),
-        usage.running == held.len(),
-        usage.running >= 1,
-        held[i].macos == target.macos,
-        held[i].memory_mib >= target.memory_mib,
+        sound(limits, after, held.update(i, target)),
+        after.memory_mib <= usage.memory_mib,
 {
+    replace_slot_usage(held, i, target);
+}
+
+pub(crate) proof fn reset_failure_release_keeps_ledger_sound(
+    limits: Limits,
+    usage: Usage,
+    held: Seq<Need>,
+    i: int,
+    released: Usage,
+)
+    requires
+        sound(limits, usage, held),
+        0 <= i < held.len(),
+        returned(usage, held[i], released),
+    ensures
+        sound(limits, released, held.remove(i)),
+{
+    a_release_of_a_held_slot_never_underflows(limits, usage, held, i, released);
 }
 
 } // verus!

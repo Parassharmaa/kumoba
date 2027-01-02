@@ -6,7 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
-- Persistent reusable VM checkpoints (`POST/GET /v1/checkpoints`, `GET/DELETE /v1/checkpoints/{id}`, `GET /v1/checkpoints/{id}/export`, `POST /v1/checkpoints/import`) with read-only (`0400`) backing disks and `MAP_PRIVATE`-shared memory snapshots consuming zero running slots when idle, booting new isolated sandboxes directly from checkpoints (`POST /v1/sandboxes` with `"checkpoint"`), sub-second slot-preserving in-place episode resets (`POST /v1/sandboxes/{id}/reset`, `reset` events, `kumobad_reset_seconds` histogram), Verus-verified checkpoint reference-counting, immutability, delete-safety and reset slot-reservation proofs, fleet checkpoint advertisement and placement routing, CLI (`kumoba checkpoint ...`, `kumoba reset`), and TypeScript SDK support (#439).
+- Persistent reusable VM checkpoints (`POST/GET /v1/checkpoints`, `GET/DELETE /v1/checkpoints/{id}`, `GET /v1/checkpoints/{id}/export`, transfer-authenticated `POST /v1/checkpoints/import`) with read-only (`0400`) backing disks and `MAP_PRIVATE`-shared memory snapshots consuming zero running slots when idle, booting new isolated sandboxes directly from checkpoints (`POST /v1/sandboxes` with `"checkpoint"`), crash-safe slot-preserving in-place episode resets (`POST /v1/sandboxes/{id}/reset`, `reset` events, `kumobad_reset_seconds` histogram), Verus-verified checkpoint reference-counting, delete-safety and reset slot-reuse soundness proofs, fleet checkpoint advertisement, name-collision protection and placement routing, CLI (`kumoba checkpoint ...`, `kumoba reset`), and TypeScript SDK support (#439).
 
 ## [0.28.0] - 2026-12-28
 
