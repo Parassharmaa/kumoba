@@ -10,7 +10,7 @@
   cursor: default;
 }
 .page :is(a, button):focus-visible,
-.page :is(input, select, textarea):focus-visible {
+.page :is(input, textarea):focus-visible {
   outline: 2px solid var(--color-fd-ring);
   outline-offset: 3px;
 }
@@ -125,7 +125,7 @@
 .wide {
   grid-column: 1 / -1;
 }
-.page :is(input:not([type="checkbox"]), textarea, select) {
+.page :is(input:not([type="checkbox"]), textarea) {
   box-sizing: border-box;
   border: 1px solid color-mix(in srgb, var(--color-fd-foreground) 22%, transparent);
   background: var(--color-fd-background);
