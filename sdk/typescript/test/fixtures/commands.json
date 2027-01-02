@@ -293,9 +293,12 @@
         "autoHibernateMinutes": "body",
         "autoStopMinutes": "body",
         "cpu": "body",
+        "deleteOnExpiry": "body",
         "egressRoutes": "body",
         "image": "body",
         "labels": "body",
+        "leaseSeconds": "body",
+        "maxLifetimeSeconds": "body",
         "memoryMib": "body",
         "network": "body",
         "placement": "body",
@@ -333,6 +336,11 @@
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
+          },
+          "deleteOnExpiry": {
+            "default": false,
+            "description": "Delete the sandbox immediately when maxLifetimeSeconds or leaseSeconds expires",
+            "type": "boolean"
           },
           "egressRoutes": {
             "description": "Optional ordered per-sandbox upstream proxy routes (first match wins)",
@@ -399,6 +407,20 @@
               "pattern": "^[^:]+$"
             },
             "type": "object"
+          },
+          "leaseSeconds": {
+            "default": null,
+            "description": "Renewable lease duration in seconds; renew via POST /v1/sandboxes/renew-leases or the sandbox is unconditionally reaped on expiry",
+            "format": "uint32",
+            "minimum": 1,
+            "type": ["integer", "null"]
+          },
+          "maxLifetimeSeconds": {
+            "default": null,
+            "description": "Hard wall-clock lifetime in seconds from creation; unconditionally reaps even with active operations or open previews",
+            "format": "uint64",
+            "minimum": 1,
+            "type": ["integer", "null"]
           },
           "memoryMib": {
             "default": 4096,
@@ -509,6 +531,710 @@
     {
       "in": {
         "dryRun": "query",
+        "label": "query"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "dryRun": {
+            "description": "List matching sandbox ids without deleting them",
+            "type": "boolean"
+          },
+          "label": {
+            "description": "Delete sandboxes with this label, written key:value; repeat to require several",
+            "items": {
+              "examples": ["task:fix-tests"],
+              "pattern": "^[^:]+:",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": ["label"],
+        "type": "object"
+      },
+      "method": "DELETE",
+      "name": "bulk-delete",
+      "output": "json",
+      "path": "/v1/sandboxes",
+      "positional": [],
+      "rest": null,
+      "summary": "Delete every sandbox matching the given label filters (at least one label filter is required)"
+    },
+    {
+      "in": {
+        "action": "body",
+        "autoDeleteMinutes": "body",
+        "autoHibernateMinutes": "body",
+        "autoStopMinutes": "body",
+        "count": "body",
+        "cpu": "body",
+        "deleteOnExpiry": "body",
+        "egressRoutes": "body",
+        "ids": "body",
+        "ifIdleForMs": "body",
+        "image": "body",
+        "items": "body",
+        "labels": "body",
+        "leaseSeconds": "body",
+        "maxLifetimeSeconds": "body",
+        "memoryMib": "body",
+        "network": "body",
+        "placement": "body",
+        "start": "body",
+        "waitMs": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "description": "Lifecycle action to run across sandboxes",
+            "enum": ["create", "start", "stop", "hibernate", "pause", "resume", "delete"],
+            "type": "string"
+          },
+          "autoDeleteMinutes": {
+            "default": null,
+            "description": "Auto-delete minutes after stop for batch create",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoHibernateMinutes": {
+            "default": null,
+            "description": "Idle auto-hibernate minutes for batch create (default: 0)",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoStopMinutes": {
+            "default": null,
+            "description": "Idle auto-stop minutes for batch create (default: 0)",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "count": {
+            "default": null,
+            "description": "Number of sandboxes to create (1 to 256); defaults to items.len() when items is given",
+            "format": "uint",
+            "maximum": 256,
+            "minimum": 1,
+            "type": ["integer", "null"]
+          },
+          "cpu": {
+            "default": null,
+            "description": "Virtual CPUs for batch create (default: 2)",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "deleteOnExpiry": {
+            "default": false,
+            "description": "Delete created sandboxes immediately on TTL or lease expiry",
+            "type": "boolean"
+          },
+          "egressRoutes": {
+            "description": "Optional per-sandbox upstream proxy routes for batch create",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "direct falls through to normal host egress; proxy tunnels by name through proxy",
+                  "enum": ["direct", "proxy"],
+                  "type": "string"
+                },
+                "auth": {
+                  "additionalProperties": false,
+                  "description": "Optional proxy authentication credentials when action is proxy",
+                  "properties": {
+                    "password": {
+                      "description": "Write-only proxy password; held in host memory only",
+                      "type": ["string", "null"]
+                    },
+                    "type": {
+                      "description": "Proxy authentication scheme (currently \"basic\")",
+                      "type": "string"
+                    },
+                    "username": {
+                      "description": "Proxy authentication username",
+                      "type": "string"
+                    }
+                  },
+                  "required": ["type", "username"],
+                  "type": ["object", "null"]
+                },
+                "hosts": {
+                  "description": "Host patterns: exact host, *.domain, or * (first match wins)",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "description": "Optional route label recorded in access logs",
+                  "type": ["string", "null"]
+                },
+                "proxy": {
+                  "description": "Canonical http:// or https:// proxy URL when action is proxy",
+                  "type": ["string", "null"]
+                }
+              },
+              "required": ["hosts", "action"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ids": {
+            "default": [],
+            "description": "Sandbox IDs for start, stop, hibernate, pause, resume, or delete (up to 256)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ifIdleForMs": {
+            "default": null,
+            "description": "With stop or hibernate, act only on sandboxes idle at least this many milliseconds",
+            "format": "uint64",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "image": {
+            "default": null,
+            "description": "Image name for batch create (default: \"default\")",
+            "type": ["string", "null"]
+          },
+          "items": {
+            "default": [],
+            "description": "Optional per-sandbox overrides for batch create",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "deleteOnExpiry": {
+                  "default": null,
+                  "description": "Override deleteOnExpiry for this sandbox",
+                  "type": ["boolean", "null"]
+                },
+                "labels": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {},
+                  "description": "Per-sandbox labels merged on top of the batch's shared labels",
+                  "propertyNames": {
+                    "pattern": "^[^:]+$"
+                  },
+                  "type": "object"
+                },
+                "leaseSeconds": {
+                  "default": null,
+                  "description": "Override leaseSeconds for this sandbox",
+                  "format": "uint32",
+                  "minimum": 1,
+                  "type": ["integer", "null"]
+                },
+                "maxLifetimeSeconds": {
+                  "default": null,
+                  "description": "Override maxLifetimeSeconds for this sandbox",
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": ["integer", "null"]
+                },
+                "placement": {
+                  "additionalProperties": true,
+                  "description": "Override fleet placement labels for this sandbox",
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Shared labels applied to every created sandbox",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "leaseSeconds": {
+            "default": null,
+            "description": "Renewable lease duration in seconds for batch create",
+            "format": "uint32",
+            "minimum": 1,
+            "type": ["integer", "null"]
+          },
+          "maxLifetimeSeconds": {
+            "default": null,
+            "description": "Hard wall-clock lifetime in seconds for batch create",
+            "format": "uint64",
+            "minimum": 1,
+            "type": ["integer", "null"]
+          },
+          "memoryMib": {
+            "default": null,
+            "description": "Memory in MiB for batch create (default: 4096)",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "network": {
+            "additionalProperties": false,
+            "default": null,
+            "description": "Outbound network policy for batch create",
+            "properties": {
+              "hosts": {
+                "default": [],
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "default": "open",
+                "description": "open reaches the public internet, allowlist only the listed hosts, blocked nothing",
+                "enum": ["open", "allowlist", "blocked"],
+                "type": "string"
+              }
+            },
+            "type": ["object", "null"]
+          },
+          "placement": {
+            "additionalProperties": true,
+            "description": "Fleet placement labels for batch create",
+            "type": "object"
+          },
+          "start": {
+            "default": false,
+            "description": "Boot created sandboxes right away",
+            "type": "boolean"
+          },
+          "waitMs": {
+            "default": 0,
+            "description": "With start, wait up to this many milliseconds per sandbox for a running slot",
+            "format": "uint64",
+            "maximum": 600000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["action"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "batch",
+      "output": "json",
+      "path": "/v1/sandboxes/batch",
+      "positional": [],
+      "rest": null,
+      "summary": "Run a lifecycle action (create, start, stop, hibernate, pause, resume, delete) across up to 256 sandboxes in one request"
+    },
+    {
+      "in": {
+        "ids": "body",
+        "leaseSeconds": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "ids": {
+            "description": "Sandbox IDs whose leases to renew (1 to 1024)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "leaseSeconds": {
+            "default": null,
+            "description": "New lease duration in seconds from now; omits to reuse each sandbox's configured leaseSeconds",
+            "format": "uint32",
+            "minimum": 1,
+            "type": ["integer", "null"]
+          }
+        },
+        "required": ["ids"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "renew-leases",
+      "output": "json",
+      "path": "/v1/sandboxes/renew-leases",
+      "positional": [],
+      "rest": null,
+      "summary": "Extend leaseSeconds deadlines for one or more sandboxes"
+    },
+    {
+      "in": {
+        "autoDeleteMinutes": "body",
+        "autoHibernateMinutes": "body",
+        "autoStopMinutes": "body",
+        "cpu": "body",
+        "deleteOnExpiry": "body",
+        "egressRoutes": "body",
+        "image": "body",
+        "labels": "body",
+        "leaseSeconds": "body",
+        "maxLifetimeSeconds": "body",
+        "maxWarm": "body",
+        "memoryMib": "body",
+        "minWarm": "body",
+        "name": "body",
+        "network": "body",
+        "placement": "body",
+        "warmState": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "autoDeleteMinutes": {
+            "default": null,
+            "description": "Auto-delete minutes after stop applied once a sandbox is claimed",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoHibernateMinutes": {
+            "default": 0,
+            "description": "Idle auto-hibernate minutes applied once a sandbox is claimed",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "autoStopMinutes": {
+            "default": 0,
+            "description": "Idle auto-stop minutes applied once a sandbox is claimed",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cpu": {
+            "default": 2,
+            "description": "Virtual CPUs",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleteOnExpiry": {
+            "default": false,
+            "description": "Delete claimed sandboxes immediately on TTL or lease expiry",
+            "type": "boolean"
+          },
+          "egressRoutes": {
+            "description": "Optional ordered per-sandbox upstream proxy routes",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "direct falls through to normal host egress; proxy tunnels by name through proxy",
+                  "enum": ["direct", "proxy"],
+                  "type": "string"
+                },
+                "auth": {
+                  "additionalProperties": false,
+                  "description": "Optional proxy authentication credentials when action is proxy",
+                  "properties": {
+                    "password": {
+                      "description": "Write-only proxy password; held in host memory only",
+                      "type": ["string", "null"]
+                    },
+                    "type": {
+                      "description": "Proxy authentication scheme (currently \"basic\")",
+                      "type": "string"
+                    },
+                    "username": {
+                      "description": "Proxy authentication username",
+                      "type": "string"
+                    }
+                  },
+                  "required": ["type", "username"],
+                  "type": ["object", "null"]
+                },
+                "hosts": {
+                  "description": "Host patterns: exact host, *.domain, or * (first match wins)",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "description": "Optional route label recorded in access logs",
+                  "type": ["string", "null"]
+                },
+                "proxy": {
+                  "description": "Canonical http:// or https:// proxy URL when action is proxy",
+                  "type": ["string", "null"]
+                }
+              },
+              "required": ["hosts", "action"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "image": {
+            "default": "default",
+            "description": "Image to pre-boot, one of the names `images` lists",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Base labels attached to sandboxes in this pool",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "leaseSeconds": {
+            "default": null,
+            "description": "Renewable lease duration in seconds started when a sandbox is claimed",
+            "format": "uint32",
+            "minimum": 1,
+            "type": ["integer", "null"]
+          },
+          "maxLifetimeSeconds": {
+            "default": null,
+            "description": "Hard wall-clock lifetime in seconds started when a sandbox is claimed",
+            "format": "uint64",
+            "minimum": 1,
+            "type": ["integer", "null"]
+          },
+          "maxWarm": {
+            "default": null,
+            "description": "Maximum warm sandboxes to keep ready (defaults to minWarm)",
+            "format": "uint",
+            "maximum": 256,
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "memoryMib": {
+            "default": 4096,
+            "description": "Memory in MiB",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "minWarm": {
+            "description": "Target number of pre-booted warm sandboxes to keep ready (0 to 256)",
+            "format": "uint",
+            "maximum": 256,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "Unique pool name (1 to 64 ASCII letters, digits, '-' or '_')",
+            "type": "string"
+          },
+          "network": {
+            "additionalProperties": false,
+            "default": {
+              "hosts": [],
+              "mode": "open"
+            },
+            "description": "Outbound network policy",
+            "properties": {
+              "hosts": {
+                "default": [],
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "default": "open",
+                "description": "open reaches the public internet, allowlist only the listed hosts, blocked nothing",
+                "enum": ["open", "allowlist", "blocked"],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "placement": {
+            "additionalProperties": true,
+            "description": "Fleet placement labels for pool hosts",
+            "type": "object"
+          },
+          "warmState": {
+            "default": "running",
+            "description": "State of warm sandboxes while waiting to be claimed: running or paused",
+            "enum": ["running", "paused"],
+            "type": "string"
+          }
+        },
+        "required": ["name", "minWarm"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "pool-create",
+      "output": "json",
+      "path": "/v1/pools",
+      "positional": [],
+      "rest": null,
+      "summary": "Create or update a declarative warm sandbox pool"
+    },
+    {
+      "in": {},
+      "input": "none",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "pool-list",
+      "output": "json",
+      "path": "/v1/pools",
+      "positional": [],
+      "rest": null,
+      "summary": "List declarative warm sandbox pools and their warm counts"
+    },
+    {
+      "in": {
+        "name": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "description": "Pool name",
+            "type": "string"
+          }
+        },
+        "required": ["name"],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "pool-get",
+      "output": "json",
+      "path": "/v1/pools/{name}",
+      "positional": ["name"],
+      "rest": null,
+      "summary": "Show one warm sandbox pool and its ready/warming counts"
+    },
+    {
+      "in": {
+        "name": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "description": "Pool name",
+            "type": "string"
+          }
+        },
+        "required": ["name"],
+        "type": "object"
+      },
+      "method": "DELETE",
+      "name": "pool-delete",
+      "output": "json",
+      "path": "/v1/pools/{name}",
+      "positional": ["name"],
+      "rest": null,
+      "summary": "Delete a warm sandbox pool and tear down its unclaimed warm sandboxes"
+    },
+    {
+      "in": {
+        "autoDeleteMinutes": "body",
+        "autoStopMinutes": "body",
+        "deleteOnExpiry": "body",
+        "fallbackCreate": "body",
+        "labels": "body",
+        "leaseSeconds": "body",
+        "maxLifetimeSeconds": "body",
+        "name": "path",
+        "waitMs": "body"
+      },
+      "input": "json",
+      "inputSchema": {
+        "properties": {
+          "autoDeleteMinutes": {
+            "default": null,
+            "description": "Override autoDeleteMinutes for the claimed sandbox",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "autoStopMinutes": {
+            "default": null,
+            "description": "Override autoStopMinutes for the claimed sandbox",
+            "format": "uint32",
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "deleteOnExpiry": {
+            "default": null,
+            "description": "Override deleteOnExpiry for the claimed sandbox",
+            "type": ["boolean", "null"]
+          },
+          "fallbackCreate": {
+            "default": true,
+            "description": "Create and boot a sandbox on demand if no warm slot is ready (default true)",
+            "type": "boolean"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Per-episode labels merged on top of the pool's base labels",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
+            "type": "object"
+          },
+          "leaseSeconds": {
+            "default": null,
+            "description": "Override leaseSeconds for the claimed sandbox",
+            "format": "uint32",
+            "minimum": 1,
+            "type": ["integer", "null"]
+          },
+          "maxLifetimeSeconds": {
+            "default": null,
+            "description": "Override maxLifetimeSeconds for the claimed sandbox",
+            "format": "uint64",
+            "minimum": 1,
+            "type": ["integer", "null"]
+          },
+          "name": {
+            "description": "Pool name",
+            "type": "string"
+          },
+          "waitMs": {
+            "default": 0,
+            "description": "Wait up to this many milliseconds for a warming slot before falling back or failing",
+            "format": "uint64",
+            "maximum": 600000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["name"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "pool-claim",
+      "output": "json",
+      "path": "/v1/pools/{name}/claim",
+      "positional": ["name"],
+      "rest": null,
+      "summary": "Atomically claim a ready warm sandbox from a pool, merging episode labels and deadlines"
+    },
+    {
+      "in": {
+        "dryRun": "query",
         "host": "query",
         "olderThanMs": "query"
       },
@@ -568,10 +1294,13 @@
         "autoDeleteMinutes": "body",
         "autoHibernateMinutes": "body",
         "autoStopMinutes": "body",
+        "deleteOnExpiry": "body",
         "dropUnreachableSecrets": "body",
         "egressRoutes": "body",
         "id": "path",
         "labels": "body",
+        "leaseSeconds": "body",
+        "maxLifetimeSeconds": "body",
         "network": "body"
       },
       "input": "json",
@@ -596,6 +1325,11 @@
             "format": "uint32",
             "minimum": 0,
             "type": ["integer", "null"]
+          },
+          "deleteOnExpiry": {
+            "default": null,
+            "description": "Set whether maxLifetimeSeconds or leaseSeconds expiry also deletes the sandbox immediately",
+            "type": ["boolean", "null"]
           },
           "dropUnreachableSecrets": {
             "default": false,
@@ -667,6 +1401,18 @@
               "pattern": "^[^:]+$"
             },
             "type": ["object", "null"]
+          },
+          "leaseSeconds": {
+            "description": "Set or clear renewable lease duration in seconds from now. Pass null to clear or omit to keep it",
+            "format": "uint32",
+            "minimum": 1,
+            "type": ["integer", "null"]
+          },
+          "maxLifetimeSeconds": {
+            "description": "Set or clear hard wall-clock lifetime in seconds from now. Pass null to clear or omit to keep it",
+            "format": "uint64",
+            "minimum": 1,
+            "type": ["integer", "null"]
           },
           "network": {
             "additionalProperties": false,

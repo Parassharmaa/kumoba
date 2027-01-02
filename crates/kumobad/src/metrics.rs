@@ -1,4 +1,4 @@
-use crate::events::{Event, EventKind, StopReason};
+use crate::events::{DeleteReason, Event, EventKind, StopReason};
 use std::{
     collections::BTreeMap,
     fmt::{Display, Write},
@@ -16,13 +16,15 @@ const BUCKETS: [f64; 14] = [
     0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0,
 ];
 
-const STOP_REASONS: [StopReason; 6] = [
+const STOP_REASONS: [StopReason; 8] = [
     StopReason::Api,
     StopReason::AutoStop,
     StopReason::GuestExit,
     StopReason::Crash,
     StopReason::Shutdown,
     StopReason::Hibernated,
+    StopReason::MaxLifetime,
+    StopReason::LeaseExpired,
 ];
 
 fn reason_name(reason: StopReason) -> &'static str {
@@ -33,6 +35,22 @@ fn reason_name(reason: StopReason) -> &'static str {
         StopReason::Crash => "crash",
         StopReason::Shutdown => "shutdown",
         StopReason::Hibernated => "hibernated",
+        StopReason::MaxLifetime => "max_lifetime",
+        StopReason::LeaseExpired => "lease_expired",
+    }
+}
+
+const DELETE_REASONS: [DeleteReason; 3] = [
+    DeleteReason::DiskPressure,
+    DeleteReason::MaxLifetime,
+    DeleteReason::LeaseExpired,
+];
+
+fn delete_reason_name(reason: DeleteReason) -> &'static str {
+    match reason {
+        DeleteReason::DiskPressure => "disk_pressure",
+        DeleteReason::MaxLifetime => "max_lifetime",
+        DeleteReason::LeaseExpired => "lease_expired",
     }
 }
 
@@ -123,6 +141,7 @@ pub struct Metrics {
     created: AtomicU64,
     started: AtomicU64,
     deleted: AtomicU64,
+    deleted_reasons: [AtomicU64; DELETE_REASONS.len()],
     stopped: [AtomicU64; STOP_REASONS.len()],
     refused: AtomicU64,
     boot_failures: AtomicU64,
@@ -136,7 +155,16 @@ impl Metrics {
         let counter = match (event.kind, event.stop_reason()) {
             (EventKind::Created, _) => &self.created,
             (EventKind::Started, _) => &self.started,
-            (EventKind::Deleted, _) => &self.deleted,
+            (EventKind::Deleted, _) => {
+                if let Some(reason) = event.delete_reason() {
+                    let index = DELETE_REASONS
+                        .iter()
+                        .position(|known| *known == reason)
+                        .expect("every delete reason is listed");
+                    self.deleted_reasons[index].fetch_add(1, Ordering::Relaxed);
+                }
+                &self.deleted
+            }
             (EventKind::Stopped, Some(reason)) => {
                 &self.stopped[STOP_REASONS
                     .iter()
@@ -220,6 +248,19 @@ impl Metrics {
         text.family(name, Kind::Counter, "Sandbox stops, by reason");
         for (reason, counter) in STOP_REASONS.iter().zip(&self.stopped) {
             text.sample(name, &[("reason", reason_name(*reason))], count(counter));
+        }
+        let name = "kumobad_sandboxes_deleted_reasons_total";
+        text.family(
+            name,
+            Kind::Counter,
+            "Automatic sandbox deletions, by reason",
+        );
+        for (reason, counter) in DELETE_REASONS.iter().zip(&self.deleted_reasons) {
+            text.sample(
+                name,
+                &[("reason", delete_reason_name(*reason))],
+                count(counter),
+            );
         }
         text.histogram(
             "kumobad_boot_seconds",
@@ -320,8 +361,42 @@ pub async fn host(service: &crate::service::Service) -> Text {
             disk.total_bytes,
         );
     }
+    write_pools(&mut text, &service.pools().list());
     service.metrics.write_counters(&mut text);
     text
+}
+
+fn write_pools(text: &mut Text, pools: &[crate::model::PoolStatus]) {
+    if pools.is_empty() {
+        return;
+    }
+    let ready = "kumobad_pool_ready";
+    text.family(
+        ready,
+        Kind::Gauge,
+        "Ready warm sandboxes waiting in each pool",
+    );
+    for pool in pools {
+        text.sample(ready, &[("pool", &pool.name)], pool.ready);
+    }
+    let warming = "kumobad_pool_warming";
+    text.family(
+        warming,
+        Kind::Gauge,
+        "Warm sandboxes currently booting for each pool",
+    );
+    for pool in pools {
+        text.sample(warming, &[("pool", &pool.name)], pool.warming);
+    }
+    let min_warm = "kumobad_pool_min_warm";
+    text.family(
+        min_warm,
+        Kind::Gauge,
+        "Target minimum warm sandboxes for each pool",
+    );
+    for pool in pools {
+        text.sample(min_warm, &[("pool", &pool.name)], pool.min_warm);
+    }
 }
 
 #[derive(Clone, Copy)]

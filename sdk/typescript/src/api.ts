@@ -58,6 +58,11 @@ const summarySchema = z.object({
   autoStopMinutes: z.number(),
   autoHibernateMinutes: z.number().default(0),
   autoDeleteMinutes: z.number().nullable(),
+  maxLifetimeSeconds: z.number().optional(),
+  leaseSeconds: z.number().optional(),
+  deleteOnExpiry: z.boolean().optional(),
+  expiresAtMs: z.number().optional(),
+  leaseExpiresAtMs: z.number().optional(),
   network: networkSchema,
   egressRoutes: z.array(egressRouteInfoSchema).optional(),
   egressRouteCredentials: z.enum(["loaded", "missing"]).optional(),
@@ -261,6 +266,80 @@ const mountedSchema = z.object({ mountedEnvVars: z.array(z.string()) });
 const deletedSchema = z.object({ deletedNames: z.array(z.string()) });
 const anySchema = z.unknown();
 
+const leaseFailureSchema = z.object({
+  id: z.string(),
+  status: z.number(),
+  error: z.string(),
+  message: z.string(),
+});
+const renewLeasesSchema = z.object({
+  renewed: z.array(z.object({ id: z.string(), leaseExpiresAtMs: z.number() })),
+  failed: z.array(leaseFailureSchema),
+});
+const batchFailureSchema = z.object({
+  index: z.number().optional(),
+  id: z.string().optional(),
+  status: z.number(),
+  error: z.string(),
+  message: z.string(),
+});
+const batchSuccessSchema = z.object({
+  index: z.number().optional(),
+  id: z.string(),
+  deleted: z.boolean().optional(),
+  sandbox: summarySchema.optional(),
+});
+const batchResponseSchema = z.object({
+  action: z.enum(["create", "start", "stop", "hibernate", "pause", "resume", "delete"]),
+  sandboxes: z.array(summarySchema).optional(),
+  succeeded: z.array(batchSuccessSchema),
+  failed: z.array(batchFailureSchema),
+});
+const bulkDeleteSchema = z.object({
+  deleted: z.array(z.string()),
+  failed: z.array(batchFailureSchema),
+  dryRun: z.boolean(),
+  unavailableHosts: hostIds,
+});
+const poolHostStatusSchema = z.object({
+  hostId: z.string(),
+  minWarm: z.number(),
+  maxWarm: z.number(),
+  ready: z.number(),
+  warming: z.number(),
+});
+const poolStatusSchema = z.object({
+  name: z.string(),
+  image: z.string(),
+  cpu: z.number(),
+  memoryMib: z.number(),
+  network: networkSchema,
+  egressRoutes: z.array(egressRouteInfoSchema).optional(),
+  labels: z.record(z.string(), z.string()),
+  autoStopMinutes: z.number(),
+  autoHibernateMinutes: z.number().optional(),
+  autoDeleteMinutes: z.number().nullable(),
+  maxLifetimeSeconds: z.number().optional(),
+  leaseSeconds: z.number().optional(),
+  deleteOnExpiry: z.boolean().optional(),
+  minWarm: z.number(),
+  maxWarm: z.number(),
+  warmState: z.enum(["running", "paused"]),
+  ready: z.number(),
+  warming: z.number(),
+  hosts: z.array(poolHostStatusSchema).optional(),
+});
+const poolListSchema = z.object({ pools: z.array(poolStatusSchema) });
+const poolDeletedSchema = z.object({
+  deleted: z.boolean(),
+  name: z.string(),
+  removedWarm: z.number(),
+});
+const claimedSandboxSchema = summarySchema.extend({
+  pool: z.string(),
+  warm: z.boolean(),
+});
+
 export type Summary = z.infer<typeof summarySchema>;
 export type Updated = z.infer<typeof updatedSchema>;
 export type CapacitySummary = z.infer<typeof capacitySchema>;
@@ -279,6 +358,9 @@ export type CreateRequest = {
   autoStopMinutes: number;
   autoHibernateMinutes?: number;
   autoDeleteMinutes: number | null;
+  maxLifetimeSeconds?: number;
+  leaseSeconds?: number;
+  deleteOnExpiry?: boolean;
   network: Network;
   egressRoutes?: EgressRouteInput[];
   start?: boolean;
@@ -311,6 +393,11 @@ export function toInfo(summary: Summary): SandboxInfo {
     startedAtMs,
     stoppedAtMs,
     networkChangedAtMs,
+    expiresAtMs,
+    leaseExpiresAtMs,
+    maxLifetimeSeconds,
+    leaseSeconds,
+    deleteOnExpiry,
     lastActivityAtMs,
     activeOperations,
     openPreviews,
@@ -323,6 +410,11 @@ export function toInfo(summary: Summary): SandboxInfo {
   } = summary;
   return {
     ...rest,
+    ...(maxLifetimeSeconds === undefined ? {} : { maxLifetimeSeconds }),
+    ...(leaseSeconds === undefined ? {} : { leaseSeconds }),
+    ...(deleteOnExpiry === undefined ? {} : { deleteOnExpiry }),
+    ...(expiresAtMs === undefined ? {} : { expiresAt: new Date(expiresAtMs) }),
+    ...(leaseExpiresAtMs === undefined ? {} : { leaseExpiresAt: new Date(leaseExpiresAtMs) }),
     ...(egressRoutes === undefined ? {} : { egressRoutes }),
     ...(egressRouteCredentials === undefined ? {} : { egressRouteCredentials }),
     ...(activeOperations === undefined ? {} : { activeOperations }),
@@ -466,6 +558,9 @@ export class Api {
       autoStopMinutes?: number;
       autoHibernateMinutes?: number;
       autoDeleteMinutes?: number | null;
+      maxLifetimeSeconds?: number | null;
+      leaseSeconds?: number | null;
+      deleteOnExpiry?: boolean;
       network?: Network;
       dropUnreachableSecrets?: boolean;
       egressRoutes?: EgressRouteInput[] | null;
@@ -570,6 +665,105 @@ export class Api {
 
   async delete(id: string, signal?: AbortSignal): Promise<void> {
     await this.http.json(anySchema, { method: "DELETE", path: sandboxPath(id), signal });
+  }
+
+  async renewLeases(
+    ids: readonly string[],
+    leaseSeconds: number | undefined,
+    signal?: AbortSignal
+  ): Promise<z.infer<typeof renewLeasesSchema>> {
+    return this.http.json(renewLeasesSchema, {
+      method: "POST",
+      path: "/v1/sandboxes/renew-leases",
+      json: {
+        ids: [...ids],
+        ...(leaseSeconds === undefined ? {} : { leaseSeconds }),
+      },
+      signal,
+    });
+  }
+
+  async batch(
+    request: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<z.infer<typeof batchResponseSchema>> {
+    return this.http.json(batchResponseSchema, {
+      method: "POST",
+      path: "/v1/sandboxes/batch",
+      json: request,
+      signal,
+    });
+  }
+
+  async bulkDelete(
+    labels: Record<string, string>,
+    dryRun: boolean,
+    signal?: AbortSignal
+  ): Promise<z.infer<typeof bulkDeleteSchema>> {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(labels)) {
+      if (key === "" || key.includes(":")) {
+        throw new KumobaError(
+          `label filter keys must be non-empty and contain no ":", got ${JSON.stringify(key)}`,
+          { code: "invalid_request" }
+        );
+      }
+      query.append("label", `${key}:${value}`);
+    }
+    if (dryRun) {
+      query.set("dryRun", "true");
+    }
+    return this.http.json(bulkDeleteSchema, {
+      method: "DELETE",
+      path: `/v1/sandboxes?${query.toString()}`,
+      signal,
+    });
+  }
+
+  async createPool(
+    request: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<z.infer<typeof poolStatusSchema>> {
+    return this.http.json(poolStatusSchema, {
+      method: "POST",
+      path: "/v1/pools",
+      json: request,
+      signal,
+    });
+  }
+
+  async listPools(signal?: AbortSignal): Promise<z.infer<typeof poolStatusSchema>[]> {
+    return (await this.http.json(poolListSchema, { method: "GET", path: "/v1/pools", signal }))
+      .pools;
+  }
+
+  async getPool(name: string, signal?: AbortSignal): Promise<z.infer<typeof poolStatusSchema>> {
+    return this.http.json(poolStatusSchema, {
+      method: "GET",
+      path: `/v1/pools/${encodeURIComponent(name)}`,
+      signal,
+    });
+  }
+
+  async deletePool(name: string, signal?: AbortSignal): Promise<z.infer<typeof poolDeletedSchema>> {
+    return this.http.json(poolDeletedSchema, {
+      method: "DELETE",
+      path: `/v1/pools/${encodeURIComponent(name)}`,
+      signal,
+    });
+  }
+
+  async claimPool(
+    name: string,
+    request: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<z.infer<typeof claimedSandboxSchema>> {
+    return this.http.json(claimedSandboxSchema, {
+      method: "POST",
+      path: `/v1/pools/${encodeURIComponent(name)}/claim`,
+      json: request,
+      signal,
+    });
   }
 
   async accessLog(

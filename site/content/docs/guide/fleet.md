@@ -195,6 +195,9 @@ The fleet answers kumobad's API with these differences; the [HTTP API](/http-api
 - Sandbox ids are `<hostId>.<sandboxId>`.
 - Preview paths are `/v1/preview/<hostId>/<token>/...`, and `expose` and `desktop` links point at the fleet's preview listener, which forwards them to the host, WebSockets included.
 - `GET /v1/capacity` sums the hosts and lists them under `hosts`; `GET /v1/sandboxes`, `GET /v1/events` and `GET /v1/access-log` merge all hosts and name those that did not answer in `unavailableHosts`. The event feed and the access log come host by host, each in its host's recorded order, with one cursor that holds every host's position.
+- `POST /v1/sandboxes/batch` distributes `create` items across eligible healthy hosts proportionally to free capacity, and fans out `start`/`stop`/`hibernate`/`pause`/`resume`/`delete` across hosts concurrently; `DELETE /v1/sandboxes?label=...` and `POST /v1/sandboxes/renew-leases` fan out across hosts and re-tag all returned IDs.
+- Warm pools (`/v1/pools`, `/v1/pools/{name}`, `/v1/pools/{name}/claim`) distribute `minWarm` across eligible hosts, aggregate status across hosts, and claim warm slots before falling back to cold creation.
+- `KUMOBA_FLEET_MAX_CONNECTIONS` overrides the per-listener connection limit (default `clamp(RLIMIT_NOFILE / 8, 8, 32768)`), and fleet API listeners support HTTP/2 multiplexing alongside HTTP/1.1.
 - `POST /v1/sandboxes/prune-stopped` takes `host` to prune one host; without it every host prunes, and the reply names the hosts that did not in `failedHosts`.
 - `GET /v1/info`, `POST /v1/drain` and `DELETE /v1/drain` answer 400: read hosts with `GET /v1/fleet/hosts` and drain them with `kumobad fleet drain`.
 

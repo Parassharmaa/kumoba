@@ -43,7 +43,9 @@ The commands the daemon serves:
 | Command | What it does |
 | --- | --- |
 | `run` | Run one command in a fresh sandbox, stream its output, delete the sandbox |
-| `create`, `start`, `stop`, `delete` | Sandbox lifecycle; `create` leaves it stopped unless you pass `--start` |
+| `create`, `start`, `stop`, `delete` | Sandbox lifecycle; `create` leaves it stopped unless you pass `--start`; supports `--max-lifetime-seconds`, `--lease-seconds`, and `--delete-on-expiry` |
+| `batch`, `bulk-delete`, `renew-leases` | Batch create/start/stop/hibernate/pause/resume/delete up to 256 sandboxes, label-selector bulk teardown (`--label key:value`), and batch lease renewal |
+| `pool-create`, `pool-list`, `pool-get`, `pool-claim`, `pool-delete` | Declarative warm sandbox pools: pre-boot `minWarm` sandboxes, atomically claim with episode labels and TTL/lease overrides, and tear down unused warm slots |
 | `pause`, `resume` | Freeze a VM in RAM or resume a paused or hibernated VM |
 | `hibernate`, `fork` | Save memory and release the slot, or start independent Linux guests from a running guest. See [platform requirements](/guide/sandboxes#pause-hibernate-and-fork) and [remote forks](/guide/fleet#fork-or-move-with-memory) |
 | `list`, `get`, `update` | Find sandboxes by label, show one, change labels, timers or network |

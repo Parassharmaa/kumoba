@@ -73,11 +73,21 @@ pub enum State {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct HostPoolSnapshot {
+    pub ready: u64,
+    pub warming: u64,
+    pub min_warm: u64,
+    pub max_warm: u64,
+    pub revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Status {
     pub polled: bool,
     pub failures: u32,
     pub info: Option<Value>,
     pub capacity: Option<Value>,
+    pub pools: BTreeMap<String, HostPoolSnapshot>,
     pub last_error: Option<String>,
     pub version_refused: Option<String>,
     pub identity_refused: Option<String>,
@@ -168,6 +178,37 @@ impl Host {
 
     pub fn note_placed(&self) {
         self.update(|status| status.placed += 1);
+    }
+
+    pub fn pools(&self) -> BTreeMap<String, HostPoolSnapshot> {
+        self.status().pools
+    }
+
+    pub fn note_pool_status(&self, name: &str, value: &Value) {
+        let snap = HostPoolSnapshot {
+            ready: value["ready"].as_u64().unwrap_or(0),
+            warming: value["warming"].as_u64().unwrap_or(0),
+            min_warm: value["minWarm"].as_u64().unwrap_or(0),
+            max_warm: value["maxWarm"].as_u64().unwrap_or(0),
+            revision: value["revision"].as_u64(),
+        };
+        self.update(|status| {
+            status.pools.insert(name.to_string(), snap);
+        });
+    }
+
+    pub fn remove_pool_status(&self, name: &str) {
+        self.update(|status| {
+            status.pools.remove(name);
+        });
+    }
+
+    pub fn note_pool_claimed(&self, name: &str) {
+        self.update(|status| {
+            if let Some(pool) = status.pools.get_mut(name) {
+                pool.ready = pool.ready.saturating_sub(1);
+            }
+        });
     }
 
     pub fn state(&self, unhealthy_after: u32) -> State {
@@ -384,7 +425,28 @@ impl Host {
                 (404, _) => return Ok(Err(no_info())),
                 answer => answered(answer, "/v1/info")?,
             };
-            Ok::<_, String>(Ok((capacity, info)))
+            let pools = match get("/v1/pools").await {
+                Ok((200, reply)) => {
+                    let mut map = BTreeMap::new();
+                    for pool in reply["pools"].as_array().into_iter().flatten() {
+                        if let Some(name) = pool["name"].as_str() {
+                            map.insert(
+                                name.to_string(),
+                                HostPoolSnapshot {
+                                    ready: pool["ready"].as_u64().unwrap_or(0),
+                                    warming: pool["warming"].as_u64().unwrap_or(0),
+                                    min_warm: pool["minWarm"].as_u64().unwrap_or(0),
+                                    max_warm: pool["maxWarm"].as_u64().unwrap_or(0),
+                                    revision: pool["revision"].as_u64(),
+                                },
+                            );
+                        }
+                    }
+                    Some(map)
+                }
+                _ => None,
+            };
+            Ok::<_, String>(Ok((capacity, info, pools)))
         })
         .await
         .unwrap_or_else(|_| Err("the health check timed out".into()));
@@ -397,8 +459,9 @@ impl Host {
                     status.version_refused = Some(old);
                     status.info = None;
                     status.capacity = None;
+                    status.pools.clear();
                 }
-                Ok(Ok((capacity, info))) => {
+                Ok(Ok((capacity, info, pools))) => {
                     status.failures = 0;
                     status.last_error = None;
                     status.version_refused = info["version"].as_str().map_or_else(
@@ -416,6 +479,9 @@ impl Host {
                     };
                     status.capacity = Some(capacity);
                     status.info = Some(info);
+                    if let Some(pools) = pools {
+                        status.pools = pools;
+                    }
                     status.placed = 0;
                 }
                 Err(why) => {

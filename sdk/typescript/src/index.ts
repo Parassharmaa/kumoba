@@ -16,6 +16,8 @@ export { AccessLogIncompleteError, KumobaError, type KumobaErrorCode } from "./e
 export { type FileContent, Files } from "./files.js";
 export type { TlsOptions } from "./http.js";
 export {
+  type BatchSandboxesResult,
+  type ClaimedPoolSandbox,
   type GetOptions,
   Kumoba,
   type KumobaOptions,

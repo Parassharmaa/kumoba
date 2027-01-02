@@ -70,7 +70,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    fn error(self) -> ApiError {
+    pub(super) fn error(self) -> ApiError {
         match self {
             Self::NoHost => ApiError::Coded {
                 status: 503,

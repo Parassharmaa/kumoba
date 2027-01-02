@@ -120,6 +120,32 @@ const moved = await other.import(createReadStream("sandbox.kumoba"));
 
 `await using sandbox = await kumoba.create()` deletes the sandbox when the scope ends. It needs TypeScript 5.2 or later, or Node 24 for plain JavaScript.
 
+### Hard TTLs, renewable leases, batches, and warm pools
+
+- **Hard wall-clock TTLs and leases.** Pass `maxLifetimeSeconds`, `leaseSeconds` and `deleteOnExpiry: true` to `create()` or `update()` when sandboxes must be reaped even while commands or previews are still open. Read the computed deadlines on `sandbox.info.expiresAt` and `sandbox.info.leaseExpiresAt`, and extend leases with `sandbox.renewLease()` or `kumoba.renewLeases({ ids, leaseSeconds })`.
+- **Batch lifecycle and label teardown.** `kumoba.batchCreate({ count, items, ... })` creates up to 256 sandboxes in one request (with per-item `labels` / TTL overrides, distributed across hosts on a fleet). `batchStart()`, `batchStop()`, `batchHibernate()`, `batchPause()`, `batchResume()` and `batchDelete()` act on batches of IDs concurrently, and `kumoba.deleteByLabels({ labels: { run_id: "abc" }, dryRun })` tears down every sandbox matching all labels (requiring at least one label filter).
+- **Declarative warm pools.** Pre-boot ready sandboxes and claim them with per-episode labels and deadlines:
+
+```ts
+await kumoba.createPool({
+  name: "eval-workers",
+  image: "default",
+  minWarm: 8,
+  warmState: "paused",
+  labels: { role: "worker" },
+  maxLifetimeSeconds: 300,
+  leaseSeconds: 60,
+  deleteOnExpiry: true,
+});
+
+const { sandbox, warm } = await kumoba.claimPool("eval-workers", {
+  labels: { episode: "ep-42", shard: "3" },
+});
+await sandbox.renewLease(60);
+```
+
+Use `kumoba.listPools()`, `kumoba.getPool(name)` and `kumoba.deletePool(name)` to inspect pool readiness and tear down unused warm sandboxes.
+
 ## Ports, secrets and the desktop
 
 ```ts

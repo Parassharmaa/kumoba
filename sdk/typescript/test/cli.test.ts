@@ -866,3 +866,32 @@ describe("shared argument-parsing fixture", () => {
     });
   }
 });
+
+describe("batch, lease, and pool catalog commands", () => {
+  it("parses batch, bulk-delete, renew-leases, and pool-* commands from the catalog", () => {
+    const bulk = spec("bulk-delete");
+    const parsedBulk = parseDefaulted(
+      bulk,
+      ["--label", "run_id:abc", "--dry-run"],
+      () => Buffer.alloc(0),
+      undefined
+    );
+    expect(parsedBulk.values).toEqual({ label: ["run_id:abc"], dryRun: true });
+    expect(missing(bulk, parsedBulk)).toEqual([]);
+
+    const claim = spec("pool-claim");
+    const parsedClaim = parseDefaulted(
+      claim,
+      ["eval-pool", "--lease-seconds", "45"],
+      () => Buffer.alloc(0),
+      undefined
+    );
+    expect(parsedClaim.values).toEqual({ name: "eval-pool", leaseSeconds: 45 });
+    expect(missing(claim, parsedClaim)).toEqual([]);
+
+    const renew = spec("renew-leases");
+    expect(renew.path).toBe("/v1/sandboxes/renew-leases");
+    const batch = spec("batch");
+    expect(batch.path).toBe("/v1/sandboxes/batch");
+  });
+});

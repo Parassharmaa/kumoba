@@ -26,7 +26,7 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_TLS_CERT` | none | PEM certificate chain. With `KUMOBAD_TLS_KEY`, both TCP listeners speak TLS; the Unix socket stays plain. See [Run sandboxes on another machine](/guide/remote-daemon) |
 | `KUMOBAD_TLS_KEY` | none | PEM private key of that certificate |
 | `KUMOBAD_TLS_CLIENT_CA` | none | PEM CA certificates. The API listener then accepts only clients with a certificate one of them signed (mutual TLS). The token is still required, and previews take no client certificate |
-| `KUMOBAD_MAX_RUNNING` | `4` | Sandboxes running or booting at once: a whole number from 1 to 1024, or `auto` to size it from memory and CPUs (below). Any other value stops kumobad at startup. A create with `start`, and `/v1/run`, take a slot before they copy the disk and answer 429 `capacity` at once when none is free; `GET /v1/capacity` reads the count |
+| `KUMOBAD_MAX_RUNNING` | `4` | Sandboxes running or booting at once: a whole number from 1 to 8192, or `auto` to size it from memory and CPUs (below). Any other value stops kumobad at startup. A create with `start`, and `/v1/run`, take a slot before they copy the disk and answer 429 `capacity` at once when none is free; `GET /v1/capacity` reads the count |
 | `KUMOBAD_RESERVED_MEMORY_MIB` | `2048` | Memory in MiB that `auto` and `KUMOBAD_ADMIT_BY_MEMORY` leave to the host and kumobad itself |
 | `KUMOBAD_SANDBOX_MEMORY_MIB` | `4096`, what a create gets without `memoryMib` | Memory in MiB of the sandbox that `auto` sizes the limit for, 256 to 16384 like a create |
 | `KUMOBAD_SANDBOX_CPUS` | `2`, what a create gets without `cpu` | vCPUs of the sandbox that `auto` sizes the limit for, 1 to 8 like a create. Any other value stops kumobad at startup |
@@ -41,6 +41,9 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_NO_PROXY` | none | Host names, and IP addresses for connections to an address, reached directly instead of through the proxy |
 | `KUMOBAD_UPSTREAM_PROXY_CONNECT` | `address` | Only `address` is accepted: the proxy `CONNECT` names the checked IP. `host` stops kumobad at startup because the proxy could resolve that name to a different address. Configure proxy rules for IP targets, use `KUMOBAD_NO_PROXY` for direct destinations, or opt into per-sandbox routes with `KUMOBAD_PROXY_ROUTES_FILE` |
 | `KUMOBAD_PROXY_ROUTES_FILE` | none | JSON policy file listing trusted corporate proxies (`url`, `allowByName`, `allowWildcard`, optional `connectTimeoutMs` and `caFile`) that per-sandbox `egressRoutes` may use. Reloaded on `SIGHUP` without stopping sandboxes; removing or narrowing a proxy revokes open tunnels using it |
+| `KUMOBAD_MAX_CONNECTIONS` | `clamp(RLIMIT_NOFILE / 8, 8, 32768)` | Maximum concurrent connections per listener (explicit override 1 to 65536). `KUMOBA_FLEET_MAX_CONNECTIONS` sets the same override for `kumobad fleet`. TCP/TLS API listeners also support HTTP/2 multiplexing (up to 8192 concurrent streams per connection) |
+| `KUMOBAD_REAP_INTERVAL_MS` | `5000` | How often kumobad checks hard `maxLifetimeSeconds` TTLs, `leaseSeconds` deadlines, and idle timers, in milliseconds (100 to 300000) |
+| `KUMOBAD_REAP_PARALLEL` | `32` | Maximum sandboxes reaped concurrently per pass (1 to 1024) |
 | `KUMOBAD_LIBKRUNFW` | `../lib` next to `kumobad`, then the system | Path to the guest Linux kernel payload (`libkrunfw` ABI 6). |
 
 ### Automatic concurrency (`KUMOBAD_MAX_RUNNING=auto`)
@@ -52,7 +55,7 @@ min(floor((host_memory - KUMOBAD_RESERVED_MEMORY_MIB) / KUMOBAD_SANDBOX_MEMORY_M
     floor(host_cpus / KUMOBAD_SANDBOX_CPUS))
 ```
 
-The result is clamped between `1` and `1024`. With defaults, an 8-CPU, 16 GiB host runs 3 sandboxes and a 4-CPU host runs 2.
+The result is clamped between `1` and `8192`. With defaults, an 8-CPU, 16 GiB host runs 3 sandboxes and a 4-CPU host runs 2.
 
 - **CPUs and cgroups.** Logical CPUs within kumobad's CPU affinity count. On Linux with `/sys/fs/cgroup`, lower cgroup memory limits (such as systemd `MemoryMax=`) and CPU quotas (`CPUQuota=`) override host totals.
 - **CPU oversubscription.** Set `KUMOBAD_SANDBOX_CPUS=1` (or a numeric `KUMOBAD_MAX_RUNNING`) to let sandboxes share host CPUs.
@@ -88,7 +91,7 @@ When `KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS` is set, a create that would cro
 
 - **Live reload (`SIGHUP`).** Reloads TLS certificates, keys, client CAs, both token files, and `KUMOBAD_PROXY_ROUTES_FILE` without stopping sandboxes or open connections, logging `tls_reloaded`, `token_reloaded`, and `proxy_routes_reloaded`. Invalid files leave previous credentials and proxy policies active. See [Rotate certificates and tokens](/guide/remote-daemon#rotate-certificates-and-tokens).
 - **Fleet pairing.** `kumobad host init [--address <name-or-ip>]... [--force]` writes `$KUMOBA_HOME/tls/` and prints a pairing code (`kumobad host pair-code` prints more). When explicit TLS env vars are unset and `host.json` exists, kumobad serves mutual TLS and accepts `POST /v1/pair`. See [Set up a host for a fleet](/guide/remote-daemon#set-up-a-host-for-a-fleet).
-- **Listener limits.** Each listener (Unix socket, API, preview) caps concurrent connections (including shells, live views, and WebSockets) at `clamp(open_file_limit / 8, 8, 1024)` and logs `connections_full` when full. TCP connections send keepalives after 60 s (closing after 4 unanswered probes 15 s apart), require headers within 30 s, close idle connections after 30 s, and enforce a 10 s TLS handshake timeout. Raise the hard open-file limit (`ulimit -Hn` or systemd `LimitNOFILE=`) for higher concurrency.
+- **Listener limits and HTTP/2.** Each listener (Unix socket, API, preview) caps concurrent connections (including shells, live views, and WebSockets) at `clamp(open_file_limit / 8, 8, 32768)` unless overridden with `KUMOBAD_MAX_CONNECTIONS` (or `KUMOBA_FLEET_MAX_CONNECTIONS`, 1 to 65536) and logs `connections_full` when full. API listeners serve both HTTP/1.1 and HTTP/2 (`h2` over TLS ALPN and `h2c` prior knowledge, up to 8192 concurrent streams per connection). TCP connections send keepalives after 60 s (closing after 4 unanswered probes 15 s apart), require headers within 30 s, close idle connections after 30 s, and enforce a 10 s TLS handshake timeout. Raise the hard open-file limit (`ulimit -Hn` or systemd `LimitNOFILE=`) for higher concurrency.
 
 ### Log lines
 

@@ -1,8 +1,12 @@
+mod batch;
+#[cfg(test)]
+mod batch_pool_tests;
 mod health;
 mod hosts;
 mod merge;
 mod pairing;
 mod place;
+mod pools;
 mod preview;
 mod route;
 #[cfg(test)]
@@ -39,6 +43,7 @@ pub struct Fleet {
     read_timeout: Duration,
     public_url: RwLock<Option<String>>,
     refused: std::sync::atomic::AtomicU64,
+    pools: std::sync::Mutex<pools::DesiredPools>,
 }
 
 impl Fleet {
@@ -50,7 +55,12 @@ impl Fleet {
             read_timeout: upstream::READ_TIMEOUT,
             public_url: RwLock::new(None),
             refused: std::sync::atomic::AtomicU64::new(0),
+            pools: std::sync::Mutex::new(pools::DesiredPools::default()),
         }
+    }
+
+    pub(super) async fn reconcile_pools(self: &Arc<Self>) {
+        pools::reconcile_pools(self).await;
     }
 
     fn public_link(&self, path: &str) -> Option<String> {
@@ -151,6 +161,8 @@ Environment, all optional:
   KUMOBA_FLEET_POLL_MS   how often each host is checked (default 2000)
   KUMOBA_FLEET_UNHEALTHY_AFTER  failed checks in a row before a host takes no
                          sandboxes and its ids answer host_unavailable (default 3)
+  KUMOBA_FLEET_MAX_CONNECTIONS  maximum concurrent connections per listener (default:
+                         RLIMIT_NOFILE / 8, clamped to 8..=32768; explicit override 1..=65536)
 ";
 
 pub async fn main(args: &[String]) -> i32 {
@@ -445,6 +457,10 @@ fn same_disk_settings(source: &Value, copy: &Value) -> bool {
         == copy.get("autoHibernateMinutes").unwrap_or(&disabled)
         && source.get("egressRoutes").unwrap_or(&empty_routes)
             == copy.get("egressRoutes").unwrap_or(&empty_routes)
+        && source.get("maxLifetimeSeconds") == copy.get("maxLifetimeSeconds")
+        && source.get("leaseSeconds") == copy.get("leaseSeconds")
+        && source.get("deleteOnExpiry").unwrap_or(&json!(false))
+            == copy.get("deleteOnExpiry").unwrap_or(&json!(false))
         && [
             "image",
             "cpu",
@@ -1240,6 +1256,7 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
         .map_err(|error| error.to_string())?;
     let paths = paths(lookup)?;
     let network = listen::network(&SETTINGS, lookup, &paths.home)?;
+    let max_connections = listen::max_connections_override(&SETTINGS, lookup)?;
     let poll = Duration::from_millis(number(lookup, "KUMOBA_FLEET_POLL_MS", 2000u64, |ms| {
         *ms >= 100
     })?);
@@ -1283,6 +1300,7 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
         loop {
             tokio::time::sleep(poll).await;
             poller.registry.poll_all().await;
+            poller.reconcile_pools().await;
             for host in poller.registry.hosts().iter() {
                 let state = host.state(poller.unhealthy_after);
                 if states.insert(host.record.host_id.clone(), state) != Some(state) {
@@ -1301,7 +1319,7 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|error| error.to_string())?;
-    let serving = listening.serve(fleet, listen::Limits::for_open_files(open_files));
+    let serving = listening.serve(fleet, listen::Limits::resolve(open_files, max_connections));
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}

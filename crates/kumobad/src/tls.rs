@@ -72,6 +72,7 @@ fn config(
     files: &TlsFiles,
     client_ca: Option<&RootCertStore>,
     pairing: bool,
+    h2: bool,
 ) -> Result<Arc<ServerConfig>, String> {
     let prefix = files.prefix;
     let chain = certificates(&files.cert, &format!("{prefix}_TLS_CERT"))?;
@@ -104,7 +105,11 @@ fn config(
     let mut config = builder.with_single_cert(chain, key).map_err(|error| {
         format!("{prefix}_TLS_CERT and {prefix}_TLS_KEY do not form a usable pair: {error}")
     })?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = if h2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     Ok(Arc::new(config))
 }
 
@@ -124,8 +129,8 @@ pub fn load(files: &TlsFiles) -> Result<Acceptors, String> {
         None => (None, Vec::new()),
     };
     Ok(Acceptors {
-        api: TlsAcceptor::from(config(files, client_ca.as_ref(), files.pairing)?),
-        preview: TlsAcceptor::from(config(files, None, false)?),
+        api: TlsAcceptor::from(config(files, client_ca.as_ref(), files.pairing, true)?),
+        preview: TlsAcceptor::from(config(files, None, false, false)?),
         mutual: client_ca.is_some(),
         pairing: files.pairing && client_ca.is_some(),
         client_ca: Arc::new(loaded),

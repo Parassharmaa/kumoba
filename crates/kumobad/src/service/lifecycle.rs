@@ -1,6 +1,7 @@
 use super::{
     ApiError, ApiResult, Entry, OperationGuard, SHUTDOWN_DEADLINE, SHUTDOWN_PARALLEL,
-    SHUTDOWN_STOP, Service, Stale, idle_for, log, log_error, network_policy, now_ms, settled_since,
+    SHUTDOWN_STOP, Service, Stale, deadline_from_seconds, idle_for, log, log_error, network_policy,
+    now_ms, settled_since,
 };
 use crate::{
     events::{DeleteReason, Event, EventKind, ResumeReason, StopReason},
@@ -16,6 +17,24 @@ use tokio::sync::Semaphore;
 
 impl Service {
     pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
+        self.create_inner(request, ephemeral, None).await
+    }
+
+    pub(crate) async fn create_pool_warm(
+        &self,
+        request: CreateRequest,
+        pool_name: &str,
+    ) -> ApiResult<Summary> {
+        self.create_inner(request, true, Some(pool_name.to_string()))
+            .await
+    }
+
+    async fn create_inner(
+        &self,
+        request: CreateRequest,
+        ephemeral: bool,
+        pool_owner: Option<String>,
+    ) -> ApiResult<Summary> {
         self.admit_lifecycle()?;
         self.admit_new()?;
         let (routes_table, egress_routes) =
@@ -30,6 +49,13 @@ impl Service {
             let id = sandbox.id().to_string();
             return Err(self.abandon(sandbox, &id, error.into()).await);
         }
+        let created_at_ms = now_ms();
+        let expires_at_ms = request
+            .max_lifetime_seconds
+            .map(|seconds| deadline_from_seconds(created_at_ms, seconds));
+        let lease_expires_at_ms = request
+            .lease_seconds
+            .map(|seconds| deadline_from_seconds(created_at_ms, u64::from(seconds)));
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: request.image,
@@ -39,9 +65,14 @@ impl Service {
             auto_stop_minutes: request.auto_stop_minutes,
             auto_hibernate_minutes: request.auto_hibernate_minutes,
             auto_delete_minutes: request.auto_delete_minutes,
+            max_lifetime_seconds: request.max_lifetime_seconds,
+            lease_seconds: request.lease_seconds,
+            delete_on_expiry: request.delete_on_expiry,
+            expires_at_ms,
+            lease_expires_at_ms,
             network: request.network,
             egress_routes,
-            created_at_ms: now_ms(),
+            created_at_ms,
             started_at_ms: None,
             stopped_at_ms: None,
             ephemeral,
@@ -49,6 +80,7 @@ impl Service {
             imported_at_ms: None,
             network_changed_at_ms: None,
             forked_from: None,
+            pool_owner,
         };
         if let Err(error) = self.persist_async(&meta).await {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -93,6 +125,7 @@ impl Service {
         Ok((export, operation, crate::model::stop_marker(&meta)))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn import<R: tokio::io::AsyncRead + Unpin>(
         &self,
         archive: R,
@@ -147,7 +180,16 @@ impl Service {
             return Err(self.abandon(sandbox, &id, error.into()).await);
         }
         let now = now_ms();
+        let created_at_ms = archived.created_at_ms.unwrap_or(now).min(now);
         let stopped_at_ms = archived.stopped_at_ms.map(|at| at.min(now));
+        let expires_at_ms = archived.expires_at_ms.or_else(|| {
+            archived
+                .max_lifetime_seconds
+                .map(|seconds| deadline_from_seconds(created_at_ms, seconds))
+        });
+        let lease_expires_at_ms = archived
+            .lease_seconds
+            .map(|seconds| deadline_from_seconds(now, u64::from(seconds)));
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: archived.image,
@@ -157,9 +199,14 @@ impl Service {
             auto_stop_minutes: archived.auto_stop_minutes,
             auto_hibernate_minutes: archived.auto_hibernate_minutes,
             auto_delete_minutes: archived.auto_delete_minutes,
+            max_lifetime_seconds: archived.max_lifetime_seconds,
+            lease_seconds: archived.lease_seconds,
+            delete_on_expiry: archived.delete_on_expiry,
+            expires_at_ms,
+            lease_expires_at_ms,
             network: archived.network,
             egress_routes: archived.egress_routes,
-            created_at_ms: archived.created_at_ms.unwrap_or(now).min(now),
+            created_at_ms,
             started_at_ms: stopped_at_ms.and_then(|_| archived.started_at_ms.map(|at| at.min(now))),
             stopped_at_ms,
             ephemeral: false,
@@ -167,6 +214,7 @@ impl Service {
             imported_at_ms: Some(now),
             network_changed_at_ms: None,
             forked_from: None,
+            pool_owner: None,
         };
         if let Err(error) = self.persist_async(&meta).await {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -189,6 +237,7 @@ impl Service {
     pub async fn keep(&self, id: &str) -> ApiResult<()> {
         let entry = self.entry(id).await?;
         let _sandbox = entry.sandbox.lock().await;
+        let _meta_write = entry.meta_write.lock().await;
         let previous = entry.meta();
         let mut next = previous.clone();
         next.ephemeral = false;
@@ -245,6 +294,13 @@ impl Service {
                 return Err(ApiError::draining(
                     "kumobad is draining strictly and starts no stopped sandboxes",
                 ));
+            }
+            if entry.hard_deadline_due(now_ms()) {
+                return Err(ApiError::Reasoned {
+                    status: 409,
+                    reason: "sandbox_expired",
+                    message: "the sandbox's maxLifetimeSeconds or leaseSeconds deadline has passed; renew the lease or update the deadline with PATCH before starting it".into(),
+                });
             }
             let config = sandbox.config();
             if matches!(config.network, Network::Disabled) && !config.secrets.is_empty() {
@@ -409,6 +465,13 @@ impl Service {
         let mut summaries = Vec::with_capacity(children.len());
         let mut children = children.into_iter();
         while let Some(child) = children.next() {
+            let created_at_ms = now_ms();
+            let expires_at_ms = parent
+                .max_lifetime_seconds
+                .map(|seconds| deadline_from_seconds(created_at_ms, seconds));
+            let lease_expires_at_ms = parent
+                .lease_seconds
+                .map(|seconds| deadline_from_seconds(created_at_ms, u64::from(seconds)));
             let meta = Meta {
                 id: child.id().to_string(),
                 image: parent.image.clone(),
@@ -418,9 +481,14 @@ impl Service {
                 auto_stop_minutes: parent.auto_stop_minutes,
                 auto_hibernate_minutes: parent.auto_hibernate_minutes,
                 auto_delete_minutes: parent.auto_delete_minutes,
+                max_lifetime_seconds: parent.max_lifetime_seconds,
+                lease_seconds: parent.lease_seconds,
+                delete_on_expiry: parent.delete_on_expiry,
+                expires_at_ms,
+                lease_expires_at_ms,
                 network: parent.network.clone(),
                 egress_routes: parent.egress_routes.clone(),
-                created_at_ms: now_ms(),
+                created_at_ms,
                 started_at_ms: None,
                 stopped_at_ms: None,
                 ephemeral: false,
@@ -428,6 +496,7 @@ impl Service {
                 imported_at_ms: None,
                 network_changed_at_ms: None,
                 forked_from: Some(id.to_string()),
+                pool_owner: None,
             };
             if let Err(error) = self.persist_async(&meta).await {
                 for mut rest in children {
@@ -676,6 +745,7 @@ impl Service {
 
     pub async fn stop_all_within(self: &Arc<Self>, deadline: Duration) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.pools().shutdown();
         let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
         for entry in &entries {
             entry.intend_unless_set(StopReason::Shutdown);

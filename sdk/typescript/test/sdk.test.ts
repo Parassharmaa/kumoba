@@ -2307,4 +2307,105 @@ describe("egress proxy routes", () => {
       reason: "proxy_auth_rejected",
     });
   });
+
+  it("supports hard TTLs, renewable leases, batch lifecycle, bulk label delete, and warm pools", async () => {
+    const sbx = await kumoba.create({
+      labels: { suite: "ttl" },
+      maxLifetimeSeconds: 120,
+      leaseSeconds: 30,
+      deleteOnExpiry: true,
+    });
+    expect(sbx.info.maxLifetimeSeconds).toBe(120);
+    expect(sbx.info.leaseSeconds).toBe(30);
+    expect(sbx.info.deleteOnExpiry).toBe(true);
+    expect(sbx.info.expiresAt).toBeInstanceOf(Date);
+    expect(sbx.info.leaseExpiresAt).toBeInstanceOf(Date);
+
+    const beforeLease = sbx.info.leaseExpiresAt?.getTime() ?? 0;
+    expect(beforeLease).toBeGreaterThan(0);
+    const renewedAt = await sbx.renewLease(90);
+    expect(renewedAt.getTime()).toBeGreaterThan(beforeLease);
+    expect(sbx.info.leaseSeconds).toBe(90);
+
+    const batchRenew = await kumoba.renewLeases({
+      ids: [sbx.id, "missing-id"],
+      leaseSeconds: 120,
+    });
+    expect(batchRenew.renewed).toHaveLength(1);
+    expect(batchRenew.renewed[0]?.id).toBe(sbx.id);
+    expect(batchRenew.failed).toHaveLength(1);
+    expect(batchRenew.failed[0]?.id).toBe("missing-id");
+
+    await sbx.update({ maxLifetimeSeconds: null, leaseSeconds: null, deleteOnExpiry: false });
+    expect(sbx.info.expiresAt).toBeUndefined();
+    expect(sbx.info.leaseExpiresAt).toBeUndefined();
+
+    // Batch create + stop + delete
+    const created = await kumoba.batchCreate({
+      count: 3,
+      labels: { run_id: "sdk-batch" },
+      items: [{ labels: { shard: "0" } }, { labels: { shard: "1" } }, { labels: { shard: "2" } }],
+      start: true,
+      leaseSeconds: 60,
+    });
+    expect(created.sandboxes).toHaveLength(3);
+    expect(created.failed).toHaveLength(0);
+    expect(created.sandboxes[1]?.labels).toEqual({ run_id: "sdk-batch", shard: "1" });
+
+    const ids = created.sandboxes.map((item) => item.id);
+    const stopped = await kumoba.batchStop({ ids });
+    expect(stopped.sandboxes.every((item) => item.state === "stopped")).toBe(true);
+
+    // Bulk label delete refuses empty labels and supports dryRun
+    await expect(kumoba.deleteByLabels({ labels: {} })).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+    const dry = await kumoba.deleteByLabels({ labels: { run_id: "sdk-batch" }, dryRun: true });
+    expect(dry.dryRun).toBe(true);
+    expect(dry.deleted).toHaveLength(3);
+
+    const deleted = await kumoba.deleteByLabels({ labels: { run_id: "sdk-batch" } });
+    expect(deleted.dryRun).toBe(false);
+    expect(deleted.deleted).toHaveLength(3);
+    expect(await kumoba.list({ labels: { run_id: "sdk-batch" } })).toHaveLength(0);
+
+    // Warm pools create -> list -> get -> claim -> delete
+    const pool = await kumoba.createPool({
+      name: "sdk-eval",
+      labels: { pool: "sdk-eval" },
+      minWarm: 1,
+      maxLifetimeSeconds: 300,
+      leaseSeconds: 45,
+      deleteOnExpiry: true,
+      warmState: "paused",
+    });
+    expect(pool.name).toBe("sdk-eval");
+    expect(pool.ready).toBe(1);
+    expect(pool.warmState).toBe("paused");
+    expect((await kumoba.listPools()).map((p) => p.name)).toContain("sdk-eval");
+    expect((await kumoba.getPool("sdk-eval")).ready).toBe(1);
+
+    const warmClaim = await kumoba.claimPool("sdk-eval", {
+      labels: { episode: "ep-1" },
+      leaseSeconds: 60,
+    });
+    expect(warmClaim.warm).toBe(true);
+    expect(warmClaim.pool).toBe("sdk-eval");
+    expect(warmClaim.sandbox.labels).toEqual({ pool: "sdk-eval", episode: "ep-1" });
+    expect(warmClaim.sandbox.info.leaseSeconds).toBe(60);
+
+    // Second claim when empty with fallbackCreate: false throws 409; true creates cold.
+    await expect(kumoba.claimPool("sdk-eval", { fallbackCreate: false })).rejects.toMatchObject({
+      status: 409,
+    });
+    const coldClaim = await kumoba.claimPool("sdk-eval", {
+      fallbackCreate: true,
+      labels: { episode: "ep-2" },
+    });
+    expect(coldClaim.warm).toBe(false);
+    expect(coldClaim.sandbox.labels.episode).toBe("ep-2");
+
+    const removedPool = await kumoba.deletePool("sdk-eval");
+    expect(removedPool).toEqual({ deleted: true, name: "sdk-eval", removedWarm: 0 });
+  });
 });

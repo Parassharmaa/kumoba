@@ -1,6 +1,6 @@
 use crate::{http, stderr::Level, tls::Tls};
-use hyper::{Request, Response, body::Incoming, service::service_fn};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper::{Request, Response, Version, body::Incoming, service::service_fn};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -14,6 +14,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UnixListener},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
+use vstd::prelude::*;
 
 pub struct Settings {
     pub prefix: &'static str,
@@ -139,19 +140,109 @@ pub fn network(
     })
 }
 
+verus! {
+
+pub const MIN_CONNECTIONS: usize = 8;
+pub const MAX_AUTO_CONNECTIONS: usize = 32_768;
+pub const MAX_CONNECTIONS_OVERRIDE: usize = 65_536;
+
+#[allow(clippy::manual_clamp)]
+pub fn connection_limit(open_files: u64, override_limit: Option<usize>) -> (r: usize)
+    ensures
+        match override_limit {
+            None => {
+                &&& MIN_CONNECTIONS <= r <= MAX_AUTO_CONNECTIONS
+                &&& (open_files / 8 < MIN_CONNECTIONS as u64 ==> r == MIN_CONNECTIONS)
+                &&& (open_files / 8 > MAX_AUTO_CONNECTIONS as u64 ==> r == MAX_AUTO_CONNECTIONS)
+                &&& (MIN_CONNECTIONS as u64 <= open_files / 8 <= MAX_AUTO_CONNECTIONS as u64
+                    ==> r as u64 == open_files / 8)
+                &&& (open_files >= (MIN_CONNECTIONS as u64) * 8 ==> (r as u64) * 8 <= open_files)
+            }
+            Some(explicit) => {
+                &&& 1 <= r <= MAX_CONNECTIONS_OVERRIDE
+                &&& (1 <= explicit <= MAX_CONNECTIONS_OVERRIDE ==> r == explicit)
+            }
+        },
+{
+    if let Some(explicit) = override_limit {
+        if explicit < 1 {
+            1
+        } else if explicit > MAX_CONNECTIONS_OVERRIDE {
+            MAX_CONNECTIONS_OVERRIDE
+        } else {
+            explicit
+        }
+    } else {
+        let eighth = open_files / 8;
+        if eighth < MIN_CONNECTIONS as u64 {
+            MIN_CONNECTIONS
+        } else if eighth > MAX_AUTO_CONNECTIONS as u64 {
+            MAX_AUTO_CONNECTIONS
+        } else {
+            eighth as usize
+        }
+    }
+}
+
+} // verus!
+
+pub fn max_connections_override(
+    settings: &Settings,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<usize>, String> {
+    let variable = format!("{}_MAX_CONNECTIONS", settings.prefix);
+    let Some(raw) = lookup(&variable) else {
+        return Ok(None);
+    };
+    let text = raw
+        .into_string()
+        .map_err(|_| format!("{variable} is not valid UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = trimmed
+        .parse::<usize>()
+        .ok()
+        .filter(|value| (1..=MAX_CONNECTIONS_OVERRIDE).contains(value))
+        .ok_or_else(|| {
+            format!(
+                "{variable} must be a whole number from 1 to {MAX_CONNECTIONS_OVERRIDE}, not {trimmed:?}"
+            )
+        })?;
+    Ok(Some(parsed))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub connections: usize,
+    pub max_in_flight: usize,
     pub header_timeout: Duration,
     pub handshake_timeout: Duration,
 }
 
 impl Limits {
     pub fn for_open_files(open_files: u64) -> Self {
+        Self::resolve(open_files, None)
+    }
+
+    pub fn resolve(open_files: u64, override_limit: Option<usize>) -> Self {
+        let connections = connection_limit(open_files, override_limit);
+        if let Some(explicit) = override_limit
+            && u64::try_from(explicit).unwrap_or(u64::MAX) > open_files
+        {
+            crate::stderr::event(
+                Level::Warn,
+                "max_connections_exceeds_nofile",
+                serde_json::json!({
+                    "maxConnections": explicit,
+                    "openFilesLimit": open_files,
+                }),
+            );
+        }
         Self {
-            connections: usize::try_from(open_files / 8)
-                .unwrap_or(usize::MAX)
-                .clamp(8, 1024),
+            connections,
+            max_in_flight: connections.clamp(256, MAX_CONNECTIONS_OVERRIDE),
             header_timeout: Duration::from_secs(30),
             handshake_timeout: Duration::from_secs(10),
         }
@@ -306,21 +397,166 @@ pub trait Handler: Send + Sync + 'static {
     ) -> impl Future<Output = Response<http::Body>> + Send;
 }
 
+pub const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
+
+struct InFlightRequestGuard {
+    _permit: OwnedSemaphorePermit,
+    active_on_conn: Option<(
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Notify>,
+    )>,
+}
+
+impl Drop for InFlightRequestGuard {
+    fn drop(&mut self) {
+        if let Some((active_on_conn, idle_notify)) = &self.active_on_conn
+            && active_on_conn.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1
+        {
+            idle_notify.notify_one();
+        }
+    }
+}
+
+struct GuardedBody {
+    inner: http::Body,
+    _guard: InFlightRequestGuard,
+}
+
+impl hyper::body::Body for GuardedBody {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 pub fn serve<S, H: Handler>(stream: S, handler: Arc<H>, listener: http::Listener, limits: Limits)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
+    serve_with_in_flight(stream, handler, listener, limits, in_flight);
+}
+
+fn serve_with_in_flight<S, H: Handler>(
+    stream: S,
+    handler: Arc<H>,
+    listener: http::Listener,
+    limits: Limits,
+    in_flight: Arc<Semaphore>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     tokio::spawn(async move {
-        let handler = service_fn(move |request| {
+        // Preview listener serves untrusted browsers over HTTP/1.1 only so
+        // unauthenticated peers cannot hold open idle HTTP/2 connections.
+        if listener == http::Listener::Browser {
+            let handler = service_fn(move |request: Request<Incoming>| {
+                let handler = handler.clone();
+                let in_flight = in_flight.clone();
+                async move {
+                    let permit = in_flight
+                        .acquire_owned()
+                        .await
+                        .expect("in-flight semaphore is never closed");
+                    let guard = InFlightRequestGuard {
+                        _permit: permit,
+                        active_on_conn: None,
+                    };
+                    let response = handler.handle(request, listener).await;
+                    let response = response.map(|inner| GuardedBody {
+                        inner,
+                        _guard: guard,
+                    });
+                    Ok::<_, std::convert::Infallible>(response)
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(limits.header_timeout)
+                .serve_connection(TokioIo::new(stream), handler)
+                .with_upgrades()
+                .await;
+            return;
+        }
+
+        let active_on_conn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let idle_notify = Arc::new(tokio::sync::Notify::new());
+        let active_for_service = active_on_conn.clone();
+        let notify_for_service = idle_notify.clone();
+        let handler = service_fn(move |request: Request<Incoming>| {
             let handler = handler.clone();
-            async move { Ok::<_, std::convert::Infallible>(handler.handle(request, listener).await) }
+            let in_flight = in_flight.clone();
+            let active_on_conn = active_for_service.clone();
+            let idle_notify = notify_for_service.clone();
+            let is_h2 = request.version() == Version::HTTP_2;
+            async move {
+                active_on_conn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                idle_notify.notify_one();
+                let permit = in_flight
+                    .acquire_owned()
+                    .await
+                    .expect("in-flight semaphore is never closed");
+                let guard = InFlightRequestGuard {
+                    _permit: permit,
+                    active_on_conn: Some((active_on_conn, idle_notify)),
+                };
+                let mut response = handler.handle(request, listener).await;
+                if is_h2 {
+                    response.headers_mut().remove(hyper::header::CONNECTION);
+                }
+                let response = response.map(|inner| GuardedBody {
+                    inner,
+                    _guard: guard,
+                });
+                Ok::<_, std::convert::Infallible>(response)
+            }
         });
-        let _ = hyper::server::conn::http1::Builder::new()
+        let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        builder
+            .http1()
             .timer(TokioTimer::new())
-            .header_read_timeout(limits.header_timeout)
-            .serve_connection(TokioIo::new(stream), handler)
-            .with_upgrades()
-            .await;
+            .header_read_timeout(limits.header_timeout);
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(Some(HTTP2_MAX_CONCURRENT_STREAMS))
+            .keep_alive_interval(Some(Duration::from_secs(15)))
+            .keep_alive_timeout(limits.header_timeout);
+        let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), handler);
+        let idle_timeout = limits.header_timeout;
+        let idle_watchdog = async {
+            loop {
+                if active_on_conn.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::select! {
+                        () = tokio::time::sleep(idle_timeout) => {
+                            if active_on_conn.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                                break;
+                            }
+                        }
+                        () = idle_notify.notified() => {}
+                    }
+                } else {
+                    idle_notify.notified().await;
+                }
+            }
+        };
+        tokio::select! {
+            _ = conn => {}
+            () = idle_watchdog => {}
+        }
     });
 }
 
@@ -339,6 +575,7 @@ fn accept<H: Handler>(
     handler: Arc<H>,
     limits: Limits,
     permit: OwnedSemaphorePermit,
+    in_flight: Arc<Semaphore>,
     refusals: Arc<RefusalLog>,
 ) {
     let listener = tcp.kind;
@@ -347,7 +584,7 @@ fn accept<H: Handler>(
     let _ = stream.set_nodelay(true);
     let stream = Permitted::new(stream, permit);
     let Some(tls) = &tcp.tls else {
-        serve(stream, handler, listener, limits);
+        serve_with_in_flight(stream, handler, listener, limits, in_flight);
         return;
     };
     let acceptors = tls.acceptors();
@@ -369,7 +606,7 @@ fn accept<H: Handler>(
                     } else {
                         listener
                     };
-                    return serve(stream, handler, listener, limits);
+                    return serve_with_in_flight(stream, handler, listener, limits, in_flight);
                 }
                 Ok(Err(error)) => error.to_string(),
                 Err(_) => "the TLS handshake timed out".to_string(),
@@ -561,8 +798,10 @@ impl Listening {
     #[allow(clippy::needless_pass_by_value)]
     pub fn serve<H: Handler>(self, handler: Arc<H>, limits: Limits) -> Serving {
         let mut tasks = Vec::new();
+        let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
         if let Some(listener) = self.unix {
             let handler = handler.clone();
+            let in_flight = in_flight.clone();
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             tasks.push(tokio::spawn(async move {
@@ -570,11 +809,12 @@ impl Listening {
                     let permit =
                         admit(&permits, &full, log_full("socket", limits.connections)).await;
                     match listener.accept().await {
-                        Ok((stream, _)) => serve(
+                        Ok((stream, _)) => serve_with_in_flight(
                             Permitted::new(stream, permit),
                             handler.clone(),
                             http::Listener::SecureApi,
                             limits,
+                            in_flight.clone(),
                         ),
                         Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
                     }
@@ -583,7 +823,8 @@ impl Listening {
         }
         let refusals = Arc::new(RefusalLog::new(REFUSAL_LOG_INTERVAL));
         for tcp in [self.api, self.preview].into_iter().flatten() {
-            let (handler, refusals) = (handler.clone(), refusals.clone());
+            let (handler, refusals, in_flight) =
+                (handler.clone(), refusals.clone(), in_flight.clone());
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             let name = match tcp.kind {
@@ -603,6 +844,7 @@ impl Listening {
                                 handler.clone(),
                                 limits,
                                 permit,
+                                in_flight.clone(),
                                 refusals.clone(),
                             );
                         }

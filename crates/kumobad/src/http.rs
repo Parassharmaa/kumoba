@@ -1,8 +1,12 @@
+mod batch;
+#[cfg(test)]
+mod batch_pool_tests;
 mod dashboard;
 mod desktop;
 mod exec;
 mod files;
 mod pair;
+mod pools;
 mod preview;
 #[cfg(test)]
 mod tests;
@@ -642,6 +646,11 @@ async fn dispatch_daemon(
         Operation::Events => handle_events(&request, &service).await,
         Operation::Create => handle_create(request, service).await,
         Operation::List => handle_list(&request, &service).await,
+        Operation::Batch => batch::batch(request, service).await,
+        Operation::BulkDelete => batch::bulk_delete(&request, service).await,
+        Operation::RenewLeases => batch::renew_leases(request, service).await,
+        Operation::CreatePool => pools::create_pool(request, service).await,
+        Operation::ListPools => Ok(pools::list_pools(&service)),
         Operation::DeleteSecrets => {
             let body: DeleteSecretsRequest = read_json(request.into_body()).await?;
             let deleted = service.delete_secrets(&body.names).await?;
@@ -843,11 +852,21 @@ async fn dispatch(
         | Operation::Events
         | Operation::Create
         | Operation::List
+        | Operation::Batch
+        | Operation::BulkDelete
+        | Operation::RenewLeases
+        | Operation::CreatePool
+        | Operation::ListPools
         | Operation::DeleteSecrets
         | Operation::Dashboard
         | Operation::Run
         | Operation::Import => {
             Box::pin(dispatch_daemon(request, service, resolved.operation)).await
+        }
+        Operation::GetPool => pools::get_pool(&service, resolved.id.as_deref().unwrap_or_default()),
+        Operation::DeletePool => pools::delete_pool(service, resolved.id.unwrap_or_default()).await,
+        Operation::ClaimPool => {
+            pools::claim_pool(request, service, resolved.id.unwrap_or_default()).await
         }
         Operation::Get
         | Operation::Update
