@@ -36,12 +36,9 @@ export const translations = i18n
   });
 
 const copy = {
-  en: { docs: "Docs", cli: "CLI", sdk: "SDK", api: "HTTP API", changelog: "Changelog", star: "Star on GitHub" },
+  en: { docs: "Docs", changelog: "Changelog", star: "Star on GitHub" },
   ja: {
     docs: "ドキュメント",
-    cli: "CLI(英語)",
-    sdk: "SDK(英語)",
-    api: "HTTP API(英語)",
     changelog: "変更履歴(英語)",
     star: "GitHubでスター",
   },
@@ -55,9 +52,9 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
       title: (
         <>
           <svg aria-hidden="true" width="22" height="22" viewBox="0 0 32 32">
-            <rect x="3" y="3" width="26" height="26" rx="7" fill="var(--color-fd-primary)" />
-            <rect x="9" y="9" width="14" height="14" rx="3" fill="none" stroke="var(--color-fd-primary-foreground)" strokeWidth="2.5" />
-            <circle cx="16" cy="16" r="2.5" fill="var(--color-fd-primary-foreground)" />
+            <polygon points="4.5,12 16,18.6 16,29.5 4.5,22.9" fill="currentColor" opacity="0.34" />
+            <polygon points="16,18.6 27.5,12 27.5,22.9 16,29.5" fill="currentColor" opacity="0.88" />
+            <polygon points="16,2.5 27.5,9.1 16,15.7 4.5,9.1" fill="var(--k-accent)" />
           </svg>
           <span className="font-semibold tracking-tight">kumoba</span>
         </>
@@ -65,9 +62,6 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
     },
     links: [
       { text: t.docs, url: localePath(lang, "/getting-started"), active: "none" },
-      { text: t.cli, url: "/cli" },
-      { text: t.sdk, url: "/typescript" },
-      { text: t.api, url: "/http-api" },
       {
         type: "menu",
         text: lang === "ja" ? "活用例と比較" : "Explore",
@@ -80,7 +74,7 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
           { text: lang === "ja" ? "形式検証 (Verus)" : "Formal verification", url: localePath(lang, "/verification") },
         ],
       },
-      { text: lang === "ja" ? "ホスト版" : "Hosted", url: localePath(lang, "/hosted") },
+      { text: lang === "ja" ? "クラウド" : "Cloud", url: localePath(lang, "/cloud") },
       { text: lang === "ja" ? "法人向け" : "Enterprise", url: localePath(lang, "/enterprise") },
       { text: `${release} · ${t.changelog}`, url: "/changelog", on: "menu" },
       {

@@ -5,7 +5,7 @@ import {
   formatResendPayload,
   formatWebhookPayload,
   validateSubmission,
-} from "@/components/hosted/waitlist.mjs";
+} from "@/components/cloud/waitlist.mjs";
 
 const MAX_BYTES = 8192;
 const WINDOW_MS = 10 * 60 * 1000;

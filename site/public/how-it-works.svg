@@ -2,9 +2,9 @@
   <title id="t">How kumoba works</title>
   <desc id="d">Your code calls the kumobad daemon over its HTTP API. kumobad starts one kumoba-worker per sandbox. Each worker boots a VM with its own kernel and talks to the kumoba-guest agent inside it over vsock. Each sandbox's disk comes from an image.</desc>
   <style>
-    svg { --bg: #f6f9f8; --box: #ffffff; --line: #c3d3d0; --fg: #0d1f21; --muted: #4f6a6c; --accent: #0e7068; --chip: #e4ecea; }
+    svg { --bg: #fafaf8; --box: #ffffff; --line: #d4d1c9; --fg: #111214; --muted: #686660; --accent: #c94422; --chip: #eeede8; }
     @media (prefers-color-scheme: dark) {
-      svg { --bg: #0f1519; --box: #141c21; --line: #2b3d41; --fg: #e4efed; --muted: #8aa29f; --accent: #2dd4bf; --chip: #1a2a2e; }
+      svg { --bg: #0a0a0b; --box: #121214; --line: #28282d; --fg: #f4f4f2; --muted: #8e8e96; --accent: #eb5e38; --chip: #1c1c20; }
     }
     text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: var(--fg); }
     .bg { fill: var(--bg); }

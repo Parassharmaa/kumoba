@@ -7,21 +7,21 @@ export function ArtworkDefs({ id }: { id: string }) {
   return (
     <defs>
       <linearGradient id={id + "-lid"} x2="0.85" y2="1">
-        <stop stopColor="var(--k-accent)" />
-        <stop offset="1" stopColor="#093f41" />
+        <stop stopColor="#2a2a2f" />
+        <stop offset="1" stopColor="#161619" />
       </linearGradient>
       <linearGradient id={id + "-left"} x2="1" y2="1">
-        <stop stopColor="#37e8cf" />
-        <stop offset=".7" stopColor="#00a898" />
-        <stop offset="1" stopColor="#67f6e1" />
+        <stop stopColor="#f07250" />
+        <stop offset=".7" stopColor="#c94422" />
+        <stop offset="1" stopColor="#a83518" />
       </linearGradient>
       <linearGradient id={id + "-right"} x2="0.6" y2="1">
-        <stop stopColor="#3df6dd" />
-        <stop offset=".68" stopColor="#0b877d" />
-        <stop offset="1" stopColor="#15c8b2" />
+        <stop stopColor="#eb5e38" />
+        <stop offset=".68" stopColor="#b3391a" />
+        <stop offset="1" stopColor="#8c2b12" />
       </linearGradient>
       <radialGradient id={id + "-halo"}>
-        <stop stopColor="var(--k-glow)" stopOpacity=".68" />
+        <stop stopColor="var(--k-glow)" stopOpacity=".42" />
         <stop offset="1" stopColor="var(--k-glow)" stopOpacity="0" />
       </radialGradient>
       <pattern id={id + "-grid"} width="88" height="44" patternUnits="userSpaceOnUse">
@@ -34,32 +34,32 @@ export function ArtworkDefs({ id }: { id: string }) {
       <mask id={id + "-mask"}>
         <rect width="100%" height="100%" fill={`url(#${id}-fade)`} />
       </mask>
-      <g id={id + "-plate"} stroke="var(--k-accent)" strokeWidth="1" strokeLinejoin="round">
+      <g id={id + "-plate"} stroke="var(--k-line)" strokeWidth="1" strokeLinejoin="round">
         <path d="M-90 0v15q0 4 6 7l76 38q8 4 16 0l76-38q6-3 6-7V0" fill="var(--k-right)" />
         <path d="M-90 0v15q0 4 6 7l76 38q5 2 8 2V38Z" fill="var(--k-left)" stroke="none" />
         <path d="M-84-5 -9-43q9-4 18 0L84-5q12 6 0 12L9 44q-9 4-18 0L-84 7q-12-6 0-12" fill="var(--k-top)" />
       </g>
       <g id={id + "-blade"} strokeLinejoin="round">
-        <path d="M-80 0v13q0 6 6 9l66 33q8 4 16 0l66-33q6-3 6-9V0" fill="#062c30" stroke="#0d5050" />
-        <path d="M-80 0v13q0 6 6 9l66 33q4 2 8 2V32Z" fill="#0a4446" />
+        <path d="M-80 0v13q0 6 6 9l66 33q8 4 16 0l66-33q6-3 6-9V0" fill="#18181b" stroke="#2e2e34" />
+        <path d="M-80 0v13q0 6 6 9l66 33q4 2 8 2V32Z" fill="#222226" />
         <path
           d="M-74-5 -9-38q9-4 18 0L74-5q12 6 0 12L9 40q-9 4-18 0L-74 7q-12-6 0-12"
           fill={`url(#${id}-lid)`}
-          stroke="#3d9890"
+          stroke="#3a3a42"
           strokeWidth="1.3"
         />
-        <path d="M-62 20l17 8.5" stroke="#4b8d8d" strokeWidth="2" strokeLinecap="round" />
-        <g transform="matrix(1 -.5 0 1 0 50)" fill="#6bffec">
+        <path d="M-62 20l17 8.5" stroke="#52525b" strokeWidth="2" strokeLinecap="round" />
+        <g transform="matrix(1 -.5 0 1 0 50)" fill="var(--k-accent)">
           <circle cx="46" r="2.3" />
           <circle cx="55" r="2.3" />
           <circle cx="64" r="2.3" />
         </g>
       </g>
       <g id={id + "-cube"} strokeWidth="1.3" strokeLinejoin="round" stroke="var(--k-top)">
-        <path d="M-54 0 0-27 54 0 0 27Z" fill="#33e6ce" />
+        <path d="M-54 0 0-27 54 0 0 27Z" fill="#f27c5a" />
         <path d="M-54 0 0 27V87L-54 60Z" fill={`url(#${id}-left)`} />
         <path d="M54 0 0 27V87L54 60Z" fill={`url(#${id}-right)`} />
-        <path d="M-54 60 0 33 54 60 M0 33V-27" stroke="white" strokeOpacity=".18" fill="none" />
+        <path d="M-54 60 0 33 54 60 M0 33V-27" stroke="white" strokeOpacity=".22" fill="none" />
       </g>
     </defs>
   );

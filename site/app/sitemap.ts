@@ -32,7 +32,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
     lastModified: page.data.lastModified,
     alternates: { languages: languages(page.slugs) },
   }));
-  const paths = ["/hosted", "/enterprise", "/enterprise/aws", ...[...alternatives, ...solutions].map((id) => topicPath(id))];
+  const paths = ["/cloud", "/enterprise", "/enterprise/aws", ...[...alternatives, ...solutions].map((id) => topicPath(id))];
   const landing = paths.flatMap((path) =>
     i18n.languages.map((lang) => ({
       url: siteUrl + localePath(lang, path),

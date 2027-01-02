@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { landing } from "@/components/site/landing";
 import { type Lang, localePath } from "@/lib/i18n";
-import s from "./hosted.module.css";
+import s from "./cloud.module.css";
 import {
   CONCURRENCIES,
   REGIONS,
@@ -35,15 +35,15 @@ const regionLabels: Record<Lang, Record<Region, string>> = {
 
 const workloadLabels: Record<Lang, Record<Workload, string>> = {
   en: {
-    "coding-agents": "Coding agents (Claude Code, Codex)",
+    "coding-agents": "Coding agents",
     "desktop-browser": "Desktop & browser agents",
-    "code-ci": "Untrusted code execution / CI",
+    "code-ci": "Untrusted code / CI",
     exploring: "Multiple / exploring",
   },
   ja: {
-    "coding-agents": "コーディングエージェント（Claude Code・Codex）",
-    "desktop-browser": "デスクトップ・ブラウザエージェント",
-    "code-ci": "任意コードの実行・CI",
+    "coding-agents": "コーディングエージェント",
+    "desktop-browser": "デスクトップ・ブラウザ",
+    "code-ci": "任意コード実行・CI",
     exploring: "複数用途・検証中",
   },
 };
@@ -51,6 +51,7 @@ const workloadLabels: Record<Lang, Record<Workload, string>> = {
 export function WaitlistForm({ lang }: { lang: Lang }) {
   const ja = lang === "ja";
   const [region, setRegion] = useState<Region>(ja ? "tokyo" : "us-east");
+  const [workload, setWorkload] = useState<Workload>("coding-agents");
   const [concurrency, setConcurrency] = useState<Concurrency>("1-5");
   const [status, setStatus] = useState<"idle" | "submitting" | "done" | "fallback">("idle");
   const [error, setError] = useState("");
@@ -67,7 +68,7 @@ export function WaitlistForm({ lang }: { lang: Lang }) {
       email: String(data.get("email") ?? ""),
       handle: String(data.get("handle") ?? ""),
       region,
-      workload: String(data.get("workload") ?? "coding-agents"),
+      workload,
       concurrency,
       notes: String(data.get("notes") ?? ""),
       website: String(data.get("website") ?? ""),
@@ -189,16 +190,22 @@ export function WaitlistForm({ lang }: { lang: Lang }) {
           </div>
         </fieldset>
 
-        <label className={`${s.field} ${s.wide}`}>
-          {ja ? "主な用途" : "Primary workload"}
-          <select name="workload" defaultValue="coding-agents">
+        <fieldset className={`${s.fieldGroup} ${s.wide}`}>
+          <legend>{ja ? "主な用途" : "Primary workload"}</legend>
+          <div className={s.pills}>
             {WORKLOADS.map((item) => (
-              <option key={item} value={item}>
+              <button
+                key={item}
+                type="button"
+                className={s.pill}
+                aria-pressed={workload === item}
+                onClick={() => setWorkload(item)}
+              >
                 {workloadLabels[lang][item]}
-              </option>
+              </button>
             ))}
-          </select>
-        </label>
+          </div>
+        </fieldset>
 
         <fieldset className={`${s.fieldGroup} ${s.wide}`}>
           <legend>{ja ? "想定する同時実行数" : "Expected peak concurrent sandboxes"}</legend>
