@@ -92,6 +92,29 @@ await sandbox.hibernate({ ifIdleForMs: 0 });
 await sandbox.resume();
 ```
 
+### Checkpoints and episode reset
+
+Save a running or hibernated Linux sandbox as an immutable, reusable checkpoint (`sandbox.checkpoint()` or `kumoba.createCheckpoint()`), boot unlimited isolated sandboxes from it via `kumoba.create({ checkpoint })`, and reset any sandbox in place with `sandbox.reset()` while preserving its running slot, ID, labels, network policy, egress routes and secrets:
+
+```ts
+const ckpt = await sandbox.checkpoint({ name: "warm-py" });
+const worker = await kumoba.create({ checkpoint: ckpt.id, labels: { worker: "1" } });
+
+for (let episode = 0; episode < 5; episode++) {
+  await worker.run(["python3", "eval.py"]);
+  await worker.reset(); // resets disk + RAM to ckpt.id without releasing the slot
+}
+
+const all = await kumoba.listCheckpoints();
+const info = await kumoba.getCheckpoint(ckpt.id);
+await pipeline(await kumoba.exportCheckpoint(ckpt.id), createWriteStream("warm-py.ckpt"));
+await other.importCheckpoint(createReadStream("warm-py.ckpt"), { name: "warm-py" });
+await worker.delete();
+await kumoba.deleteCheckpoint(ckpt.id);
+```
+
+`deleteCheckpoint()` refuses with `conflict` (`reason: "checkpoint_in_use"`) while any sandbox still references its backing disk or maps its memory image. Pass `{ checkpoint: otherId }` to `sandbox.reset()` to reset directly to a different checkpoint.
+
 To save memory after ten idle minutes, pass `autoHibernateMinutes: 10` to `kumoba.create()` or `sandbox.update()`. A positive value overrides `autoStopMinutes`, including the SDK default of 15. Set it to `0` to use auto-stop again. If you set `autoDeleteMinutes`, the countdown starts when the sandbox hibernates and ends when it resumes. Deletion removes both the disk and saved memory. Use `sandbox.update({ autoHibernateMinutes: 10, autoDeleteMinutes: null })` to clear a previous deletion timer when enabling hibernation.
 
 `files.write()` and `files.upload()` create missing parent directories as the acting user, or as root when no user is set, so a write to `/workspace/src/app/main.py` needs no `files.mkdir()` first. File methods run as a user have the permissions `run()` has as that user, supplementary groups included. [Files](/http-api#files) has the owner, group and mode of created directories and the limits.

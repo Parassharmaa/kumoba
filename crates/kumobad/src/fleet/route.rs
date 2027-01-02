@@ -91,6 +91,12 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         Operation::Run => super::place::create(fleet, request, true).await,
         Operation::Fork => super::transfer::fork(fleet, &id, request).await,
         Operation::Import => super::place::import(fleet, request).await,
+        Operation::CreateCheckpoint => super::checkpoints::create(fleet, request).await,
+        Operation::ListCheckpoints => super::checkpoints::list(fleet).await,
+        Operation::GetCheckpoint => super::checkpoints::get(fleet, &id).await,
+        Operation::DeleteCheckpoint => super::checkpoints::delete(fleet, &request, &id).await,
+        Operation::ExportCheckpoint => super::checkpoints::export(fleet, &request, &id).await,
+        Operation::ImportCheckpoint => super::checkpoints::import(fleet, request).await,
         operation @ (Operation::Get
         | Operation::Update
         | Operation::Delete
@@ -99,6 +105,7 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         | Operation::Pause
         | Operation::Resume
         | Operation::Hibernate
+        | Operation::Reset
         | Operation::SetSecrets
         | Operation::Expose
         | Operation::Desktop
@@ -188,7 +195,8 @@ async fn forward(
         | Operation::Stop
         | Operation::Pause
         | Operation::Resume
-        | Operation::Hibernate => {
+        | Operation::Hibernate
+        | Operation::Reset => {
             rewrite_json(&host, after, response, |value| tag(host_id, value, "id")).await
         }
         Operation::Expose | Operation::Desktop => {

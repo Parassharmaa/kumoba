@@ -402,6 +402,18 @@ pub struct EgressInfo {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CheckpointAdvert {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    pub cpu: u8,
+    pub memory_mib: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Info {
     pub host_id: String,
     pub hostname: String,
@@ -409,6 +421,8 @@ pub struct Info {
     pub guest_protocol_version: u32,
     pub disk_mode: kumoba::DiskMode,
     pub images: Vec<ImageInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<CheckpointAdvert>,
     pub platform: Platform,
     pub limits: Limits,
     pub labels: BTreeMap<String, String>,

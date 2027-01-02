@@ -1003,6 +1003,7 @@ fn meta(auto_stop_minutes: u32, auto_delete_minutes: Option<u32>) -> Meta {
         imported_at_ms: None,
         network_changed_at_ms: None,
         forked_from: None,
+        checkpoint_id: None,
     }
 }
 
@@ -1069,7 +1070,8 @@ async fn booting_service(root: &std::path::Path, boot_timeout: Duration) -> (Arc
     let created = service
         .create(
             CreateRequest {
-                image: "test".into(),
+                image: Some("test".into()),
+                checkpoint: None,
                 labels: BTreeMap::new(),
                 cpu: 1,
                 memory_mib: 512,

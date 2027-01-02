@@ -4654,3 +4654,210 @@ async fn move_commit_serializes_label_and_timer_updates_in_both_orders() {
         assert!(service.entry(&id).await.is_err());
     }
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn checkpoints_api_boot_reset_metrics_events_and_export_import() {
+    let daemon = crate::testing::Daemon::with_checkpoint_guest();
+    let runtime = daemon
+        .runtime_tuned(Duration::from_secs(30), |config| {
+            config.max_running = 2;
+            config.stop_timeout = Duration::from_millis(50);
+            config.disk_mode = Some(kumoba::DiskMode::Layer);
+        })
+        .await;
+    let service = daemon.service(runtime).await;
+    let (mut sender, _connection) = connect(service.clone()).await;
+
+    // 1. Create request rejects both image+checkpoint and neither.
+    let (status, _, _) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"image":"default","checkpoint":"c1"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, _, _) = reply(&mut sender, json_request("POST", "/v1/sandboxes", "{}")).await;
+    assert_eq!(status, 400);
+
+    // 2. Start a source sandbox and capture a named checkpoint.
+    let (status, _, source) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"image":"default","cpu":1,"memoryMib":512,"start":true}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{source}");
+    let source_id = source["id"].as_str().unwrap().to_string();
+
+    let ckpt_body = serde_json::json!({
+        "sandboxId": source_id,
+        "name": "env-v1",
+        "labels": {"suite": "rl"}
+    })
+    .to_string();
+    let (status, _, ckpt) = reply(
+        &mut sender,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/checkpoints")
+            .header("authorization", "Bearer token")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(ckpt_body)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{ckpt}");
+    let ckpt_id = ckpt["id"].as_str().unwrap().to_string();
+    assert_eq!(ckpt["name"], "env-v1");
+    assert_eq!(ckpt["image"], "default");
+    assert_eq!(ckpt["hasMemory"], true);
+    assert_eq!(ckpt["activeRefs"], 0);
+    assert_eq!(ckpt["activeMmaps"], 0);
+
+    // 3. List, get by id/name, and verify GET /v1/info advertises the checkpoint.
+    let (status, _, listed) = reply(&mut sender, json_request("GET", "/v1/checkpoints", "")).await;
+    assert_eq!(status, 200);
+    assert_eq!(listed["checkpoints"].as_array().unwrap().len(), 1);
+    let (status, _, by_name) = reply(
+        &mut sender,
+        json_request("GET", "/v1/checkpoints/env-v1", ""),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(by_name["id"], ckpt_id);
+    let (status, _, info) = reply(&mut sender, json_request("GET", "/v1/info", "")).await;
+    assert_eq!(status, 200);
+    assert_eq!(info["checkpoints"][0]["id"], ckpt_id);
+    assert_eq!(info["checkpoints"][0]["name"], "env-v1");
+
+    // 4. Boot a new sandbox from the checkpoint with labels and network policy.
+    let (status, _, clone) = reply(
+        &mut sender,
+        json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"checkpoint":"env-v1","labels":{"worker":"a"},"network":{"mode":"allowlist","hosts":["example.com"]},"start":true}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{clone}");
+    let clone_id = clone["id"].as_str().unwrap().to_string();
+    assert_eq!(clone["state"], "started");
+    assert_eq!(clone["checkpointId"], ckpt_id);
+    assert_eq!(clone["labels"]["worker"], "a");
+    assert_eq!(clone["network"]["mode"], "allowlist");
+
+    // 5. Refuse DELETE /v1/checkpoints/{id} while a live VM mmaps/links it.
+    let (status, _, conflict) = reply(
+        &mut sender,
+        json_request("DELETE", "/v1/checkpoints/env-v1", ""),
+    )
+    .await;
+    assert_eq!(status, 409, "{conflict}");
+    assert_eq!(conflict["reason"], "checkpoint_in_use");
+
+    // 6. Reset in place: increments desktop_epoch, clears stale desktop observation,
+    // preserves id/labels/network, emits reset event, and records kumobad_reset_seconds!
+    let entry = service.entry(&clone_id).await.unwrap();
+    let epoch_before = entry
+        .desktop_epoch
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let (status, _, reset_reply) = reply(
+        &mut sender,
+        json_request("POST", &format!("/v1/sandboxes/{clone_id}/reset"), "{}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{reset_reply}");
+    assert_eq!(reset_reply["id"], clone_id);
+    assert_eq!(reset_reply["state"], "started");
+    assert_eq!(reset_reply["labels"]["worker"], "a");
+    assert_eq!(reset_reply["network"]["mode"], "allowlist");
+    assert_eq!(reset_reply["checkpointId"], ckpt_id);
+    assert!(
+        entry
+            .desktop_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > epoch_before
+    );
+    assert!(entry.desktop.lock().await.is_none());
+
+    let (status, _, events) = reply(&mut sender, json_request("GET", "/v1/events", "")).await;
+    assert_eq!(status, 200);
+    assert!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["type"] == "reset" && ev["sandboxId"] == clone_id),
+        "expected reset event in {events}"
+    );
+
+    sender.ready().await.unwrap();
+    let metrics_resp = sender
+        .send_request(json_request("GET", "/metrics", ""))
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status().as_u16(), 200);
+    let metrics_bytes = metrics_resp.into_body().collect().await.unwrap().to_bytes();
+    let metrics_text = String::from_utf8(metrics_bytes.to_vec()).unwrap();
+    crate::metrics::tests::check_format(&metrics_text);
+    assert!(
+        metrics_text.contains("kumobad_reset_seconds_count 1\n"),
+        "expected kumobad_reset_seconds_count 1 in {metrics_text}"
+    );
+
+    // 7. Export checkpoint and import into a second daemon.
+    sender.ready().await.unwrap();
+    let export_resp = sender
+        .send_request(json_request(
+            "GET",
+            &format!("/v1/checkpoints/{ckpt_id}/export"),
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status().as_u16(), 200);
+    assert_eq!(
+        export_resp.headers()["content-type"],
+        crate::http::CHECKPOINT_ARCHIVE_TYPE
+    );
+    let exported_bytes = export_resp.into_body().collect().await.unwrap().to_bytes();
+
+    let daemon2 = crate::testing::Daemon::with_checkpoint_guest();
+    let runtime2 = daemon2.runtime().await;
+    let service2 = daemon2.service(runtime2).await;
+    let (mut sender2, _conn2) = connect(service2.clone()).await;
+    let import_req = Request::builder()
+        .method("POST")
+        .uri("/v1/checkpoints/import")
+        .header("authorization", "Bearer token")
+        .header("content-type", crate::http::CHECKPOINT_ARCHIVE_TYPE)
+        .body(Full::new(exported_bytes))
+        .unwrap();
+    let (status, _, imported) = reply(&mut sender2, import_req).await;
+    assert_eq!(status, 200, "{imported}");
+    assert_eq!(imported["id"], ckpt_id);
+    assert_eq!(imported["name"], "env-v1");
+
+    // 8. Delete clone sandbox, then DELETE /v1/checkpoints/env-v1 succeeds!
+    let (status, _, _) = reply(
+        &mut sender,
+        json_request("DELETE", &format!("/v1/sandboxes/{clone_id}"), ""),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _, deleted) = reply(
+        &mut sender,
+        json_request("DELETE", "/v1/checkpoints/env-v1", ""),
+    )
+    .await;
+    assert_eq!(status, 200, "{deleted}");
+    assert_eq!(deleted["deleted"], true);
+}

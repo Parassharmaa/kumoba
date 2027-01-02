@@ -110,9 +110,10 @@ function hoist(tokens: readonly string[]): string[] {
     } else break;
   }
   const group = tokens[index] === "help" ? index + 1 : index;
+  const prefix = tokens[group];
   const sub = tokens[group + 1];
-  if (tokens[group] === "browser" && sub && !sub.startsWith("-"))
-    return hoist([...tokens.slice(0, group), `browser-${sub}`, ...tokens.slice(group + 2)]);
+  if ((prefix === "browser" || prefix === "checkpoint") && sub && !sub.startsWith("-"))
+    return hoist([...tokens.slice(0, group), `${prefix}-${sub}`, ...tokens.slice(group + 2)]);
   if (globals.length === 0) return [...tokens];
   const command = tokens[index];
   if (command === undefined) return [];
@@ -529,6 +530,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     }
     if (first === "browser" || (first === "help" && topic === "browser")) {
       io.stdout(readFileSync(new URL("./cli-spec/browser-help.txt", import.meta.url), "utf8"));
+      return 0;
+    }
+    if (first === "checkpoint" || (first === "help" && topic === "checkpoint")) {
+      io.stdout(readFileSync(new URL("./cli-spec/checkpoint-help.txt", import.meta.url), "utf8"));
       return 0;
     }
     if (first === "help" && topic === "errors") {

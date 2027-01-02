@@ -35,8 +35,30 @@ export type FakeSandbox = {
   activeOperations?: number;
   openPreviews?: number;
   state: "started" | "stopped" | "destroyed";
+  checkpointId?: string;
   files: Map<string, Buffer>;
   secrets: { name: string; envVars: string[]; hosts: string[] }[];
+};
+
+export type FakeCheckpoint = {
+  id: string;
+  name?: string;
+  sourceSandboxId?: string;
+  image?: string;
+  cpu: number;
+  memoryMib: number;
+  diskBytes: number;
+  memoryBytes: number;
+  diskSha256: string;
+  memorySha256: string;
+  hasMemory: boolean;
+  architecture: string;
+  guestProtocol: number;
+  createdAtMs: number;
+  labels: Record<string, string>;
+  activeRefs: number;
+  activeMmaps: number;
+  hosts?: string[];
 };
 
 export type FakeExecCall = {
@@ -99,6 +121,9 @@ export type FakeKumobad = {
   previewUrl: string | null | undefined;
   token: string;
   sandboxes: Map<string, FakeSandbox>;
+  checkpoints: Map<string, FakeCheckpoint>;
+  checkpointImports: { body: Buffer; host: string | null }[];
+  resetCalls: { id: string; checkpoint?: string }[];
   fleetRead?: (url: URL) => unknown;
   accessEntries: FakeAccessEntry[];
   accessPageSize: number;
@@ -230,6 +255,9 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     previewUrl: "http://127.0.0.1:7789",
     token: "fake-token-0123456789abcdef0123456789",
     sandboxes: new Map(),
+    checkpoints: new Map(),
+    checkpointImports: [],
+    resetCalls: [],
     accessEntries: [],
     accessPageSize: 1000,
     events: [],
@@ -398,6 +426,13 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
             { name: "default", digest: `sha256:${"a".repeat(64)}`, baseReady: true },
             { name: "test", digest: null },
           ],
+          checkpoints: [...fake.checkpoints.values()].map((ckpt) => ({
+            id: ckpt.id,
+            ...(ckpt.name === undefined ? {} : { name: ckpt.name }),
+            ...(ckpt.image === undefined ? {} : { image: ckpt.image }),
+            cpu: ckpt.cpu,
+            memoryMib: ckpt.memoryMib,
+          })),
           platform: {
             os: "linux",
             arch: "x86_64",
@@ -469,6 +504,123 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           drainStrict: fake.draining?.strict === true,
         });
         return;
+      }
+      if (method === "POST" && url.pathname === "/v1/checkpoints") {
+        const req = JSON.parse((await body(request)).toString()) as {
+          sandboxId: string;
+          name?: string;
+          labels?: Record<string, string>;
+        };
+        const source = fake.sandboxes.get(req.sandboxId);
+        if (!source) {
+          send(response, 404, {
+            error: "not_found",
+            reason: "sandbox_not_found",
+            message: "sandbox not found",
+          });
+          return;
+        }
+        if (source.state !== "started" && !source.hibernated) {
+          send(response, 409, {
+            error: "conflict",
+            message: "checkpoint requires a running or hibernated sandbox",
+          });
+          return;
+        }
+        counter += 1;
+        const ckpt: FakeCheckpoint = {
+          id: `ckpt-${counter}`,
+          ...(req.name === undefined ? {} : { name: req.name }),
+          sourceSandboxId: source.id,
+          image: source.image,
+          cpu: source.cpu,
+          memoryMib: source.memoryMib,
+          diskBytes: 4096,
+          memoryBytes: source.memoryMib * 1024 * 1024,
+          diskSha256: "b".repeat(64),
+          memorySha256: "c".repeat(64),
+          hasMemory: true,
+          architecture: "x86_64",
+          guestProtocol: 3,
+          createdAtMs: Date.now() + counter,
+          labels: req.labels ?? {},
+          activeRefs: 0,
+          activeMmaps: 0,
+        };
+        fake.checkpoints.set(ckpt.id, ckpt);
+        send(response, 200, ckpt);
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/checkpoints") {
+        send(response, 200, { checkpoints: [...fake.checkpoints.values()] });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/checkpoints/import") {
+        const archive = await body(request);
+        fake.checkpointImports.push({ body: archive, host: url.searchParams.get("host") });
+        counter += 1;
+        const imported: FakeCheckpoint = {
+          id: `ckpt-imp-${counter}`,
+          name: `imported-${counter}`,
+          image: "default",
+          cpu: 2,
+          memoryMib: 4096,
+          diskBytes: 4096,
+          memoryBytes: 4096 * 1024 * 1024,
+          diskSha256: "d".repeat(64),
+          memorySha256: "e".repeat(64),
+          hasMemory: true,
+          architecture: "x86_64",
+          guestProtocol: 3,
+          createdAtMs: Date.now() + counter,
+          labels: { from: archive.toString("utf8") },
+          activeRefs: 0,
+          activeMmaps: 0,
+        };
+        fake.checkpoints.set(imported.id, imported);
+        send(response, 200, imported);
+        return;
+      }
+      if (parts[0] === "v1" && parts[1] === "checkpoints" && parts[2]) {
+        const key = decodeURIComponent(parts[2]);
+        const ckpt =
+          fake.checkpoints.get(key) ??
+          [...fake.checkpoints.values()].find((each) => each.name === key);
+        if (!ckpt) {
+          send(response, 404, {
+            error: "not_found",
+            reason: "checkpoint_not_found",
+            message: `checkpoint ${key} not found`,
+          });
+          return;
+        }
+        if (method === "GET" && parts[3] === undefined) {
+          send(response, 200, ckpt);
+          return;
+        }
+        if (method === "DELETE" && parts[3] === undefined) {
+          if (ckpt.activeRefs > 0 || ckpt.activeMmaps > 0) {
+            send(response, 409, {
+              error: "conflict",
+              reason: "checkpoint_in_use",
+              message: `checkpoint is in use (${ckpt.activeMmaps} active memory mappings, ${ckpt.activeRefs} active references)`,
+            });
+            return;
+          }
+          fake.checkpoints.delete(ckpt.id);
+          send(response, 200, { deleted: true });
+          return;
+        }
+        if (method === "GET" && parts[3] === "export") {
+          const archive = Buffer.from(`checkpoint archive of ${ckpt.id}`);
+          response.writeHead(200, {
+            "content-type": "application/vnd.kumoba.checkpoint",
+            "content-length": String(archive.length),
+            "x-file-size": String(archive.length),
+          });
+          response.end(archive);
+          return;
+        }
       }
       if (method === "POST" && url.pathname === "/v1/sandboxes/import") {
         const archive = await body(request);
@@ -579,25 +731,58 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
             creds: anyPw ? ("loaded" as const) : undefined,
           };
         };
+        if (raw.image !== undefined && raw.checkpoint !== undefined) {
+          send(response, 400, {
+            error: "invalid_request",
+            message: "specify either image or checkpoint, not both",
+          });
+          return;
+        }
+        if (raw.image === undefined && raw.checkpoint === undefined) {
+          send(response, 400, {
+            error: "invalid_request",
+            message: "specify either image or checkpoint",
+          });
+          return;
+        }
+        let ckptRef: FakeCheckpoint | undefined;
+        if (typeof raw.checkpoint === "string") {
+          ckptRef =
+            fake.checkpoints.get(raw.checkpoint) ??
+            [...fake.checkpoints.values()].find((each) => each.name === raw.checkpoint);
+          if (!ckptRef) {
+            send(response, 404, {
+              error: "not_found",
+              reason: "checkpoint_not_found",
+              message: `checkpoint ${raw.checkpoint} not found`,
+            });
+            return;
+          }
+        }
         const routeInit = toRouteMeta(raw.egressRoutes);
         const created: FakeSandbox = {
           id: `sbx-${counter}`,
-          image: input.image ?? "default",
+          image: ckptRef?.image ?? input.image ?? "default",
           labels: input.labels ?? {},
-          cpu: input.cpu ?? 2,
-          memoryMib: input.memoryMib ?? 4096,
+          cpu: ckptRef?.cpu ?? input.cpu ?? 2,
+          memoryMib: ckptRef?.memoryMib ?? input.memoryMib ?? 4096,
           autoStopMinutes: input.autoStopMinutes ?? 0,
           autoHibernateMinutes: input.autoHibernateMinutes ?? 0,
           autoDeleteMinutes: input.autoDeleteMinutes ?? null,
           network: input.network ?? { mode: "open", hosts: [] },
           ...(routeInit.routes === undefined ? {} : { egressRoutes: routeInit.routes }),
           ...(routeInit.creds === undefined ? {} : { egressRouteCredentials: routeInit.creds }),
+          ...(ckptRef === undefined ? {} : { checkpointId: ckptRef.id }),
           createdAtMs: Date.now() + counter,
           lastActivityAtMs: Date.now(),
           state: raw.start === true ? "started" : "stopped",
           files: new Map(),
           secrets: [],
         };
+        if (ckptRef) {
+          ckptRef.activeRefs += 1;
+          if (created.state === "started") ckptRef.activeMmaps += 1;
+        }
         fake.sandboxes.set(created.id, created);
         send(response, 200, summary(created));
         return;
@@ -669,6 +854,55 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         send(response, 200, {
           sandboxes: [{ ...summary(sandbox), id: `${host}.child`, forkedFrom: sandbox.id, labels }],
         });
+      } else if (method === "POST" && action === "reset") {
+        const req = JSON.parse((await body(request)).toString() || "{}") as {
+          checkpoint?: string;
+        };
+        let target: FakeCheckpoint | undefined;
+        if (req.checkpoint !== undefined) {
+          target =
+            fake.checkpoints.get(req.checkpoint) ??
+            [...fake.checkpoints.values()].find((each) => each.name === req.checkpoint);
+          if (!target) {
+            send(response, 404, {
+              error: "not_found",
+              reason: "checkpoint_not_found",
+              message: `checkpoint ${req.checkpoint} not found`,
+            });
+            return;
+          }
+        } else if (sandbox.checkpointId !== undefined) {
+          target = fake.checkpoints.get(sandbox.checkpointId);
+        }
+        fake.resetCalls.push({
+          id: sandbox.id,
+          ...(req.checkpoint === undefined ? {} : { checkpoint: req.checkpoint }),
+        });
+        if (sandbox.checkpointId && sandbox.checkpointId !== target?.id) {
+          const old = fake.checkpoints.get(sandbox.checkpointId);
+          if (old) {
+            old.activeRefs = Math.max(0, old.activeRefs - 1);
+            if (sandbox.state === "started") old.activeMmaps = Math.max(0, old.activeMmaps - 1);
+          }
+        }
+        if (target && sandbox.checkpointId !== target.id) {
+          target.activeRefs += 1;
+          target.activeMmaps += 1;
+          sandbox.checkpointId = target.id;
+        } else if (target && sandbox.state !== "started") {
+          target.activeMmaps += 1;
+        }
+        sandbox.files.clear();
+        sandbox.hibernated = false;
+        sandbox.state = "started";
+        sandbox.lastActivityAtMs = Date.now();
+        fake.events.push({
+          type: "reset",
+          sandboxId: sandbox.id,
+          labels: { ...sandbox.labels },
+          atMs: Date.now(),
+        });
+        send(response, 200, summary(sandbox));
       } else if (method === "PATCH" && action === undefined) {
         const patch = JSON.parse((await body(request)).toString()) as Partial<FakeSandbox> & {
           dropUnreachableSecrets?: boolean;
@@ -748,6 +982,13 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         }
         send(response, 200, summary(sandbox));
       } else if (method === "DELETE" && action === undefined) {
+        if (sandbox.checkpointId) {
+          const ckpt = fake.checkpoints.get(sandbox.checkpointId);
+          if (ckpt) {
+            ckpt.activeRefs = Math.max(0, ckpt.activeRefs - 1);
+            if (sandbox.state === "started") ckpt.activeMmaps = Math.max(0, ckpt.activeMmaps - 1);
+          }
+        }
         fake.sandboxes.delete(sandbox.id);
         send(response, 200, { deleted: true });
       } else if (

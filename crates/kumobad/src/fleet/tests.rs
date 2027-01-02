@@ -4926,3 +4926,146 @@ fn same_disk_settings_compares_persisted_routes_and_ignores_runtime_credential_s
         .remove("egressRoutes");
     assert!(!super::same_disk_settings(&source, &dropped_routes));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn fleet_routes_checkpoint_creates_and_replicates_checkpoints_between_hosts() {
+    async fn checkpoint_host(max_running: usize) -> TestHost {
+        let daemon = Daemon::with_checkpoint_guest();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_secs(30), |config| {
+                config.max_running = max_running;
+                config.stop_timeout = Duration::from_millis(50);
+                config.disk_mode = Some(kumoba::DiskMode::Layer);
+            })
+            .await;
+        let service = daemon
+            .service_with(runtime.clone(), BTreeMap::new(), crate::service::Drain::Off)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let serving = serve_api(&socket, &service);
+        TestHost {
+            id: service.info().host_id,
+            daemon,
+            runtime,
+            service,
+            socket,
+            serving,
+            _dir: dir,
+        }
+    }
+
+    let h1 = checkpoint_host(2).await;
+    let h2 = checkpoint_host(4).await;
+    let mut fleet = TestFleet::new(&[h1.new_host(None), h2.new_host(None)]).await;
+
+    // Create and start a sandbox directly on h1 (via placement or direct service) and capture checkpoint through fleet.
+    let created_on_h1 = h1
+        .service
+        .create(
+            serde_json::from_value(json!({
+                "image": "default",
+                "cpu": 1,
+                "memoryMib": 512,
+                "start": false
+            }))
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    h1.service.start(&created_on_h1.meta.id).await.unwrap();
+    let full_source = super::route::join(&h1.id, &created_on_h1.meta.id);
+
+    let (status, _, ckpt) = fleet
+        .call(
+            "POST",
+            "/v1/checkpoints",
+            json!({"sandboxId": full_source, "name": "fleet-snap"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{ckpt}");
+    let ckpt_id = ckpt["id"].as_str().unwrap().to_string();
+    assert_eq!(ckpt["hosts"], json!([h1.id]));
+
+    // Even though h2 has more free slots (4 vs 1), fleet MUST route checkpoint create to h1!
+    let (status, _, cloned) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"checkpoint": "fleet-snap", "start": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{cloned}");
+    let cloned_id = cloned["id"].as_str().unwrap().to_string();
+    assert_eq!(super::route::split(&cloned_id).unwrap().0, h1.id);
+
+    // Reset through fleet preserves host-tagged id.
+    let (status, _, reset_reply) = fleet
+        .call(
+            "POST",
+            &format!("/v1/sandboxes/{cloned_id}/reset"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{reset_reply}");
+    assert_eq!(reset_reply["id"], cloned_id);
+    assert_eq!(reset_reply["state"], "started");
+
+    // Replicate checkpoint from h1 to h2 via export + import?host=h2.
+    let export_path = format!("/v1/checkpoints/{ckpt_id}/export");
+    let export_resp = fleet
+        .send(|| {
+            Request::builder()
+                .method("GET")
+                .uri(&export_path)
+                .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        })
+        .await;
+    assert_eq!(export_resp.status().as_u16(), 200);
+    let archive = export_resp.into_body().collect().await.unwrap().to_bytes();
+
+    let import_path = format!("/v1/checkpoints/import?host={}", h2.id);
+    let import_resp = fleet
+        .send(|| {
+            Request::builder()
+                .method("POST")
+                .uri(&import_path)
+                .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+                .header("content-type", crate::http::CHECKPOINT_ARCHIVE_TYPE)
+                .body(Full::new(archive.clone()))
+                .unwrap()
+        })
+        .await;
+    let status = import_resp.status().as_u16();
+    let imported_bytes = import_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&imported_bytes));
+
+    // GET /v1/checkpoints/{id} now reports both hosts!
+    let (status, _, info) = fleet
+        .call("GET", &format!("/v1/checkpoints/{ckpt_id}"), Value::Null)
+        .await;
+    assert_eq!(status, 200, "{info}");
+    let mut expected_hosts = vec![h1.id.clone(), h2.id.clone()];
+    expected_hosts.sort();
+    assert_eq!(info["hosts"], json!(expected_hosts));
+
+    // Now h1 is full (2/2) and h2 has free slots (0/4) + the replicated checkpoint -> fleet routes to h2!
+    let (status, _, on_h2) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"checkpoint": "fleet-snap", "start": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{on_h2}");
+    assert_eq!(
+        super::route::split(on_h2["id"].as_str().unwrap())
+            .unwrap()
+            .0,
+        h2.id
+    );
+}

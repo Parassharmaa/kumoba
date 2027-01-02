@@ -238,12 +238,12 @@
     },
     {
       "name": "a positional value a command does not take suggests the key",
-      "args": ["create", "default"],
+      "args": ["prune-stopped", "60000"],
       "exit": 2,
       "error": {
         "code": "usage",
-        "message": "create takes no positional value, got default",
-        "hint": "did you mean `image=default`? `kumoba create --help` shows the arguments"
+        "message": "prune-stopped takes no positional value, got 60000",
+        "hint": "did you mean `older-than-ms=60000`? `kumoba prune-stopped --help` shows the arguments"
       }
     },
     {

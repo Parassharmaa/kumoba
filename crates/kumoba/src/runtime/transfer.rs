@@ -128,6 +128,10 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
+    pub(crate) fn check_profile(&self, profile: &Profile) -> Result<()> {
+        self.profile.check(profile)
+    }
+
     pub(crate) fn capture(profile: Profile, memory: &Path) -> Result<Self> {
         Ok(Self {
             profile,
@@ -635,7 +639,9 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
                     fork: false,
                     origin: Some(origin),
                     transferred: true,
+                    checkpoint_id: None,
                 }),
+                checkpoint_id: None,
             };
             save_manifest(staging.path(), &manifest)?;
             let lock = locked(&staging.path().join("disk.lock"))?;

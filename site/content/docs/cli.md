@@ -43,7 +43,9 @@ The commands the daemon serves:
 | Command | What it does |
 | --- | --- |
 | `run` | Run one command in a fresh sandbox, stream its output, delete the sandbox |
-| `create`, `start`, `stop`, `delete` | Sandbox lifecycle; `create` leaves it stopped unless you pass `--start` |
+| `create`, `start`, `stop`, `delete` | Sandbox lifecycle; `create` takes `--image` or `--checkpoint` and leaves it stopped unless you pass `--start` |
+| `reset` | Reset a sandbox in place to its checkpoint (or `--checkpoint <id>` / base image) while keeping its slot, labels, network and secrets |
+| `checkpoint` | Manage persistent reusable VM checkpoints: `create`, `list`, `get`, `delete`, `export`, `import` |
 | `pause`, `resume` | Freeze a VM in RAM or resume a paused or hibernated VM |
 | `hibernate`, `fork` | Save memory and release the slot, or start independent Linux guests from a running guest. See [platform requirements](/guide/sandboxes#pause-hibernate-and-fork) and [remote forks](/guide/fleet#fork-or-move-with-memory) |
 | `list`, `get`, `update` | Find sandboxes by label, show one, change labels, timers or network |
@@ -80,7 +82,7 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 ```
 
 - **Positional values** fill the command's positional arguments in order: the sandbox id, then any others the command takes, such as the `x` and `y` of `click`. `kumoba <command> --help` shows them in its usage line.
-- **A default sandbox.** With `KUMOBA_SANDBOX` set to a sandbox id, the commands that work inside one sandbox take it when you leave the id out: `exec`, `shell`, `read-file`, `write-file`, `list-files`, `get`, `desktop`, `browser`, `screenshot`, `ui-tree`, `click`, `hover`, `drag`, `scroll`, `type`, `key`, `action` and `actions`. So `kumoba click 300 200` and `kumoba exec -- ls` act on that sandbox. The id comes from the variable only when the command line parses with the id left out, so `kumoba click <id> 300 200` still works, and an explicit id always wins: a value given twice, as in `kumoba type <id> hello --text bye`, is refused (`text given twice`) instead of read another way. When the id came from the variable and no such sandbox exists, the hint says so. Commands that create, start, stop, change, export or delete a sandbox always need the id. A command that misses its id says to pass it or set `KUMOBA_SANDBOX`, and `kumoba <command> --help` says whether the command takes it.
+- **A default sandbox.** With `KUMOBA_SANDBOX` set to a sandbox id, the commands that work inside one sandbox take it when you leave the id out: `exec`, `shell`, `read-file`, `write-file`, `list-files`, `get`, `reset`, `desktop`, `browser`, `screenshot`, `ui-tree`, `click`, `hover`, `drag`, `scroll`, `type`, `key`, `action` and `actions`. So `kumoba click 300 200` and `kumoba exec -- ls` act on that sandbox. The id comes from the variable only when the command line parses with the id left out, so `kumoba click <id> 300 200` still works, and an explicit id always wins: a value given twice, as in `kumoba type <id> hello --text bye`, is refused (`text given twice`) instead of read another way. When the id came from the variable and no such sandbox exists, the hint says so. Commands that create, start, stop, change, export or delete a sandbox always need the id. A command that misses its id says to pass it or set `KUMOBA_SANDBOX`, and `kumoba <command> --help` says whether the command takes it.
 - **`--kebab-case value`**, `--kebab-case=value` and `camelCase=value` set any argument. A boolean flag needs no value.
 - **Everything after `--`** is the command's trailing list: the program and arguments for `run` and `exec`. A program without a `/` is looked up on the guest's `PATH`.
 - **Types** come from the schema: integers and booleans are checked, enums list their choices, `null` clears a nullable value, and a list with `minItems` cannot be left empty, whether it is given as a flag, a JSON array or in `--args`. The Node.js build also checks a value typed as a flag against the schema's `pattern`; the native build, and values given as JSON, leave that check to the daemon.
@@ -144,7 +146,7 @@ $ kumoba get sbx-404 --json
 {"error":{"code":"not_found","reason":"sandbox_not_found","message":"sandbox sbx-404 not found","hint":"`kumoba list` shows the sandboxes on this daemon","status":404}}
 ```
 
-An unknown command or argument names the closest match: `kumoba sandbox list` suggests `kumoba list`, `memory=2048` suggests `memory-mib=2048`, and `kumoba create default` suggests `image=default`. A program given to `exec` or `run` without `--`, as in `kumoba exec sbx-1 ls -la`, suggests `kumoba exec sbx-1 -- ls ...`. Errors and suggestions never repeat a value that may hold a credential:
+An unknown command or argument names the closest match: `kumoba sandbox list` suggests `kumoba list`, `memory=2048` suggests `memory-mib=2048`, and `kumoba prune-stopped 60000` suggests `older-than-ms=60000`. A program given to `exec` or `run` without `--`, as in `kumoba exec sbx-1 ls -la`, suggests `kumoba exec sbx-1 -- ls ...`. Errors and suggestions never repeat a value that may hold a credential:
 
 - A value is repeated only when it is a plain word (letters, digits and `_./:-`, at most 64 characters) and not for `secrets` or `env`, however their names are spelled (`Env=`, `--env-`). Anything else shows as `...`, as in `env=...` or `kumoba exec sbx-1 -- ...`, or is described without its text, as in `unexpected positional value`.
 - In the `--` suggestion, every value given before the program shows as `...`, and so do the program's own arguments.
@@ -245,4 +247,13 @@ kumoba events --json | jq '.events[] | select(.type == "stopped") | [.sandboxId,
 kumoba stop "$id"
 kumoba export "$id" -o sandbox.kumoba && kumoba delete "$id"
 kumoba import content=@sandbox.kumoba             # back as a new stopped sandbox
+
+# Persistent reusable checkpoints and sub-second episode resets
+ckpt=$(kumoba checkpoint create "$id" --name warm-py -q)
+ep=$(kumoba create --checkpoint "$ckpt" --start -q)
+kumoba exec "$ep" -- python3 run_episode.py
+kumoba reset "$ep"                                # clean disk + restored RAM, same slot & secrets
+kumoba checkpoint export "$ckpt" -o warm-py.ckpt
+kumoba checkpoint import content=@warm-py.ckpt --name warm-py
+kumoba delete "$ep" && kumoba checkpoint delete "$ckpt"
 ```

@@ -109,6 +109,8 @@ export type SandboxInfo = {
   hibernated?: boolean;
   /** The sandbox this one was forked from. */
   forkedFrom?: string;
+  /** The persistent checkpoint this sandbox was created from or last reset to. */
+  checkpointId?: string;
 };
 
 /**
@@ -127,8 +129,10 @@ export type CallOptions = {
 };
 
 export type CreateOptions = CallOptions & {
-  /** Image name as registered with kumobad (`KUMOBAD_IMAGES`). Defaults to `"default"`. */
+  /** Image name as registered with kumobad (`KUMOBAD_IMAGES`). Defaults to `"default"` when `checkpoint` is omitted. Mutually exclusive with `checkpoint`. */
   image?: string;
+  /** Persistent checkpoint id or name to boot from. Mutually exclusive with `image`. */
+  checkpoint?: string;
   /** Virtual CPUs. Defaults to 2. */
   cpu?: number;
   /** Guest memory in MiB. Defaults to 4096. */
@@ -190,6 +194,63 @@ export type ImportOptions = CallOptions & { host?: string | undefined; user?: st
 
 export type SandboxShape = { cpu: number; memoryMib: number };
 
+export type HostCheckpointInfo = {
+  id: string;
+  name?: string | undefined;
+  image?: string | undefined;
+  cpu: number;
+  memoryMib: number;
+};
+
+export type CheckpointInfo = {
+  id: string;
+  name?: string | undefined;
+  sourceSandboxId?: string | undefined;
+  image?: string | undefined;
+  cpu: number;
+  memoryMib: number;
+  diskBytes: number;
+  memoryBytes: number;
+  diskSha256: string;
+  memorySha256: string;
+  hasMemory: boolean;
+  architecture: string;
+  guestProtocol: number;
+  createdAt: Date;
+  labels: Record<string, string>;
+  activeRefs: number;
+  activeMmaps: number;
+  /** Under a fleet, the host IDs that carry a copy of this checkpoint. */
+  hosts?: string[] | undefined;
+};
+
+export type CreateCheckpointOptions = CallOptions & {
+  /** Optional unique human-readable checkpoint name (letters, digits, `-`, `_`). */
+  name?: string | undefined;
+  /** Optional key=value labels attached to the checkpoint. */
+  labels?: Record<string, string> | undefined;
+};
+
+export type DeleteCheckpointOptions = CallOptions & {
+  /** Under a fleet, delete only on this host. */
+  host?: string | undefined;
+};
+
+export type ExportCheckpointOptions = CallOptions & {
+  /** Under a fleet, export from this host. */
+  host?: string | undefined;
+};
+
+export type ImportCheckpointOptions = CallOptions & {
+  /** Under a fleet, import onto this host. */
+  host?: string | undefined;
+};
+
+export type ResetOptions = CallOptions & {
+  /** Checkpoint id or name to reset to; omit to reset to the sandbox's origin checkpoint or base image. */
+  checkpoint?: string | undefined;
+};
+
 export type HostInfo = {
   hostId: string;
   hostname: string;
@@ -203,6 +264,8 @@ export type HostInfo = {
     digest: string | null;
     baseReady?: boolean | undefined;
   }[];
+  /** Persistent checkpoints stored on this host. */
+  checkpoints?: HostCheckpointInfo[] | undefined;
   platform: {
     os: string;
     arch: string;
@@ -485,6 +548,7 @@ export type SandboxEventType =
   | "network_changed"
   | "paused"
   | "resumed"
+  | "reset"
   | (string & {});
 
 /** One change in a sandbox's life, as kumobad recorded it. */

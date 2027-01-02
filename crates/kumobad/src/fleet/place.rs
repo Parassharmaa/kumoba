@@ -62,6 +62,8 @@ pub enum Refusal {
     NoHost,
     ImageUnavailable(String),
     NoImage(String, Vec<String>),
+    CheckpointUnavailable(String),
+    NoCheckpoint(String),
     NoMatch(BTreeMap<String, String>),
     NoHibernationHost,
     NoRouteCapableHost(Vec<String>),
@@ -98,6 +100,18 @@ impl Refusal {
                     ),
                 }
             }
+            Self::CheckpointUnavailable(checkpoint) => ApiError::Coded {
+                status: 503,
+                code: "host_unavailable",
+                message: format!(
+                    "every host in this fleet that carries checkpoint {checkpoint} is unavailable"
+                ),
+            },
+            Self::NoCheckpoint(checkpoint) => ApiError::Reasoned {
+                status: 404,
+                reason: "checkpoint_not_found",
+                message: format!("checkpoint {checkpoint} not found on any available host"),
+            },
             Self::NoMatch(labels) => ApiError::Reasoned {
                 status: 409,
                 reason: "no_matching_host",
@@ -255,6 +269,103 @@ pub fn candidates_with_routes(
             .then_with(|| left.record.host_id.cmp(&right.record.host_id))
     });
     Ok(active)
+}
+
+pub fn checkpoint_candidates_with_routes(
+    hosts: &[Arc<Host>],
+    unhealthy_after: u32,
+    checkpoint: &str,
+    placement: &BTreeMap<String, String>,
+    auto_hibernate: bool,
+    required_routes: &[RequiredProxyRoute],
+) -> Result<(Vec<Arc<Host>>, u64), Refusal> {
+    let healthy: Vec<&Arc<Host>> = hosts
+        .iter()
+        .filter(|host| matches!(host.state(unhealthy_after), State::Active | State::Draining))
+        .collect();
+    let carrying: Vec<&Arc<Host>> = healthy
+        .iter()
+        .copied()
+        .filter(|host| host.checkpoint(checkpoint).is_some())
+        .collect();
+    if carrying.is_empty() {
+        if hosts
+            .iter()
+            .any(|host| host.checkpoint(checkpoint).is_some())
+        {
+            return Err(Refusal::CheckpointUnavailable(checkpoint.to_string()));
+        }
+        if healthy.is_empty() {
+            return Err(Refusal::NoHost);
+        }
+        return Err(Refusal::NoCheckpoint(checkpoint.to_string()));
+    }
+    let memory_mib = carrying[0]
+        .checkpoint(checkpoint)
+        .and_then(|ckpt| ckpt["memoryMib"].as_u64())
+        .unwrap_or_else(|| u64::from(crate::model::DEFAULT_MEMORY_MIB));
+    let mut matching: Vec<&Arc<Host>> = carrying
+        .into_iter()
+        .filter(|host| {
+            let labels = host.labels();
+            placement
+                .iter()
+                .all(|(key, value)| labels.get(key) == Some(value))
+        })
+        .collect();
+    if matching.is_empty() {
+        return Err(Refusal::NoMatch(placement.clone()));
+    }
+    if auto_hibernate {
+        matching.retain(|host| host.supports_hibernation());
+        if matching.is_empty() {
+            return Err(Refusal::NoHibernationHost);
+        }
+    }
+    if !required_routes.is_empty() {
+        let mut route_reasons = Vec::new();
+        let mut route_ok = Vec::new();
+        for host in matching {
+            match host.permits_egress_routes(required_routes) {
+                Ok(()) => route_ok.push(host),
+                Err(reason) => route_reasons.push(reason),
+            }
+        }
+        if route_ok.is_empty() {
+            return Err(Refusal::NoRouteCapableHost(route_reasons));
+        }
+        matching = route_ok;
+    }
+    let mut active: Vec<Arc<Host>> = matching
+        .into_iter()
+        .filter(|host| host.state(unhealthy_after) == State::Active)
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return Err(Refusal::AllDraining);
+    }
+    let requested = i64::try_from(memory_mib).unwrap_or(i64::MAX).max(1);
+    active.retain(|host| {
+        host.memory_budget_mib()
+            .is_none_or(|budget| budget >= requested)
+    });
+    if active.is_empty() {
+        return Err(Refusal::ExceedsHostMemory(memory_mib));
+    }
+    let free = |host: &Arc<Host>| {
+        host.free_memory_mib().map_or_else(
+            || host.free_slots(),
+            |memory| host.free_slots().min(memory.div_euclid(requested)),
+        )
+    };
+    let disk_room = |host: &Arc<Host>| host.free_disk_bytes().is_none_or(|free| free > 0);
+    active.sort_by(|left, right| {
+        disk_room(right)
+            .cmp(&disk_room(left))
+            .then_with(|| free(right).cmp(&free(left)))
+            .then_with(|| left.record.host_id.cmp(&right.record.host_id))
+    });
+    Ok((active, memory_mib))
 }
 
 fn placement(body: &mut Value) -> ApiResult<BTreeMap<String, String>> {
@@ -425,6 +536,7 @@ fn parse_wait_ms(body: &Value) -> ApiResult<u64> {
     Ok(wait_ms)
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn create(
     fleet: &Arc<Fleet>,
     request: Request<Incoming>,
@@ -432,8 +544,29 @@ pub async fn create(
 ) -> ApiResult<Response<Body>> {
     let mut body: Value = crate::http::read_json(request.into_body()).await?;
     let placement = placement(&mut body)?;
-    let image = body["image"].as_str().unwrap_or("default").to_string();
-    let memory_mib = body["memoryMib"]
+    let checkpoint = body
+        .get("checkpoint")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let image_opt = body
+        .get("image")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if !run {
+        match (&image_opt, &checkpoint) {
+            (Some(_), Some(_)) => {
+                return Err(ApiError::bad_request(
+                    "specify either image or checkpoint, not both",
+                ));
+            }
+            (None, None) => {
+                return Err(ApiError::bad_request("specify either image or checkpoint"));
+            }
+            _ => {}
+        }
+    }
+    let image = image_opt.unwrap_or_else(|| "default".to_string());
+    let mut memory_mib = body["memoryMib"]
         .as_u64()
         .unwrap_or_else(|| u64::from(crate::model::DEFAULT_MEMORY_MIB));
     let auto_hibernate = !run
@@ -448,16 +581,30 @@ pub async fn create(
     let mut retry = FIRST_RETRY;
     loop {
         let hosts = fleet.registry.hosts();
-        let candidates = candidates_with_routes(
-            &hosts,
-            fleet.unhealthy_after,
-            &image,
-            &placement,
-            memory_mib,
-            auto_hibernate,
-            &required_routes,
-        )
-        .map_err(Refusal::error)?;
+        let candidates = if let Some(checkpoint) = &checkpoint {
+            let (candidates, ckpt_memory_mib) = checkpoint_candidates_with_routes(
+                &hosts,
+                fleet.unhealthy_after,
+                checkpoint,
+                &placement,
+                auto_hibernate,
+                &required_routes,
+            )
+            .map_err(Refusal::error)?;
+            memory_mib = ckpt_memory_mib;
+            candidates
+        } else {
+            candidates_with_routes(
+                &hosts,
+                fleet.unhealthy_after,
+                &image,
+                &placement,
+                memory_mib,
+                auto_hibernate,
+                &required_routes,
+            )
+            .map_err(Refusal::error)?
+        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if start && let Some(object) = body.as_object_mut() {
             let wait = if candidates.len() == 1 {
@@ -617,6 +764,14 @@ pub async fn import(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult
         moved_from.as_deref(),
     )
     .await
+}
+
+pub(super) fn select_import_host(
+    fleet: &Arc<Fleet>,
+    params: &[(String, String)],
+    needed: u64,
+) -> ApiResult<Arc<Host>> {
+    import_host(fleet, params, needed)
 }
 
 fn import_host(

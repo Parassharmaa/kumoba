@@ -119,14 +119,14 @@ fn hoist(tokens: Vec<String>) -> Vec<String> {
     }
     if matches!(
         tokens.get(index).map(String::as_str),
-        Some("browser" | "help")
+        Some("browser" | "checkpoint" | "help")
     ) {
         let group = index + usize::from(tokens[index] == "help");
-        if tokens.get(group).is_some_and(|s| s == "browser")
+        if let Some(prefix @ ("browser" | "checkpoint")) = tokens.get(group).map(String::as_str)
             && let Some(sub) = tokens.get(group + 1).filter(|s| !s.starts_with('-'))
         {
             let mut grouped = tokens[..group].to_vec();
-            grouped.push(format!("browser-{sub}"));
+            grouped.push(format!("{prefix}-{sub}"));
             grouped.extend_from_slice(&tokens[group + 2..]);
             return hoist(grouped);
         }
@@ -266,6 +266,13 @@ async fn run(
         say!(
             "{}",
             include_str!("../../cli-spec/browser-help.txt").trim_end()
+        );
+        return Ok(0);
+    }
+    if first == Some("checkpoint") || (first == Some("help") && topic == Some("checkpoint")) {
+        say!(
+            "{}",
+            include_str!("../../cli-spec/checkpoint-help.txt").trim_end()
         );
         return Ok(0);
     }

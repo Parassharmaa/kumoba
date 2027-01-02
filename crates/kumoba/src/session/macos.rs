@@ -192,6 +192,7 @@ impl Sandbox {
             fork: false,
             origin: None,
             transferred: false,
+            checkpoint_id: None,
         });
         let publish = || -> Result<()> {
             File::open(&self.directory)?.sync_all()?;
@@ -292,7 +293,7 @@ impl Sandbox {
             ));
         }
         let result = self
-            .boot_with(reservation, None, None)
+            .boot_with(reservation, None, None, None)
             .await
             .and_then(|()| {
                 if self.state()? != State::Running {

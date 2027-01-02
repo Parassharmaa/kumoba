@@ -1,5 +1,5 @@
 import type { Readable } from "node:stream";
-import { type Api, type ExecEvent, type ExecRequest, toInfo } from "./api.js";
+import { type Api, type ExecEvent, type ExecRequest, toCheckpointInfo, toInfo } from "./api.js";
 import { Browser } from "./browser.js";
 import { Desktop } from "./desktop.js";
 import { KumobaError } from "./errors.js";
@@ -9,10 +9,13 @@ import { toNetwork } from "./network.js";
 import { toArgv } from "./shell.js";
 import type {
   CallOptions,
+  CheckpointInfo,
+  CreateCheckpointOptions,
   Exposed,
   ExposeOptions,
   ForkOptions,
   HibernateOptions,
+  ResetOptions,
   RunOptions,
   RunResult,
   SandboxInfo,
@@ -178,6 +181,30 @@ export class Sandbox implements AsyncDisposable {
       this.context.api.fork(this.id, options, signal)
     );
     return summaries.map((summary) => new Sandbox(this.context, toInfo(summary)));
+  }
+
+  /** Capture an immutable reusable checkpoint (memory + CoW disk) from this sandbox. */
+  async checkpoint(options: CreateCheckpointOptions = {}): Promise<CheckpointInfo> {
+    const summary = await withDeadline(options, (signal) =>
+      this.context.api.createCheckpoint(
+        { sandboxId: this.id, name: options.name, labels: options.labels },
+        signal
+      )
+    );
+    return toCheckpointInfo(summary);
+  }
+
+  /**
+   * Reset this sandbox in place to a clean state from a checkpoint (or its origin checkpoint /
+   * base image if omitted), preserving its id, labels, network policy, egress routes, secrets,
+   * and running slot.
+   */
+  async reset(options: ResetOptions = {}): Promise<void> {
+    this.current = toInfo(
+      await withDeadline(options, (signal) =>
+        this.context.api.reset(this.id, options.checkpoint, signal)
+      )
+    );
   }
 
   /** Destroy the VM and its disk. */

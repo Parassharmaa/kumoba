@@ -42,6 +42,44 @@ exit "$(/bin/cat "$dir/exit")"
     )
 }
 
+fn checkpoint_worker(root: &Path) -> String {
+    let boots = root.join("boots");
+    format!(
+        r#"#!/bin/sh
+IFS= read -r config
+case "$config" in
+    "prepare-restore "*)
+        echo restore-ready
+        IFS= read -r command
+        [ "$command" = restore ] || exit 125
+        ;;
+esac
+dir=${{config#*\"socket\":\"}}
+dir=${{dir%%/agent.sock\"*}}
+printf '%s\n' "$dir" >> '{}'
+while IFS= read -r line; do
+    case "$line" in
+        pause|resume)
+            echo ok
+            ;;
+        snapshot\ *|snapshot-nosync\ *)
+            target=${{line#* }}
+            mkdir -p "$target"
+            printf 'fake-checkpoint-memory-image-bytes' > "$target/memory.img"
+            printf '{{"vcpus":[],"devices":[]}}\n' > "$target/vmstate.json"
+            printf '{{"manifest_version":4,"vmm":"kumoba-vmm"}}\n' > "$target/manifest.json"
+            echo ok
+            ;;
+        *)
+            echo "error unknown $line"
+            ;;
+    esac
+done
+"#,
+        boots.display()
+    )
+}
+
 fn end(dir: &Path, code: u8) {
     let staged = dir.join("exit.staged");
     std::fs::write(&staged, code.to_string()).unwrap();
@@ -115,7 +153,9 @@ async fn serve_guest(dir: PathBuf, bundle: PathBuf) {
                         clock: true,
                         upload: false,
                     },
-                    Request::SetClock { .. } | Request::Write { .. } => Response::Ok,
+                    Request::SetClock { .. }
+                    | Request::NewIdentity { .. }
+                    | Request::Write { .. } => Response::Ok,
                     Request::Shutdown => {
                         end(&dir, 0);
                         Response::Ok
@@ -168,6 +208,10 @@ impl Daemon {
 
     pub fn with_guest() -> Self {
         Self::with_worker(true, booting_worker)
+    }
+
+    pub fn with_checkpoint_guest() -> Self {
+        Self::with_worker(true, checkpoint_worker)
     }
 
     pub fn with_failing_worker(stderr: &'static str, code: u8) -> Self {

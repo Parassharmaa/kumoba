@@ -1,3 +1,4 @@
+mod checkpoints;
 mod health;
 mod hosts;
 mod merge;

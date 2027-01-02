@@ -82,14 +82,20 @@ pub(crate) struct Inner {
     pub disk_mode: DiskMode,
     pub bases: crate::bases::Bases,
     pub digests: std::sync::Mutex<DigestCache>,
+    pub checkpoints: Arc<crate::checkpoint::CheckpointStore>,
 }
 impl Inner {
     fn uses_bases(&self) -> bool {
         matches!(self.disk_mode, DiskMode::Reflink | DiskMode::Layer)
     }
 
-    fn pinned(&self, source: &Path) -> bool {
+    pub(crate) fn pinned(&self, source: &Path) -> bool {
         source.starts_with(self.config.state_dir.join("snapshots"))
+            || source.starts_with(
+                self.config
+                    .state_dir
+                    .join(crate::checkpoint::CHECKPOINT_DIR),
+            )
     }
 
     pub(crate) fn record_digest(&self, path: &Path, digest: &str) {
@@ -128,14 +134,14 @@ impl Inner {
         Ok(digest)
     }
 
-    fn verify_pinned(&self, path: &Path, expected: &str) -> Result<()> {
+    pub(crate) fn verify_pinned(&self, path: &Path, expected: &str) -> Result<()> {
         if self.hash_file_cached(path)? != expected {
             return Err(Error::Integrity);
         }
         Ok(())
     }
 
-    fn copy_claimed(
+    pub(crate) fn copy_claimed(
         &self,
         copy: crate::disk_copy::CopyHook,
         source: &Path,
@@ -210,7 +216,9 @@ impl Inner {
                 fork: true,
                 origin: None,
                 transferred: false,
+                checkpoint_id: None,
             }),
+            checkpoint_id: None,
         };
         save_manifest(staging.path(), &manifest)?;
         let directory = parent.join(id.to_string());
@@ -224,7 +232,7 @@ impl Inner {
         Ok(Sandbox::new(self, directory, manifest, lock))
     }
 
-    fn link_or_copy(
+    pub(crate) fn link_or_copy(
         &self,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
         base: &Path,
@@ -241,7 +249,7 @@ impl Inner {
         }
     }
 
-    fn place_disk(
+    pub(crate) fn place_disk(
         &self,
         source: &Path,
         directory: &Path,
@@ -380,6 +388,12 @@ pub struct Reservation {
     slot: Slot,
 }
 
+impl Reservation {
+    pub(crate) fn from_slot(slot: Slot) -> Self {
+        Self { slot }
+    }
+}
+
 impl std::fmt::Debug for Reservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let need = self.slot.need();
@@ -461,6 +475,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Importing<R> {
                 disk: Disk::Raw,
                 mount_ids: Vec::new(),
                 memory: None,
+                checkpoint_id: None,
             };
             save_manifest(staging.path(), &manifest)?;
             std::fs::rename(staging.path(), &directory)?;
@@ -521,6 +536,8 @@ pub(crate) struct Manifest {
     pub memory: Option<SavedMemory>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mount_ids: Vec<kumoba_protocol::MountIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<crate::CheckpointId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,6 +549,8 @@ pub(crate) struct SavedMemory {
     pub origin: Option<transfer::Origin>,
     #[serde(default)]
     pub transferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<crate::CheckpointId>,
 }
 
 pub const MAX_FORKS: usize = 16;
@@ -625,13 +644,7 @@ impl Runtime {
         for kind in ["sandboxes", "snapshots"] {
             sweep_staging(&config.state_dir.join(kind));
         }
-        if let Ok(checkpoints) = std::fs::read_dir(config.state_dir.join("checkpoints")) {
-            for entry in checkpoints.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("fork-") {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
+        let checkpoints = crate::checkpoint::CheckpointStore::open(&config.state_dir)?;
         let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
             &config.state_dir.join("sandboxes"),
         ));
@@ -680,6 +693,7 @@ impl Runtime {
                 disk_mode,
                 bases,
                 digests: std::sync::Mutex::new(DigestCache::default()),
+                checkpoints,
             }),
         })
     }
@@ -918,6 +932,7 @@ impl Runtime {
                 disk,
                 mount_ids,
                 memory: None,
+                checkpoint_id: None,
             };
             save_manifest(staging.path(), &manifest)?;
             let directory = parent.join(id.to_string());
@@ -1332,7 +1347,7 @@ pub(crate) fn persist_manifest(directory: &Path, manifest: &Manifest) -> Result<
         .map_err(|e| e.error)?;
     Ok(())
 }
-fn private_dir(path: &Path) -> Result<()> {
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -1345,7 +1360,7 @@ fn private_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn sweep_staging(directory: &Path) {
+pub(crate) fn sweep_staging(directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -1361,7 +1376,7 @@ fn sweep_staging(directory: &Path) {
     }
 }
 
-fn locked(path: &Path) -> Result<File> {
+pub(crate) fn locked(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

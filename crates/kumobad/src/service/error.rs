@@ -30,9 +30,12 @@ impl ApiError {
             | Self::Reasoned { status, .. } => *status,
             Self::Sandbox(kumoba::Error::InvalidInput(_)) => 400,
             Self::Sandbox(
-                kumoba::Error::NotRunning | kumoba::Error::Busy | kumoba::Error::InUse,
+                kumoba::Error::NotRunning
+                | kumoba::Error::Busy
+                | kumoba::Error::InUse
+                | kumoba::Error::CheckpointInUse { .. },
             ) => 409,
-            Self::Sandbox(kumoba::Error::Deleted) => 404,
+            Self::Sandbox(kumoba::Error::Deleted | kumoba::Error::CheckpointNotFound(_)) => 404,
             Self::Sandbox(kumoba::Error::Capacity) => 429,
             Self::Sandbox(kumoba::Error::ExceedsHostMemory { .. } | kumoba::Error::Guest(_)) => 422,
             Self::Sandbox(kumoba::Error::DiskFull { .. }) => 507,
@@ -71,7 +74,9 @@ impl ApiError {
             Self::Reasoned { reason, .. } => Some(reason),
             Self::Sandbox(kumoba::Error::NotRunning) => Some("not_started"),
             Self::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => Some("busy"),
+            Self::Sandbox(kumoba::Error::CheckpointInUse { .. }) => Some("checkpoint_in_use"),
             Self::Sandbox(kumoba::Error::Deleted) => Some("sandbox_not_found"),
+            Self::Sandbox(kumoba::Error::CheckpointNotFound(_)) => Some("checkpoint_not_found"),
             Self::Sandbox(kumoba::Error::OutcomeUnknown(_)) => Some("outcome_unknown"),
             _ => None,
         }

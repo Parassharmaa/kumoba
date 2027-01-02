@@ -129,6 +129,7 @@ pub struct Metrics {
     boot_cancellations: AtomicU64,
     boot: Histogram,
     disk_copy: Histogram,
+    reset: Histogram,
 }
 
 impl Metrics {
@@ -149,7 +150,8 @@ impl Metrics {
                 | EventKind::SecretsDropped
                 | EventKind::NetworkChanged
                 | EventKind::Paused
-                | EventKind::Resumed,
+                | EventKind::Resumed
+                | EventKind::Reset,
                 _,
             ) => {
                 return;
@@ -177,6 +179,10 @@ impl Metrics {
 
     pub fn disk_copied(&self, took: Duration) {
         self.disk_copy.observe(took);
+    }
+
+    pub fn reset_completed(&self, took: Duration) {
+        self.reset.observe(took);
     }
 
     pub fn write_counters(&self, text: &mut Text) {
@@ -230,6 +236,11 @@ impl Metrics {
             "kumobad_disk_copy_seconds",
             "Time to prepare a new sandbox's disk from its image",
             &self.disk_copy.snapshot(),
+        );
+        text.histogram(
+            "kumobad_reset_seconds",
+            "Time from a reset request to a running reset guest, for resets that succeeded",
+            &self.reset.snapshot(),
         );
     }
 }

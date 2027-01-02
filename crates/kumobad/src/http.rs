@@ -1,3 +1,4 @@
+mod checkpoints;
 mod dashboard;
 mod desktop;
 mod exec;
@@ -8,6 +9,7 @@ mod preview;
 mod tests;
 pub(crate) mod transfer;
 
+pub(crate) use checkpoints::CHECKPOINT_ARCHIVE_TYPE;
 pub(crate) use desktop::DESKTOP_HELPER;
 pub(crate) use files::refuse_upload;
 pub use files::{ARCHIVE_TYPE, STOP_MARKER};
@@ -655,6 +657,16 @@ async fn dispatch_daemon(
             let body: RunRequest = read_json(request.into_body()).await?;
             exec::run(service, body).await
         }
+        Operation::CreateCheckpoint => checkpoints::create(request, service).await,
+        Operation::ListCheckpoints => Ok(checkpoints::list(&service)),
+        Operation::ImportCheckpoint => {
+            let params = query(&request);
+            checkpoints::validate_checkpoint_host_param(
+                &service,
+                optional_param(&params, "host").as_deref(),
+            )?;
+            checkpoints::import(request, service).await
+        }
         Operation::Import => {
             let moved_from = optional_param(&query(&request), "movedFrom");
             let (reader, draining) = files::body_reader(request.into_body());
@@ -739,6 +751,24 @@ async fn dispatch_lifecycle(
             })
             .await?;
             Ok(json_typed_response(200, &ForkResponse { sandboxes }))
+        }
+        Operation::Reset => checkpoints::reset(request, service, id).await,
+        Operation::GetCheckpoint => checkpoints::get(&service, &id),
+        Operation::DeleteCheckpoint => {
+            let params = query(&request);
+            checkpoints::validate_checkpoint_host_param(
+                &service,
+                optional_param(&params, "host").as_deref(),
+            )?;
+            checkpoints::delete(service, id).await
+        }
+        Operation::ExportCheckpoint => {
+            let params = query(&request);
+            checkpoints::validate_checkpoint_host_param(
+                &service,
+                optional_param(&params, "host").as_deref(),
+            )?;
+            checkpoints::export(service, &id).await
         }
         _ => unreachable!("non-lifecycle operation routed to dispatch_lifecycle"),
     }
@@ -846,7 +876,10 @@ async fn dispatch(
         | Operation::DeleteSecrets
         | Operation::Dashboard
         | Operation::Run
-        | Operation::Import => {
+        | Operation::Import
+        | Operation::CreateCheckpoint
+        | Operation::ListCheckpoints
+        | Operation::ImportCheckpoint => {
             Box::pin(dispatch_daemon(request, service, resolved.operation)).await
         }
         Operation::Get
@@ -857,7 +890,11 @@ async fn dispatch(
         | Operation::Pause
         | Operation::Resume
         | Operation::Hibernate
-        | Operation::Fork => {
+        | Operation::Fork
+        | Operation::Reset
+        | Operation::GetCheckpoint
+        | Operation::DeleteCheckpoint
+        | Operation::ExportCheckpoint => {
             let id = resolved.id.unwrap_or_default();
             Box::pin(dispatch_lifecycle(request, service, resolved.operation, id)).await
         }

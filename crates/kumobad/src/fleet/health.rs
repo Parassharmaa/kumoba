@@ -258,6 +258,20 @@ impl Host {
             .collect()
     }
 
+    pub fn checkpoints(&self) -> Vec<Value> {
+        self.status()
+            .info
+            .as_ref()
+            .and_then(|info| info["checkpoints"].as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn checkpoint(&self, id_or_name: &str) -> Option<Value> {
+        self.checkpoints().into_iter().find(|ckpt| {
+            ckpt["id"].as_str() == Some(id_or_name) || ckpt["name"].as_str() == Some(id_or_name)
+        })
+    }
+
     pub fn memory_budget_mib(&self) -> Option<i64> {
         let status = self.status();
         status.capacity.as_ref()?["memoryMibBudget"].as_i64()
@@ -439,6 +453,7 @@ impl Host {
             "guestProtocolVersion": info["guestProtocolVersion"],
             "hypervisorAvailable": info["platform"]["hypervisorAvailable"],
             "images": self.images(),
+            "checkpoints": self.checkpoints(),
             "draining": info["draining"].as_bool().unwrap_or(false),
             "drainStrict": info["drainStrict"].as_bool().unwrap_or(false),
             "capacity": status.capacity,

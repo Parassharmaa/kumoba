@@ -1,4 +1,4 @@
-mod limits;
+pub(crate) mod limits;
 
 use crate::{Error, Result};
 use limits::{GrantPass, Limits, Short};

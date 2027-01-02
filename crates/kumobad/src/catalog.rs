@@ -1,7 +1,7 @@
 use crate::model::{
-    ClickRequest, CreateRequest, DeleteSecretsRequest, DesktopRequest, DragRequest, ExecRequest,
-    ForkRequest, HoverRequest, KeyRequest, PreviewRequest, RunRequest, ScrollRequest,
-    SecretsRequest, ShellRequest, TypeRequest, UpdateRequest,
+    ClickRequest, CreateCheckpointRequest, CreateRequest, DeleteSecretsRequest, DesktopRequest,
+    DragRequest, ExecRequest, ForkRequest, HoverRequest, KeyRequest, PreviewRequest, ResetRequest,
+    RunRequest, ScrollRequest, SecretsRequest, ShellRequest, TypeRequest, UpdateRequest,
 };
 use hyper::Method;
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -29,6 +29,13 @@ pub enum Operation {
     Resume,
     Hibernate,
     Fork,
+    Reset,
+    CreateCheckpoint,
+    ListCheckpoints,
+    GetCheckpoint,
+    DeleteCheckpoint,
+    ExportCheckpoint,
+    ImportCheckpoint,
     SetSecrets,
     DeleteSecrets,
     Expose,
@@ -456,6 +463,102 @@ pub static SPECS: &[Spec] = &[
         output: Output::Json,
         rest: None,
         cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::Reset,
+        name: "reset",
+        summary: "Reset a sandbox in place from a checkpoint or its base image while keeping its id, slot, network, routes and secrets",
+        method: Method::POST,
+        path: "/v1/sandboxes/{id}/reset",
+        query: &[],
+        input: Input::Json(body::<ResetRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: defaulted(&[]),
+    },
+    Spec {
+        operation: Operation::CreateCheckpoint,
+        name: "checkpoint-create",
+        summary: "Capture an immutable reusable checkpoint (memory + CoW disk) from a running or hibernated sandbox",
+        method: Method::POST,
+        path: "/v1/checkpoints",
+        query: &[],
+        input: Input::Json(body::<CreateCheckpointRequest>),
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::ListCheckpoints,
+        name: "checkpoint-list",
+        summary: "List reusable checkpoints, newest first",
+        method: Method::GET,
+        path: "/v1/checkpoints",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::ImportCheckpoint,
+        name: "checkpoint-import",
+        summary: "Import a checkpoint archive exported from another host",
+        method: Method::POST,
+        path: "/v1/checkpoints/import",
+        query: &[param(
+            "host",
+            Kind::String,
+            "Under kumobad fleet, the host to import the checkpoint onto; a single kumobad refuses any host but its own",
+        )],
+        input: Input::Bytes,
+        output: Output::Json,
+        rest: None,
+        cli: NOT_A_TOOL,
+    },
+    Spec {
+        operation: Operation::GetCheckpoint,
+        name: "checkpoint-get",
+        summary: "Show one checkpoint by id or name",
+        method: Method::GET,
+        path: "/v1/checkpoints/{id}",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::DeleteCheckpoint,
+        name: "checkpoint-delete",
+        summary: "Delete an unused checkpoint by id or name",
+        method: Method::DELETE,
+        path: "/v1/checkpoints/{id}",
+        query: &[param(
+            "host",
+            Kind::String,
+            "Under kumobad fleet, delete only on this host; without it the fleet deletes on every host carrying the checkpoint",
+        )],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+        cli: PLAIN,
+    },
+    Spec {
+        operation: Operation::ExportCheckpoint,
+        name: "checkpoint-export",
+        summary: "Stream a checkpoint archive that checkpoint-import recreates on another host",
+        method: Method::GET,
+        path: "/v1/checkpoints/{id}/export",
+        query: &[param(
+            "host",
+            Kind::String,
+            "Under kumobad fleet, export from this host; without it the fleet picks a healthy host carrying the checkpoint",
+        )],
+        input: Input::None,
+        output: Output::Bytes,
+        rest: None,
+        cli: NOT_A_TOOL,
     },
     Spec {
         operation: Operation::Exec,
@@ -985,17 +1088,14 @@ fn describe(spec: &Spec) -> Value {
     let mut required = Vec::new();
     let mut positional = Vec::new();
     for name in path_params(spec.path) {
-        properties.insert(
-            name.into(),
-            kind_schema(
-                Kind::String,
-                if name == "tabId" {
-                    "Chromium tab id"
-                } else {
-                    "Sandbox id"
-                },
-            ),
-        );
+        let description = if name == "tabId" {
+            "Chromium tab id"
+        } else if spec.path.starts_with("/v1/checkpoints/") {
+            "Checkpoint id or name"
+        } else {
+            "Sandbox id"
+        };
+        properties.insert(name.into(), kind_schema(Kind::String, description));
         locations.insert(name.into(), "path".into());
         required.push(Value::from(name));
         positional.push(Value::from(name));

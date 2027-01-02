@@ -102,8 +102,16 @@ impl EgressRouteSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateRequest {
-    #[schemars(description = "Image to boot, one of the names `images` lists")]
-    pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Image to boot, one of the names `images` lists; mutually exclusive with `checkpoint`"
+    )]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Checkpoint id or name to boot from; mutually exclusive with `image`"
+    )]
+    pub checkpoint: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Free-form key=value labels to find the sandbox by later; a key is not empty and has no `:`",
@@ -282,6 +290,8 @@ pub struct Meta {
     pub network_changed_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
 }
 
 impl Meta {
@@ -396,6 +406,9 @@ fn serialize_summary_fields<S: serde::ser::SerializeStruct>(
     if let Some(forked_from) = &meta.forked_from {
         state.serialize_field("forkedFrom", forked_from)?;
     }
+    if let Some(checkpoint_id) = &meta.checkpoint_id {
+        state.serialize_field("checkpointId", checkpoint_id)?;
+    }
     state.serialize_field("state", summary.state)?;
     if summary.paused {
         state.serialize_field("paused", &summary.paused)?;
@@ -498,7 +511,8 @@ impl RunRequest {
     pub fn split(self) -> (CreateRequest, ExecRequest) {
         (
             CreateRequest {
-                image: self.image,
+                image: Some(self.image),
+                checkpoint: None,
                 labels: self.labels,
                 cpu: self.cpu,
                 memory_mib: self.memory_mib,
@@ -563,6 +577,92 @@ pub struct ForkRequest {
     #[serde(default)]
     #[schemars(description = "Labels to add to the new sandboxes, on top of the ones they copy")]
     pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateCheckpointRequest {
+    #[schemars(description = "Running or hibernated sandbox id to capture")]
+    pub sandbox_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Optional unique human-readable checkpoint name (letters, digits, `-`, `_`)"
+    )]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Free-form key=value labels attached to the checkpoint",
+        extend("propertyNames" = {"pattern": "^[^:]+$"})
+    )]
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Checkpoint id or name to reset to; omit to reset to the sandbox's original checkpoint or base image"
+    )]
+    pub checkpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    pub cpu: u8,
+    pub memory_mib: u32,
+    pub disk_bytes: u64,
+    pub memory_bytes: u64,
+    pub disk_sha256: String,
+    pub memory_sha256: String,
+    pub has_memory: bool,
+    pub architecture: String,
+    pub guest_protocol: u32,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    pub active_refs: usize,
+    pub active_mmaps: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+}
+
+impl CheckpointSummary {
+    pub fn from_info(info: kumoba::CheckpointInfo) -> Self {
+        let image = info
+            .host
+            .get("image")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        Self {
+            id: info.id.to_string(),
+            name: info.name,
+            source_sandbox_id: info.source_sandbox_id.map(|id| id.to_string()),
+            image,
+            cpu: info.vcpus,
+            memory_mib: info.memory_mib,
+            disk_bytes: info.disk_bytes,
+            memory_bytes: info.memory_bytes,
+            disk_sha256: info.disk_sha256,
+            memory_sha256: info.memory_sha256,
+            has_memory: info.has_memory,
+            architecture: info.architecture,
+            guest_protocol: info.guest_protocol,
+            created_at_ms: info.created_at_ms,
+            labels: info.labels,
+            active_refs: info.active_refs,
+            active_mmaps: info.active_mmaps,
+            hosts: Vec::new(),
+        }
+    }
 }
 
 fn one() -> u8 {
@@ -878,7 +978,7 @@ mod tests {
     fn run_defaults_to_the_default_image() {
         let request: RunRequest = serde_json::from_str(r#"{"argv":["true"]}"#).unwrap();
         let (create, exec) = request.split();
-        assert_eq!(create.image, "default");
+        assert_eq!(create.image.as_deref(), Some("default"));
         assert_eq!(exec.argv, ["true"]);
         assert_eq!(exec.timeout_ms, 600_000);
     }
@@ -904,6 +1004,7 @@ mod tests {
             imported_at_ms: Some(102),
             network_changed_at_ms: Some(103),
             forked_from: Some("parent".into()),
+            checkpoint_id: None,
         };
         let summary = Summary {
             meta,
